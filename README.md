@@ -38,7 +38,7 @@ to the same file format before any fixture writes. It requires exactly two integ
 `port` (1–65535) and `workers` (1–64). Invalid input stops the run. Keep secrets out of both formats.
 Preview the literal with `(cd examples && blood --db ../.lab/example-store run render.main)`.
 Use the renderer alone to try other values. The full example expects port 9090 and four workers.
-Changing either value makes its independent check fail with `wrong bytes`.
+Changing either value makes the full example fail.
 
 Success removes the example roots. After profile validation, the example prints the evidence path.
 If a check fails, inspect that directory before discarding the disposable checkout.
