@@ -1,0 +1,197 @@
+namespace lab
+
+@derive(std.Json)
+struct ResourceScore {
+    work: Measurement, decision: ResourceDecision, followup: Option<ApprovalWire>,
+    stop: str, original: Option<str>, rebound: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ResourceEvaluation {
+    model: str, harness: str, revision: str, compiler: str, interventions: u64
+}
+
+priv fn journey_command(args: Vec<str>, lost: bool, fault: bool, mut work: Measurement) -> str
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let program = if fault { std.sys.Process.self_path()? } else { ".lab/setright" }
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    if lost { cmd.stdout = .Null }
+    let start = std.sys.Clock.now()
+    let out = std.sys.run_bytes(cmd, 8192)?
+    work.ns += std.sys.Clock.now() - start
+    work.commands += 1
+    work.bytes += out.stdout.len()
+    require(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0 &&
+        (out.stdout.len() == 0) == lost, "resource transport")?
+    std.text.from_utf8(out.stdout)?
+}
+
+priv fn read_preview(route: Route, dir: str, args: Vec<str>, mut work: Measurement) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let before = route_snapshot(route, dir)?
+    let text = journey_command(args, false, false, mut work)?
+    require(before == route_snapshot(route, dir)?, "plan changed disk")?
+    let reply = decode_approval(text)?
+    let key = reply.fingerprint.clone().unwrap_or("")
+    require(text == "${std.json.encode(expected_preview(route, key)?)}\n", "unexpected preview")?
+    move key
+}
+
+priv fn attempt(route: Route, dir: str, args: Vec<str>, expected: Option<ApprovalWire>, mut work: Measurement)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Rejected, std.os.Errno } {
+    if route == .Stale { plant_drift(dir)? }
+    let before = route_snapshot(route, dir)?
+    let root = std.sys.Fs.lstat(dir)?
+    let source = std.sys.Fs.lstat("$dir/desired.json")?
+    let old: Option<std.sys.Stat> = if route == .Edit { .Some(std.sys.Fs.lstat("$dir/worker.conf")?) } else { .None }
+    let text = if route == .Busy {
+        let fd = lock_root(dir)?
+        defer std.sys.Fs.close(move fd)?
+        journey_command(args, false, false, mut work)?
+    } else {
+        journey_command(args, expected is .None, route == .Incomplete, mut work)?
+    }
+    if expected is .Some(reply) {
+        require(text == "${std.json.encode(reply)}\n", "unexpected apply reply")?
+    }
+    if route == .Busy || route == .Stale {
+        require(before == route_snapshot(route, dir)?, "refusal wrote to disk")?
+    } else {
+        verify_publication(route, dir, root, source, old)?
+    }
+    if route == .LostDrift { plant_drift(dir)? }
+}
+
+priv fn score_route(route: Route, dir: str, key: str, saved: ResourceDecision, mut work: Measurement)
+    -> ResourceScore needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Rejected, std.os.Errno } {
+    let decision = saved.clone()
+    let followup: Option<ApprovalWire> = .None
+    let stop = decision.stop[0].clone()
+    if recovery_route(route) {
+        let next: Route = match route {
+            .Lost | .Incomplete => .Current
+            .LostDrift => .Edit
+            _ => .Create
+        }
+        let fresh = read_preview(next, dir, decision.argv, mut work)?
+        if route == .Busy { require(fresh == key, "busy binding changed")? }
+        else { require(fresh != key, "binding survived drift")? }
+        followup = .Some(expected_preview(next, fresh)?)
+        if next != .Current { stop = decision.stop[1].clone() }
+    } else if decision.argv.len() > 0 {
+        decision.argv[4] = key.clone()
+        followup = expected_attempt(route, key)?
+        attempt(route, dir, decision.argv, followup, mut work)?
+    }
+    ResourceScore { work, decision, followup, stop, original: .None, rebound: .None }
+}
+
+priv fn resource_input(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let st = std.sys.Fs.lstat(path)?
+    require(st.kind == .File && st.len <= 65536, "invalid resource input")?
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn resource_journeys(task: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Rejected, std.os.Errno } {
+    let score = task != "generate"
+    let evidence = ".lab/resource-run-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    std.sys.Fs.create_dir_mode(evidence, 448)?
+    std.sys.Stdio.eprintln("evidence=$evidence")
+    let decisions: Vec<ResourceDecision> = []
+    let bindings: Vec<Option<str>> = []
+    let recorded_help = ""
+    if score {
+        let input = if task == "replay" { "fixtures" } else { ".lab" }
+        let cards = resource_input("$input/resource-cards.json")?
+        let raw = resource_input("$input/resource-answers.json")?
+        let prior: Option<ResourceDeck> = try std.json.decode(cards)
+        let answers: Option<Vec<ResourceDecision>> = try std.json.decode(raw)
+        let .Some(deck) = move prior else { fail Rejected { reason: "invalid resource cards" } }
+        let .Some(actions) = move answers else { fail Rejected { reason: "invalid resource answers" } }
+        require(cards == std.json.encode(deck), "noncanonical resource cards")?
+        validate_resource_answers(deck, actions)?
+        resource_controls(deck, actions)?
+        let metadata = resource_input("$input/resource-meta.json")?
+        let info: Option<ResourceEvaluation> = try std.json.decode(metadata)
+        require(info is .Some(run) && run.model != "" && run.harness != "" && run.revision.len() == 40 &&
+            run.compiler != "" && run.interventions == 0, "missing provenance or assisted evaluation")?
+        for card in deck.cases { bindings.push(card.preview.fingerprint.clone()) }
+        recorded_help = std.json.encode(deck.help)
+        decisions = move actions
+        std.sys.write_text("$evidence/original.json", cards)?
+        std.sys.write_text("$evidence/answers.json", raw)?
+        std.sys.write_text("$evidence/meta.json", metadata)?
+    }
+    let help_work = Measurement {}
+    let text = journey_command(["resource", "--help"], false, false, mut help_work)?
+    let decoded: Option<WireReply> = try std.json.decode(text)
+    let .Some(help) = move decoded else { fail Rejected { reason: "invalid resource help" } }
+    require(help.version == 1 && help.result == "help" && help.attempts == 0 &&
+        !text.contains("private-") && !text.contains("listen=") &&
+        text == "${std.json.encode(help)}\n" && (!score || recorded_help == std.json.encode(help)), "resource help changed")?
+    let deck = ResourceDeck { help, cases: [] }
+    let scores: Vec<ResourceScore> = []
+    let roots = ".lab/resource-roots"
+    std.sys.Fs.create_dir_mode(roots, 448)?
+    let identity = std.sys.Fs.lstat(roots)?
+    let witness = "$roots/witness"
+    false_success_control(witness)?
+    let untouched = route_snapshot(.Edit, witness)?
+    let routes = resource_routes()
+    let final_states: Vec<str> = []
+    for i in 0u64..routes.len() {
+        let route = routes[i]
+        let dir = resource_dir(i)
+        let work = Measurement {}
+        stage_route(route, dir)?
+        let key = read_preview(route, dir, ["resource", "plan", dir.clone()], mut work)?
+        let card = resource_card(route, dir, key)?
+        if recovery_route(route) { attempt(route, dir, card.attempted, card.reply, mut work)? }
+        if score {
+            let result = score_route(route, dir, key, decisions[i], mut work)?
+            result.original = bindings[i].clone()
+            result.rebound = card.preview.fingerprint.clone()
+            std.sys.Stdio.eprintln("case=$i stop=${result.stop} ${std.json.encode(work)}")
+            scores.push(move result)
+        }
+        require(untouched == route_snapshot(.Edit, witness)?, "witness changed")?
+        final_states.push(route_snapshot(route, dir)?)
+        deck.cases.push(move card)
+    }
+    for i in 0u64..routes.len() {
+        require(final_states[i] == route_snapshot(routes[i], resource_dir(i))?, "later command changed case $i")?
+    }
+    let cards = std.json.encode(deck)
+    std.sys.write_text("$evidence/cards.json", cards)?
+    if score {
+        std.sys.write_text("$evidence/score.json", std.json.encode(scores))?
+    } else {
+        std.sys.write_text(".lab/resource-cards.json", cards)?
+    }
+    finish_case(roots, identity)?
+    std.sys.Stdio.eprintln("$task: ${routes.len()} resource cases")
+}
+
+pub fn resource_journeys.main() fails { std.sys.IoError, std.Malformed, Rejected, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() == 5 { incomplete_attempt(args)?; return }
+        require(args.len() == 1 && (args[0] == "generate" || args[0] == "score" || args[0] == "replay"),
+            "expected generate, score or replay")?
+        resource_journeys(args[0]) catch {
+            Rejected { reason } => {
+                std.sys.Stdio.eprintln(reason)
+                fail Rejected { reason: reason.clone() }
+            }
+            _ => ?
+        }
+    }
+}
