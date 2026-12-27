@@ -1,0 +1,97 @@
+namespace lab
+
+@derive(Eq)
+struct Layout {
+    directory: std.sys.Stat, journal: std.sys.Stat, link: std.sys.Stat,
+    old: std.sys.Stat, next: std.sys.Stat, receipts: std.sys.Stat
+}
+
+priv fn layout(dir: str) -> Layout needs { std.sys.Fs } fails { std.sys.IoError } {
+    Layout {
+        directory: std.sys.Fs.lstat(dir)?, journal: std.sys.Fs.lstat("$dir/journal")?,
+        link: std.sys.Fs.lstat("$dir/live")?, old: std.sys.Fs.lstat("$dir/v1")?,
+        next: std.sys.Fs.lstat("$dir/v2")?, receipts: std.sys.Fs.lstat("$dir/receipts")?
+    }
+}
+
+priv fn valid_switch(before: Layout, after: Layout) -> bool {
+    before.old == after.old && before.next == after.next &&
+        before.link.file_id() != after.link.file_id() &&
+        before.journal.file_id() != after.journal.file_id()
+}
+
+fn activation_controls(root: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let dir = "$root/quiet"
+    stage(dir, "pass", true)?
+    let before = layout(dir)?
+    let current = Request { dir: dir.clone(), name: "v1" }
+    let upgrade = Request { dir: dir.clone(), name: "v2" }
+    require(reconcile(upgrade, false)? == .Preview && before == layout(dir)?, "check changed disk")?
+    require(reconcile(current, true)? == .Current && before == layout(dir)?, "current changed disk")?
+    require(std.sys.Fs.read_text("$dir/receipts")? == "", "unexpected probe")?
+    require(reconcile(upgrade, true)? == .Applied && valid_switch(before, layout(dir)?), "expected atomic switch")?
+    let mark = std.time.Timestamp { ns: 946684800000000000 }
+    std.sys.Fs.set_times("$dir/v1", .Omit, .At(mark))?
+    let planted = layout(dir)?
+    let original = std.sys.Fs.read("$dir/v1")?
+    {
+        let fd = std.sys.Fs.open("$dir/v1", .ReadWriteNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_at(fd, 0, original.view_of()[0..1])?
+    }
+    let after = layout(dir)?
+    require(after.old.file_id() == planted.old.file_id() && after.old.modified != mark &&
+        original == std.sys.Fs.read("$dir/v1")?, "invalid rewrite control")?
+    let expected = before
+    expected.old = planted.old
+    require(!valid_switch(expected, after), "missed redundant write")?
+    std.sys.Stdio.eprintln("check/current unchanged; accepted atomic switch; rejected same-byte artifact write")
+}
+
+priv fn native_sample(dir: str, initial: str, upgrade: bool) -> u64
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    std.sys.Fs.remove("$dir/live")?
+    std.sys.Fs.symlink("v1", "$dir/live")?
+    std.sys.write_text("$dir/journal", initial)?
+    std.sys.write_text("$dir/receipts", "")?
+    let before = layout(dir)?
+    let cmd = writer(dir, "")?
+    let start = std.sys.Clock.now()
+    let out = std.sys.run_bytes(cmd, 1024)?
+    let elapsed = std.sys.Clock.now() - start
+    let expected: Outcome = if upgrade { .Applied } else { .RolledBack }
+    require(out.status == .Code(0) && std.text.from_utf8(out.stdout)? == std.json.encode(expected), "activation result")?
+    require(valid_switch(before, layout(dir)?), "activation mutations")?
+    let wanted = if upgrade { "v2" } else { "v1" }
+    require(std.sys.Fs.read_link("$dir/live")? == wanted && journal_at(dir)? is .Verified(r) && r.name == wanted, "activation disk")?
+    require(std.sys.Fs.read_text("$dir/receipts")? == (if upgrade { "22" } else { "221" }), "activation probes")?
+    elapsed
+}
+
+fn activation_cost(root: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let baseline = "$root/baseline"
+    std.sys.Fs.create_dir_mode(baseline, 448)?
+    for c in cases() {
+        if c.name != "upgrade" && c.name != "rollback" { continue }
+        let dir = "$root/measure-${c.name}"
+        let upgrade = c.name == "upgrade"
+        stage(dir, if upgrade { "pass" } else { "rollback" }, true)?
+        let initial = std.sys.Fs.read_text("$dir/journal")?
+        let data: Vec<Pair> = []
+        for i in 0..30 {
+            let a = 0u64
+            if i % 2 == 0 { a = sample(c, baseline, "clean")? }
+            let b = native_sample(dir, initial, upgrade)?
+            if i % 2 != 0 { a = sample(c, baseline, "clean")? }
+            data.push(Pair { baseline: a, candidate: b })
+        }
+        let s = summarize(move data)
+        std.sys.write_text("$root/${c.name}-cost.json", std.json.encode(s))?
+        std.sys.Stdio.eprintln("${c.name} synthetic/native ns median=${s.baseline.median}/${s.candidate.median} p95=${s.baseline.p95}/${s.candidate.p95} losses=${s.losses}/30")
+    }
+}

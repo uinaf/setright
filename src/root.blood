@@ -1,0 +1,93 @@
+namespace lab
+
+fn file_owner(fd: std.os.Fd) -> u32 needs { std.os.Libc } fails { std.os.Errno } {
+    std.sys.stat_uid(fd.fstat()?)
+}
+
+fn open_root(path: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    require(std.sys.Fs.resolve(path)? == "${std.sys.Fs.resolve(".")?}/$path", "noncanonical root")?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.close_quiet(move fd)
+    let root = std.sys.Fs.stat_fd(fd)?
+    require(root.kind == .Dir && (root.mode & 4095u16) == 448u16, "root must be a private directory")?
+    require(std.os.current_euid() == .Some(file_owner(fd)?), "unexpected root owner")?
+    move fd
+}
+
+fn lock_root(path: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let fd = open_root(path)?
+    errdefer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    let root = std.sys.Fs.stat_fd(fd)?
+    require(root.file_id() is .Some(_) && std.sys.Fs.lstat(path)?.file_id() == root.file_id(), "root changed")?
+    move fd
+}
+
+fn check_root(path: str, fd: std.os.Fd) needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let current = open_root(path)?
+    defer std.sys.Fs.close(move current)?
+    let id = std.sys.Fs.stat_fd(fd)?.file_id()
+    require(id is .Some(_) && std.sys.Fs.stat_fd(current)?.file_id() == id, "root changed")?
+}
+
+priv fn read_regular(path: str, limit: u64, executable: bool) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let before = std.sys.Fs.stat_fd(fd)?
+    require(before.kind == .File && before.nlink == 1 && before.len > 0 && before.len <= limit, "invalid file")?
+    require(std.os.current_euid() == .Some(file_owner(fd)?), "unexpected file owner")?
+    let mode = before.mode & 4095u16
+    require(if executable { mode == 448u16 } else { mode == 384u16 }, "unexpected file permissions")?
+    let bytes = std.bytes.Bytes.with_capacity(before.len)
+    let n = std.sys.Fs.read_at(fd, 0, before.len, mut bytes)?
+    require(n == before.len && before == std.sys.Fs.stat_fd(fd)? && before == std.sys.Fs.lstat(path)?, "file changed")?
+    move bytes
+}
+
+fn valid_name(name: str) -> bool {
+    if !name.starts_with("v") || name.len() < 2 || name.len() > 32 { return false }
+    for i in 1u64..name.len() {
+        if name.byte(i) < 48u8 || name.byte(i) > 57u8 { return false }
+    }
+    true
+}
+
+fn artifact(dir: str, name: str) -> Artifact needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    if !valid_name(name) { return .Unsafe }
+    let path = "$dir/$name"
+    if !std.sys.Fs.exists(path)? { return .Missing }
+    let bytes = read_regular(path, 67108864, true)?
+    let .Some(owner) = std.os.current_euid() else { return .Unsafe }
+    .Present(Release {
+        name: name.clone(), digest: digest(bytes.view_of()), owner: owner.to_u64(), mode: 448,
+        arguments: ["--version"], timeout_ns: 3000000000
+    })
+}
+
+fn observe_live(dir: str) -> Artifact needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let path = "$dir/live"
+    if !std.sys.Fs.exists(path)? { return .Missing }
+    let stat = std.sys.Fs.lstat(path)?
+    if stat.kind != .Symlink || stat.nlink != 1 { return .Unsafe }
+    let live = artifact(dir, std.sys.Fs.read_link(path)?)?
+    if live is .Missing { return .Unsafe }
+    move live
+}
+
+fn journal_at(dir: str) -> Journal needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let path = "$dir/journal"
+    if !std.sys.Fs.exists(path)? { return .Empty }
+    let bytes = read_regular(path, 8192, false)?
+    let .Ok(text) = try std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) else { return .Partial }
+    let decoded: Option<Journal> = try std.json.decode(text)
+    let .Some(record) = move decoded else { return .Partial }
+    if record is .Empty || std.json.encode(record) != text { return .Partial }
+    move record
+}

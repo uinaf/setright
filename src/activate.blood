@@ -1,0 +1,147 @@
+namespace lab
+
+@derive(Copy, Eq, std.Json)
+enum Outcome {
+    Current, Preview, RecoveryRequired, Applied, RejectedCandidate,
+    RecoveredNotApplied, RolledBack, RestoreFailed, NoActiveRelease, ReviewRequired
+}
+
+struct Request { dir: str, name: str, stop: str = "" }
+
+priv fn boundary(req: Request, phase: str) needs { std.sys.Process } fails { std.os.Errno } {
+    if req.stop == phase { std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9)? }
+}
+
+priv fn persist(req: Request, root: std.os.Fd, before: Journal, after: Journal, phase: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Rejected, std.sys.IoError, std.os.Errno } {
+    check_root(req.dir, root)?
+    require(journal_at(req.dir)? == before, "journal changed")?
+    std.sys.write_text("${req.dir}/journal", std.json.encode(after))?
+    boundary(req, phase)?
+    require(journal_at(req.dir)? == after, "journal publication failed")?
+}
+
+priv fn probe(dir: str, file: str, expected: Release) -> bool
+    needs { std.sys.Process } {
+    let cmd = std.sys.command("./$file")
+    cmd.cwd = dir.clone()
+    cmd.args = expected.arguments.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = expected.timeout_ns
+    let .Ok(out) = try std.sys.run_bytes(cmd, 1024) else { return false }
+    out.status == .Code(0) && !out.truncated
+}
+
+priv fn publish(req: Request, root: std.os.Fd, record: Journal, from: Artifact, to: Release, phase: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Rejected, std.sys.IoError, std.os.Errno } {
+    let dir = req.dir
+    check_root(dir, root)?
+    require(journal_at(dir)? == record && observe_live(dir)? == from, "stale switch")?
+    let temp = "$dir/pending"
+    if std.sys.Fs.exists(temp)? {
+        require(std.sys.Fs.read_link(temp)? == to.name, "unrelated pending link")?
+    } else {
+        std.sys.Fs.symlink(to.name, temp)?
+        boundary(req, "$phase-link")?
+    }
+    require(artifact(dir, to.name)? == .Present(to.clone()), "staged bytes changed")?
+    std.sys.Fs.rename(temp, "$dir/live")?
+    boundary(req, "$phase-rename")?
+    require(observe_live(dir)? == .Present(to.clone()), "live publication failed")?
+}
+
+priv fn recover(req: Request, root: std.os.Fd, rollback: bool) -> Outcome
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Rejected, std.sys.IoError, std.os.Errno } {
+    let dir = req.dir
+    for _ in 0..4 {
+        check_root(dir, root)?
+        let state = journal_at(dir)?
+        let live = observe_live(dir)?
+        match state {
+            .Switching { target, previous } => {
+                let step = decide(state, live, .Missing, .Unread)
+                require(step == .BeginRestore || step == .Detach || step == .RecordDetached, "ambiguous interruption")?
+                if std.sys.Fs.exists("$dir/pending")? {
+                    require(std.sys.Fs.read_link("$dir/pending")? == target.name, "unexpected pending link")?
+                    std.sys.Fs.remove("$dir/pending")?
+                    boundary(req, "discard-pending")?
+                }
+                if previous is .Some(old) {
+                    let restoring: Journal = .Restoring { target: target.clone(), previous: old.clone() }
+                    persist(req, root, state, restoring, "restoring")?
+                } else {
+                    if step == .Detach {
+                        std.sys.Fs.remove("$dir/live")?
+                        boundary(req, "detach")?
+                    }
+                    persist(req, root, state, .Detached(target.clone()), "detached")?
+                    return .NoActiveRelease
+                }
+            }
+            .Restoring { target, previous } => {
+                let saved = artifact(dir, previous.name) catch {
+                    Rejected { .. } => Artifact.Unsafe
+                    std.sys.IoError { .. } => Artifact.Unsafe
+                    _ => ?
+                }
+                let step = decide(state, live, saved, .Unread)
+                if step == .RestoreLink {
+                    publish(req, root, state, live, previous, "restore")?
+                    continue
+                }
+                require(step == .ProbeRestored || step == .RecordRestoreFailure, "ambiguous restoration")?
+                let ok = step == .ProbeRestored && probe(dir, "live", previous)
+                let after = observe_live(dir) catch { Rejected { .. } => Artifact.Unsafe, _ => ? }
+                if confirm_restore(state, after, previous, ok) == .RecoveredNotApplied {
+                    persist(req, root, state, .Verified(previous.clone()), "recovered")?
+                    return if rollback { .RolledBack } else { .RecoveredNotApplied }
+                }
+                let failed: Journal = .RestoreFailed { previous: previous.clone(), target: target.clone() }
+                persist(req, root, state, failed, "failed")?
+                return .RestoreFailed
+            }
+            _ => fail Rejected { reason: "unexpected recovery record" }
+        }
+    }
+    fail Rejected { reason: "recovery step limit" }
+}
+
+fn reconcile(req: Request, apply: bool) -> Outcome
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Rejected, std.sys.IoError, std.os.Errno } {
+    let dir = req.dir
+    let root = if apply { lock_root(dir)? } else { open_root(dir)? }
+    defer std.sys.Fs.close(move root)?
+    let state = journal_at(dir)?
+    let live = observe_live(dir)?
+    match decide(state, live, .Missing, .Unread) {
+        .ReviewFailure => return .ReviewRequired
+        .NoActiveRelease => return .NoActiveRelease
+        .ReadCandidate => {}
+        .BeginRestore | .Detach | .RecordDetached | .RecordRestoreFailure | .ProbeRestored => {
+            if !apply { return .RecoveryRequired }
+            return recover(req, root, false)?
+        }
+        _ => fail Rejected { reason: "unsafe or inconsistent installation" }
+    }
+    require(!std.sys.Fs.exists("$dir/pending")?, "unowned pending link")?
+    let .Present(target) = artifact(dir, req.name)? else { return .RejectedCandidate }
+    let action = decide(state, live, .Missing, .Staged(target.clone()))
+    if action == .Current { return .Current }
+    require(action == .Preflight, "invalid candidate")?
+    if !apply { return .Preview }
+    if !probe(dir, target.name, target) { return .RejectedCandidate }
+    require(observe_live(dir)? == live && artifact(dir, target.name)? == .Present(target.clone()), "preflight drift")?
+    let previous: Option<Release> = match live {
+        .Present(old) => .Some(old.clone())
+        .Missing => .None
+        .Unsafe => fail Rejected { reason: "unsafe live" }
+    }
+    let switching: Journal = .Switching { target: target.clone(), previous: move previous }
+    persist(req, root, state, switching, "switching")?
+    publish(req, root, switching, live, target, "activate")?
+    if probe(dir, "live", target) && observe_live(dir)? == .Present(target.clone()) {
+        persist(req, root, switching, .Verified(target.clone()), "committed")?
+        return .Applied
+    }
+    recover(req, root, true)?
+}
