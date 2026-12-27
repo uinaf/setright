@@ -20,20 +20,24 @@ Remove the disposable checkout to discard the store and evidence.
 | Change | Check | Expected failure replay |
 | --- | --- | --- |
 | Process ownership | `blood --db .lab/store run` | Each killed parent leaves a probe that must answer before release |
-| Result and disk | Same run | `blood --db .lab/store run -- false` |
+| Result | Same run | `blood --db .lab/store run -- false` |
+| Disk history | Same run | `blood --db .lab/store run -- disk` |
+| Same bytes, replaced file | Same run | `blood --db .lab/store run -- replace` |
+| Same bytes, same inode | Same run | `blood --db .lab/store run -- rewrite` |
 | Probe count | Same run | `blood --db .lab/store run -- extra` |
 | Timing | `blood --db .lab/store test` and the full run | `blood --db .lab/store run -- slow` |
 
-The three replay commands must exit nonzero at their named gate. A setup error proves nothing.
-The fixed fixtures use one file and a one-byte probe reply. Work counts cover successful probe
-launches, file writes and payload bytes written or returned by probes. They exclude judge setup,
-reporting and allocations. Crash cases exercise supervision at three fixture phases.
+Each replay must exit nonzero at its named gate. A setup error or inconclusive timing proves nothing.
+The fixture appends two-byte versions to `live`. Each probe appends one byte to `probes`.
+The judge reads both histories, checks the directory, and compares file identities and metadata.
+It counts version records, probe markers and their payload bytes. These counts exclude judge setup,
+reporting and allocations. They cannot count arbitrary system calls. Crash cases exercise supervision at three fixture phases.
 Product recovery, power loss and live machines remain untested.
 
 Use a quiet machine. Each sample includes native startup. The judge checks the result,
 work and final directory before comparing times. It alternates order for 30 pairs.
-The p95 absolute gap between identical runs sets the margin for a fresh identical series
-and the planted 30 ms delay. A regression needs a median increase above that margin
+The median absolute gap between paired identical runs sets the margin for a fresh identical series
+and the planted 4 ms of busy work. A regression needs a median increase above that margin
 and at least 24 losses. See [the timing policy](src/timing.blood) for noise limits.
 Keep all JSON samples (nanoseconds) together with `git rev-parse HEAD`, `blood --version`
 and `sw_vers`. The first invocation does not imply a cold OS cache.

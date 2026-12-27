@@ -10,5 +10,6 @@ Separate interrupted changes from verified state. Preserve evidence if rollback 
 Follow the [lab instructions](README.md#lab) in a disposable checkout.
 Run `blood --db .lab/store test` for timing policy and `blood --db .lab/store run`
 for native process, work and timing changes. No product command ships yet.
+Check Markdown links and the 256 × 256 icon when changing docs or artwork.
 Report the revision, exact checks, planted failures, skipped evidence and cleanup.
 Require green checks and council review before merging.
