@@ -1,0 +1,142 @@
+---
+- name: Reconcile the file and its running consumer
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars_files: [fixture.yml]
+  vars:
+    verified: "{{ control }}/verified.json"
+    pending: "{{ control }}/pending.json"
+    review: "{{ control }}/review.json"
+    candidate: {port: "{{ worker_port }}", workers: "{{ workers }}", config: "{{ desired }}"}
+  tasks:
+    - ansible.builtin.import_tasks: guard.yml
+    - name: Stop on outstanding review
+      ansible.builtin.fail:
+        msg: "durable review required before mutation"
+      when: review is exists
+
+    - name: Validate the requested profile
+      ansible.builtin.assert:
+        fail_msg: "invalid extra vars: expected a canonical worker port and worker count"
+        that:
+          - worker_port | string == worker_port | int | string and 1024 <= worker_port | int <= 65535
+          - workers | string == workers | int | string and 1 <= workers | int <= 64
+
+    - name: Resume only the pending profile
+      ansible.builtin.assert:
+        that:
+          - pending is not exists or lookup('ansible.builtin.file', pending) | from_json == candidate
+
+    - name: Save the previous verified profile for recovery
+      ansible.builtin.set_fact:
+        previous: "{{ lookup('ansible.builtin.file', verified) | from_json if verified is file else {} }}"
+
+    - name: Ask the running worker for its loaded configuration
+      ansible.builtin.command:
+        argv: [".lab/worker", "observe", "{{ worker_port }}"]
+        chdir: "{{ checkout }}"
+        strip_empty_ends: false
+      register: loaded
+      changed_when: false
+
+    - name: Publish and confirm the change
+      when: >-
+        previous != candidate or pending is file or loaded.stdout != desired or config is not file
+        or lookup('ansible.builtin.file', config, rstrip=false) != desired
+      block:
+        - name: Persist the intended change
+          ansible.builtin.copy:
+            dest: "{{ pending }}"
+            content: "{{ candidate | to_json }}\n"
+            mode: "0600"
+        - name: Publish the requested configuration
+          ansible.builtin.copy:
+            dest: "{{ config }}"
+            content: "{{ desired }}"
+            mode: "0600"
+        - ansible.builtin.include_tasks: interrupt.yml
+          when: fault == 'interrupt'
+        - name: Block retries across an unconfirmed restart
+          ansible.builtin.copy:
+            dest: "{{ review }}"
+            content: '{"reason":"unconfirmed"}'
+            mode: "0600"
+        - name: Remember the last supervisor request
+          ansible.builtin.set_fact:
+            prior_request: "{{ lookup('ansible.builtin.file', service + '/manager/request') }}"
+        - name: Restart when the loaded state differs
+          ansible.builtin.command:
+            argv: "{{ restart + injection }}"
+            chdir: "{{ checkout }}"
+          when: loaded.stdout != desired
+        - name: Verify the running generation
+          ansible.builtin.command:
+            argv: [".lab/worker", "observe", "{{ worker_port }}"]
+            chdir: "{{ checkout }}"
+            strip_empty_ends: false
+          register: observed
+          changed_when: false
+          failed_when: observed.rc != 0 or observed.stdout != desired
+        - name: Record the verified profile
+          ansible.builtin.copy:
+            dest: "{{ verified }}"
+            content: "{{ candidate | to_json }}\n"
+            mode: "0600"
+        - name: Clear completed work
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop: ["{{ pending }}", "{{ control }}/interrupt.marker", "{{ review }}"]
+      rescue:
+        - name: Preserve pending state unless the supervisor confirmed rejection
+          ansible.builtin.fail:
+            msg: "unconfirmed manager action"
+          vars:
+            token: "{{ lookup('ansible.builtin.file', service + '/manager/request') }}"
+            answer: "{{ lookup('ansible.builtin.file', service + '/manager/reply') }}"
+          when:
+            - ansible_failed_task.name == 'Restart when the loaded state differs'
+            - token == prior_request or answer != token + ' failed'
+        - name: Restore the last verified file
+          ansible.builtin.copy:
+            dest: "{{ config }}"
+            content: "{{ previous.config }}"
+            mode: "0600"
+          when: previous | length > 0
+        - name: Restart the previous generation
+          ansible.builtin.command:
+            argv: "{{ restart + (['fail'] if fault == 'restore' else []) }}"
+            chdir: "{{ checkout }}"
+          register: rollback
+          failed_when: false
+          when: previous | length > 0
+        - name: Verify restoration independently
+          ansible.builtin.command:
+            argv: [".lab/worker", "observe", "{{ previous.port }}"]
+            chdir: "{{ checkout }}"
+            strip_empty_ends: false
+          register: restored
+          failed_when: false
+          changed_when: false
+          when: previous | length > 0
+        - name: Classify the failed change
+          ansible.builtin.set_fact:
+            recovery: >-
+              {{ 'no_previous' if not previous else
+                 'previous_restored' if rollback.rc == 0 and restored.rc == 0 and restored.stdout == previous.config
+                 else 'restoration_failed' }}
+        - name: Retain the failed change and restoration outcome
+          ansible.builtin.copy:
+            dest: "{{ review }}"
+            mode: "0600"
+            content: "{{ record | to_json }}\n"
+          vars:
+            record:
+              requested: "{{ candidate }}"
+              previous: "{{ previous }}"
+              stage: "{{ ansible_failed_task.name }}"
+              reason: "{{ recovery }}"
+        - ansible.builtin.fail:
+            msg: "stopped for durable review: {{ recovery }}"
