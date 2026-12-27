@@ -1,13 +1,12 @@
-<img src="assets/icon.png" width="96" alt="A hand straightens a stack of blocks">
+![Setright: preview and repair machine state.](https://uinaf.dev/og/banner/setright.png)
 
 # Setright
 
-Setright is an experiment in safe machine changes for operators and coding agents.
-The first milestone covers one pre-staged executable in a disposable directory on macOS.
+Setright is an experimental [Blood](https://github.com/anomalyco/blood) CLI for operators and coding agents.
+Its first goal is to switch one executable and recover safely if the process dies mid-upgrade.
 
-Start with the [project specification](https://app.notion.com/p/443e75710b52810fb76dd2fdfd50a2ec).
-The lab must detect a wrong decision, extra work and a slowdown before feature work starts.
-Keep Ansible responsible for live machines.
+Today you can run the lab on Apple Silicon. It exercises disposable fixtures.
+Follow the [first milestone](https://github.com/uinaf/setright/issues/1) for the recovery and agent commands.
 
 ## Lab
 
@@ -42,3 +41,10 @@ A regression needs the median of those differences above the margin and at least
 See [the timing policy](src/timing.blood) for noise limits and [the recorded inspect replay](src/timing_tests.blood).
 Keep all JSON samples (nanoseconds) together with `git rev-parse HEAD`, `blood --version`
 and `sw_vers`. The first invocation does not imply a cold OS cache.
+
+## Contributing
+
+Run `blood --db .lab/store check`, `blood --db .lab/store lint` and the checks above.
+Include the failing case, the replay command and the result in your pull request.
+
+Released under the [MIT license](LICENSE).
