@@ -58,6 +58,7 @@ fixtures, including lost output after commit, run:
 ```sh
 git rev-parse HEAD > .lab/revision
 blood --db .lab/store build resource_crash.main -o .lab/resource-crashes
+blood --db .lab/store run resource_plan_lab.main
 blood --db .lab/store run -- cli
 ```
 
@@ -82,6 +83,28 @@ For a directory, use `{"kind":"directory","name":"cache"}`. Run:
 `observed` describes the initial target: `missing`, `file` or `directory`.
 Check and unchanged apply only read. Apply replaces changed files atomically and verifies
 the result from disk. It leaves directory contents alone. See `.lab/setright resource --help`.
+
+These version 1 commands use the latest declaration. Apply now reserves the root `--plan`
+and paths starting with `--plan=` so a missing root cannot trigger an unapproved write.
+If the change needs approval, use
+version 2 for both steps. Run the first command and review the target, action and local
+declaration. Replace `FINGERPRINT` with the exact value from that response:
+
+```text
+.lab/setright resource plan sandbox
+.lab/setright resource apply sandbox --plan FINGERPRINT
+```
+
+Plan reads without writing. Its fingerprint binds the root, target identity or absence,
+contents, permissions, declaration bytes and action. It detects drift and grants no authority.
+Apply checks the binding under lock, even for a no-op. A `stale_plan` refusal changes
+nothing. Plan again and get fresh approval before applying. Never fall back to version 1.
+
+Read the single JSON line (8192 bytes maximum). `phase` identifies the last step.
+`published` is `no`, `yes` or `unknown`. Publication alone does not confirm verification.
+After lost output or `incomplete`, plan again unless `next` says `review`. Stop on
+`current` or `review`. Preserve the root for review. Only a successful plan returns a
+fingerprint. Keep secrets out of declarations.
 
 Use a trusted root with no other writers. Files must be UTF-8 and `0600`, directories `0700`.
 The declaration and target file each have a 65,536-byte limit. Use one direct child name
