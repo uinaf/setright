@@ -84,7 +84,9 @@ For a directory, use `{"kind":"directory","name":"cache"}`. Run:
 Check and unchanged apply only read. Apply replaces changed files atomically and verifies
 the result from disk. It leaves directory contents alone. See `.lab/setright resource --help`.
 
-These version 1 commands use the latest declaration. If the change needs approval, use
+These version 1 commands use the latest declaration. Apply now reserves the root `--plan`
+and paths starting with `--plan=` so a missing root cannot trigger an unapproved write.
+If the change needs approval, use
 version 2 for both steps. Run the first command and review the target, action and local
 declaration. Replace `FINGERPRINT` with the exact value from that response:
 

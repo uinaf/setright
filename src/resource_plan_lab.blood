@@ -124,6 +124,15 @@ priv fn approve_key(dir: str, key: str, action: str)
     }
 }
 
+priv fn plan_refusal(dir: str, phase: PlanPhase, cause: PlanCause, next: PlanNext)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let reply = approval_cli(["resource", "plan", dir.clone()])?
+    require(reply.result == "refused" && std.json.encode(reply.phase) == std.json.encode(phase) &&
+        std.json.encode(reply.cause) == std.json.encode(cause) && reply.published == "no" &&
+        reply.fingerprint is .None && std.json.encode(reply.next) == std.json.encode(next),
+        "plan diagnosis: ${std.json.encode(cause)}")?
+}
+
 priv fn approval_cases(base: str)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.Malformed, Rejected, std.os.Errno } {
@@ -132,10 +141,17 @@ priv fn approval_cases(base: str)
     let target = "$dir/config"
     let raw = "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"private-8080\"}"
     let edited = "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"private-9090\"}"
+    plan_refusal(dir, .root, .missing_root, .help)?
     std.sys.Fs.create_dir_mode(dir, 448)?
+    plan_refusal("./$dir", .root, .noncanonical_root, .review)?
+    std.sys.write_text("$dir/cleanup-review", "keep")?
+    plan_refusal(dir, .root, .cleanup_failed, .review)?
+    std.sys.Fs.remove("$dir/cleanup-review")?
     let absent = approval_cli(["resource", "plan", dir.clone()])?
     require(absent.cause == "missing_declaration" && absent.next == "help" && absent.fingerprint is .None,
         "missing declaration")?
+    std.sys.write_text(source, "")?
+    plan_refusal(dir, .declaration, .invalid_declaration, .help)?
     std.sys.write_text(source, raw)?
     let create = preview(dir, "create_file", "missing")?
     let before = snapshot_plan_root(dir)?
@@ -217,6 +233,8 @@ priv fn approval_cases(base: str)
     std.sys.Fs.create_dir_mode(target, 448)?
     refuse_key(dir, directory, "stale_plan")?
     approve_key(dir, preview(dir, "none", "directory")?, "none")?
+    std.sys.write_text(source, raw)?
+    plan_refusal(dir, .target, .kind_mismatch, .review)?
 }
 
 priv layer PlanFault(dir: str, replace: bool): std.sys.Fs needs { std.sys.Fs } {
@@ -235,6 +253,38 @@ priv layer PlanFault(dir: str, replace: bool): std.sys.Fs needs { std.sys.Fs } {
         std.sys.Fs.sync_dir_os(path)?
     }
     ..
+}
+
+priv layer LostPublicationReply: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(from, to)?
+        fail std.sys.io(.Other { code: 5 }, "lost rename result")
+    }
+
+    fn create_dir_mode(path: str, bits: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(path, bits)?
+        fail std.sys.io(.Other { code: 5 }, "lost mkdir result")
+    }
+    ..
+}
+
+test "a lost publication result cannot assert that nothing changed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = ".lab/uncertain-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.sys.Fs.remove_tree(dir)?
+        let resources: Vec<Resource> = [.file { name: "config", text: "new" }, .directory { name: "cache" }]
+        for want in resources {
+            std.sys.write_text("$dir/desired.json", std.json.encode(want))?
+            let plan = run_resource(dir, .Plan)
+            let .Some(key) = move plan.fingerprint else { assert false; return }
+            let reply = provide { LostPublicationReply } { run_resource(dir, .Approved(key)) }
+            assert std.sys.Fs.exists("$dir/${resource_name(want)}")?
+            assert reply.result == .incomplete && reply.next == .plan
+            assert reply.published == .unknown
+            assert run_resource(dir, .Plan).result == .current
+        }
+    }
 }
 
 test "approval rechecks identity before staging and separates publication from durability" {
@@ -259,11 +309,13 @@ test "approval rechecks identity before staging and separates publication from d
     }
 }
 
-pub fn resource_plan_lab.main() fails { std.sys.IoError, std.Malformed, Rejected, std.os.Errno } {
+pub fn resource_plan_lab.main() fails { std.sys.IoError, std.Malformed, Rejected, std.os.Errno, std.Overflow } {
     provide { std.sys.Host, std.os.Libc } {
-        let base = ".lab/approval-${std.sys.Process.pid()}"
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--version" { return release_probe()? }
+        let base = ".lab/run-approval-${std.sys.Process.pid()}"
         std.sys.Fs.create_dir_mode(base, 448)?
-        defer std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.eprintln("approval fixtures: $base")
         approval_cases(base) catch {
             Rejected { reason } => {
                 std.sys.Stdio.eprintln(reason)
@@ -271,6 +323,22 @@ pub fn resource_plan_lab.main() fails { std.sys.IoError, std.Malformed, Rejected
             }
             _ => ?
         }
+        let witness = "$base/witness"
+        stage(witness, "pass", false)?
+        std.sys.write_text("$witness/desired.json", "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"sample\"}")?
+        let key = preview(witness, "create_file", "missing")?
+        approve_key(witness, key, "create_file")?
+        refuse_key(witness, key, "stale_plan")?
+        approve_key(witness, preview(witness, "none", "file")?, "none")?
+        require(std.sys.Fs.read_text("$witness/receipts")? == "", "approved workflow launched a probe")?
+        let cmd = std.sys.command(std.sys.Fs.resolve("$witness/v1")?)
+        cmd.cwd = std.sys.Fs.resolve(witness)?
+        cmd.args = ["--version"]
+        cmd.env = .Some([])
+        cmd.timeout_ns = 3000000000
+        let out = std.sys.run_bytes(cmd, 1024)?
+        require(out.status == .Code(0) && std.sys.Fs.read_text("$witness/receipts")? == "1", "missing launch witness")?
+        std.sys.Fs.remove_tree(base)?
         std.sys.Stdio.eprintln("approval: CLI drift, publication, contention, no-op and planted bypass checked")
     }
 }
