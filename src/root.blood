@@ -33,17 +33,20 @@ fn check_root(path: str, fd: std.os.Fd) needs { std.sys.Fs, std.os.Libc }
     require(id is .Some(_) && std.sys.Fs.stat_fd(current)?.file_id() == id, "root changed")?
 }
 
-priv fn read_regular(path: str, limit: u64, executable: bool) -> std.bytes.Bytes
+@derive(Copy, Eq)
+enum FileUse { Executable, Record, Content }
+
+fn read_regular(path: str, limit: u64, use_as: FileUse) -> std.bytes.Bytes
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close(move fd)?
     let before = std.sys.Fs.stat_fd(fd)?
-    require(before.kind == .File && before.nlink == 1 && before.len > 0 && before.len <= limit, "invalid file")?
+    require(before.kind == .File && before.nlink == 1 && (use_as == .Content || before.len > 0) && before.len <= limit, "invalid file")?
     require(std.os.current_euid() == .Some(file_owner(fd)?), "unexpected file owner")?
     let mode = before.mode & 4095u16
-    require(if executable { mode == 448u16 } else { mode == 384u16 }, "unexpected file permissions")?
+    require(if use_as == .Executable { mode == 448u16 } else { mode == 384u16 }, "unexpected file permissions")?
     let bytes = std.bytes.Bytes.with_capacity(before.len)
-    let n = std.sys.Fs.read_at(fd, 0, before.len, mut bytes)?
+    let n = if before.len == 0 { 0u64 } else { std.sys.Fs.read_at(fd, 0, before.len, mut bytes)? }
     require(n == before.len && before == std.sys.Fs.stat_fd(fd)? && before == std.sys.Fs.lstat(path)?, "file changed")?
     move bytes
 }
@@ -78,7 +81,7 @@ fn artifact(dir: str, name: str) -> Artifact needs { std.sys.Fs, std.os.Libc }
     if !valid_name(name) { return .Unsafe }
     let path = "$dir/$name"
     if !std.sys.Fs.exists(path)? { return .Missing }
-    let bytes = read_regular(path, 67108864, true)?
+    let bytes = read_regular(path, 67108864, .Executable)?
     require(arm64_header(bytes.view_of()), "expected arm64 Mach-O executable")?
     let .Some(owner) = std.os.current_euid() else { return .Unsafe }
     .Present(Release {
@@ -102,7 +105,7 @@ fn journal_at(dir: str) -> Journal needs { std.sys.Fs, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Rejected } {
     let path = "$dir/journal"
     if !std.sys.Fs.exists(path)? { return .Empty }
-    let bytes = read_regular(path, 8192, false)?
+    let bytes = read_regular(path, 8192, .Record)?
     let .Ok(text) = try std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) else { return .Partial }
     let decoded: Option<Journal> = try std.json.decode(text)
     let .Some(record) = move decoded else { return .Partial }

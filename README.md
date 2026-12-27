@@ -3,7 +3,7 @@
 # Setright
 
 Setright is an experimental [Blood](https://github.com/anomalyco/blood) CLI for operators and coding agents.
-Its first goal is to switch one executable and recover safely if the process dies mid-upgrade.
+It can manage one local file or directory, or switch one executable and recover from an interrupted upgrade.
 
 Use a disposable Apple Silicon checkout with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
 and the Apple command line tools. [First milestone](https://github.com/uinaf/setright/issues/1).
@@ -13,6 +13,39 @@ and the Apple command line tools. [First milestone](https://github.com/uinaf/set
 Build with `blood --db .lab/store build agent.main -o .lab/setright`.
 Run `.lab/setright --help` for the command contract. Run `blood --db .lab/store run -- cli`
 to exercise that binary on disposable fixtures, including lost output after commit.
+
+### Files and directories
+
+Create a dedicated `0700` directory relative to the checkout, such as `sandbox`.
+Save one declaration as `sandbox/desired.json` with mode `0600`:
+
+```json
+{"kind":"file","name":"config.txt","text":"hello\n"}
+```
+
+For a directory, use `{"kind":"directory","name":"cache"}`. Run:
+
+```text
+.lab/setright resource check sandbox
+.lab/setright resource apply sandbox
+.lab/setright resource check sandbox
+```
+
+For a missing target, expect `change_required`, `applied`, then `current`.
+`observed` describes the initial target: `missing`, `file` or `directory`.
+Check and unchanged apply only read. Apply replaces changed files atomically and verifies
+the result from disk. It leaves directory contents alone. After lost output or `incomplete`,
+run resource check again. Stop on `review`. See `.lab/setright resource --help`.
+
+Use a trusted root with no other writers. Files must be UTF-8 and `0600`, directories `0700`.
+The declaration and target file each have a 65,536-byte limit. Use one direct child name
+of 1–128 lowercase ASCII letters, digits, dots, underscores or hyphens. No leading dot.
+Setright reserves `desired.json`, `cleanup-review`, `live`, `pending`, `journal` and release names.
+It refuses links, files with multiple hard links, unexpected owners, permission mismatches and
+type changes. It does not delete resources, preserve extended metadata or run probes.
+Use separate roots for resources and executable upgrades.
+
+### Executable upgrades
 
 Use only a trusted private `0700` directory relative to the checkout. Stage trusted `0700`
 arm64 Mach-O executables named `v` followed by 1–31 digits. Setright hashes the bytes and

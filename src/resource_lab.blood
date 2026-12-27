@@ -1,0 +1,101 @@
+namespace lab
+
+priv fn converge(dir: str, target: str, observed: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let path = "$dir/$target"
+    let source = std.sys.Fs.lstat("$dir/desired.json")?
+    let root = std.sys.Fs.lstat(dir)?
+    let before: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let preview = invoke(["resource", "check", dir.clone()], "change_required", "none")?
+    let after: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    require(preview.observed == observed && before == after && root == std.sys.Fs.lstat(dir)?, "check mutated resource")?
+    let applied = invoke(["resource", "apply", dir.clone()], "applied", "none")?
+    let saved = std.sys.Fs.lstat(path)?
+    let parent = std.sys.Fs.lstat(dir)?
+    require(applied.observed == observed && saved.file_id() is .Some(_), "missing published resource")?
+    if before is .Some(old) { require(old.file_id() != saved.file_id(), "in-place overwrite")? }
+    let kind = if target == "cache" { "directory" } else { "file" }
+    for op in ["check", "apply"] {
+        let current = invoke(["resource", op.clone(), dir.clone()], "current", "none")?
+        require(current.observed == kind && saved == std.sys.Fs.lstat(path)? && parent == std.sys.Fs.lstat(dir)? &&
+            source == std.sys.Fs.lstat("$dir/desired.json")?, "current resource mutated")?
+    }
+}
+
+fn resource_suite(dir: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = "$dir/desired.json"
+    let file = "$dir/config"
+    let help = invoke(["resource", "--help"], "help", "none")?
+    require(help.help.contains("desired.json"), "missing resource help")?
+    let _ = invoke(["resource", "delete", dir.clone()], "refused", "invalid_input")?
+    std.sys.write_text(source, "{\"kind\":\"directory\", \"name\":\"cache\"}\n")?
+    {
+        let held = lock_root(dir)?
+        defer std.sys.Fs.close(move held)?
+        let _ = invoke(["resource", "apply", dir.clone()], "refused", "busy")?
+    }
+    converge(dir, "cache", "missing")?
+    let cache = std.sys.Fs.lstat("$dir/cache")?
+    require(cache.kind == .Dir && (cache.mode & 4095u16) == 448u16, "directory mode")?
+    std.sys.write_text("$dir/cache/other", "keep")?
+    let other = std.sys.Fs.lstat("$dir/cache/other")?
+    let _ = invoke(["resource", "apply", dir.clone()], "current", "none")?
+    for text in ["private probe 1", "private probe 2", "", "λ\n"] {
+        let desired: Resource = .file { name: "config", text: text.clone() }
+        std.sys.write_text(source, std.json.encode(desired))?
+        converge(dir, "config", if text == "private probe 1" { "missing" } else { "file" })?
+        let stat = std.sys.Fs.lstat(file)?
+        require(stat.kind == .File && (stat.mode & 4095u16) == 384u16 && std.sys.Fs.read_text(file)? == text,
+            "wrong file bytes or mode")?
+    }
+    let saved = std.sys.Fs.lstat(file)?
+    for spec in ["{\"kind\":\"directory\",\"name\":\"config\"}", "{\"kind\":\"file\",\"name\":\"cache\",\"text\":\"\"}"] {
+        std.sys.write_text(source, spec)?
+        let _ = invoke(["resource", "apply", dir.clone()], "refused", "unsafe_state")?
+    }
+    std.sys.write_text(source, "{\"kind\":\"file\",\"name\":\"../config\",\"text\":\"\"}")?
+    let _ = invoke(["resource", "apply", dir.clone()], "refused", "invalid_input")?
+    std.sys.write_text(source, "{\"kind\":\"file\",\"name\":\"alias\",\"text\":\"overwrite\"}")?
+    for link in ["config", "missing"] {
+        std.sys.Fs.symlink(link, "$dir/alias")?
+        let _ = invoke(["resource", "apply", dir.clone()], "refused", "unsafe_state")?
+        require(std.sys.Fs.read_link("$dir/alias")? == link, "link replaced")?
+        std.sys.Fs.remove("$dir/alias")?
+    }
+    require(std.sys.Fs.lstat(file)? == saved && std.sys.Fs.lstat("$dir/cache/other")? == other &&
+        std.sys.Fs.read_text("$dir/cache/other")? == "keep", "unrelated resource changed")?
+    let parent = std.os.DirFd.open_dir_nofollow(dir)?
+    defer std.os.DirFd.close_quiet(move parent)
+    parent.link_at_bytes("config", parent, "alias", 0)?
+    let _ = invoke(["resource", "apply", dir.clone()], "refused", "unsafe_state")?
+    require(std.sys.Fs.lstat(file)?.nlink == 2 && std.sys.Fs.read_text(file)? == "λ\n", "hard link changed")?
+    std.sys.Fs.remove("$dir/alias")?
+    std.sys.write_text("$dir/alias", "keep")?
+    {
+        let fd = std.sys.Fs.open("$dir/alias", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 420)?
+        let _ = invoke(["resource", "apply", dir.clone()], "refused", "unsafe_state")?
+        require(std.sys.Fs.read_text("$dir/alias")? == "keep", "unsafe mode overwritten")?
+    }
+    std.sys.Fs.remove("$dir/alias")?
+    std.sys.Fs.remove(source)?
+    std.sys.Fs.symlink("config", source)?
+    let _ = invoke(["resource", "apply", dir.clone()], "refused", "unsafe_state")?
+    std.sys.Fs.remove(source)?
+    let oversized = ""
+    for _ in 0..4097 { oversized.push("0123456789abcdef") }
+    std.sys.write_text(source, oversized)?
+    let _ = invoke(["resource", "apply", dir.clone()], "refused", "unsafe_state")?
+    std.sys.write_text(source, "{\"kind\":\"directory\",\"name\":\"alias\"}")?
+    std.sys.Fs.symlink("missing", "$dir/live")?
+    let _ = invoke(["resource", "apply", dir.clone()], "refused", "unsafe_state")?
+    std.sys.Fs.remove("$dir/live")?
+    std.sys.Fs.create_dir_mode("$dir/cleanup-review", 448)?
+    let _ = invoke(["resource", "apply", dir.clone()], "refused", "cleanup_failed")?
+    require(!std.sys.Fs.exists("$dir/alias")?, "review bypassed")?
+    std.sys.Stdio.eprintln("resources: directory, file create/replace/empty/UTF-8, read-only repeats, conflicts and links")
+}
