@@ -15,10 +15,7 @@ fn release_probe() needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.S
         std.sys.Stdio.eprintln("private probe diagnostic")
         for _ in 0..128 { std.sys.Stdio.write_out("private probe text")? }
     }
-    if mode == phase {
-        publish_pid("blocked")?
-        await_file("release")?
-    }
+    if mode == phase { fixture("probe", ".")? }
     if phase == "preflight" && mode == "reject" { fail Rejected { reason: "preflight failed" } }
     if phase == "activation" && mode == "drift" {
         let root = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
@@ -88,16 +85,21 @@ priv fn verify_stop(dir: str, initial: Witness, stopped: Witness, phase: str, fi
     }
 }
 
-priv fn kill_writer(dir: str, phase: str, plant: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+priv fn kill_writer(dir: str, phase: str, plant: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, std.Overflow } {
     let child = std.sys.spawn_io(writer(dir, ""), std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true
     })?
     let pid = child.pid().to_u64()
     errdefer {
-        std.sys.write_text("$dir/release", "") catch { _ => std.sys.Stdio.eprintln("probe release failed") }
+        for file in ["challenge", "release"] {
+            std.sys.write_text("$dir/$file", "") catch { _ => std.sys.Stdio.eprintln("probe cleanup failed: $file") }
+        }
     }
-    await_file("$dir/blocked") catch { e => { child.abort(); fail e } }
+    await_file("$dir/ready") catch { e => { child.abort(); fail e } }
+    let ready = std.sys.Fs.read_text("$dir/ready") catch { e => { child.abort(); fail e } }
+    let receipts = std.sys.Fs.read_text("$dir/receipts") catch { e => { child.abort(); fail e } }
     let held = witness(dir) catch { e => { child.abort(); fail e } }
     if plant {
         let bytes = std.sys.Fs.read("$dir/journal") catch { e => { child.abort(); fail e } }
@@ -106,18 +108,27 @@ priv fn kill_writer(dir: str, phase: str, plant: bool) needs { std.sys.Fs, std.s
     let rival = std.sys.run_bytes(writer(dir, ""), 1024) catch { e => { child.abort(); fail e } }
     std.sys.Process.kill(pid, 9) catch { e => { child.abort(); fail e } }
     require(child.wait()? == .Signal(9) && gone(pid)?, "writer survived $phase")?
+    let recovery = lock_root(dir)?
+    defer std.sys.Fs.close(move recovery)?
     let stopped = witness(dir)?
     let detail = std.text.from_utf8(rival.stderr)?
     require(rival.status != .Code(0) && detail.starts_with("writer busy\n"), "second writer at $phase: ${rival.status} $detail")?
-    let probe_pid = std.num.parse_u64(std.sys.Fs.read_text("$dir/blocked")?)?
-    require(!gone(probe_pid)?, "probe not running at $phase")?
+    let contender = std.sys.run_bytes(writer(dir, ""), 1024)?
+    require(contender.status != .Code(0) && std.text.from_utf8(contender.stderr)?.starts_with("writer busy\n"),
+        "recovery rival not refused at $phase")?
+    require(!std.sys.Fs.exists("$dir/answer")?, "premature orphan answer at $phase")?
+    std.sys.write_text("$dir/challenge", "")?
+    await_file("$dir/answer")?
+    let probe_pid = std.num.parse_u64(ready)?
+    require(std.sys.Fs.read_text("$dir/answer")? == ready && !gone(probe_pid)?, "wrong or missing orphan at $phase")?
+    require(stopped == witness(dir)? && receipts == std.sys.Fs.read_text("$dir/receipts")?, "work during takeover at $phase")?
     std.sys.write_text("$dir/release", "")?
     let start = std.sys.Clock.now()
     while !gone(probe_pid)? {
         require(std.sys.Clock.now() - start < 4000000000, "probe survived release")?
         std.sys.Clock.sleep(std.time.millis(2))
     }
-    std.sys.Stdio.eprintln("$phase killed writer=$pid probe=$probe_pid gone; rival refused")
+    std.sys.Stdio.eprintln("$phase killed writer=$pid; takeover locked; rival refused; orphan=$probe_pid answered, released and gone")
     require(held == stopped, "mutation during blocked $phase")?
 }
 
