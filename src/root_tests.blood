@@ -1,5 +1,77 @@
 namespace lab
 
+priv layer NoEntropy: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EPERM }
+    }
+}
+
+test "entropy failure leaves the preflight barrier and cannot authorize a retry" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.sys.ProcSys, NoEntropy } {
+        let dir = ".lab/entropy-${std.sys.Process.pid()}"
+        stage(dir, "pass", true)?
+        defer std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.write("$dir/v2", [207u8, 250, 237, 254, 12, 0, 0, 1, 127, 0, 0, 0, 2, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?
+        let req = Request { dir: dir.clone(), name: "v2" }
+        let failure = answer(req, .Apply)
+        assert failure.attempts == 1 && failure.next == .review && failure.cause == .entropy_unavailable
+        assert journal_at(dir)? is .Preflight { .. }
+        let before = witness(dir)?
+        let retry = answer(req, .Apply)
+        assert retry.next == .review && retry.cause == .probe_unconfirmed && retry.attempts == 0
+        assert before == witness(dir)? && std.sys.Fs.read_text("$dir/receipts")? == ""
+    }
+}
+
+test "old or incomplete rejection identifiers cannot be acknowledged" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let dir = ".lab/old-rejection-${std.sys.Process.pid()}"
+        stage(dir, "pass", false)?
+        defer std.sys.Fs.remove_tree(dir)?
+        let .Present(target) = artifact(dir, "v2")? else { assert false; return }
+        let legacy = "{\"Declined\":{\"target\":${std.json.encode(target)},\"previous\":null,\"original\":\"timeout\"}}"
+        let short: Journal = .Declined { target: target.clone(), previous: .None, original: .timeout, occurrence: "abc" }
+        for record in [legacy, std.json.encode(short)] {
+            std.sys.write_text("$dir/journal", record)?
+            let before = witness(dir)?
+            let ack = answer(Request { dir: dir.clone(), name: digest(record) }, .Acknowledge)
+            assert ack.next == .review && ack.cause == .unsafe_state
+            let retry = answer(Request { dir: dir.clone(), name: "v2" }, .Apply)
+            assert retry.next == .review && retry.attempts == 0 && before == witness(dir)?
+        }
+    }
+}
+
+test "legacy pending links preserve the uncertain probe stop and reject unrelated links" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let dir = ".lab/legacy-links-${std.sys.Process.pid()}"
+        stage(dir, "pass", false)?
+        defer std.sys.Fs.remove_tree(dir)?
+        let .Present(old) = artifact(dir, "v1")? else { assert false; return }
+        let .Present(target) = artifact(dir, "v2")? else { assert false; return }
+        for restoring in [false, true] {
+            let state: Journal = if restoring { .Restoring { target: target.clone(), previous: old.clone() } }
+                else { .Switching { target: target.clone(), previous: .Some(old.clone()) } }
+            std.sys.write_text("$dir/journal", std.json.encode(state))?
+            let live = if restoring { "v2" } else { "v1" }
+            std.sys.Fs.symlink(live, "$dir/live")?
+            for pending in ["v1", "v2"] {
+                std.sys.Fs.symlink(pending, "$dir/pending")?
+                let before = witness(dir)?
+                for operation in [Operation.Inspect, .Check, .Apply] {
+                    let reply = answer(Request { dir: dir.clone(), name: "v2" }, operation)
+                    assert reply.next == .review && reply.attempts == 0
+                    assert reply.cause == (if pending == live { .unsafe_state } else { .probe_unconfirmed })
+                    assert witness(dir)? == before && std.sys.Fs.read_text("$dir/receipts")? == ""
+                }
+                std.sys.Fs.remove("$dir/pending")?
+            }
+            std.sys.Fs.remove("$dir/live")?
+        }
+    }
+}
+
 test "legacy interruptions and failures preserve bytes without guessing causes" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
         let dir = ".lab/legacy-${std.sys.Process.pid()}"
@@ -37,14 +109,14 @@ test "acknowledgement verifies the active identity and handles empty preflight" 
         defer std.sys.Fs.remove_tree(dir)?
         let .Present(old) = artifact(dir, "v1")? else { assert false; return }
         let .Present(target) = artifact(dir, "v2")? else { assert false; return }
-        let declined: Journal = .Declined { target: target.clone(), previous: .None, original: .timeout }
+        let declined: Journal = .Declined { target: target.clone(), previous: .None, original: .timeout, occurrence: digest("first") }
         let raw = std.json.encode(declined)
         std.sys.write_text("$dir/journal", raw)?
         let ack = Request { dir: dir.clone(), name: digest(raw) }
         let review = answer(Request { dir: dir.clone(), name: "v1" }, .Apply)
         assert review.next == .review && review.cause == .timeout && review.attempts == 0
         assert answer(ack, .Acknowledge).result == .empty && journal_at(dir)? == .Empty
-        let rolled: Journal = .RolledBack { target: target.clone(), active: old.clone(), original: .signal }
+        let rolled: Journal = .RolledBack { target: target.clone(), active: old.clone(), original: .signal, occurrence: digest("second") }
         let record = std.json.encode(rolled)
         std.sys.write_text("$dir/journal", record)?
         std.sys.Fs.symlink("v2", "$dir/live")?

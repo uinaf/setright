@@ -77,8 +77,14 @@ priv fn publish(req: Request, root: std.os.Fd, record: Journal, from: Artifact, 
     require(observe_live(dir)? == .Present(to.clone()), "live publication failed")?
 }
 
+priv fn rejection_id() -> Option<str> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return .None }
+    if bytes.len() != 32 { return .None }
+    .Some(std.enc.hex_str(bytes))
+}
+
 priv fn recover(req: Request, root: std.os.Fd, mut report: ReportData) -> Outcome
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Random }
     fails { Rejected, std.sys.IoError, std.os.Errno, CleanupFailed } {
     let dir = req.dir
     for _ in 0..4 {
@@ -142,7 +148,11 @@ priv fn recover(req: Request, root: std.os.Fd, mut report: ReportData) -> Outcom
                 let after = observe_live(dir) catch { Rejected { .. } => Artifact.Unsafe, _ => ? }
                 if confirm_restore(state, after, previous, ok) == .RecoveredNotApplied {
                     if original is .Some(cause) {
-                        let rejected: Journal = .RolledBack { target: target.clone(), active: previous.clone(), original: cause }
+                        let .Some(occurrence) = rejection_id() else {
+                            report.cause = .entropy_unavailable
+                            return .Unconfirmed
+                        }
+                        let rejected: Journal = .RolledBack { target: target.clone(), active: previous.clone(), original: cause, occurrence }
                         persist(req, root, record, rejected, "recovered")?
                         report.cause = cause
                         return .RolledBack
@@ -162,7 +172,7 @@ priv fn recover(req: Request, root: std.os.Fd, mut report: ReportData) -> Outcom
 }
 
 fn reconcile(req: Request, apply: bool) -> Outcome
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys } fails { Rejected, std.sys.IoError, std.os.Errno } {
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Random } fails { Rejected, std.sys.IoError, std.os.Errno } {
     let report = ReportData {}
     execute_request(req, if apply { .Apply } else { .Check }, mut report) catch {
         CleanupFailed { .. } => fail Rejected { reason: "probe group cleanup unconfirmed" }
@@ -171,7 +181,7 @@ fn reconcile(req: Request, apply: bool) -> Outcome
 }
 
 fn execute_request(req: Request, operation: Operation, mut report: ReportData) -> Outcome
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Random }
     fails { Rejected, std.sys.IoError, std.os.Errno, CleanupFailed } {
     let dir = req.dir
     let root = lock_root(dir)?
@@ -196,7 +206,7 @@ fn execute_request(req: Request, operation: Operation, mut report: ReportData) -
 }
 
 priv fn execute_locked(req: Request, root: std.os.Fd, operation: Operation, mut report: ReportData) -> Outcome
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Random }
     fails { Rejected, std.sys.IoError, std.os.Errno, CleanupFailed } {
     let dir = req.dir
     let apply = operation == .Apply
@@ -206,6 +216,8 @@ priv fn execute_locked(req: Request, root: std.os.Fd, operation: Operation, mut 
     if std.sys.Fs.exists("$dir/pending")? {
         let pending = std.sys.Fs.read_link("$dir/pending")?
         let owned = match state {
+            .Switching { target, .. } => pending == target.name && live != .Present(target.clone())
+            .Restoring { previous, .. } => pending == previous.name && live != .Present(previous.clone())
             .Prepared { target, .. } => pending == target.name && live != .Present(target.clone())
             .Returning { previous, .. } => pending == previous.name && live != .Present(previous.clone())
             .Failed { previous, .. } => pending == previous.name
@@ -276,7 +288,11 @@ priv fn execute_locked(req: Request, root: std.os.Fd, operation: Operation, mut 
     persist(req, root, state, testing, "testing")?
     if !probe(req, target.name, target, mut report)? {
         boundary(req, "preflight-result")?
-        let declined: Journal = .Declined { target: target.clone(), previous: move previous, original: report.cause }
+        let .Some(occurrence) = rejection_id() else {
+            report.cause = .entropy_unavailable
+            return .Unconfirmed
+        }
+        let declined: Journal = .Declined { target: target.clone(), previous: move previous, original: report.cause, occurrence }
         persist(req, root, testing, declined, "declined")?
         return .RejectedCandidate
     }

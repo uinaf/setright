@@ -88,7 +88,8 @@ fn rejection_record(state: Journal, old: Release, target: Release, failed: bool)
     if failed {
         return state == .Failed { previous: old.clone(), target: target.clone(), original: .Some(.exit_failure), restoration: .signal }
     }
-    state == .RolledBack { active: old.clone(), target: target.clone(), original: .exit_failure }
+    state is .RolledBack { active, target: rejected, original: .exit_failure, occurrence } &&
+        active == old && rejected == target && hex64(occurrence)
 }
 
 priv fn safe_review(reply: WireReply) -> bool {
@@ -166,8 +167,63 @@ priv fn lost_rejection(root: str, failed: bool)
     std.sys.Stdio.eprintln("$mode: rejected missing evidence and unsafe retry; lost output preserved 221")
 }
 
+priv fn same_failure(first: Journal, second: Journal) -> bool {
+    if first is .Declined { target, previous, original, occurrence } {
+        return second is .Declined { target: next, previous: saved, original: cause, occurrence: id } &&
+            next == target && saved == previous && cause == original && hex64(id) && id != occurrence
+    }
+    if first is .RolledBack { target, active, original, occurrence } {
+        return second is .RolledBack { target: next, active: saved, original: cause, occurrence: id } &&
+            next == target && saved == active && cause == original && hex64(id) && id != occurrence
+    }
+    false
+}
+
+priv fn replay_ack(root: str, rollback: bool) -> bool
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let mode = if rollback { "repeat-rollback" } else { "repeat-reject" }
+    let expected = if rollback { "rolled_back" } else { "candidate_rejected" }
+    let history = if rollback { "221" } else { "2" }
+    let dir = "$root/$mode"
+    stage(dir, mode, true)?
+    let initial = witness(dir)?
+    let first = invoke(["apply", dir.clone(), "v2"], expected, "exit_failure")?
+    require(first.attempts == history.len() && std.sys.Fs.read_text("$dir/receipts")? == history, "first rejection")?
+    let archive = std.sys.Fs.read_text("$dir/journal")?
+    let first_state = journal_at(dir)?
+    std.sys.write_text("$root/$mode-first", archive)?
+    let work = Measurement {}
+    let lost = ask_cli(dir, "acknowledge", digest(archive), true, mut work)?
+    let inspected = invoke(["inspect", dir.clone()], "verified", "none")?
+    require(lost is .None && inspected.observed == "v1" && inspected.attempts == 0, "lost acknowledgement")?
+    let _ = invoke(["check", dir.clone(), "v2"], "change_required", "none")?
+    let second = invoke(["apply", dir.clone(), "v2"], expected, "exit_failure")?
+    let record = std.sys.Fs.read_text("$dir/journal")?
+    std.sys.write_text("$root/$mode-second", record)?
+    let before = witness(dir)?
+    require(second.attempts == history.len() && initial.old == before.old && initial.next == before.next &&
+        std.sys.Fs.read_text("$dir/receipts")? == "$history$history", "different second attempt")?
+    let .Some(reply) = ask_cli(dir, "acknowledge", digest(archive), false, mut work)? else {
+        fail Rejected { reason: "missing replay reply" }
+    }
+    std.sys.write_text("$root/$mode-replay", std.json.encode(reply))?
+    std.sys.Stdio.eprintln("$mode old acknowledgement: ${reply.result} ${reply.next}")
+    if reply.result != "refused" { return false }
+    require(reply.cause == "unsafe_state" && safe_review(reply) && same_failure(first_state, journal_at(dir)?),
+        "incorrect replay refusal")?
+    let blocked = invoke(["apply", dir.clone(), "v2"], expected, "exit_failure")?
+    require(safe_review(blocked) && witness(dir)? == before && std.sys.Fs.read_text("$dir/journal")? == record &&
+        std.sys.Fs.read_text("$dir/receipts")? == "$history$history", "stale acknowledgement changed rejection")?
+    true
+}
+
 fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow, Rejected } {
+    let preflight = replay_ack(root, false)?
+    let rollback = replay_ack(root, true)?
+    require(preflight && rollback, "old acknowledgement cleared a later rejection")?
+    offline_resolution(root)?
     resource_suite("$root/resources")?
     for failed in [false, true] { lost_rejection(root, failed)? }
     for stop in ["cleanup", "marked"] {
