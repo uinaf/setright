@@ -5,19 +5,46 @@
 Setright is an experimental [Blood](https://github.com/anomalyco/blood) CLI for operators and coding agents.
 Its first goal is to switch one executable and recover safely if the process dies mid-upgrade.
 
-Today you can run the lab on Apple Silicon. It exercises disposable fixtures.
-Follow the [first milestone](https://github.com/uinaf/setright/issues/1) for the recovery and agent commands.
+Use a disposable Apple Silicon checkout with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
+and the Apple command line tools. [First milestone](https://github.com/uinaf/setright/issues/1).
+
+## Agent commands
+
+Build with `blood --db .lab/store build agent.main -o .lab/setright`.
+Run `.lab/setright --help` for the command contract. Run `blood --db .lab/store run -- cli`
+to exercise that binary on disposable fixtures, including lost output after commit.
+
+Use only a trusted private `0700` directory relative to the checkout. Stage trusted `0700`
+arm64 Mach-O executables named `v` followed by 1–31 digits. Setright hashes the bytes and
+runs `--version` with an empty environment, a three-second timeout and a 1024-byte output limit.
+The header check does not authenticate the program. The probe must tolerate repeated execution.
+
+| Command | Effect |
+| --- | --- |
+| `.lab/setright inspect ROOT` | Read the journal and live release. |
+| `.lab/setright check ROOT v2` | Preview the change without launching a probe. |
+| `.lab/setright apply ROOT v2` | Lock, recheck, then recover or apply. |
+
+Read the single version 1 JSON response (at most 8192 bytes). A successful command transport
+can report a refused change. `observed` names the initial live release. `attempts` counts probe
+attempts. `cause` describes the last failure without including probe output.
+Follow `next`: `help`, `inspect`, `check`, `apply`, `done` or `review`.
+After missing output or `incomplete`, inspect before retrying. A change may already be live.
+If the directory is busy, inspect again when the other command finishes.
+For `recovery_required`, repeat the original apply. Another writer may finish recovery first,
+so the requested version must still be the one you intend to install.
+For `recovered_not_applied`, check the requested version again. For `review`, stop and preserve
+the directory. Failed restoration and detached first installs require manual review.
 
 ## Lab
 
-Use a disposable macOS arm64 checkout with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
-and the Apple command line tools. From its root, run `blood --db .lab/store run`.
+From the checkout root, run `blood --db .lab/store run`.
 The judge launches copies of itself as fixtures. It gives them an empty environment.
 Each run prints its evidence directory under `.lab`. Keep it until you review the result.
 Remove the disposable checkout to discard the store and evidence.
 
 CI runs each timing group on a fresh GitHub-hosted macOS runner to limit sustained load.
-Each timing job runs the process and correctness controls first. All three and the recovery job must pass.
+Each timing job runs the process and correctness controls first. All three, recovery and CLI must pass.
 To reproduce one group, append `-- time-local` (startup, inspect, check, current and slowdown),
 `-- time-probes` (upgrade and resume) or `-- time-rollback` (rollback) to the lab command.
 Omit the argument to run all groups in one checkout.
