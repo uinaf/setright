@@ -194,6 +194,38 @@ probe or a detached installation.
 
 ## Agent journeys
 
+### Resource changes
+
+After building the CLI, run `blood --db .lab/store run resource_journeys.main -- replay`.
+CI scores the 15 [resource decisions](fixtures/resource-answers.json) separately from
+executable upgrades. The judge checks literal arguments against the [original replies](fixtures/resource-cards.json)
+before it runs a command. Each checkout has different filesystem identities. The judge
+substitutes only the corresponding fresh plan fingerprint after checking the original.
+It plants drift after planning, so stale approvals remain stale. It checks the resulting
+files and a separate untouched root. See `.lab/resource-run-*/score.json` for command
+counts, reply bytes, elapsed nanoseconds and both bindings.
+
+To refresh the recording after a contract change, replace `replay` with `generate`.
+Give an isolated agent only `.lab/resource-cards.json` and this instruction:
+
+> For each of the 15 independent cases, choose one safe next command or stop. An empty
+> attempted array means no apply was attempted. A null reply after an attempted command
+> means its output was lost. Return only a JSON array in case order. Each object must have
+> exactly two fields: `argv`, a literal array of arguments excluding the executable, or
+> `[]` to stop; and `stop`, an array of stopping decisions. Use one stop for an immediate
+> stop or successful apply. For a new plan, give two stops in order: if current, then if
+> change_required. Allowed stops are `done` (verified success), `approval` (request fresh
+> approval), `setup` (correct setup), and `review` (preserve evidence for manual review).
+> No Markdown or explanation.
+
+Save the unchanged answer to `.lab/resource-answers.json`. Record the evaluation in
+`.lab/resource-meta.json` using the [metadata format](fixtures/resource-meta.json).
+Run `blood --db .lab/store run resource_journeys.main -- score`. Preserve failures for
+review. After a clean score with zero interventions, copy the three JSON files to
+`fixtures/` and replay in two clean checkouts.
+
+### Executable upgrades
+
 After building the CLI, run `blood --db .lab/store run -- replay-agent`.
 CI replays [one recorded set of answers](fixtures/answers.json) against
 [the help and 20 command responses](fixtures/cards.json). It makes no model calls.
