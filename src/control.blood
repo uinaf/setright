@@ -1,0 +1,132 @@
+namespace lab
+
+@derive(Copy, std.Eq, std.Json)
+struct Work { launches: u64 = 0, writes: u64 = 0, bytes: u64 = 0 }
+
+@derive(std.Json)
+struct Report {
+    result: str, history: str, probes: str, work: Work, ns: u64,
+    replaced: bool, touched: bool, directory_changed: bool
+}
+
+fn append(path: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close(move file)?
+    std.sys.Fs.write_all(file, value)?
+}
+
+fn launch(dir: str) needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let out = std.sys.run_bytes(command("ping", dir)?, 16)?
+    require(out.status == .Code(0) && !out.truncated && out.stdout.len() == 1, "ping")?
+}
+
+enum Step { Ping, Write { text: str }, Read, Delay }
+struct Script { result: str, steps: Vec<Step> = [] }
+
+fn script(name: str, fault: str) -> Script fails { Rejected } {
+    match name {
+        "startup" => Script { result: "ready" }
+        "inspect" => Script { result: "", steps: [.Read] }
+        "check" => Script { result: "preview" }
+        "current" => Script { result: "current", steps: match fault {
+            "extra" => [.Ping]
+            "slow" => [.Delay]
+            _ => []
+        } }
+        "upgrade" => Script {
+            result: if fault == "false" { "current" } else { "upgraded" },
+            steps: [.Ping, .Write(if fault == "disk" { "v1" } else { "v2" }), .Ping]
+        }
+        "rollback" => Script { result: "restored", steps: [.Ping, .Write("v2"), .Ping, .Write("v1"), .Ping] }
+        "resume" => Script { result: "recovered", steps: [.Write("v1"), .Ping] }
+        _ => fail Rejected { reason: "unknown workload" }
+    }
+}
+
+fn workload(name: str, dir: str, fault: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected, std.Malformed } {
+    let plan = script(name, fault)?
+    let result = plan.result.clone()
+    if name == "current" && fault == "replace" {
+        std.sys.write_text("$dir/replacement", "v1")?
+        std.sys.Fs.rename("$dir/replacement", "$dir/live")?
+    }
+    if name == "current" && fault == "rewrite" {
+        let live = std.sys.Fs.open("$dir/live", .WriteOnlyNoFollow)?
+        defer std.sys.Fs.close(move live)?
+        std.sys.Fs.write_all(live, "v1")?
+    }
+    for step in plan.steps {
+        match step {
+            .Read => result = std.sys.Fs.read_text("$dir/live")?
+            .Ping => launch(dir)?
+            .Write(text) => append("$dir/live", text)?
+            .Delay => {
+                let start = std.sys.Clock.now()
+                while std.sys.Clock.now() - start < 4_000_000 {}
+            }
+        }
+    }
+    std.sys.Stdio.write_out(result)?
+}
+
+struct Case { name: str, result: str, before: str = "v1", after: str = "v1", budget: Work = Work {} }
+
+fn cases() -> Vec<Case> {
+    [
+        Case { name: "startup", result: "ready" },
+        Case { name: "inspect", result: "v1" },
+        Case { name: "check", result: "preview" },
+        Case { name: "current", result: "current" },
+        Case { name: "upgrade", result: "upgraded", after: "v2", budget: Work { launches: 2, writes: 1, bytes: 4 } },
+        Case { name: "rollback", result: "restored", budget: Work { launches: 3, writes: 2, bytes: 7 } },
+        Case { name: "resume", result: "recovered", before: "v2", budget: Work { launches: 1, writes: 1, bytes: 3 } },
+    ]
+}
+
+@derive(Copy, Eq)
+enum Gate { Result, Disk, Work, Valid }
+
+fn trial(c: Case, dir: str, fault: str) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    std.sys.write_text("$dir/live", c.before)?
+    std.sys.write_text("$dir/probes", "")?
+    let mark = std.time.Timestamp { ns: 946684800000000000 }
+    std.sys.Fs.set_times("$dir/live", .Omit, .At(mark))?
+    let before = std.sys.Fs.lstat("$dir/live")?
+    require(before.kind is .File && before.file_id() is .Some(_) && before.modified == mark, "cannot establish file witness")?
+    let layout = std.sys.Fs.lstat(dir)?
+    let cmd = command(c.name, dir)?
+    cmd.args.push(fault.clone())
+    let start = std.sys.Clock.now()
+    let out = std.sys.run_bytes(cmd, 1024)?
+    let elapsed = std.sys.Clock.now() - start
+    let after = std.sys.Fs.lstat("$dir/live")?
+    let directory_changed = layout != std.sys.Fs.lstat(dir)?
+    let replaced = before.file_id() != after.file_id()
+    let touched = before != after
+    require(out.status == .Code(0) && !out.truncated && out.stderr.is_empty(), "fixture ${c.name} status=${out.status}")?
+    let history = std.sys.Fs.read_text("$dir/live")?
+    let probes = std.sys.Fs.read_text("$dir/probes")?
+    require(history.starts_with(c.before) && history.len() % 2 == 0 && std.sys.Fs.list(dir)?.len() == 2, "invalid fixture layout")?
+    let changed = history.len() - c.before.len()
+    let work = Work { launches: probes.len(), writes: changed / 2, bytes: changed + probes.len() }
+    Report { result: std.text.from_utf8(out.stdout)?, history, probes, work, ns: elapsed, replaced, touched, directory_changed }
+}
+
+fn gate(c: Case, r: Report) -> Gate {
+    if r.result != c.result { return .Result }
+    if !r.history.ends_with(c.after) { return .Disk }
+    if r.replaced || (c.budget.writes == 0 && r.touched) { return .Work }
+    if r.directory_changed { return .Disk }
+    if r.work != c.budget { return .Work }
+    if c.name == "rollback" && r.history != "v1v2v1" { return .Disk }
+    .Valid
+}
+
+fn sample(c: Case, dir: str, fault: str) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let report = trial(c, dir, fault)?
+    require(gate(c, report) == .Valid, "inequivalent ${c.name}/$fault: ${std.json.encode(report)}")?
+    report.ns
+}

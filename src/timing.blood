@@ -1,0 +1,186 @@
+namespace lab
+
+@derive(Copy, std.Json)
+struct Pair { baseline: u64, candidate: u64 }
+
+@derive(Copy, std.Json)
+struct Stats { median: u64, p95: u64, low: u64, high: u64 }
+
+fn stats(move times: Vec<u64>) -> Stats {
+    times.sort()
+    let n = times.len()
+    Stats { median: (times[(n - 1) / 2] + times[n / 2]) / 2, p95: times[n - n / 20 - 1], low: times[0], high: times[n - 1] }
+}
+
+@derive(std.Json)
+struct Series {
+    baseline: Stats, candidate: Stats, losses: u64,
+    gap_median: u64, delta_median: i64, pairs: Vec<Pair>, samples: Vec<Pair> = []
+}
+
+fn pairs(c: Case, dir: str, fault: str) -> Series needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let samples: Vec<Pair> = []
+    for i in 0u64..30 {
+        for j in 0u64..8 {
+            let ab = (i + j) % 2 == 0
+            let first = sample(c, dir, if ab { "clean" } else { fault })?
+            let second = sample(c, dir, if ab { fault } else { "clean" })?
+            let x = if ab { first } else { second }
+            let y = if ab { second } else { first }
+            samples.push(Pair { baseline: x, candidate: y })
+        }
+    }
+    batch(move samples)
+}
+
+fn batch(move samples: Vec<Pair>) -> Series {
+    let data: Vec<Pair> = []
+    let a = 0u64
+    let b = 0u64
+    for i in 0u64..samples.len() {
+        a += samples[i].baseline
+        b += samples[i].candidate
+        if i % 8 == 7 {
+            data.push(Pair { baseline: a / 8, candidate: b / 8 })
+            a = 0
+            b = 0
+        }
+    }
+    let series = summarize(move data)
+    series.samples = move samples
+    series
+}
+
+fn summarize(move data: Vec<Pair>) -> Series {
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    let gaps: Vec<u64> = []
+    let deltas: Vec<i64> = []
+    let losses = 0u64
+    for pair in data {
+        let x = pair.baseline
+        let y = pair.candidate
+        if y > x { losses += 1 }
+        a.push(x)
+        b.push(y)
+        gaps.push(if x > y { x - y } else { y - x })
+        deltas.push(y.to_i64() - x.to_i64())
+    }
+    deltas.sort()
+    Series {
+        baseline: stats(move a), candidate: stats(move b), losses,
+        gap_median: stats(move gaps).median,
+        delta_median: (deltas[14] + deltas[15]) / 2,
+        pairs: data
+    }
+}
+
+@derive(Copy, std.Eq)
+enum Verdict { Pass, Slow, Noisy }
+
+fn noisy(s: Stats) -> bool { s.p95 > s.median * 3 }
+
+fn raw_stats(s: Series) -> (Stats, Stats) {
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    for pair in s.samples {
+        a.push(pair.baseline)
+        b.push(pair.candidate)
+    }
+    (stats(move a), stats(move b))
+}
+
+fn judge(s: Series, margin: u64) -> Verdict {
+    if margin > s.baseline.median / 3 || noisy(s.baseline) || noisy(s.candidate) { return .Noisy }
+    if !s.samples.is_empty() {
+        let (a, b) = raw_stats(s)
+        if noisy(a) || noisy(b) { return .Noisy }
+    }
+    if s.delta_median > margin.to_i64() {
+        if s.losses >= 24 { return .Slow }
+        return .Noisy
+    }
+    .Pass
+}
+
+fn measure(c: Case, root: str, label: str, fault: str) -> Series
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let s = pairs(c, "$root/disk", fault)?
+    std.sys.write_text("$root/${c.name}-$label.json", std.json.encode(s))?
+    let (a, b) = raw_stats(s)
+    std.sys.Stdio.eprintln("${c.name} $label raw ns median=${a.median}/${b.median} p95=${a.p95}/${b.p95} batch_gap=${s.gap_median}")
+    std.sys.Stdio.eprintln("${c.name} $label ns median=${s.baseline.median}/${s.candidate.median} paired_delta=${s.delta_median} p95=${s.baseline.p95}/${s.candidate.p95} losses=${s.losses}/30")
+    s
+}
+
+fn timing_group(c: Case) -> str {
+    match c.budget.launches {
+        0 => "time-local"
+        1 | 2 => "time-probes"
+        _ => "time-rollback"
+    }
+}
+
+fn controls(root: str, replay: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let dir = "$root/disk"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    for c in cases() {
+        let first = trial(c, dir, "clean")?
+        std.sys.write_text("$root/${c.name}.json", std.json.encode(first))?
+        require(gate(c, first) == .Valid, "baseline ${c.name}: ${std.json.encode(first)}")?
+        std.sys.Stdio.eprintln("${c.name} ${std.json.encode(first)}")
+        let faults: Vec<str> = match c.name {
+            "upgrade" => ["false", "disk"]
+            "current" => ["extra", "replace", "rewrite"]
+            _ => []
+        }
+        for fault in faults {
+            let report = trial(c, dir, fault)?
+            std.sys.write_text("$root/$fault.json", std.json.encode(report))?
+            let expected: Gate = match fault {
+                "false" => .Result
+                "disk" => .Disk
+                _ => .Work
+            }
+            let observed = gate(c, report)
+            if fault == "replace" || fault == "rewrite" {
+                require(report.history == first.history && report.probes == first.probes &&
+                    report.result == first.result && report.work == first.work && report.touched &&
+                    report.replaced == (fault == "replace"), "invalid $fault control")?
+            }
+            let label = match observed { .Work => "work", .Result => "result", .Disk => "disk", .Valid => "valid" }
+            let message = "$label rejected $fault: ${std.json.encode(report)}"
+            if replay == fault {
+                require(observed == .Valid, message)?
+                return
+            }
+            require(observed == expected, "wrong gate for $fault")?
+            std.sys.Stdio.eprintln(message)
+        }
+    }
+    for c in cases() {
+        if replay.starts_with("time-") && timing_group(c) != replay { continue }
+        let calibration = measure(c, root, "noise", "clean")?
+        let margin = calibration.gap_median
+        std.sys.write_text("$root/${c.name}-margin-ns", "$margin")?
+        require(judge(calibration, margin) == .Pass, "${c.name}: inconclusive calibration")?
+        let control = measure(c, root, "identical", "clean")?
+        let identical = judge(control, margin)
+        require(identical != .Noisy, "${c.name}: identical inconclusive")?
+        require(identical == .Pass, "${c.name}: identical regression")?
+        if c.name == "current" {
+            let planted = measure(c, root, "slow", "slow")?
+            let verdict = judge(planted, margin)
+            require(verdict != .Noisy, "time: inconclusive")?
+            if replay == "slow" {
+                require(verdict == .Pass, "time: slowdown")?
+                return
+            }
+            require(verdict == .Slow, "slowdown missed")?
+            std.sys.Stdio.eprintln("rejected slowdown: paired time")
+        }
+    }
+}

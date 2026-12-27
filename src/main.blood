@@ -1,0 +1,159 @@
+namespace lab
+
+struct Rejected { reason: str }
+
+fn require(ok: bool, reason: str) fails { Rejected } {
+    if !ok { fail Rejected { reason: reason.clone() } }
+}
+
+fn command(role: str, dir: str) -> std.sys.Command needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = [role.clone(), dir.clone()]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5_000_000_000
+    cmd
+}
+
+fn await_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Rejected } {
+    let start = std.sys.Clock.now()
+    while !std.sys.Fs.exists(path)? {
+        require(std.sys.Clock.now() - start < 3_000_000_000, "deadline: $path")?
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+fn publish_pid(path: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$path.tmp", "${std.sys.Process.pid()}")?
+    std.sys.Fs.rename("$path.tmp", path)?
+}
+
+fn fixture(role: str, dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Rejected } {
+    match role {
+        "ping" => {
+            append("$dir/probes", "p")?
+            std.sys.Stdio.write_out("1")?
+        }
+        "parent" => {
+            if dir.ends_with("/activation") { std.sys.write_text("$dir/live", "v2")? }
+            if dir.ends_with("/restoration") { std.sys.write_text("$dir/live", "v1")? }
+            let result = std.sys.run_bytes(command("probe", dir)?, 128)?
+            require(result.status == .Code(0), "probe failed")?
+        }
+        "probe" => {
+            publish_pid("$dir/ready")?
+            await_file("$dir/challenge")?
+            publish_pid("$dir/answer")?
+            await_file("$dir/release")?
+        }
+        "stall" => {
+            std.sys.write_text("$dir/stall", "${std.sys.Process.pid()}")?
+            std.sys.Clock.sleep(std.time.millis(3000))
+        }
+        "noise" => {
+            for _ in 0..4096 { std.sys.Stdio.write_out("0123456789abcdef")? }
+        }
+        _ => fail Rejected { reason: "unknown fixture" }
+    }
+}
+
+fn gone(pid: u64) -> bool needs { std.sys.Process } fails { std.os.Errno } {
+    std.sys.Process.kill(pid, 0) catch {
+        e => {
+            if e.code == std.os.ESRCH { return true }
+            fail e
+        }
+    }
+    false
+}
+
+fn supervise(dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected, std.os.Errno, std.Malformed, std.Overflow } {
+    let stall = command("stall", dir)?
+    stall.timeout_ns = 500_000_000
+    let late = try std.sys.run_bytes(stall, 128)
+    let .Err(timeout) = late else { fail Rejected { reason: "missing timeout" } }
+    if timeout.kind != .TimedOut { fail timeout }
+    let pid = std.num.parse_u64(std.sys.Fs.read_text("$dir/stall")?)?
+    require(gone(pid)?, "timeout reap")?
+    let noisy = std.sys.run_bytes(command("noise", dir)?, 128)?
+    require(noisy.truncated && noisy.stdout.len() == 128 && !noisy.timed_out, "capture bound")?
+    std.sys.Stdio.eprintln("timeout=$pid reaped; capture=${noisy.stdout.len()} truncated")
+
+    let cancelled = std.sys.spawn_io(command("probe", dir)?, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    let id = cancelled.pid().to_u64()
+    await_file("$dir/ready") catch { e => { cancelled.abort(); fail e } }
+    cancelled.abort()
+    require(gone(id)?, "cancelled child survived abort")?
+    std.sys.Stdio.eprintln("cancelled=$id reaped")
+    for phase in ["preflight", "activation", "restoration"] {
+        let path = "$dir/$phase"
+        std.sys.Fs.create_dir_mode(path, 448)?
+        std.sys.write_text("$path/live", if phase == "restoration" { "v2" } else { "v1" })?
+        crash(path)?
+        let expected = if phase == "activation" { "v2" } else { "v1" }
+        require(std.sys.Fs.read_text("$path/live")? == expected, "disk at $phase")?
+    }
+}
+
+fn crash(dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected, std.os.Errno, std.Malformed, std.Overflow } {
+    let parent = std.sys.spawn_io(command("parent", dir)?, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true
+    })?
+    let owner = parent.pid().to_u64()
+    errdefer {
+        for file in ["challenge", "release"] {
+            std.sys.write_text("$dir/$file", "") catch {
+                e => std.sys.Stdio.eprintln("cleanup $file failed: ${e.kind}")
+            }
+        }
+    }
+    await_file("$dir/ready") catch { e => { parent.abort(); fail e } }
+    std.sys.Process.kill(owner, 9) catch { e => { parent.abort(); fail e } }
+    require(parent.wait()? == .Signal(9) && gone(owner)?, "parent kill or reap")?
+    std.sys.write_text("$dir/challenge", "")?
+    await_file("$dir/answer")?
+    let orphan = std.num.parse_u64(std.sys.Fs.read_text("$dir/ready")?)?
+    require(std.sys.Fs.read_text("$dir/answer")? == "$orphan" && !gone(orphan)?, "wrong or missing orphan")?
+    std.sys.write_text("$dir/release", "")?
+    let start = std.sys.Clock.now()
+    while !gone(orphan)? {
+        require(std.sys.Clock.now() - start < 3_000_000_000, "orphan survived release")?
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    std.sys.write_text("$dir/trace", "ready $orphan\nkilled and reaped $owner\nchallenge\nanswer $orphan\nrelease\ngone $orphan\n")?
+    std.sys.Stdio.eprintln("$dir parent=$owner killed; orphan=$orphan answered after kill, released and gone")
+}
+
+pub fn main() fails { std.sys.IoError, Rejected, std.os.Errno, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() >= 2 {
+            require(args[1].starts_with(".lab/run-") && !args[1].contains(".."), "invalid fixture directory")?
+        }
+        if args.len() == 3 { return workload(args[0], args[1], args[2])? }
+        if args.len() == 2 { return fixture(args[0], args[1])? }
+        let replay = if args.is_empty() { "" } else { args[0].clone() }
+        let seeds: Vec<str> = ["false", "disk", "extra", "replace", "rewrite", "slow", "time-local", "time-probes", "time-rollback"]
+        require(args.is_empty() || (args.len() == 1 && seeds.contains(replay)), "usage: blood --db .lab/store run -- [false|disk|extra|replace|rewrite|slow|time-local|time-probes|time-rollback]")?
+        let dir = ".lab/run-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        std.sys.Stdio.eprintln("evidence=$dir")
+        std.sys.write_text("$dir/replay", "blood --db .lab/store run${if replay == "" { "" } else { " -- $replay" }}\n")?
+        try {
+            let children = "$dir/children"
+            std.sys.Fs.create_dir_mode(children, 448)?
+            supervise(children)?
+            controls(dir, replay)?
+        } catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$kind $path")
+                fail std.sys.IoError { kind, path }
+            }
+            _ => ?
+        }
+    }
+}

@@ -5,7 +5,57 @@
 Setright is an experimental [Blood](https://github.com/anomalyco/blood) CLI for operators and coding agents.
 Its first goal is to switch one executable and recover safely if the process dies mid-upgrade.
 
-No product command ships yet. Follow the [first milestone](https://github.com/uinaf/setright/issues/1)
-and the [macOS lab](https://github.com/uinaf/setright/pull/11) for test results and open questions.
+Today you can run the lab on Apple Silicon. It exercises disposable fixtures.
+Follow the [first milestone](https://github.com/uinaf/setright/issues/1) for the recovery and agent commands.
+
+## Lab
+
+Use a disposable macOS arm64 checkout with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
+and the Apple command line tools. From its root, run `blood --db .lab/store run`.
+The judge launches copies of itself as fixtures. It gives them an empty environment.
+Each run prints its evidence directory under `.lab`. Keep it until you review the result.
+Remove the disposable checkout to discard the store and evidence.
+
+CI runs each timing group on a fresh GitHub-hosted macOS runner to limit sustained load.
+Every job runs the full process and correctness controls first. All three must pass.
+To reproduce one group, append `-- time-local` (startup, inspect, check, current and slowdown),
+`-- time-probes` (upgrade and resume) or `-- time-rollback` (rollback) to the lab command.
+Omit the argument to run all groups in one checkout.
+
+| Change | Check | Expected failure replay |
+| --- | --- | --- |
+| Process ownership | `blood --db .lab/store run` | Each killed parent leaves a probe that must answer before release |
+| Result | Same run | `blood --db .lab/store run -- false` |
+| Disk history | Same run | `blood --db .lab/store run -- disk` |
+| Same bytes, replaced file | Same run | `blood --db .lab/store run -- replace` |
+| Same bytes, same inode | Same run | `blood --db .lab/store run -- rewrite` |
+| Probe count | Same run | `blood --db .lab/store run -- extra` |
+| Timing | `blood --db .lab/store test` and the full run | `blood --db .lab/store run -- slow` |
+
+Each replay must exit nonzero at its named gate. A setup error or inconclusive timing proves nothing.
+The fixture appends two-byte versions to `live`. Each probe appends one byte to `probes`.
+The judge reads both histories, checks the directory, and compares file identities and metadata.
+It counts version records, probe markers and their payload bytes. These counts exclude judge setup,
+reporting and allocations. They cannot count arbitrary system calls. Crash cases exercise supervision at three fixture phases.
+Product recovery, power loss and live machines remain untested.
+
+Use a quiet machine. Each sample includes native startup. The judge checks the result,
+work and final directory before comparing times. Each of 30 pairs compares two means
+over eight runs per side. Order alternates within each batch and the starting side
+alternates between batches. JSON retains all 240 raw pairs in order as `samples`.
+The reported median, p95 and loss count describe the 30 batch pairs.
+If p95 exceeds three times the median on either side, for raw runs or batch means,
+the result is inconclusive.
+The median absolute gap between paired identical runs sets the margin for a fresh identical series
+and the planted 4 ms of busy work. Subtract the baseline from the candidate within each pair.
+A regression needs the median of those differences above the margin and at least 24 losses.
+See [the timing policy](src/timing.blood) for noise limits and [the recorded inspect replay](src/timing_tests.blood).
+Keep all JSON samples (nanoseconds) together with `git rev-parse HEAD`, `blood --version`
+and `sw_vers`. The first invocation does not imply a cold OS cache.
+
+## Contributing
+
+Run `blood --db .lab/store check`, `blood --db .lab/store lint` and the checks above.
+Include the failing case, the replay command and the result in your pull request.
 
 Released under the [MIT license](LICENSE).
