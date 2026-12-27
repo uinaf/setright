@@ -226,6 +226,43 @@ It counts version records, probe markers and their payload bytes. These counts e
 reporting and allocations. They cannot count arbitrary system calls. Crash cases exercise supervision at three fixture phases.
 Power loss and live machines remain untested.
 
+## Running worker experiment
+
+Use a disposable Apple Silicon checkout. This lab starts a supervisor and a loopback
+worker on unprivileged, temporary ports. It never installs a service. The writer uses
+ordinary resource convergence under a single controller. It does not accept operator
+approval or manage arbitrary processes.
+
+```sh
+mkdir -p .lab
+(cd worker && blood --db ../.lab/fixture-store build -o ../.lab/worker)
+blood --db .lab/store build worker_writer.main -o .lab/worker-writer
+blood --db .lab/store build worker_lab.main -o .lab/worker-lab
+.lab/worker-lab smoke > .lab/smoke.jsonl
+```
+
+Read `interrupt` and `lost` in `.lab/smoke.jsonl`. After the writer dies, disk contains
+the new port but the old port still serves one worker. A new writer reads the pending
+change, restarts the worker and loses its reply. The next run must find four workers
+at the new port without another restart. The old port must refuse connections.
+
+Run `.lab/worker-lab > .lab/worker.jsonl` for all 24 interruption points, rollback,
+failed restoration and drift. Keep the JSON lines and `git rev-parse HEAD` together.
+Run `.lab/worker-lab wrong-count` to check the judge. Expect a nonzero exit with
+`wrong-count: loaded generation mismatch`. The other controls are `stale`,
+`missing-restart` and `false-success`.
+
+The [writer](src/worker_io.blood) records intent before publishing and records each
+restart before requesting it. If a repair fails, it restores the most recently verified
+profile, even when that profile is also the repair target.
+An unconfirmed restart or rejected change blocks further
+activation. Preserve both directories and the evidence. Let the lab owner stop the
+supervisor, verify both ports are closed and start a fresh trial. Never signal a saved PID.
+The [judge](src/worker_lab.blood) checks the loaded profile over TCP and counts restart
+requests received by the [supervisor](worker/src/manager.blood). These checks cover
+local process death at the named boundaries. They do not establish power-loss durability
+or recovery on a remote host.
+
 ## Recovery lab
 
 The CLI lab records file and directory interruptions in `resources/crash/resource.json`
