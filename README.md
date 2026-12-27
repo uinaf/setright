@@ -51,8 +51,14 @@ See the [contributor lab](#lab) for the full suite.
 ## Agent commands
 
 Build with `blood --db .lab/store build agent.main -o .lab/setright`.
-Run `.lab/setright --help` for the command contract. Run `blood --db .lab/store run -- cli`
-to exercise that binary on disposable fixtures, including lost output after commit.
+Run `.lab/setright --help` for the command contract. To exercise that binary on disposable
+fixtures, including lost output after commit, run:
+
+```sh
+git rev-parse HEAD > .lab/revision
+blood --db .lab/store build resource_crash.main -o .lab/resource-crashes
+blood --db .lab/store run -- cli
+```
 
 ### Files and directories
 
@@ -83,6 +89,11 @@ Setright reserves `desired.json`, `cleanup-review`, `live`, `pending`, `journal`
 It refuses links, files with multiple hard links, unexpected owners, permission mismatches and
 type changes. It does not delete resources, preserve extended metadata or run probes.
 Use separate roots for resources and executable upgrades.
+
+An interrupted write can leave a private staging file named `.<name>.blood-tmp-<pid>-<number>`.
+Setright stops for review if it finds such a name anywhere in the root’s direct entries.
+Preserve the root and inspect both the target and staging file before deciding what to keep.
+The name alone cannot establish ownership. Never delete files by pattern.
 
 ### Executable upgrades
 
@@ -176,6 +187,12 @@ reporting and allocations. They cannot count arbitrary system calls. Crash cases
 Power loss and live machines remain untested.
 
 ## Recovery lab
+
+The CLI lab records file and directory interruptions in `resources/crash/resource.json`
+under the reported evidence directory. A separate child calls the production resource command
+with a filesystem layer that kills the writer at selected operations. The public CLI checks the
+result. Work deltas count changed directory and file records between snapshots. They cannot
+count every system call or detect all transient changes.
 
 Run `blood --db .lab/store run -- recovery` in a disposable checkout. It stages copies of the
 native lab binary in private directories. The writer takes a nonblocking directory lock,
