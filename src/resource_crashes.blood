@@ -3,7 +3,9 @@ namespace lab
 @derive(Copy, Eq)
 enum CrashFault {
     None, Locked, FileBeforeOpen, FilePartialTemp, FileBeforeRename, FileAfterRename,
-    CorruptAfterRename, StaleDeclaration, DirBeforeMkdir, DirAfterMkdir, ExtraWriteCheck
+    FileAfterOpen, FileBeforeSync, FileAfterSync, BeforeParentSync, AfterParentSync,
+    CorruptAfterRename, PostPublishResidue, StaleDeclaration, StaleTarget,
+    DirBeforeMkdir, DirAfterMkdir, ExtraWriteCheck
 }
 
 priv fn parse_crash_fault(raw: str) -> CrashFault fails { Rejected } {
@@ -11,11 +13,18 @@ priv fn parse_crash_fault(raw: str) -> CrashFault fails { Rejected } {
         "none" => .None,
         "locked" => .Locked,
         "file-before-open" => .FileBeforeOpen,
+        "file-after-open" => .FileAfterOpen,
         "file-partial-temp" => .FilePartialTemp,
+        "file-before-sync" => .FileBeforeSync,
+        "file-after-sync" => .FileAfterSync,
+        "before-parent-sync" => .BeforeParentSync,
+        "after-parent-sync" => .AfterParentSync,
         "file-before-rename" => .FileBeforeRename,
         "file-after-rename" => .FileAfterRename,
         "corrupt-after-rename" => .CorruptAfterRename,
+        "post-publish-residue" => .PostPublishResidue,
         "stale-declaration" => .StaleDeclaration,
+        "stale-target" => .StaleTarget,
         "dir-before-mkdir" => .DirBeforeMkdir,
         "dir-after-mkdir" => .DirAfterMkdir,
         "extra-write-check" => .ExtraWriteCheck,
@@ -37,6 +46,13 @@ priv fn corrupt_first_byte(path: str) needs { std.sys.Fs } fails { std.sys.IoErr
 
 priv layer CrashFs(fault: CrashFault): std.sys.Fs needs { std.sys.Fs, std.sys.Process } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if fault is .StaleTarget && path.ends_with("/config") {
+            provide { std.sys.SystemFs } {
+                let current = std.sys.Fs.read(path)?
+                if current == std.bytes.of_str("old\n") { std.sys.write_text(path, "one\n")? }
+                if current == std.bytes.of_str("one\n") { std.sys.write_text(path, "two\n")? }
+            }
+        }
         if path.ends_with("/desired.json") || path == "desired.json" {
             if fault is .StaleDeclaration {
                 let next = provide { std.sys.SystemFs } {
@@ -68,7 +84,10 @@ priv layer CrashFs(fault: CrashFault): std.sys.Fs needs { std.sys.Fs, std.sys.Pr
 
     fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, bits: u32) -> std.os.Fd fails { std.sys.IoError } {
         if fault is .FileBeforeOpen && how is .CreateNew { die()? }
-        std.sys.Fs.open_mode_os(path, how, bits)?
+        let fd = std.sys.Fs.open_mode_os(path, how, bits)?
+        errdefer std.sys.close_quiet(move fd)
+        if fault is .FileAfterOpen && how is .CreateNew { die()? }
+        move fd
     }
 
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
@@ -80,12 +99,25 @@ priv layer CrashFs(fault: CrashFault): std.sys.Fs needs { std.sys.Fs, std.sys.Pr
         std.sys.Fs.write_all(fd, bytes)?
     }
 
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if fault is .FileBeforeSync { die()? }
+        std.sys.Fs.sync(fd, how)?
+        if fault is .FileAfterSync { die()? }
+    }
+
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if fault is .BeforeParentSync { die()? }
+        std.sys.Fs.sync_dir_os(dir)?
+        if fault is .AfterParentSync { die()? }
+    }
+
     fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
         if fault is .FileBeforeRename { die()? }
         let target = to.display_safe()
         std.sys.Fs.rename_os(from, to)?
         if fault is .FileAfterRename { die()? }
         if fault is .CorruptAfterRename { corrupt_first_byte(target)? }
+        if fault is .PostPublishResidue { std.sys.write_text(from.display_safe(), "keep")? }
     }
 
     fn create_dir_mode(path: str, bits: u32) fails { std.sys.IoError } {
