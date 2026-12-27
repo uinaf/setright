@@ -1,0 +1,98 @@
+namespace lab
+
+@derive(Copy, Eq, std.Json)
+enum PlanAction { create_file, replace_file, create_directory, none }
+
+@derive(Copy, Eq, std.Json)
+enum PlanPhase { arguments, root, declaration, target, approval, publish, verify }
+
+@derive(Copy, Eq, std.Json)
+enum PlanNext { help, review, plan, apply, done }
+
+@derive(Copy, Eq, std.Json)
+enum Published { no, yes, unknown }
+
+@derive(Copy, Eq, std.Json)
+enum PlanCause {
+    none, invalid_input, missing_root, missing_declaration, invalid_declaration, noncanonical_root,
+    wrong_owner, wrong_mode, symlink, hard_link, kind_mismatch, unsafe_state, cleanup_failed,
+    busy, stale_plan, io_error, metadata_error, output_limit
+}
+
+@derive(std.Json)
+struct PlanReply {
+    version: u64 = 2, target: str = "", observed: str = "", action: PlanAction = .none,
+    phase: PlanPhase = .arguments, result: Status = .refused, cause: PlanCause = .none,
+    next: PlanNext = .review, published: Published = .no, fingerprint: Option<str> = .None,
+    attempts: u64 = 0
+}
+
+enum ResourceRequest { Check, Apply, Plan, Approved { fingerprint: str } }
+
+@derive(Copy, Eq, std.Json)
+struct PlanIdentity { device: u64, inode: u64, inode_hi: u64, mode: u64 }
+
+@derive(Eq, std.Json)
+struct Observation { identity: Option<PlanIdentity>, state: Existing }
+
+@derive(std.Json)
+struct PlanBinding {
+    schema: str = "setright.resource.v2", canonical: str, root: PlanIdentity, owner: u64,
+    declaration_mode: u64 = 384, raw: str, intent: Resource, observed: Observation, action: PlanAction
+}
+
+fn describe_change(change: Change, state: Existing) -> PlanAction {
+    match change {
+        .Publish(.CreateDirectory) => .create_directory
+        .Publish(.WriteFile(_)) => if state is .Missing { .create_file } else { .replace_file }
+        .Current | .Conflict => .none
+    }
+}
+
+fn valid_fingerprint(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0u64..value.len() {
+        let c = value.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+fn uses_plan(args: Vec<str>) -> bool {
+    args.len() >= 2 && (args[1] == "plan" ||
+        (args[1] == "apply" && args.len() >= 3 &&
+            (args[2] == "--plan" || args[2].starts_with("--plan=") ||
+                (args.len() > 3 && args[3].starts_with("--plan")))))
+}
+
+fn plan_command(args: Vec<str>) -> PlanReply needs { std.sys.Fs, std.os.Libc } {
+    let invalid = PlanReply { cause: .invalid_input, next: .help }
+    if args.len() < 3 || args[2].len() == 0 || args[2].len() > 1024 || args[2] == "--plan" {
+        return move invalid
+    }
+    if args.len() == 3 && args[1] == "plan" { return run_resource(args[2], .Plan) }
+    if args.len() == 5 && args[1] == "apply" && args[3] == "--plan" && valid_fingerprint(args[4]) {
+        return run_resource(args[2], .Approved(args[4].clone()))
+    }
+    move invalid
+}
+
+fn legacy_reply(reply: PlanReply) -> ReportData {
+    let cause: Cause = match reply.cause {
+        .none => .none,
+        .missing_declaration | .invalid_declaration | .invalid_input => .invalid_input,
+        .busy => .busy,
+        .io_error | .missing_root => .io_error,
+        .metadata_error => .metadata_error,
+        .cleanup_failed => .cleanup_failed,
+        _ => .unsafe_state
+    }
+    let next: Action = match reply.next {
+        .done => .done,
+        .apply => .apply,
+        .help => if cause == .invalid_input { .help } else { .review },
+        .plan => if cause == .busy || reply.result == .incomplete { .check } else { .review },
+        .review => .review
+    }
+    ReportData { result: reply.result, observed: reply.observed.clone(), cause, next }
+}

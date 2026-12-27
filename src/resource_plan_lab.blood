@@ -1,0 +1,276 @@
+namespace lab
+
+@derive(std.Json)
+struct ApprovalWire {
+    version: u64, target: str, observed: str, action: str, phase: str, result: str, cause: str,
+    next: str, published: str, fingerprint: Option<str>, attempts: u64
+}
+
+priv fn approval_cli(args: Vec<str>) -> ApprovalWire
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let cmd = std.sys.command(".lab/setright")
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    require(out.status == .Code(0) && !out.truncated && !out.timed_out && out.stderr.len() == 0, "plan transport")?
+    decode_approval(std.text.from_utf8(out.stdout)?)?
+}
+
+priv fn decode_approval(text: str) -> ApprovalWire fails { Rejected } {
+    let decoded: Option<ApprovalWire> = try std.json.decode(text)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "invalid plan reply" } }
+    require(reply.version == 2 && reply.attempts == 0 && text.len() <= 8192 &&
+        text == "${std.json.encode(reply)}\n" && !text.contains("private-"), "plan envelope")?
+    move reply
+}
+
+priv fn competing_approvals(dir: str, key: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let cmd = std.sys.command(".lab/setright")
+    cmd.args = ["resource", "apply", dir.clone(), "--plan", key.clone()]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    let contender = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true
+    })?
+    let second = apply_key(dir, key) catch { e => { contender.abort(); fail e } }
+    let output = std.bytes.Bytes.with_capacity(8192)
+    while output.len() <= 8192 {
+        let n = contender.read_stdout_within(mut output, 12000000000) catch { e => { contender.abort(); fail e } }
+        if n == 0 { break }
+    }
+    require(contender.wait()? == .Code(0), "competing approval transport")?
+    let first = decode_approval(output.to_str()?)?
+    let published = 0u64
+    for reply in [first, second] {
+        require(reply.fingerprint is .None && (reply.target == "config" || reply.cause == "busy"), "competing reply")?
+        if reply.result == "applied" {
+            require(reply.published == "yes" && reply.action == "replace_file" && reply.next == "done", "winning apply")?
+            published += 1
+        } else {
+            require(reply.result == "refused" && (reply.cause == "busy" || reply.cause == "stale_plan") &&
+                reply.published == "no" && reply.next == "plan", "losing apply")?
+        }
+    }
+    require(published == 1, "expected one publication")?
+}
+
+priv fn snapshot_plan_root(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.lstat(dir)?
+    let snapshot = "${root.dev}:${root.inode}:${root.mode}:${root.changed.ns}:${root.modified.ns}"
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        let st = std.sys.Fs.lstat(path)?
+        snapshot.push("|${entry.name}:${st.dev}:${st.inode}:${st.mode}:${st.nlink}:${st.changed.ns}:${st.modified.ns}")
+        if st.kind == .File {
+            let bytes = std.sys.Fs.read(path)?
+            snapshot.push(":${digest(bytes.view_of())}")
+        }
+    }
+    snapshot
+}
+
+priv fn preview(dir: str, action: str, observed: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let before = snapshot_plan_root(dir)?
+    let reply = approval_cli(["resource", "plan", dir.clone()])?
+    require(before == snapshot_plan_root(dir)?, "plan wrote to root")?
+    let current = action == "none"
+    require(reply.action == action && reply.observed == observed && reply.phase == "approval" &&
+        reply.target == "config" && reply.cause == "none" && reply.published == "no" &&
+        reply.result == (if current { "current" } else { "change_required" }) &&
+        reply.next == (if current { "done" } else { "apply" }), "wrong preview: $action")?
+    let .Some(key) = move reply.fingerprint else { fail Rejected { reason: "missing fingerprint" } }
+    require(key.len() == 64, "fingerprint length")?
+    move key
+}
+
+priv fn apply_key(dir: str, key: str) -> ApprovalWire
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    approval_cli(["resource", "apply", dir.clone(), "--plan", key.clone()])?
+}
+
+priv fn refuse_key(dir: str, key: str, cause: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let before = snapshot_plan_root(dir)?
+    let reply = apply_key(dir, key)?
+    let next = match cause {
+        "busy" | "stale_plan" => "plan"
+        "invalid_input" => "help"
+        _ => "review"
+    }
+    require(before == snapshot_plan_root(dir)?, "approval bypass changed root")?
+    require(reply.result == "refused" && reply.cause == cause && reply.next == next &&
+        reply.published == "no" && reply.fingerprint is .None, "expected refusal: $cause")?
+}
+
+priv fn approve_key(dir: str, key: str, action: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let before = snapshot_plan_root(dir)?
+    let reply = apply_key(dir, key)?
+    require(reply.target == "config" && reply.action == action && reply.next == "done" &&
+        reply.cause == "none" && reply.fingerprint is .None, "approval response")?
+    if action == "none" {
+        require(reply.result == "current" && reply.published == "no" && before == snapshot_plan_root(dir)?,
+            "no-op changed root")?
+    } else {
+        require(reply.result == "applied" && reply.published == "yes" && reply.phase == "verify",
+            "unverified publication")?
+    }
+}
+
+priv fn approval_cases(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Rejected, std.os.Errno } {
+    let dir = "$base/root"
+    let source = "$dir/desired.json"
+    let target = "$dir/config"
+    let raw = "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"private-8080\"}"
+    let edited = "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"private-9090\"}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let absent = approval_cli(["resource", "plan", dir.clone()])?
+    require(absent.cause == "missing_declaration" && absent.next == "help" && absent.fingerprint is .None,
+        "missing declaration")?
+    std.sys.write_text(source, raw)?
+    let create = preview(dir, "create_file", "missing")?
+    let before = snapshot_plan_root(dir)?
+    let malformed: Vec<Vec<str>> = [["resource", "apply", dir.clone(), "--plan"],
+        ["resource", "apply", dir.clone(), "--plan", create.clone(), "extra"],
+        ["resource", "plan", dir.clone(), "extra"]]
+    for args in malformed {
+        let invalid = approval_cli(args)?
+        require(invalid.cause == "invalid_input" && invalid.next == "help" && invalid.fingerprint is .None &&
+            invalid.published == "no" && before == snapshot_plan_root(dir)?, "malformed approval fell through")?
+    }
+    refuse_key(dir, "invalid", "invalid_input")?
+    refuse_key(dir, "0000000000000000000000000000000000000000000000000000000000000000", "stale_plan")?
+    {
+        let held = lock_root(dir)?
+        defer std.sys.Fs.close(move held)?
+        refuse_key(dir, create, "busy")?
+    }
+    std.sys.Fs.rename(dir, "$base/moved")?
+    refuse_key("$base/moved", create, "stale_plan")?
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    std.sys.write_text(source, raw)?
+    refuse_key(dir, create, "stale_plan")?
+    let fresh = preview(dir, "create_file", "missing")?
+    std.sys.write_text(source, "$raw\n")?
+    refuse_key(dir, fresh, "stale_plan")?
+    std.sys.write_text(source, raw)?
+    approve_key(dir, preview(dir, "create_file", "missing")?, "create_file")?
+    require(std.sys.Fs.read_text(target)? == "private-8080", "creation bytes")?
+    refuse_key(dir, fresh, "stale_plan")?
+    let current = preview(dir, "none", "file")?
+    approve_key(dir, current, "none")?
+    std.sys.write_text(source, edited)?
+    refuse_key(dir, current, "stale_plan")?
+    let replace = preview(dir, "replace_file", "file")?
+    let original = std.sys.Fs.lstat(target)?
+    let fd = std.sys.Fs.open(target, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    require(std.sys.Fs.write_at(fd, 0, b"private-7070")? == 12 &&
+        std.sys.Fs.lstat(target)?.file_id() == original.file_id(), "in-place edit setup")?
+    refuse_key(dir, replace, "stale_plan")?
+    let same = preview(dir, "replace_file", "file")?
+    std.sys.write_text("$dir/new", "private-7070")?
+    std.sys.Fs.rename("$dir/new", target)?
+    require(std.sys.Fs.lstat(target)?.file_id() != original.file_id(), "replacement setup")?
+    refuse_key(dir, same, "stale_plan")?
+    let correct = preview(dir, "replace_file", "file")?
+    let caught = try {
+        refuse_key(dir, correct, "stale_plan")?
+        ""
+    } catch { Rejected { reason } => reason.clone(), _ => ? }
+    require(caught == "approval bypass changed root" && std.sys.Fs.read_text(target)? == "private-9090",
+        "missed planted approval bypass")?
+    let _ = preview(dir, "none", "file")?
+    std.sys.write_text(source, raw)?
+    competing_approvals(dir, preview(dir, "replace_file", "file")?)?
+    require(std.sys.Fs.read_text(target)? == "private-8080", "replacement bytes")?
+    let noop = preview(dir, "none", "file")?
+    {
+        let file = std.sys.Fs.open(target, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move file)?
+        std.sys.set_file_mode(file, 420)?
+        refuse_key(dir, noop, "wrong_mode")?
+    }
+    std.sys.Fs.remove(target)?
+    std.sys.Fs.symlink("desired.json", target)?
+    refuse_key(dir, noop, "symlink")?
+    std.sys.Fs.remove(target)?
+    let parent = std.os.DirFd.open_dir_nofollow(dir)?
+    defer std.os.DirFd.close_quiet(move parent)
+    std.sys.write_text("$dir/other", "keep")?
+    parent.link_at_bytes("other", parent, "config", 0)?
+    refuse_key(dir, noop, "hard_link")?
+    std.sys.Fs.remove(target)?
+    std.sys.write_text(source, "{\"kind\":\"directory\",\"name\":\"config\"}")?
+    approve_key(dir, preview(dir, "create_directory", "missing")?, "create_directory")?
+    let directory = preview(dir, "none", "directory")?
+    std.sys.Fs.rename(target, "$dir/old")?
+    std.sys.Fs.create_dir_mode(target, 448)?
+    refuse_key(dir, directory, "stale_plan")?
+    approve_key(dir, preview(dir, "none", "directory")?, "none")?
+}
+
+priv layer PlanFault(dir: str, replace: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if replace && path == "$dir/config" && std.sys.Fs.exists("$dir/spare")? {
+            std.sys.Fs.rename("$dir/spare", "$dir/armed")?
+        }
+        if replace && path == dir && std.sys.Fs.exists("$dir/armed")? {
+            std.sys.Fs.rename("$dir/armed", "$dir/config")?
+        }
+        std.sys.Fs.open(path, how)?
+    }
+
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if !replace { fail std.sys.io(.Denied, "injected") }
+        std.sys.Fs.sync_dir_os(path)?
+    }
+    ..
+}
+
+test "approval rechecks identity before staging and separates publication from durability" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = ".lab/revalidate-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.sys.Fs.remove_tree(dir)?
+        std.sys.write_text("$dir/desired.json", "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"new\"}")?
+        std.sys.write_text("$dir/config", "old")?
+        std.sys.write_text("$dir/spare", "old")?
+        let spare = std.sys.Fs.lstat("$dir/spare")?
+        let plan = run_resource(dir, .Plan)
+        let .Some(key) = move plan.fingerprint else { assert false; return }
+        let stale = provide { PlanFault(dir, true) } { run_resource(dir, .Approved(key)) }
+        assert stale.cause == .stale_plan && stale.result == .refused && stale.published == .no
+        assert std.sys.Fs.lstat("$dir/config")?.file_id() == spare.file_id()
+        let fresh = run_resource(dir, .Plan)
+        let .Some(next) = move fresh.fingerprint else { assert false; return }
+        let interrupted = provide { PlanFault(dir, false) } { run_resource(dir, .Approved(next)) }
+        assert interrupted.result == .incomplete && interrupted.published == .yes && interrupted.next == .plan
+        assert std.sys.Fs.read_text("$dir/config")? == "new" && run_resource(dir, .Plan).result == .current
+    }
+}
+
+pub fn resource_plan_lab.main() fails { std.sys.IoError, std.Malformed, Rejected, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = ".lab/approval-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        defer std.sys.Fs.remove_tree(base)?
+        approval_cases(base) catch {
+            Rejected { reason } => {
+                std.sys.Stdio.eprintln(reason)
+                fail Rejected { reason: reason.clone() }
+            }
+            _ => ?
+        }
+        std.sys.Stdio.eprintln("approval: CLI drift, publication, contention, no-op and planted bypass checked")
+    }
+}
