@@ -37,7 +37,8 @@ Product recovery, power loss and live machines remain untested.
 Use a quiet machine. Each sample includes native startup. The judge checks the result,
 work and final directory before comparing times. It alternates order for 30 pairs.
 The median absolute gap between paired identical runs sets the margin for a fresh identical series
-and the planted 4 ms of busy work. A regression needs a median increase above that margin
-and at least 24 losses. See [the timing policy](src/timing.blood) for noise limits.
+and the planted 4 ms of busy work. Subtract the baseline from the candidate within each pair.
+A regression needs the median of those differences above the margin and at least 24 losses.
+See [the timing policy](src/timing.blood) for noise limits and [the recorded inspect replay](src/timing_tests.blood).
 Keep all JSON samples (nanoseconds) together with `git rev-parse HEAD`, `blood --version`
 and `sw_vers`. The first invocation does not imply a cold OS cache.
