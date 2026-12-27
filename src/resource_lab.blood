@@ -23,6 +23,426 @@ priv fn converge(dir: str, target: str, observed: str)
     }
 }
 
+@derive(std.Json)
+struct ResourceCrashCase {
+    name: str, fault: str, command: str, outcome: str, observed: str, residue: bool, work: u64
+}
+
+@derive(std.Json)
+struct ResourceCrashEvidence {
+    revision: str, seed: u64, command: str, replay: str, cases: Vec<ResourceCrashCase>
+}
+
+priv fn residue_name(name: str) -> bool {
+    name.starts_with(".") && name.contains(".blood-tmp-")
+}
+
+priv fn first_residue(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        if residue_name(entry.name) { return .Some(entry.name.clone()) }
+    }
+    .None
+}
+
+priv fn root_report(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(dir)?
+    let out = "root:${st.mode & 4095u16}:${st.inode}:${st.modified.ns}:${st.changed.ns}|"
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let path = "$dir/${entry.name}"
+        let est = std.sys.Fs.lstat(path)?
+        out.push("${entry.name}:${est.kind}:${est.mode & 4095u16}:${est.len}:${est.inode}:${est.modified.ns}:${est.changed.ns}")
+        if est.kind == .File {
+            let bytes = std.sys.Fs.read(path)?
+            out.push(":${digest(bytes.view_of())}")
+        }
+        out.push("|")
+    }
+    out
+}
+
+priv fn target_state(target: str, old: str, new: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(target)? { return "missing" }
+    let st = std.sys.Fs.lstat(target)?
+    if st.kind == .Dir { return "directory" }
+    if st.kind != .File { return "unsupported" }
+    if (st.mode & 4095u16) != 384u16 { return "wrong_mode" }
+    let bytes = std.sys.Fs.read(target)?
+    if bytes == std.bytes.of_str(old) { return "old" }
+    if bytes == std.bytes.of_str(new) { return "new" }
+    return "partial"
+}
+
+priv fn prepare_root(root: str, want: Resource)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove_tree(root)
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.write_text("$root/desired.json", std.json.encode(want))?
+}
+
+priv fn run_crash(fault: str, op: str, dir: str) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(".lab/resource-crashes")
+    cmd.args = [fault.clone(), op.clone(), dir.clone()]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    std.sys.run_bytes(cmd, 8192)?
+}
+
+priv fn require_killed(out: std.sys.BytesOutput, label: str) fails { Rejected } {
+    require(out.status == .Signal(9) && out.stdout.len() == 0 && out.stderr.len() == 0 &&
+        !out.timed_out && !out.truncated, "killed child at $label")?
+}
+
+priv fn require_reply(out: std.sys.BytesOutput, result: str, cause: str, next: str)
+    fails { Rejected, std.Malformed } {
+    require(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0,
+        "crash CLI transport: $result $cause")?
+    let text = std.text.from_utf8(out.stdout)?
+    let decoded: Option<WireReply> = try std.json.decode(text)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "invalid crash CLI JSON" } }
+    require(reply.version == 1 && text == "${std.json.encode(reply)}\n", "crash CLI envelope")?
+    require(reply.result == result && reply.cause == cause && reply.next == next,
+        "crash CLI reply: $result $cause $next")?
+}
+
+priv fn record_case(mut cases: Vec<ResourceCrashCase>, name: str, fault: str, outcome: str,
+    observed: str, residue: bool, work: u64) {
+    cases.push(ResourceCrashCase {
+        name: name.clone(), fault: fault.clone(), command: "resource-crash $fault check|apply ROOT",
+        outcome: outcome.clone(), observed: observed.clone(), residue, work
+    })
+}
+
+priv fn require_current_quiet(dir: str, observed: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let before = root_report(dir)?
+    let check = invoke(["resource", "check", dir.clone()], "current", "none")?
+    require(check.observed == observed, "current observed")?
+    require(root_report(dir)? == before, "current check mutated")?
+    let apply = invoke(["resource", "apply", dir.clone()], "current", "none")?
+    require(apply.observed == observed && root_report(dir)? == before, "current apply mutated")?
+    before
+}
+
+priv fn file_and_dir_crashes(base: str, mut cases: Vec<ResourceCrashCase>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let old = "old\n"
+    let new = "new\n"
+    let want: Resource = .file { name: "config", text: new.clone() }
+
+    let root = "$base/file-before-open"
+    prepare_root(root, want.clone())?
+    let before = root_report(root)?
+    require_killed(run_crash("file-before-open", "apply", root.clone())?, "file-before-open")?
+    require(target_state("$root/config", old, new)? == "missing" && first_residue(root)? is .None &&
+        root_report(root)? == before, "file-before-open observation")?
+    let _ = invoke(["resource", "apply", root.clone()], "applied", "none")?
+    require(target_state("$root/config", old, new)? == "new" && first_residue(root)? is .None,
+        "file-before-open converge")?
+    let _ = require_current_quiet(root, "file")?
+    record_case(mut cases, "file-before-open", "file-before-open", "applied", "missing", false, 1)
+
+    let root = "$base/file-partial-temp"
+    prepare_root(root, want.clone())?
+    std.sys.write_text("$root/config", old)?
+    let before = root_report(root)?
+    require_killed(run_crash("file-partial-temp", "apply", root.clone())?, "file-partial-temp")?
+    require(target_state("$root/config", old, new)? == "old", "partial temp target")?
+    let .Some(residue) = first_residue(root)? else { fail Rejected { reason: "missing partial residue" } }
+    require(residue.starts_with(".config.blood-tmp-"), "partial residue name")?
+    let partial_len = std.sys.Fs.read("$root/$residue")?.len()
+    require(partial_len > 0 && partial_len < 4, "partial temp bytes")?
+    let stopped = root_report(root)?
+    require(stopped != before, "partial residue absent")?
+    let _ = invoke(["resource", "check", root.clone()], "refused", "unsafe_state")?
+    require(root_report(root)? == stopped && target_state("$root/config", old, new)? == "old",
+        "partial residue check changed root")?
+    let _ = invoke(["resource", "apply", root.clone()], "refused", "unsafe_state")?
+    require(root_report(root)? == stopped && target_state("$root/config", old, new)? == "old",
+        "partial residue apply changed root")?
+    record_case(mut cases, "file-partial-temp", "file-partial-temp", "stopped", "old", true, 0)
+
+    let root = "$base/file-before-rename"
+    prepare_root(root, want.clone())?
+    std.sys.write_text("$root/config", old)?
+    require_killed(run_crash("file-before-rename", "apply", root.clone())?, "file-before-rename")?
+    require(target_state("$root/config", old, new)? == "old", "before-rename target")?
+    let .Some(residue) = first_residue(root)? else { fail Rejected { reason: "missing full residue" } }
+    require(std.sys.Fs.read("$root/$residue")? == std.bytes.of_str(new), "full residue bytes")?
+    let stopped = root_report(root)?
+    let _ = invoke(["resource", "check", root.clone()], "refused", "unsafe_state")?
+    require(root_report(root)? == stopped, "before-rename residue changed")?
+    record_case(mut cases, "file-before-rename", "file-before-rename", "stopped", "old", true, 0)
+
+    let root = "$base/file-after-rename"
+    prepare_root(root, want.clone())?
+    require_killed(run_crash("file-after-rename", "apply", root.clone())?, "file-after-rename")?
+    require(target_state("$root/config", old, new)? == "new" && first_residue(root)? is .None,
+        "after-rename observation")?
+    let _ = require_current_quiet(root, "file")?
+    record_case(mut cases, "file-after-rename", "file-after-rename", "current", "new", false, 1)
+
+    let root = "$base/locked"
+    prepare_root(root, want.clone())?
+    let before = root_report(root)?
+    require_killed(run_crash("locked", "apply", root.clone())?, "locked")?
+    require(root_report(root)? == before && target_state("$root/config", old, new)? == "missing",
+        "lock kill observation")?
+    let _ = invoke(["resource", "apply", root.clone()], "applied", "none")?
+    require(target_state("$root/config", old, new)? == "new", "lock takeover apply")?
+    let _ = require_current_quiet(root, "file")?
+    record_case(mut cases, "locked", "locked", "applied", "missing", false, 1)
+
+    let dir_want: Resource = .directory { name: "cache" }
+    let root = "$base/dir-before-mkdir"
+    prepare_root(root, dir_want.clone())?
+    let before = root_report(root)?
+    require_killed(run_crash("dir-before-mkdir", "apply", root.clone())?, "dir-before-mkdir")?
+    require(root_report(root)? == before && target_state("$root/cache", old, new)? == "missing",
+        "dir-before-mkdir observation")?
+    let _ = invoke(["resource", "apply", root.clone()], "applied", "none")?
+    require(target_state("$root/cache", old, new)? == "directory", "dir-before-mkdir converge")?
+    let _ = require_current_quiet(root, "directory")?
+    record_case(mut cases, "dir-before-mkdir", "dir-before-mkdir", "applied", "missing", false, 1)
+
+    let root = "$base/dir-after-mkdir"
+    prepare_root(root, dir_want)?
+    require_killed(run_crash("dir-after-mkdir", "apply", root.clone())?, "dir-after-mkdir")?
+    require(target_state("$root/cache", old, new)? == "directory" && first_residue(root)? is .None,
+        "dir-after-mkdir observation")?
+    let st = std.sys.Fs.lstat("$root/cache")?
+    require((st.mode & 4095u16) == 448u16, "dir-after-mkdir mode")?
+    let _ = require_current_quiet(root, "directory")?
+    record_case(mut cases, "dir-after-mkdir", "dir-after-mkdir", "current", "directory", false, 1)
+}
+
+priv fn stale_and_control_crashes(base: str, mut cases: Vec<ResourceCrashCase>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let old = "old\n"
+    let new = "new\n"
+
+    let root = "$base/stale-declaration"
+    let one: Resource = .file { name: "config", text: "one" }
+    prepare_root(root, one)?
+    let out = run_crash("stale-declaration", "apply", root.clone())?
+    require_reply(out, "refused", "unsafe_state", "review")?
+    require(target_state("$root/config", old, new)? == "missing" && first_residue(root)? is .None,
+        "stale declaration target")?
+    require(std.sys.Fs.read_text("$root/desired.json")?.contains("\"three\""), "stale declaration not advanced")?
+    let _ = invoke(["resource", "check", root.clone()], "change_required", "none")?
+    let _ = invoke(["resource", "apply", root.clone()], "applied", "none")?
+    require(std.sys.Fs.read_text("$root/config")? == "three" && first_residue(root)? is .None,
+        "stale declaration converge")?
+    let _ = require_current_quiet(root, "file")?
+    record_case(mut cases, "stale-declaration", "stale-declaration", "refused", "missing", false, 1)
+
+    let root = "$base/corrupt-after-rename"
+    let want: Resource = .file { name: "config", text: new.clone() }
+    prepare_root(root, want)?
+    let out = run_crash("corrupt-after-rename", "apply", root.clone())?
+    require_reply(out, "incomplete", "unsafe_state", "check")?
+    require(target_state("$root/config", old, new)? == "partial" && first_residue(root)? is .None,
+        "verifier corruption observation")?
+    let corrupt_st = std.sys.Fs.lstat("$root/config")?
+    require(corrupt_st.len == 4u64 && (corrupt_st.mode & 4095u16) == 384u16,
+        "same-length corruption")?
+    let before_check = root_report(root)?
+    let _ = invoke(["resource", "check", root.clone()], "change_required", "none")?
+    require(root_report(root)? == before_check, "corruption check mutated")?
+    let _ = invoke(["resource", "apply", root.clone()], "applied", "none")?
+    require(target_state("$root/config", old, new)? == "new", "corruption converge")?
+    let _ = require_current_quiet(root, "file")?
+    record_case(mut cases, "corrupt-after-rename", "corrupt-after-rename", "incomplete", "partial", false, 1)
+
+    let root = "$base/extra-write-check"
+    let want: Resource = .file { name: "config", text: new.clone() }
+    prepare_root(root, want)?
+    let before = root_report(root)?
+    let out = run_crash("extra-write-check", "check", root.clone())?
+    require_reply(out, "change_required", "none", "apply")?
+    require(std.sys.Fs.exists("$root/desired.json.extra")?, "planted extra write missing")?
+    let caught = try {
+        require(root_report(root)? == before, "check mutated resource root")?
+        false
+    } catch {
+        Rejected { reason } => {
+            require(reason == "check mutated resource root", reason)?
+            true
+        }
+        _ => ?,
+    }
+    require(caught, "missed planted extra write")?
+    record_case(mut cases, "extra-write-check", "extra-write-check", "judge-rejected", "missing", false, 1)
+
+    let root = "$base/decoy-residue"
+    let want: Resource = .file { name: "config", text: new.clone() }
+    prepare_root(root, want)?
+    let _ = invoke(["resource", "apply", root.clone()], "applied", "none")?
+    std.sys.write_text("$root/.config.blood-tmp-999999-0", "keep-decoy")?
+    let decoy = std.sys.Fs.lstat("$root/.config.blood-tmp-999999-0")?
+    let stopped = root_report(root)?
+    let _ = invoke(["resource", "check", root.clone()], "refused", "unsafe_state")?
+    require(root_report(root)? == stopped && std.sys.Fs.lstat("$root/.config.blood-tmp-999999-0")? == decoy &&
+        std.sys.Fs.read_text("$root/.config.blood-tmp-999999-0")? == "keep-decoy", "decoy check")?
+    let _ = invoke(["resource", "apply", root.clone()], "refused", "unsafe_state")?
+    require(root_report(root)? == stopped && std.sys.Fs.read_text("$root/.config.blood-tmp-999999-0")? == "keep-decoy",
+        "decoy apply")?
+    record_case(mut cases, "decoy-residue", "planted", "stopped", "new", true, 0)
+
+    let root = "$base/unrelated-file"
+    let want: Resource = .file { name: "config", text: new.clone() }
+    prepare_root(root, want)?
+    std.sys.write_text("$root/notes", "unrelated")?
+    let notes = std.sys.Fs.lstat("$root/notes")?
+    let _ = invoke(["resource", "apply", root.clone()], "applied", "none")?
+    require(std.sys.Fs.lstat("$root/notes")? == notes && std.sys.Fs.read_text("$root/notes")? == "unrelated" &&
+        first_residue(root)? is .None, "unrelated file changed")?
+    let _ = require_current_quiet(root, "file")?
+    record_case(mut cases, "unrelated-file", "none", "applied", "missing", false, 1)
+
+    let root = "$base/lost-stdout"
+    let want: Resource = .file { name: "config", text: new.clone() }
+    prepare_root(root, want)?
+    let cmd = std.sys.command(".lab/setright")
+    cmd.args = ["resource", "apply", root.clone()]
+    cmd.stdout = .Null
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    let lost = std.sys.run_bytes(cmd, 8192)?
+    require(lost.status == .Code(0) && lost.stdout.len() == 0 && !lost.timed_out, "lost stdout setup")?
+    require(target_state("$root/config", old, new)? == "new" && first_residue(root)? is .None,
+        "lost stdout target")?
+    let _ = require_current_quiet(root, "file")?
+    record_case(mut cases, "lost-stdout", "none", "current", "new", false, 1)
+
+    let root = "$base/changed-intent"
+    let one: Resource = .file { name: "config", text: "one" }
+    prepare_root(root, one)?
+    let preview = invoke(["resource", "check", root.clone()], "change_required", "none")?
+    require(preview.observed == "missing", "changed intent preview")?
+    let two: Resource = .file { name: "config", text: "two" }
+    std.sys.write_text("$root/desired.json", std.json.encode(two))?
+    let _ = invoke(["resource", "apply", root.clone()], "applied", "none")?
+    require(std.sys.Fs.read_text("$root/config")? == "two" && first_residue(root)? is .None,
+        "changed intent applied")?
+    let _ = require_current_quiet(root, "file")?
+    record_case(mut cases, "changed-intent", "none", "applied", "missing", false, 1)
+}
+
+priv fn refused_quiet(root: str, op: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let before = root_report(root)?
+    let _ = invoke(["resource", op.clone(), root.clone()], "refused", "unsafe_state")?
+    require(root_report(root)? == before, "refused command mutated root")?
+}
+
+priv fn boundary_suite(base: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let _ = try std.sys.Fs.remove_tree(base)
+    std.sys.Fs.create_dir_mode(base, 448)?
+    let new: Resource = .file { name: "config", text: "new\n" }
+
+    let root = "$base/root-mode"
+    prepare_root(root, new.clone())?
+    {
+        let fd = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 493)?
+    }
+    refused_quiet(root, "check")?
+
+    let root = "$base/desired-mode"
+    prepare_root(root, new.clone())?
+    {
+        let fd = std.sys.Fs.open("$root/desired.json", .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 420)?
+    }
+    refused_quiet(root, "check")?
+
+    let root = "$base/target-mode"
+    prepare_root(root, new.clone())?
+    std.sys.write_text("$root/config", "old\n")?
+    {
+        let fd = std.sys.Fs.open("$root/config", .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 420)?
+    }
+    refused_quiet(root, "check")?
+
+    let root = "$base/dir-mode"
+    let dir_want: Resource = .directory { name: "cache" }
+    prepare_root(root, dir_want)?
+    std.sys.Fs.create_dir_mode("$root/cache", 448)?
+    {
+        let fd = std.sys.Fs.open("$root/cache", .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 493)?
+    }
+    refused_quiet(root, "check")?
+
+    let root = "$base/invalid-desired"
+    prepare_root(root, new.clone())?
+    std.sys.Fs.write("$root/desired.json", [255u8, 254u8])?
+    refused_quiet(root, "check")?
+
+    let root = "$base/invalid-target"
+    prepare_root(root, new.clone())?
+    std.sys.Fs.write("$root/config", [255u8, 254u8])?
+    refused_quiet(root, "check")?
+
+    let root = "$base/limit-target-ok"
+    prepare_root(root, new.clone())?
+    let big = ""
+    for _ in 0..65536 { big.push("a") }
+    std.sys.write_text("$root/config", big)?
+    let before = root_report(root)?
+    let reply = invoke(["resource", "check", root.clone()], "change_required", "none")?
+    require(reply.observed == "file" && root_report(root)? == before, "65536 target check")?
+    let _ = invoke(["resource", "apply", root.clone()], "applied", "none")?
+    require(std.sys.Fs.read_text("$root/config")? == "new\n", "65536 target converge")?
+
+    let root = "$base/limit-target-over"
+    prepare_root(root, new.clone())?
+    let too_big = ""
+    for _ in 0..65537 { too_big.push("a") }
+    std.sys.write_text("$root/config", too_big)?
+    refused_quiet(root, "check")?
+
+    let root = "$base/limit-desired-ok"
+    let prefix = "{\"kind\":\"file\",\"name\":\"config\",\"text\":\""
+    let suffix = "\"}"
+    let pad = 65536u64 - prefix.len() - suffix.len()
+    let exactly = ""
+    for _ in 0..pad { exactly.push("a") }
+    let exact_want: Resource = .file { name: "config", text: exactly.clone() }
+    let exact_raw = std.json.encode(exact_want)
+    require(exact_raw.len() == 65536u64, "exact declaration size")?
+    let _ = try std.sys.Fs.remove_tree(root)
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.write_text("$root/desired.json", exact_raw)?
+    let _ = invoke(["resource", "apply", root.clone()], "applied", "none")?
+    require(std.sys.Fs.read_text("$root/config")? == exactly, "65536 declaration apply")?
+    let _ = require_current_quiet(root, "file")?
+
+    let root = "$base/limit-desired-over"
+    let over = ""
+    for _ in 0..(pad + 1u64) { over.push("a") }
+    let over_want: Resource = .file { name: "config", text: over }
+    let over_raw = std.json.encode(over_want)
+    require(over_raw.len() == 65537u64, "over declaration size")?
+    let _ = try std.sys.Fs.remove_tree(root)
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.write_text("$root/desired.json", over_raw)?
+    refused_quiet(root, "check")?
+}
+
 fn resource_suite(dir: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
     std.sys.Fs.create_dir_mode(dir, 448)?
@@ -105,5 +525,16 @@ fn resource_suite(dir: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, st
     std.sys.Fs.create_dir_mode("$dir/cleanup-review", 448)?
     let _ = invoke(["resource", "apply", dir.clone()], "refused", "cleanup_failed")?
     require(!std.sys.Fs.exists("$dir/alias")?, "review bypassed")?
-    std.sys.Stdio.eprintln("resources: directory, file create/replace/empty/UTF-8, read-only repeats, conflicts and links")
+    let crash_base = "$dir/crash"
+    std.sys.Fs.create_dir_mode(crash_base, 448)?
+    let cases: Vec<ResourceCrashCase> = []
+    file_and_dir_crashes(crash_base, mut cases)?
+    stale_and_control_crashes(crash_base, mut cases)?
+    let evidence = ResourceCrashEvidence {
+        revision: "", seed: 1, command: "blood --db .lab/store run -- cli",
+        replay: "blood --db .lab/store run -- cli", cases
+    }
+    std.sys.write_text("$crash_base/resource.json", std.json.encode(evidence))?
+    boundary_suite("$dir/bounds")?
+    std.sys.Stdio.eprintln("resources: crashes, residue, CLI recovery and boundary controls")
 }

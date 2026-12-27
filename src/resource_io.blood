@@ -28,6 +28,18 @@ priv fn observe_resource(path: str) -> Existing
     .File(resource_text(path, .Content)?)
 }
 
+priv fn temp_residue_name(name: str) -> bool {
+    name.starts_with(".") && name.contains(".blood-tmp-")
+}
+
+priv fn require_no_temp_residue(dir: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        require(!temp_residue_name(entry.name), "temporary residue in root")?
+    }
+}
+
 priv fn reconcile_resource(dir: str, apply: bool, mut report: ReportData)
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let root = lock_root(dir)?
@@ -39,6 +51,7 @@ priv fn reconcile_resource(dir: str, apply: bool, mut report: ReportData)
     for reserved in ["journal", "live", "pending"] {
         require(resource_entry("$dir/$reserved")? is .None, "use a dedicated resource root")?
     }
+    require_no_temp_residue(dir)?
     let source = "$dir/desired.json"
     let .Some(spec) = resource_entry(source)? else {
         report.cause = .invalid_input
@@ -63,6 +76,7 @@ priv fn reconcile_resource(dir: str, apply: bool, mut report: ReportData)
     require(raw == resource_text(source, .Record)? && have == observe_resource(path)?, "stale resource plan")?
     publish_resource(path, change, want, mut report)?
     check_root(dir, root)?
+    require_no_temp_residue(dir)?
     verify_resource(path, source, raw, want, mut report)?
 }
 
@@ -73,7 +87,22 @@ priv fn publish_resource(path: str, change: Change, want: Resource, mut report: 
     match change {
         .WriteFile => {
             let .file { text, .. } = want else { fail Rejected { reason: "expected file" } }
-            std.sys.write_text(path, text)?
+            let staged = std.sys.AtomicFile.create(path, 384)?
+            let payload = std.bytes.of_str(text)
+            let write_err: Option<std.sys.IoError> = try {
+                std.sys.AtomicFile.write_all(staged, payload.view_of())?
+                .None
+            } catch {
+                e => .Some(move e)
+            }
+            match write_err {
+                .Some(e) => {
+                    std.sys.AtomicFile.abort(move staged)
+                    fail e
+                },
+                .None => {},
+            }
+            std.sys.AtomicFile.commit_durable(move staged, .Stable)?
         }
         .CreateDirectory => std.sys.Fs.create_dir_mode(path, 448)?
         _ => fail Rejected { reason: "unexpected resource change" }
