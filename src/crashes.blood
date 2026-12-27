@@ -184,6 +184,60 @@ priv fn interrupted(root: str, phase: str, first: bool)
     std.sys.Stdio.eprintln("restart $phase first=$first ${std.json.encode(result)} receipts=$after")
 }
 
+priv fn repeated_recovery(root: str, mode: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, std.Overflow } {
+    let dir = "$root/repeated-$mode"
+    stage(dir, "restoration", true)?
+    let initial = witness(dir)?
+    let .Verified(old) = journal_at(dir)? else { fail Rejected { reason: "missing verified release" } }
+    let .Present(target) = artifact(dir, "v2")? else { fail Rejected { reason: "missing staged release" } }
+    let restoring: Journal = .Restoring { previous: old.clone(), target: target.clone() }
+    let missing = Request { dir: dir.clone(), name: "v3" }
+    let prior = initial.clone()
+    for phase in ["restoring", "restore-link", "restore-rename", "restoration"] {
+        if phase == "restoration" {
+            kill_writer(dir, phase, false)?
+        } else {
+            let out = std.sys.run_bytes(writer(dir, phase), 1024)?
+            require(out.status == .Signal(9), "missed repeated kill at $phase")?
+        }
+        let stopped = witness(dir)?
+        verify_stop(dir, initial, stopped, phase, false)?
+        require(journal_at(dir)? == restoring, "lost recovery identity at $phase")?
+        if phase != "restoring" {
+            require(prior.record == stopped.record, "redundant recovery journal write at $phase")?
+        }
+        if phase == "restore-link" { require(prior.live == stopped.live, "early restore rename")? }
+        if phase == "restore-rename" {
+            let .Some(link) = prior.pending else { fail Rejected { reason: "missing pending link" } }
+            let .Some(live) = stopped.live else { fail Rejected { reason: "missing restored link" } }
+            require(link.file_id() is .Some(_) && link.file_id() == live.file_id(), "pending link replaced")?
+        }
+        if phase == "restoration" { require(prior == stopped, "restore probe changed installation")? }
+        require(reconcile(missing, false)? == .RecoveryRequired && witness(dir)? == stopped, "unsafe preview at $phase")?
+        let receipts = if phase == "restoration" { "221" } else { "22" }
+        require(std.sys.Fs.read_text("$dir/receipts")? == receipts, "unexpected probes at $phase")?
+        prior = move stopped
+    }
+    std.sys.write_text("$dir/scenario", mode)?
+    let result = reconcile(missing, true)?
+    let final = witness(dir)?
+    require(replaced(prior.record, final.record), "missing final journal")?
+    prior.record = final.record
+    require(prior == final && std.sys.Fs.read_link("$dir/live")? == "v1", "changed restored installation")?
+    let journal = journal_at(dir)?
+    if mode == "fail" {
+        require(result == .RestoreFailed && journal == .RestoreFailed { previous: old.clone(), target: target.clone() }, "lost repeated failure")?
+    } else {
+        require(result == .RecoveredNotApplied && journal == .Verified(old.clone()), "wrong repeated recovery")?
+    }
+    let retry = reconcile(Request { dir: dir.clone(), name: "v1" }, true)?
+    require(retry == (if mode == "fail" { .ReviewRequired } else { .Current }), "unsafe retry")?
+    require(witness(dir)? == final && std.sys.Fs.read_text("$dir/receipts")? == "2211", "extra work after recovery")?
+    std.sys.Stdio.eprintln("four writer kills: ${std.json.encode(result)} retry=${std.json.encode(retry)} receipts=2211")
+}
+
 fn stage(dir: str, mode: str, installed: bool)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     fails { std.sys.IoError, std.os.Errno, Rejected } {
@@ -215,6 +269,7 @@ fn writer(dir: str, stop: str) -> std.sys.Command needs { std.sys.Process } fail
 fn recovery_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, std.Overflow } {
     activation_controls(root)?
+    for mode in ["pass", "fail"] { repeated_recovery(root, mode)? }
     let planted = "$root/extra-journal"
     stage(planted, "activation", true)?
     try {
