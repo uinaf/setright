@@ -341,7 +341,10 @@ the interruption trial: look for `retry-interrupt` reporting success while `load
 still serves the old profile. A setup error provides no evidence. The
 [corrected playbook](reference/ansible/corrected.yml) also checks the running generation.
 The [same judge](src/compare_policy.blood) checks all three arms against the same
-eleven cases. Read `failures.json` and each `teardown.json` before discarding the checkout.
+twelve cases. `lost` discards the writer’s final answer. `unconfirmed` withholds the
+supervisor’s restart acknowledgement. The latter must leave the new profile intact
+and block both old and new requests for review.
+Read `failures.json` and each `teardown.json` before discarding the checkout.
 
 `launches` counts top-level writer commands. `requests` records restart tokens checked
 against supervisor receipts. `changed_records` counts visible metadata differences

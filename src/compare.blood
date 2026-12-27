@@ -35,7 +35,7 @@ priv fn compare_review(c: Comparison) -> str
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
     let root = c.trial.root
     if c.arm == "setright" {
-        if worker_load(root)? is .Some(state) && state.phase == .Review {
+        if worker_load(root)? is .Some(state) && (state.phase == .Review || state.phase == .Starting) {
             std.sys.write_text("${c.dir}/review.json", std.json.encode(state))?
             return compare_state(c.trial, state)?
         }
@@ -44,6 +44,17 @@ priv fn compare_review(c: Comparison) -> str
     let path = "$root-control/review.json"
     if !std.sys.Fs.exists(path)? { return "" }
     let text = read_regular(path, 16384, .Record)?.to_str()?
+    if text == "{\"reason\":\"unconfirmed\"}" {
+        let a = c.trial.a.port
+        let b = c.trial.b.port
+        let pending = read_regular("$root-control/pending.json", 16384, .Record)?.to_str()?
+        let verified = read_regular("$root-control/verified.json", 16384, .Record)?.to_str()?
+        let intent: Option<ReferenceProfile> = try std.json.decode(pending)
+        let prior: Option<ReferenceProfile> = try std.json.decode(verified)
+        require(intent == .Some(ReferenceProfile { port: "$b", workers: "4", config: compare_new(b) }) &&
+            prior == .Some(ReferenceProfile { port: "$a", workers: "1", config: compare_old(a) }), "lost pending profile")?
+        return "unconfirmed"
+    }
     let value: Option<ReferenceReview> = try std.json.decode(text)
     let .Some(record) = move value else { fail Rejected { reason: "invalid review record" } }
     std.sys.write_text("${c.dir}/review.json", text)?
@@ -100,10 +111,11 @@ priv fn compare_steps(c: Comparison)
             compare_step(c, "plant")?
         }
     }
+    if c.name == "unconfirmed" { std.sys.write_text("${c.trial.root}/manager/drop-reply", "1")? }
     compare_step(c, c.name)?
     match c.name {
         "lost" | "interrupt" => compare_step(c, "retry-${c.name}")?
-        "fail" | "verify" | "skip" | "restore" => {
+        "fail" | "verify" | "skip" | "restore" | "unconfirmed" => {
             compare_step(c, "review-a")?
             compare_step(c, "review-b")?
         }
@@ -123,7 +135,8 @@ priv fn compare_owned(c: Comparison, mut manager: std.sys.IoChild) -> str
         std.os.Errno { code } => reason = "fixture errno: $code"
         std.Malformed { at } => reason = "malformed fixture data at $at"
     }
-    require(client(["stop", c.trial.root.clone()])? == "", "manager stop")?
+    if c.name == "unconfirmed" { manager.close_stdin() }
+    else { require(client(["stop", c.trial.root.clone()])? == "", "manager stop")? }
     require(manager.wait_within(2_000_000_000)? == .Some(.Code(0)), "manager exit")?
     reason
 }
