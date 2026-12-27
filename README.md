@@ -32,8 +32,13 @@ Read the single version 1 JSON response (at most 8192 bytes). A successful comma
 can report a refused change. `observed` names the initial live release. `attempts` counts probe
 attempts. `cause` describes the last failure without including probe output.
 Follow `next`: `help`, `inspect`, `check`, `apply`, `done` or `review`.
-For `cleanup_failed`, stop and review the installation and remaining processes, even if the result
-is `incomplete`. After missing output or other `incomplete` results, inspect before retrying.
+For `cleanup_failed`, stop and review the installation and remaining processes. Setright creates
+an empty `ROOT/cleanup-review` directory before replying. While that entry exists, inspect, check
+and apply return `review` without running probes. Only an operator should remove the empty directory,
+after confirming the processes are gone and checking the journal and live link. Then inspect again.
+For `cleanup_unrecorded`, stop for the same review. Setright could not save the warning.
+If the writer dies before creating the directory, later commands may also miss the warning.
+After missing output or other `incomplete` results, inspect before retrying.
 A change may already be live.
 If the directory is busy, inspect again when the other command finishes.
 For `recovery_required`, repeat the original apply. Another writer may finish recovery first,
