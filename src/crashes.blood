@@ -121,6 +121,29 @@ priv fn kill_writer(dir: str, phase: str, plant: bool) needs { std.sys.Fs, std.s
     require(held == stopped, "mutation during blocked $phase")?
 }
 
+priv fn restore_conflict(dir: str, phase: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected, std.Malformed } {
+    let live = if phase == "failed" { "v1" } else { "v2" }
+    let receipts = if phase == "failed" { "221" } else { "22" }
+    let journal = std.sys.Fs.read_text("$dir/journal")?
+    std.sys.Fs.symlink("v2", "$dir/pending")?
+    let before = witness(dir)?
+    let operations: Vec<Operation> = [.Inspect, .Check, .Apply]
+    for operation in operations {
+        let name = if operation == .Inspect { "" } else { "v2" }
+        let reply = answer(Request { dir: dir.clone(), name }, operation)
+        require(reply.result == .refused && reply.cause == .unsafe_state && reply.next == .review &&
+            reply.observed == live, "unsafe conflict response at $phase")?
+        require(reply.attempts == 0 && std.sys.Fs.read_text("$dir/receipts")? == receipts, "conflict probe at $phase")?
+        require(witness(dir)? == before && std.sys.Fs.read_text("$dir/journal")? == journal &&
+            std.sys.Fs.read_link("$dir/live")? == live && std.sys.Fs.read_link("$dir/pending")? == "v2",
+            "conflict mutation at $phase")?
+    }
+    std.sys.Stdio.eprintln("$phase pending=v2: inspect/check/apply refused; unchanged receipts=$receipts")
+    std.sys.Fs.remove("$dir/pending")?
+}
+
 priv fn interrupted(root: str, phase: str, first: bool)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, std.Overflow } {
@@ -141,6 +164,7 @@ priv fn interrupted(root: str, phase: str, first: bool)
     }
     let stopped = witness(dir)?
     verify_stop(dir, initial, stopped, phase, first)?
+    if phase == "restoring" || phase == "failed" { restore_conflict(dir, phase)? }
     std.sys.write_text("$dir/scenario", "pass")?
     let missing = Request { dir: dir.clone(), name: "v3" }
     let before = std.sys.Fs.read_text("$dir/receipts")?
