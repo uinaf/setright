@@ -1,0 +1,197 @@
+namespace lab
+
+struct CostCase { arm: str, name: str }
+
+priv fn cost_read_sample(dir: str, expected: CostCase, step: str) -> Sample
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let path = "$dir/$step.json"
+    let decoded: Option<Sample> = try std.json.decode(std.sys.Fs.read_text(path)?)
+    let .Some(s) = decoded else { fail Rejected { reason: "invalid sample: $path" } }
+    require(s.arm == expected.arm && s.scenario == expected.name && s.step == step &&
+        s.launches == (if step == "plant" { 0u64 } else { 1u64 }), "wrong sample: $path")?
+    compare_judge(s)?
+    s
+}
+
+fn cost_parity(base: str, arm: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.os.Errno, Rejected } {
+    require(base.starts_with(".lab/compare-$arm-") && !base.contains(".."), "expected $arm evidence directory")?
+    let fd = open_root(base)?
+    defer std.sys.close_quiet(move fd)
+    require(std.sys.Fs.read_text("$base/failures.json")? == "[]", "$arm failed parity")?
+    for name in compare_cases() {
+        let dir = "$base/$name"
+        let teardown: Option<CompareTeardown> = try std.json.decode(std.sys.Fs.read_text("$dir/teardown.json")?)
+        require(teardown is .Some(t) && t.manager_group_empty && t.both_ports_refused && t.removed &&
+            t.failure == "", "$arm $name teardown incomplete")?
+        let expected = CostCase { arm: arm.clone(), name: name.clone() }
+        for step in cost_steps(name) {
+            let s = cost_read_sample(dir, expected, step)?
+            require(worker_valid(s.a) && worker_valid(s.b) && s.a.port != s.b.port, "invalid parity profiles")?
+        }
+    }
+}
+
+test "empty failures cannot substitute for complete parity evidence" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let base = ".lab/compare-corrected-policy-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        defer std.sys.Fs.remove_tree(base)?
+        std.sys.write_text("$base/failures.json", "[]")?
+        std.sys.Fs.create_dir_mode("$base/create", 448)?
+        let teardown = CompareTeardown {
+            manager_group_empty: true, both_ports_refused: false, removed: true, failure: ""
+        }
+        std.sys.write_text("$base/create/teardown.json", std.json.encode(teardown))?
+        cost_parity(base, "corrected") catch {
+            Rejected { reason } => {
+                assert reason == "corrected create teardown incomplete"
+                teardown.both_ports_refused = true
+            }
+            _ => ?
+        }
+        assert teardown.both_ports_refused
+        std.sys.write_text("$base/create/teardown.json", std.json.encode(teardown))?
+        std.sys.write_text("$base/create/create.json", "{}")?
+        cost_parity(base, "corrected") catch {
+            Rejected { reason } => { assert reason == "invalid sample: $base/create/create.json"; return }
+            _ => ?
+        }
+        assert false
+    }
+}
+
+priv fn cost_side(dir: str, arm: str, run: CostRun, delay: bool) -> Comparison
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    require(arm == "setright" || (arm == "corrected" && !delay), "invalid cost arm")?
+    let trial = trial_ports("$dir/service")?
+    Comparison {
+        arm: arm.clone(), program: if arm == "setright" { ".lab/worker-writer" } else { run.program.clone() },
+        name: run.scenario.clone(), dir: dir.clone(), trial, quiet: true, delay
+    }
+}
+
+priv fn cost_startup(c: Comparison) -> Sample
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let s = Sample {
+        arm: c.arm.clone(), scenario: "startup", step: "startup", a: c.trial.a, b: c.trial.b,
+        disk: "", loaded_a: "", loaded_b: "", review: "", request: "", answer: "",
+        requests: [], changed_records: [], launches: 0, stdout_bytes: 0, stderr_bytes: 0, exit: "", outcome: ""
+    }
+    compare_run(c, mut s)?
+    require(s.outcome == "success", "unexpected CLI --version result")?
+    s
+}
+
+priv fn cost_one(c: Comparison, i: u64) -> u64
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let dir = c.dir
+    let expected = CostCase { arm: c.arm.clone(), name: c.name.clone() }
+    let sample = match c.name {
+        "startup" => cost_startup(c)?
+        "noop" => {
+            compare_step(c, "noop")?
+            cost_read_sample(dir, expected, "noop")?
+        }
+        "create" => {
+            let fresh = Comparison {
+                arm: c.arm.clone(), program: c.program.clone(), name: "create", dir: "$dir/$i",
+                trial: trial_ports("$dir/$i/service")?, quiet: true, delay: c.delay
+            }
+            let result = compare_case(fresh)?
+            require(result == "", "create $dir/$i: $result")?
+            cost_read_sample(fresh.dir, expected, "create")?
+        }
+        _ => fail Rejected { reason: "invalid cost scenario" }
+    }
+    if c.name != "create" { std.sys.write_text("$dir/$i.json", std.json.encode(sample))? }
+    sample.writer_ns
+}
+
+priv fn cost_pairs(a: Comparison, b: Comparison) -> Series
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let samples: Vec<Pair> = []
+    for i in 0u64..240 {
+        let ab = cost_first(i)
+        let first = if ab { cost_one(a, i)? } else { cost_one(b, i)? }
+        let second = if ab { cost_one(b, i)? } else { cost_one(a, i)? }
+        samples.push(if ab { Pair { baseline: first, candidate: second } }
+            else { Pair { baseline: second, candidate: first } })
+    }
+    cost_batch(move samples)?
+}
+
+priv fn cost_prepare(c: Comparison, mut manager: std.sys.IoChild)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    compare_ready(mut manager)?
+    compare_step(c, "create")?
+    compare_step(c, "update")?
+}
+
+priv fn cost_warm(c: Comparison) -> std.sys.IoChild
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let manager = compare_start(c)?
+    let leader = manager.pid().to_i32()
+    cost_prepare(c, mut manager) catch {
+        e => {
+            compare_cleanup(c, leader, move manager, "warmup failed")?
+            fail e
+        }
+    }
+    move manager
+}
+
+priv fn cost_finish(c: Comparison, move manager: std.sys.IoChild, success: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let result = "series incomplete"
+    let leader = manager.pid().to_i32()
+    defer compare_cleanup(c, leader, move manager, result)?
+    compare_stop(c, mut manager)?
+    if success { result = "" }
+}
+
+fn cost_series(dir: str, run: CostRun, baseline: str, candidate: str, delay: bool) -> Series
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let name = run.scenario
+    let a = cost_side("$dir/baseline", baseline, run, false)?
+    if name == "noop" {
+        let success = false
+        let left = cost_warm(a)?
+        defer cost_finish(a, move left, success)?
+        let b = cost_side("$dir/candidate", candidate, run, delay)?
+        let attempts = 1u64
+        while cost_reselect(a.trial, b.trial, attempts)? {
+            b.trial = trial_ports("${b.dir}/service")?
+            attempts += 1
+        }
+        let right = cost_warm(b)?
+        defer cost_finish(b, move right, success)?
+        let series = cost_pairs(a, b)?
+        success = true
+        return move series
+    }
+    let b = cost_side("$dir/candidate", candidate, run, delay)?
+    for side in [a.dir.clone(), b.dir.clone()] {
+        std.sys.Fs.create_dir_mode(side, 448)?
+        if name == "startup" {
+            std.sys.Fs.create_dir_mode("$side/home", 448)?
+            std.sys.Fs.create_dir_mode("$side/tmp", 448)?
+        }
+    }
+    let series = cost_pairs(a, b)?
+    if name == "startup" {
+        for side in [a.dir.clone(), b.dir.clone()] {
+            std.sys.Fs.remove_tree("$side/home")?
+            std.sys.Fs.remove_tree("$side/tmp")?
+        }
+    }
+    series
+}

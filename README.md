@@ -326,6 +326,8 @@ require an absolute path to `ansible-playbook` (tested with Ansible 15.1.0).
 
 ```sh
 git rev-parse HEAD > .lab/revision
+blood --version > .lab/environment.txt 2>&1
+sw_vers >> .lab/environment.txt
 blood --db .lab/store build compare.main -o .lab/compare
 .lab/compare setright - > .lab/setright.jsonl
 .lab/compare corrected "$ANSIBLE_PLAYBOOK" > .lab/corrected.jsonl
@@ -359,6 +361,34 @@ supervisor receipts. The judge checks the attempt count, final request and order
 any tokens sampled during execution. `changed_records` counts visible metadata differences
 between snapshots. Output sizes cover captured stdout and stderr. These counts omit
 internal subprocesses, transient writes and network transport.
+
+### Measure local writer cost
+
+Run on a quiet Mac. Use the same binaries and checkout for all stages. Save the
+two passing evidence paths above as `CORRECTED_DIR` and `SETRIGHT_DIR`. Each must
+contain all twelve cases. Retain failed and noisy trials. The original handler cannot
+enter the timing comparison.
+
+```sh
+blood --db .lab/store build cost.main -o .lab/cost
+.lab/cost controls noop "$ANSIBLE_PLAYBOOK" "$CORRECTED_DIR" "$SETRIGHT_DIR"
+# Set CONTROLS_DIR to the path printed after all controls pass.
+.lab/cost measure noop "$ANSIBLE_PLAYBOOK" "$CORRECTED_DIR" "$SETRIGHT_DIR" "$CONTROLS_DIR"
+```
+
+Repeat both commands for `startup` (only `--version`) and `create` (fresh service).
+`noop` runs a new writer against a warm service. Start measurement immediately after
+controls. The timer includes process launch, execution and output capture. It excludes
+fixture setup, judging and teardown. The [runner](src/cost.blood) checks the recorded
+revision, binary hashes, playbooks and version output. Keep the Python environment
+unchanged: it does not hash dependencies. The known Ansible DSA deprecation warning
+is recorded and accepted during startup.
+
+Each series alternates 30 batches of eight pairs. The [policy](src/cost_policy.blood)
+checks identical inputs in both directions and tests a 4 ms slowdown on Setright.
+Ansible sensitivity at 4 ms is untested. Inspect `run.json`, `series.json` and
+`report.json`. Treat a failed control or noisy measurement as inconclusive.
+These runs exclude remote transport, updates and recovery time.
 
 ## Recovery lab
 

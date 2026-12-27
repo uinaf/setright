@@ -100,7 +100,7 @@ priv fn compare_step(c: Comparison, step: str)
     s.review = compare_review(c)?
     let evidence = std.json.encode(s)
     std.sys.write_text("${c.dir}/$step.json", evidence)?
-    std.sys.Stdio.write_out("$evidence\n")?
+    if !c.quiet { std.sys.Stdio.write_out("$evidence\n")? }
     require(std.sys.Fs.lstat(receipts)?.len == prior + s.requests.len(), "restart receipt count mismatch")?
     compare_judge(s) catch {
         Rejected { reason } => fail Rejected { reason: "$step: $reason" }
@@ -134,11 +134,22 @@ priv fn compare_steps(c: Comparison)
     }
 }
 
+priv fn compare_ready(mut manager: std.sys.IoChild) fails { std.sys.IoError, std.Malformed, Rejected } {
+    let ready = std.bytes.Bytes.with_capacity(1)
+    require(manager.read_stdout_within(mut ready, 2_000_000_000)? == 1 && ready.to_str()? == "R", "manager readiness")?
+}
+
+priv fn compare_stop(c: Comparison, mut manager: std.sys.IoChild)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    if c.name == "unconfirmed" { manager.close_stdin() }
+    else { require(client(["stop", c.trial.root.clone()])? == "", "manager stop")? }
+    require(manager.wait_within(2_000_000_000)? == .Some(.Code(0)), "manager exit")?
+}
+
 priv fn compare_owned(c: Comparison, mut manager: std.sys.IoChild) -> str
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, Rejected } {
-    let ready = std.bytes.Bytes.with_capacity(1)
-    require(manager.read_stdout_within(mut ready, 2_000_000_000)? == 1 && ready.to_str()? == "R", "manager readiness")?
+    compare_ready(mut manager)?
     let reason = ""
     compare_steps(c) catch {
         Rejected { reason: why } => reason = why.clone()
@@ -146,14 +157,12 @@ priv fn compare_owned(c: Comparison, mut manager: std.sys.IoChild) -> str
         std.os.Errno { code } => reason = "fixture errno: $code"
         std.Malformed { at } => reason = "malformed fixture data at $at"
     }
-    if c.name == "unconfirmed" { manager.close_stdin() }
-    else { require(client(["stop", c.trial.root.clone()])? == "", "manager stop")? }
-    require(manager.wait_within(2_000_000_000)? == .Some(.Code(0)), "manager exit")?
+    compare_stop(c, mut manager)?
     reason
 }
 
-priv fn compare_case(c: Comparison) -> str
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio }
+priv fn compare_start(c: Comparison) -> std.sys.IoChild
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
     let root = c.trial.root
     for dir in [c.dir.clone(), "${c.dir}/home", "${c.dir}/tmp", root.clone(), "$root-control"] {
@@ -167,15 +176,15 @@ priv fn compare_case(c: Comparison) -> str
     let cmd = std.sys.command(".lab/worker")
     cmd.args = ["supervise", root.clone()]
     cmd.env = .Some([])
-    let manager = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
     })?
-    let leader = manager.pid().to_i32()
-    let result = compare_owned(c, mut manager) catch {
-        Rejected { reason } => reason.clone()
-        std.sys.IoError { kind, .. } => "manager I/O: $kind"
-        std.Malformed { at } => "malformed manager data at $at"
-    }
+}
+
+priv fn compare_cleanup(c: Comparison, leader: i32, move manager: std.sys.IoChild, result: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let root = c.trial.root
     manager.abort()
     require(leader > 1 && group_empty(leader), "manager group teardown failed")?
     for p in [c.trial.a, c.trial.b] { require(compare_observe(p.port)? == "refused\n", "port still active")? }
@@ -186,6 +195,19 @@ priv fn compare_case(c: Comparison) -> str
             require(!std.sys.Fs.exists(dir)?, "fixture cleanup failed")?
         }
     }
+}
+
+priv fn compare_case(c: Comparison) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let manager = compare_start(c)?
+    let leader = manager.pid().to_i32()
+    let result = compare_owned(c, mut manager) catch {
+        Rejected { reason } => reason.clone()
+        std.sys.IoError { kind, .. } => "manager I/O: $kind"
+        std.Malformed { at } => "malformed manager data at $at"
+    }
+    compare_cleanup(c, leader, move manager, result)?
     result
 }
 
@@ -221,6 +243,7 @@ pub fn compare.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Reje
         require(revision.len() == 40, "record git rev-parse HEAD in .lab/revision")?
         std.sys.Fs.create_dir_mode(base, 448)?
         std.sys.write_text("$base/revision", revision)?
+        std.sys.write_text("$base/stamp.json", trial_stamp(arm, program)?)?
         std.sys.Stdio.eprintln("comparison evidence: $base")
         let failures: Vec<str> = []
         for name in cases {
