@@ -1,7 +1,7 @@
 namespace lab
 
 fn release_probe() needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed, Rejected, std.os.Errno } {
+    fails { std.sys.IoError, std.Malformed, std.Overflow, Rejected, std.os.Errno } {
     require(std.sys.Fs.resolve(".")?.contains("/.lab/run-"), "outside lab")?
     let mode = std.sys.Fs.read_text("scenario")?
     let prior = std.sys.Fs.read_text("receipts")?
@@ -9,6 +9,40 @@ fn release_probe() needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.S
     let executable = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
     require(executable == std.sys.Fs.resolve("v1")? || executable == std.sys.Fs.resolve("v2")?, "unexpected executable")?
     append("receipts", if executable.ends_with("/v1") { "1" } else { "2" })?
+    if mode == "retain" || mode == "close" || mode == "tree-rollback" ||
+        mode == "timeout" || mode == "signal" || mode == "overflow" {
+        if phase != "preflight" {
+            let previous = if phase == "activation" { "preflight" } else { "activation" }
+            require(gone(std.num.parse_u64(std.sys.Fs.read_text("$previous/holder")?)?)?, "previous group survived")?
+        }
+        let stream: std.sys.Stream = if mode == "close" { .Null } else { .Inherit }
+        std.sys.Fs.create_dir_mode(phase, 448)?
+        let cmd = std.sys.command(executable)
+        cmd.args = ["--hold"]
+        cmd.env = .Some([])
+        cmd.cwd = std.sys.Fs.resolve(phase)?
+        let holder = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: stream.clone(), stderr: stream.clone(), own_group: false, reset_sigpipe: true
+        })?
+        await_file("$phase/holder") catch { e => { holder.abort(); fail e } }
+        match std.sys.IoChild.detach(move holder) {
+            .Ok(_) => {}
+            .Err { error: std.sys.IoDetachError { child, error } } => { child.abort(); fail error }
+        }
+        if mode == "tree-rollback" && phase == "activation" { fail Rejected { reason: "activation failed" } }
+        if mode == "retain" || mode == "close" || mode == "tree-rollback" {
+            return std.sys.Stdio.write_out("ready")?
+        }
+    }
+    if mode == "limit" || mode == "stdout-over" || mode == "stderr-over" {
+        for _ in 0..64 {
+            std.sys.Stdio.write_out("0123456789abcdef")?
+            std.sys.Stdio.write_err_bytes("0123456789abcdef")?
+        }
+        if mode == "stdout-over" { std.sys.Stdio.write_out("!")? }
+        if mode == "stderr-over" { std.sys.Stdio.write_err_bytes("!")? }
+        return
+    }
     if mode == "timeout" { std.sys.Clock.sleep(std.time.millis(5000)) }
     if mode == "signal" { std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9)? }
     if mode == "overflow" {
@@ -133,7 +167,7 @@ priv fn kill_writer(dir: str, phase: str, plant: bool)
 }
 
 priv fn restore_conflict(dir: str, phase: str)
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys }
     fails { std.sys.IoError, Rejected, std.Malformed } {
     let live = if phase == "failed" { "v1" } else { "v2" }
     let receipts = if phase == "failed" { "221" } else { "22" }
@@ -156,7 +190,7 @@ priv fn restore_conflict(dir: str, phase: str)
 }
 
 priv fn interrupted(root: str, phase: str, first: bool)
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, std.Overflow } {
     let dir = if first { "$root/first-$phase" } else { "$root/$phase" }
     let blocked = phase == "preflight" || phase == "activation" || phase == "restoration"
@@ -220,7 +254,7 @@ priv fn interrupted(root: str, phase: str, first: bool)
 }
 
 priv fn repeated_recovery(root: str, mode: str)
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, std.Overflow } {
     let dir = "$root/repeated-$mode"
     stage(dir, "restoration", true)?
@@ -301,7 +335,7 @@ fn writer(dir: str, stop: str) -> std.sys.Command needs { std.sys.Process } fail
     cmd
 }
 
-fn recovery_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+fn recovery_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, std.Overflow } {
     activation_controls(root)?
     for mode in ["pass", "fail"] { repeated_recovery(root, mode)? }

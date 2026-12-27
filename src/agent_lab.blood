@@ -24,7 +24,7 @@ priv fn invoke(args: Vec<str>, expected: str, cause: str) -> WireReply
     require(report.result == expected && report.cause == cause, "expected $expected $cause")?
     let action = match expected {
         "help" => "inspect"
-        "incomplete" => "inspect"
+        "incomplete" => if cause == "cleanup_failed" { "review" } else { "inspect" }
         "verified" | "empty" | "recovered_not_applied" => "check"
         "change_required" | "recovery_required" => "apply"
         "current" | "applied" => "done"
@@ -36,7 +36,7 @@ priv fn invoke(args: Vec<str>, expected: str, cause: str) -> WireReply
 }
 
 fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow, Rejected } {
     let dir = "$root/lost"
     stage(dir, "pass", true)?
     let initial = witness(dir)?
@@ -126,35 +126,59 @@ fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sy
     let prior = witness(broken)?
     let spawn = invoke(["apply", broken.clone(), "v2"], "candidate_rejected", "spawn_failure")?
     require(spawn.attempts == 1 && prior == witness(broken)? && std.sys.Fs.read_text("$broken/receipts")? == "", "spawn work")?
+    for mode in ["retain", "close", "tree-rollback"] {
+        let tree = "$root/probe-$mode"
+        stage(tree, mode, true)?
+        let started = std.sys.Clock.now()
+        let rollback = mode == "tree-rollback"
+        let (result, cause, history) = if rollback { ("rolled_back", "exit_failure", "221") } else { ("applied", "none", "22") }
+        let applied = invoke(["apply", tree.clone(), "v2"], result, cause)?
+        require(applied.attempts == history.len() && std.sys.Fs.read_text("$tree/receipts")? == history &&
+            std.sys.Clock.now() - started < 3_000_000_000, "slow or incomplete tree apply")?
+        let live = if rollback { "v1" } else { "v2" }
+        require(std.sys.Fs.read_link("$tree/live")? == live && journal_at(tree)? is .Verified(v) &&
+            v.name == live, "wrong release after $mode")?
+        for phase in ["preflight", "activation", "restoration"] {
+            if phase == "restoration" && !rollback { break }
+            let pid = std.num.parse_u64(std.sys.Fs.read_text("$tree/$phase/holder")?)?
+            require(gone(pid)?, "surviving $mode descendant after $phase")?
+            std.sys.Stdio.eprintln("$mode $phase descendant=$pid gone at CLI return")
+        }
+    }
     let samples: Vec<CommandSample> = []
     let drift = "$root/drift"
     stage(drift, "drift", true)?
     let incomplete = invoke(["apply", drift.clone(), "v2"], "incomplete", "unsafe_state")?
     require(incomplete.attempts == 2 && std.sys.Fs.read_link("$drift/live")? == "v2" &&
         journal_at(drift)? is .Switching { .. }, "missing post-switch failure")?
-    for mode in ["signal", "overflow", "timeout", "reject", "rollback", "fail", "pass"] {
+    for mode in ["signal", "overflow", "timeout", "reject", "rollback", "fail", "pass", "limit", "stdout-over", "stderr-over"] {
         let path = "$root/$mode"
         stage(path, mode, true)?
         let (result, cause) = match mode {
-            "pass" => ("applied", "none")
+            "pass" | "limit" => ("applied", "none")
             "rollback" => ("rolled_back", "exit_failure")
             "fail" => ("restore_failed", "exit_failure")
             "reject" => ("candidate_rejected", "exit_failure")
-            "overflow" => ("candidate_rejected", "output_limit")
+            "overflow" | "stdout-over" | "stderr-over" => ("candidate_rejected", "output_limit")
             _ => ("candidate_rejected", mode.clone())
         }
         let before = witness(path)?
         let start = std.sys.Clock.now()
         let reply = invoke(["apply", path.clone(), "v2"], result, cause)?
         let elapsed = std.sys.Clock.now() - start
+        if mode == "timeout" || mode == "signal" || mode == "overflow" {
+            let pid = std.num.parse_u64(std.sys.Fs.read_text("$path/preflight/holder")?)?
+            require(elapsed < 5_000_000_000 && gone(pid)?, "surviving $mode descendant")?
+            std.sys.Stdio.eprintln("$mode descendant=$pid gone at CLI return")
+        }
         let actual = std.sys.Fs.read_text("$path/receipts")?
-        let expected = if mode == "pass" { "22" } else if mode == "rollback" || mode == "fail" { "221" } else { "2" }
+        let expected = if mode == "pass" || mode == "limit" { "22" } else if mode == "rollback" || mode == "fail" { "221" } else { "2" }
         require(actual == expected && reply.attempts == actual.len(), "wrong probe receipts")?
         let after = witness(path)?
         require(before.old == after.old && before.next == after.next && after.pending is .None, "release mutation")?
         if expected == "2" { require(before == after, "rejected candidate changed installation")? }
         let live = std.sys.Fs.read_link("$path/live")?
-        require(live == (if mode == "pass" { "v2" } else { "v1" }), "wrong live link")?
+        require(live == (if expected == "22" { "v2" } else { "v1" }), "wrong live link")?
         let state = journal_at(path)?
         if mode == "fail" {
             require(state is .RestoreFailed { previous, target } && previous.name == "v1" && target.name == "v2", "failure evidence")?

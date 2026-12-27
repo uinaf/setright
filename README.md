@@ -16,10 +16,11 @@ to exercise that binary on disposable fixtures, including lost output after comm
 
 Use only a trusted private `0700` directory relative to the checkout. Stage trusted `0700`
 arm64 Mach-O executables named `v` followed by 1–31 digits. Setright hashes the bytes and
-runs `--version` with an empty environment, a three-second timeout and a 1024-byte output limit.
+runs `--version` with an empty environment, a three-second timeout and a 1024-byte limit per output stream.
 The header check does not authenticate the program. The probe must tolerate repeated execution.
-Use probes that stop their children before returning. On macOS, Blood 0.0.24 can report
-success while a grandchild is still running, even when the output pipe has reached EOF.
+Setright stops the probe's process group even after a successful exit. It allows up to
+500 ms to confirm the group is gone. Use probes whose children stay in that group.
+Processes that start another group or session, or outlive a killed Setright writer, can survive.
 
 | Command | Effect |
 | --- | --- |
@@ -31,7 +32,9 @@ Read the single version 1 JSON response (at most 8192 bytes). A successful comma
 can report a refused change. `observed` names the initial live release. `attempts` counts probe
 attempts. `cause` describes the last failure without including probe output.
 Follow `next`: `help`, `inspect`, `check`, `apply`, `done` or `review`.
-After missing output or `incomplete`, inspect before retrying. A change may already be live.
+For `cleanup_failed`, stop and review the installation and remaining processes, even if the result
+is `incomplete`. After missing output or other `incomplete` results, inspect before retrying.
+A change may already be live.
 If the directory is busy, inspect again when the other command finishes.
 For `recovery_required`, repeat the original apply. Another writer may finish recovery first,
 so the requested version must still be the one you intend to install.
@@ -74,8 +77,9 @@ To reproduce one group, append `-- time-local` (startup, inspect, check, current
 Omit the argument to run all groups in one checkout.
 
 Run `blood --db .lab/store run -- descendants` to check process cleanup. Timeout, abort and
-output overflow must stop the whole fixture group. After a successful exit, the lab checks
-that the grandchild still answers with and without inherited pipes, then releases it and verifies exit.
+output overflow must stop the whole fixture group. After a successful exit, the lab contrasts
+Blood's `run_bytes` with explicit group cleanup. The CLI lab checks that grandchildren are
+gone before the next probe and at command return.
 
 | Change | Check | Expected failure replay |
 | --- | --- | --- |
