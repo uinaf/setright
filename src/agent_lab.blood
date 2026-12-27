@@ -1,6 +1,11 @@
 namespace lab
 
-priv fn invoke(args: Vec<str>, expected: str, cause: str) -> ReportData
+@derive(std.Json)
+struct WireReply {
+    version: u64, result: str, cause: str, next: str, observed: str, attempts: u64, help: str
+}
+
+priv fn invoke(args: Vec<str>, expected: str, cause: str) -> WireReply
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, Rejected } {
     let cmd = std.sys.command(".lab/setright")
@@ -12,26 +17,49 @@ priv fn invoke(args: Vec<str>, expected: str, cause: str) -> ReportData
     let elapsed = std.sys.Clock.now() - start
     require(out.status == .Code(0) && !out.truncated && out.stderr.len() == 0, "CLI transport: $expected")?
     let text = std.text.from_utf8(out.stdout)?
-    let decoded: Option<ReportData> = try std.json.decode(text)
+    let decoded: Option<WireReply> = try std.json.decode(text)
     let .Some(report) = move decoded else { fail Rejected { reason: "invalid CLI JSON" } }
     require(report.version == 1 && text == "${std.json.encode(report)}\n" && !text.contains("private probe"), "CLI envelope")?
     std.sys.Stdio.eprintln("${report.result} ${report.cause} next=${report.next} probes=${report.attempts} bytes=${text.len()} ns=$elapsed")
     require(report.result == expected && report.cause == cause, "expected $expected $cause")?
+    let action = match expected {
+        "help" => "inspect"
+        "incomplete" => "inspect"
+        "verified" | "empty" | "recovered_not_applied" => "check"
+        "change_required" | "recovery_required" => "apply"
+        "current" | "applied" => "done"
+        "refused" => if cause == "invalid_input" { "help" } else if cause == "busy" { "inspect" } else { "review" }
+        _ => "review"
+    }
+    require(report.next == action, "unsafe next action for $expected")?
     move report
 }
 
 fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
-    let help = invoke(["--help"], "help", "none")?
-    require(help.help.contains("inspect") && help.attempts == 0, "missing help")?
     let dir = "$root/lost"
     stage(dir, "pass", true)?
+    let initial = witness(dir)?
+    let directory = std.sys.Fs.lstat(dir)?
+    let receipts = std.sys.Fs.lstat("$dir/receipts")?
+    let help = invoke(["--help"], "help", "none")?
+    require(help.help.contains("inspect") && help.attempts == 0, "missing help")?
+    {
+        let locked = lock_root(dir)?
+        defer std.sys.Fs.close(move locked)?
+        let rival = invoke(["apply", dir.clone(), "v2"], "refused", "busy")?
+        let inspect = invoke(["inspect", dir.clone()], "refused", "busy")?
+        let check = invoke(["check", dir.clone(), "v2"], "refused", "busy")?
+        require(rival.attempts + inspect.attempts + check.attempts == 0, "rival started probe")?
+    }
     let bad: Vec<Vec<str>> = [[], ["inspect"], ["apply", dir.clone()], ["inspect", dir.clone(), "v2"],
         ["writer", dir.clone(), "switching"], ["check", dir.clone(), "../v2"], ["apply", dir.clone(), "v"]]
     for args in bad {
         let invalid = invoke(args, "refused", "invalid_input")?
         require(invalid.attempts == 0 && invalid.next == "help", "invalid input ran work")?
     }
+    require(witness(dir)? == initial && directory == std.sys.Fs.lstat(dir)? &&
+        receipts == std.sys.Fs.lstat("$dir/receipts")? && std.sys.Fs.read_text("$dir/receipts")? == "", "startup mutation")?
     let preview = invoke(["check", dir.clone(), "v2"], "change_required", "none")?
     require(preview.next == "apply" && preview.observed == "v1" && std.sys.Fs.read_text("$dir/receipts")? == "", "preview")?
     let cmd = std.sys.command(".lab/setright")
@@ -61,6 +89,18 @@ fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sy
     std.sys.Fs.write("$broken/v2", [0u8, 1u8, 2u8])?
     let invalid = invoke(["apply", broken.clone(), "v2"], "refused", "unsafe_state")?
     require(invalid.attempts == 0 && std.sys.Fs.read_text("$broken/receipts")? == "", "invalid executable ran")?
+    let unsupported: Vec<u8> = [207u8, 250, 237, 254, 18, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    std.sys.Fs.write("$broken/v2", unsupported)?
+    let prior = witness(broken)?
+    let spawn = invoke(["apply", broken.clone(), "v2"], "candidate_rejected", "spawn_failure")?
+    require(spawn.attempts == 1 && prior == witness(broken)? && std.sys.Fs.read_text("$broken/receipts")? == "", "spawn work")?
+    let samples: Vec<CommandSample> = []
+    let drift = "$root/drift"
+    stage(drift, "drift", true)?
+    let incomplete = invoke(["apply", drift.clone(), "v2"], "incomplete", "unsafe_state")?
+    require(incomplete.attempts == 2 && std.sys.Fs.read_link("$drift/live")? == "v2" &&
+        journal_at(drift)? is .Switching { .. }, "missing post-switch failure")?
     for mode in ["signal", "overflow", "timeout", "reject", "rollback", "fail", "pass"] {
         let path = "$root/$mode"
         stage(path, mode, true)?
@@ -72,8 +112,37 @@ fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sy
             "overflow" => ("candidate_rejected", "output_limit")
             _ => ("candidate_rejected", mode.clone())
         }
+        let before = witness(path)?
+        let start = std.sys.Clock.now()
         let reply = invoke(["apply", path.clone(), "v2"], result, cause)?
-        require(reply.attempts == std.sys.Fs.read_text("$path/receipts")?.len(), "wrong attempt count")?
+        let elapsed = std.sys.Clock.now() - start
+        let actual = std.sys.Fs.read_text("$path/receipts")?
+        let expected = if mode == "pass" { "22" } else if mode == "rollback" || mode == "fail" { "221" } else { "2" }
+        require(actual == expected && reply.attempts == actual.len(), "wrong probe receipts")?
+        let after = witness(path)?
+        require(before.old == after.old && before.next == after.next && after.pending is .None, "release mutation")?
+        if expected == "2" { require(before == after, "rejected candidate changed installation")? }
+        let live = std.sys.Fs.read_link("$path/live")?
+        require(live == (if mode == "pass" { "v2" } else { "v1" }), "wrong live link")?
+        let state = journal_at(path)?
+        if mode == "fail" {
+            require(state is .RestoreFailed { previous, target } && previous.name == "v1" && target.name == "v2", "failure evidence")?
+        } else {
+            require(state is .Verified(v) && v.name == live, "wrong verified release")?
+        }
+        samples.push(CommandSample { reply: reply.clone(), bytes: std.json.encode(reply).len() + 1, receipts: actual, ns: elapsed })
+        if mode == "fail" {
+            let review = invoke(["inspect", path.clone()], "restore_failed", "none")?
+            require(review.attempts == 0 && std.sys.Fs.read_text("$path/receipts")? == "221", "automatic retry")?
+        }
     }
-    std.sys.write_text("$root/cli.json", std.json.encode(inspected))?
+    std.sys.write_text("$root/cli.json", std.json.encode(CliEvidence {
+        help_bytes: std.json.encode(help).len() + 1, malformed: bad.len(), startup_receipts: receipts.len, samples
+    }))?
 }
+
+@derive(std.Json)
+struct CommandSample { reply: WireReply, bytes: u64, receipts: str, ns: u64 }
+
+@derive(std.Json)
+struct CliEvidence { help_bytes: u64, malformed: u64, startup_receipts: u64, samples: Vec<CommandSample> }

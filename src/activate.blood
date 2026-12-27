@@ -28,7 +28,7 @@ test "a missing probe program reports spawn failure" {
         defer std.sys.Fs.remove_tree(dir)?
         let report = ReportData {}
         assert !probe(dir, "v2", release("v2"), mut report)?
-        assert report.cause == "spawn_failure" && report.attempts == 1
+        assert report.cause == .spawn_failure && report.attempts == 1
     }
 }
 
@@ -43,15 +43,20 @@ priv fn probe(dir: str, file: str, expected: Release, mut report: ReportData) ->
     report.attempts += 1
     let out = std.sys.run_bytes(cmd, 1024) catch {
         e => {
-            report.cause = if e.kind == .TimedOut { "timeout" } else { "spawn_failure" }
+            report.cause = match e.kind {
+                .TimedOut => .timeout
+                .NotFound | .Denied | .NotPermitted => .spawn_failure
+                .Other(86) => .spawn_failure // Darwin EBADARCH
+                _ => .io_error
+            }
             return false
         }
     }
-    if out.timed_out { report.cause = "timeout"; return false }
-    if out.spawn is .Some(_) { report.cause = "spawn_failure"; return false }
-    if out.truncated { report.cause = "output_limit"; return false }
+    if out.timed_out { report.cause = .timeout; return false }
+    if out.spawn is .Some(_) { report.cause = .spawn_failure; return false }
+    if out.truncated { report.cause = .output_limit; return false }
     if out.status == .Code(0) { return true }
-    report.cause = if out.status is .Signal(_) { "signal" } else { "exit_failure" }
+    report.cause = if out.status is .Signal(_) { .signal } else { .exit_failure }
     false
 }
 
@@ -113,7 +118,7 @@ priv fn recover(req: Request, root: std.os.Fd, rollback: bool, mut report: Repor
                     continue
                 }
                 require(step == .ProbeRestored || step == .RecordRestoreFailure, "ambiguous restoration")?
-                if step == .RecordRestoreFailure { report.cause = "invalid_fallback" }
+                if step == .RecordRestoreFailure { report.cause = .invalid_fallback }
                 let ok = step == .ProbeRestored && probe(dir, "live", previous, mut report)?
                 let after = observe_live(dir) catch { Rejected { .. } => Artifact.Unsafe, _ => ? }
                 if confirm_restore(state, after, previous, ok) == .RecoveredNotApplied {
@@ -133,13 +138,14 @@ priv fn recover(req: Request, root: std.os.Fd, rollback: bool, mut report: Repor
 fn reconcile(req: Request, apply: bool) -> Outcome
     needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Rejected, std.sys.IoError, std.os.Errno } {
     let report = ReportData {}
-    execute_request(req, apply, mut report)?
+    execute_request(req, if apply { .Apply } else { .Check }, mut report)?
 }
 
-fn execute_request(req: Request, apply: bool, mut report: ReportData) -> Outcome
+fn execute_request(req: Request, operation: Operation, mut report: ReportData) -> Outcome
     needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Rejected, std.sys.IoError, std.os.Errno } {
     let dir = req.dir
-    let root = if apply { lock_root(dir)? } else { open_root(dir)? }
+    let apply = operation == .Apply
+    let root = lock_root(dir)?
     defer std.sys.Fs.close(move root)?
     let state = journal_at(dir)?
     let live = observe_live(dir)?
@@ -150,14 +156,16 @@ fn execute_request(req: Request, apply: bool, mut report: ReportData) -> Outcome
         .ReadCandidate => {}
         .BeginRestore | .Detach | .RecordDetached | .RecordRestoreFailure | .ProbeRestored => {
             if !apply { return .RecoveryRequired }
+            report.result = .incomplete
+            report.next = .inspect
             return recover(req, root, false, mut report)?
         }
         _ => fail Rejected { reason: "unsafe or inconsistent installation" }
     }
     require(!std.sys.Fs.exists("$dir/pending")?, "unowned pending link")?
-    if !apply && req.name == "" { return if state is .Empty { .Empty } else { .Verified } }
+    if operation == .Inspect { return if state is .Empty { .Empty } else { .Verified } }
     let .Present(target) = artifact(dir, req.name)? else {
-        report.cause = "missing_candidate"
+        report.cause = .missing_candidate
         return .RejectedCandidate
     }
     let action = decide(state, live, .Missing, .Staged(target.clone()))
@@ -172,6 +180,8 @@ fn execute_request(req: Request, apply: bool, mut report: ReportData) -> Outcome
         .Unsafe => fail Rejected { reason: "unsafe live" }
     }
     let switching: Journal = .Switching { target: target.clone(), previous: move previous }
+    report.result = .incomplete
+    report.next = .inspect
     persist(req, root, state, switching, "switching")?
     publish(req, root, switching, live, target, "activate")?
     if probe(dir, "live", target, mut report)? && observe_live(dir)? == .Present(target.clone()) {

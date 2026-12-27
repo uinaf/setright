@@ -27,9 +27,11 @@ The header check does not authenticate the program. The probe must tolerate repe
 
 Read the single version 1 JSON response (at most 8192 bytes). A successful command transport
 can report a refused change. `observed` names the initial live release. `attempts` counts probe
-attempts. `cause` describes the failure without including probe output.
+attempts. `cause` describes the last failure without including probe output.
 Follow `next`: `help`, `inspect`, `check`, `apply`, `done` or `review`.
-After missing output, inspect before retrying. For `recovery_required`, repeat the original apply.
+After missing output or `incomplete`, inspect before retrying. A change may already be live.
+If the directory is busy, inspect again when the other command finishes.
+For `recovery_required`, apply with any valid version name. Recovery runs first.
 For `recovered_not_applied`, check the requested version again. For `review`, stop and preserve
 the directory. Failed restoration and detached first installs require manual review.
 
