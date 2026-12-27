@@ -1,0 +1,109 @@
+namespace worker
+
+fn check_root(root: str) needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    require(std.sys.Fs.resolve(root)? == "${std.sys.Fs.resolve(".")?}/$root", "expected canonical relative root")?
+    let fd = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    require(stat.kind == .Dir && (stat.mode & 4095u16) == 448u16 &&
+        std.os.current_euid() == .Some(std.sys.stat_uid(fd.fstat()?)), "expected private root")?
+}
+
+fn command(args: Vec<str>) -> std.sys.Command needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.env = .Some([])
+    cmd.args = args.clone()
+    cmd
+}
+
+fn launch(args: Vec<str>, group: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(command(args)?, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: group, reset_sigpipe: true
+    })?
+}
+
+fn ready(mut child: std.sys.IoChild) -> bool fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.bytes.Bytes.with_capacity(1)
+    let n = child.read_stdout_within(mut bytes, 2_000_000_000) catch {
+        e => { if e.kind == .TimedOut { return false }; fail e }
+    }
+    n == 1 && bytes.to_str()? == "R"
+}
+
+fn await_reply(dir: str, token: str) -> bool needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 3_000_000_000 {
+        let answer = std.sys.Fs.read_text("$dir/reply")?
+        if answer == "$token ok" { return true }
+        if answer == "$token failed" { return false }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail Rejected { reason: "manager reply deadline" }
+}
+
+fn request(root: str, action: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Rejected } {
+    check_root(root)?
+    let dir = "$root/manager"
+    let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let previous = std.sys.Fs.read_text("$dir/request")?
+    let _ = await_reply(dir, previous)?
+    let token = "$action ${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    std.sys.Fs.write_atomic("$dir/request", token)?
+    require(await_reply(dir, token)?, "worker start failed")?
+}
+
+fn next(dir: str, last: str, success: bool) -> str
+    needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed } {
+    let current = last.clone()
+    let result = if success { "ok" } else { "failed" }
+    std.sys.Fs.write_atomic("$dir/reply", "$current $result")?
+    while owned(2_000_000)? {
+        let token = std.sys.Fs.read_text("$dir/request")?
+        if token == current { continue }
+        if !token.starts_with("skip ") { return token }
+        current = token.clone()
+        std.sys.Fs.write_atomic("$dir/reply", "$current ok")?
+    }
+    ""
+}
+
+fn running(root: str, dir: str, token: str) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed } {
+    let mode = if token.starts_with("verify ") { "corrupt" } else { "normal" }
+    let child = launch(["serve", root.clone(), mode], false)?
+    defer child.abort()
+    if !ready(mut child)? { return "" }
+    next(dir, token, true)?
+}
+
+fn supervise(root: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    check_root(root)?
+    require(owned(0)?, "missing lab owner")?
+    let dir = "$root/manager"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    std.sys.Fs.write_atomic("$dir/request", "idle")?
+    std.sys.Fs.write_atomic("$dir/reply", "idle ok")?
+    std.sys.Stdio.write_out("R")?
+    let token = next(dir, "idle", true)?
+    while token != "" {
+        if token.starts_with("stop ") {
+            std.sys.Fs.write_atomic("$dir/reply", "$token ok")?
+            return
+        }
+        if token.starts_with("restart ") || token.starts_with("verify ") {
+            let following = running(root, dir, token)?
+            if following != "" { token = following.clone(); continue }
+            if !owned(0)? { return }
+        }
+        token = next(dir, token, false)?
+    }
+}

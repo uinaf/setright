@@ -1,0 +1,95 @@
+namespace worker
+
+fn expect(args: Vec<str>, success: bool, expected: str)
+    needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let cmd = command(args)?
+    cmd.timeout_ns = 7_000_000_000
+    let out = std.sys.run_bytes(cmd, 1024)?
+    let text = std.text.from_utf8(out.stdout)?
+    let code = if success { out.status == .Code(0) } else { out.status is .Code(n) && n != 0 }
+    if out.timed_out || out.truncated || !code || text != expected {
+        std.sys.Stdio.eprintln("${args[0]} ${args[1]}: expected success=$success '$expected', got '$text' ${std.text.from_utf8(out.stderr)?}")
+        fail Rejected { reason: "unexpected command result" }
+    }
+}
+
+fn publish(root: str, text: str) needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let writer = launch(["writer", root.clone(), text.clone()], true)?
+    defer writer.abort()
+    require(ready(mut writer)? && std.sys.Fs.read_text("$root/worker.conf")? == text, "writer did not publish")?
+}
+
+fn trial(root: str, a: u16, b: u16) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let old = config(Profile { port: a, workers: 1 })
+    let new = config(Profile { port: b, workers: 4 })
+    std.sys.write_text("$root/worker.conf", old)?
+    let manager = launch(["supervise", root.clone()], true)?
+    errdefer manager.abort()
+    require(ready(mut manager)?, "manager startup")?
+    expect(["restart", root.clone()], true, "")?
+    expect(["observe", "$a"], true, old)?
+    publish(root, new)?
+    expect(["restart", root.clone(), "skip"], true, "")?
+    expect(["observe", "$a"], true, old)?
+    expect(["observe", "$b"], true, "refused\n")?
+    std.sys.Stdio.eprintln("writer killed; stale $a still loaded; $b refused after false success")
+    expect(["restart", root.clone(), "fail"], false, "")?
+    expect(["observe", "$a"], true, "refused\n")?
+    expect(["restart", root.clone(), "verify"], true, "")?
+    expect(["observe", "$b"], false, "")?
+    expect(["restart", root.clone()], true, "")?
+    expect(["observe", "$b"], true, new)?
+    let changed = config(Profile { port: b, workers: 5 })
+    std.sys.write_text("$root/worker.conf", changed)?
+    expect(["observe", "$b"], true, new)?
+    expect(["restart", root.clone()], true, "")?
+    expect(["observe", "$b"], true, changed)?
+    std.sys.write_text("$root/worker.conf", "bad\n")?
+    expect(["restart", root.clone()], false, "")?
+    expect(["observe", "$b"], true, "refused\n")?
+    std.sys.write_text("$root/worker.conf", old)?
+    expect(["restart", root.clone(), "fail"], false, "")?
+    expect(["observe", "$a"], true, "refused\n")?
+    expect(["restart", root.clone()], true, "")?
+    expect(["observe", "$a"], true, old)?
+    expect(["stop", root.clone()], true, "")?
+    require(manager.wait_within(2_000_000_000)? is .Some(_), "manager stop deadline")?
+    move manager
+}
+
+fn pipe_loss(root: str, port: u16) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    let text = config(Profile { port, workers: 2 })
+    std.sys.write_text("$root/worker.conf", text)?
+    let manager = launch(["supervise", root.clone()], true)?
+    errdefer manager.abort()
+    require(ready(mut manager)?, "manager startup")?
+    expect(["restart", root.clone()], true, "")?
+    expect(["observe", "$port"], true, text)?
+    manager.close_stdin()
+    require(manager.wait_within(2_000_000_000)? is .Some(_), "owner loss deadline")?
+    move manager
+}
+
+fn smoke() needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let root = "trial-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let (a, b) = ports()?
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.Stdio.eprintln("smoke root=$root ports=$a,$b")
+    let manager = trial(root, a, b)?
+    require(manager.wait()? == .Code(0), "manager exit")?
+    expect(["observe", "$a"], true, "refused\n")?
+    expect(["observe", "$b"], true, "refused\n")?
+    let orphan_test = pipe_loss("$root/other", a)?
+    require(orphan_test.wait()? == .Code(0), "manager exit on owner loss")?
+    expect(["observe", "$a"], true, "refused\n")?
+    std.sys.Fs.remove_tree(root)?
+    std.sys.Stdio.eprintln("activation, verification, invalid config and restoration failures observed; both ports refused; removed $root")
+}
