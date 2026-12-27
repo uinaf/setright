@@ -6,6 +6,19 @@ priv layer NoEntropy: std.sys.Random {
     }
 }
 
+priv fn await_exclusive(fd: std.os.Fd) needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, Rejected } {
+    let started = std.sys.Clock.now()
+    loop {
+        let locked = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch {
+            e => { if e.kind != .WouldBlock { fail e }; false }
+        }
+        require(std.sys.Clock.now() - started < 500_000_000, "root lock did not clear")?
+        if locked { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
 test "entropy failure leaves the preflight barrier and cannot authorize a retry" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.sys.ProcSys, NoEntropy } {
         let dir = ".lab/entropy-${std.sys.Process.pid()}"
@@ -18,8 +31,18 @@ test "entropy failure leaves the preflight barrier and cannot authorize a retry"
         assert failure.attempts == 1 && failure.next == .review && failure.cause == .entropy_unavailable
         assert journal_at(dir)? is .Preflight { .. }
         let before = witness(dir)?
+        let receipts = std.sys.Fs.lstat("$dir/receipts")?
+        {
+            let rival = open_root(dir)?
+            defer std.sys.Fs.close(move rival)?
+            await_exclusive(rival)?
+            let busy = answer(req, .Apply)
+            assert busy.result == .refused && busy.cause == .busy && busy.next == .inspect && busy.attempts == 0
+            assert before == witness(dir)? && receipts == std.sys.Fs.lstat("$dir/receipts")?
+        }
         let retry = answer(req, .Apply)
-        assert retry.next == .review && retry.cause == .probe_unconfirmed && retry.attempts == 0
+        assert retry.result == .refused && retry.next == .review && retry.cause == .probe_unconfirmed && retry.attempts == 0
+        assert receipts == std.sys.Fs.lstat("$dir/receipts")?
         assert before == witness(dir)? && std.sys.Fs.read_text("$dir/receipts")? == ""
     }
 }
