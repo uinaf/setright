@@ -1,0 +1,70 @@
+namespace example
+
+fn check_owner(path: str, wrong: bool) needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Failed } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "missing effective uid" } }
+    let expected = if wrong { if uid == 0 { 1u32 } else { 0u32 } } else { uid }
+    expect(std.sys.stat_uid(fd.fstat()?) == expected, "wrong owner: $path")?
+}
+
+fn reject_links(root: str, literal: str, fault: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let target = "$root/worker.conf"
+    let peer = "$root/peer"
+    let spec = read_file("$root/desired.json", literal)?
+    std.sys.write_text(peer, "untouched")?
+    let parent = std.os.DirFd.open_dir_nofollow(root)?
+    defer std.os.DirFd.close_quiet(move parent)
+    for kind in ["symlink", "hardlink"] {
+        if kind == "symlink" {
+            std.sys.Fs.symlink("peer", target)?
+        } else {
+            parent.link_at_bytes("peer", parent, "worker.conf", 0)?
+        }
+        let before = directory(root)?
+        let link = std.sys.Fs.lstat(target)?
+        let original = std.sys.Fs.lstat(peer)?
+        if kind == "symlink" {
+            expect(link.kind == .Symlink && std.sys.Fs.read_link(target)? == "peer", "missing symlink")?
+        } else {
+            expect(link.nlink == 2 && link.file_id() is .Some(_) && link.file_id() == original.file_id(),
+                "missing hardlink")?
+        }
+        step(root, .Refuse, "")?
+        if fault == kind {
+            std.sys.Fs.remove(target)?
+            std.sys.write_text(target, "untouched")?
+        }
+        expect(std.sys.Fs.lstat(target)? == link && std.sys.Fs.lstat(peer)? == original &&
+            std.sys.Fs.read_text(peer)? == "untouched" && directory(root)? == before &&
+            read_file("$root/desired.json", literal)? == spec, "$kind refusal mutated root")?
+        if kind == "symlink" { expect(std.sys.Fs.read_link(target)? == "peer", "symlink redirected")? }
+        std.sys.Fs.remove(target)?
+    }
+    std.sys.Fs.remove(peer)?
+    std.sys.Stdio.eprintln("symlink and hardlink refused; peer unchanged")
+}
+
+fn contend(root: str, literal: str, fault: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let target = "$root/worker.conf"
+    let old = "listen=127.0.0.1:8080\nworkers=4\n"
+    let saved = read_file(target, old)?
+    let spec = read_file("$root/desired.json", literal)?
+    let before = directory(root)?
+    {
+        let held = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move held)?
+        std.sys.Fs.lock(held, .ExclusiveNonBlocking)?
+        step(root, .Busy, "")?
+        if fault == "busy" { std.sys.write_text(target, old)? }
+        expect(read_file(target, old)? == saved && directory(root)? == before &&
+            read_file("$root/desired.json", literal)? == spec, "busy refusal mutated root")?
+        if fault == "release" { step(root, .Preview, "file")?; return }
+    }
+    step(root, .Preview, "file")?
+}
