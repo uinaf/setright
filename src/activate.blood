@@ -27,21 +27,22 @@ test "a missing probe program reports spawn failure" {
         std.sys.Fs.create_dir_mode(dir, 448)?
         defer std.sys.Fs.remove_tree(dir)?
         let report = ReportData {}
-        assert !probe(dir, "v2", release("v2"), mut report)?
+        assert !probe(Request { dir: dir.clone(), name: "v2" }, "v2", release("v2"), mut report)?
         assert report.cause == .spawn_failure && report.attempts == 1
     }
 }
 
-priv fn probe(dir: str, file: str, expected: Release, mut report: ReportData) -> bool
+priv fn probe(req: Request, file: str, expected: Release, mut report: ReportData) -> bool
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.ProcSys } fails { std.sys.IoError, CleanupFailed } {
-    let cwd = std.sys.Fs.resolve(dir)?
+    let cwd = std.sys.Fs.resolve(req.dir)?
     let cmd = std.sys.command("$cwd/$file")
     cmd.cwd = cwd.clone()
     cmd.args = expected.arguments.clone()
     cmd.env = .Some([])
     cmd.timeout_ns = expected.timeout_ns
     report.attempts += 1
-    let cause = supervise_probe(cmd) catch {
+    let withhold = req.stop == "cleanup-${report.attempts}" || req.stop == "marked-${report.attempts}"
+    let cause = supervise_probe(cmd, withhold) catch {
         std.sys.IoError { kind, .. } => {
             report.cause = match kind {
                 .TimedOut => .timeout
@@ -118,7 +119,7 @@ priv fn recover(req: Request, root: std.os.Fd, rollback: bool, mut report: Repor
                 }
                 require(step == .ProbeRestored || step == .RecordRestoreFailure, "ambiguous restoration")?
                 if step == .RecordRestoreFailure { report.cause = .invalid_fallback }
-                let ok = step == .ProbeRestored && probe(dir, "live", previous, mut report)?
+                let ok = step == .ProbeRestored && probe(req, "live", previous, mut report)?
                 let after = observe_live(dir) catch { Rejected { .. } => Artifact.Unsafe, _ => ? }
                 if confirm_restore(state, after, previous, ok) == .RecoveredNotApplied {
                     persist(req, root, state, .Verified(previous.clone()), "recovered")?
@@ -147,9 +148,32 @@ fn execute_request(req: Request, operation: Operation, mut report: ReportData) -
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys }
     fails { Rejected, std.sys.IoError, std.os.Errno, CleanupFailed } {
     let dir = req.dir
-    let apply = operation == .Apply
     let root = lock_root(dir)?
     defer std.sys.Fs.close(move root)?
+    let marker = "$dir/cleanup-review"
+    let present = try std.sys.Fs.lstat(marker)
+    match present {
+        .Ok(_) => fail CleanupFailed { recorded: true }
+        .Err(e) => if e.kind != .NotFound { fail e }
+    }
+    execute_locked(req, root, operation, mut report) catch {
+        CleanupFailed { .. } => {
+            try {
+                check_root(dir, root)?
+                std.sys.Fs.create_dir_mode(marker, 448)?
+            } catch { _ => fail CleanupFailed {} }
+            boundary(req, "marked-${report.attempts}")?
+            fail CleanupFailed { recorded: true }
+        }
+        _ => ?
+    }
+}
+
+priv fn execute_locked(req: Request, root: std.os.Fd, operation: Operation, mut report: ReportData) -> Outcome
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys }
+    fails { Rejected, std.sys.IoError, std.os.Errno, CleanupFailed } {
+    let dir = req.dir
+    let apply = operation == .Apply
     let state = journal_at(dir)?
     let live = observe_live(dir)?
     if live is .Present(actual) { report.observed = actual.name.clone() }
@@ -184,7 +208,7 @@ fn execute_request(req: Request, operation: Operation, mut report: ReportData) -
     if action == .Current { return .Current }
     require(action == .Preflight, "invalid candidate")?
     if !apply { return .Preview }
-    if !probe(dir, target.name, target, mut report)? { return .RejectedCandidate }
+    if !probe(req, target.name, target, mut report)? { return .RejectedCandidate }
     require(observe_live(dir)? == live && artifact(dir, target.name)? == .Present(target.clone()), "preflight drift")?
     let previous: Option<Release> = match live {
         .Present(old) => .Some(old.clone())
@@ -196,7 +220,7 @@ fn execute_request(req: Request, operation: Operation, mut report: ReportData) -
     report.next = .inspect
     persist(req, root, state, switching, "switching")?
     publish(req, root, switching, live, target, "activate")?
-    if probe(dir, "live", target, mut report)? && observe_live(dir)? == .Present(target.clone()) {
+    if probe(req, "live", target, mut report)? && observe_live(dir)? == .Present(target.clone()) {
         persist(req, root, switching, .Verified(target.clone()), "committed")?
         return .Applied
     }

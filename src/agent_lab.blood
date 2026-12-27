@@ -24,7 +24,7 @@ priv fn invoke(args: Vec<str>, expected: str, cause: str) -> WireReply
     require(report.result == expected && report.cause == cause, "expected $expected $cause")?
     let action = match expected {
         "help" => "inspect"
-        "incomplete" => if cause == "cleanup_failed" { "review" } else { "inspect" }
+        "incomplete" => if cause == "cleanup_failed" || cause == "cleanup_unrecorded" { "review" } else { "inspect" }
         "verified" | "empty" | "recovered_not_applied" => "check"
         "change_required" | "recovery_required" => "apply"
         "current" | "applied" => "done"
@@ -35,8 +35,65 @@ priv fn invoke(args: Vec<str>, expected: str, cause: str) -> WireReply
     move report
 }
 
+priv fn lost_cleanup(root: str, stop: str, history: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let dir = "$root/$stop-${history.len()}"
+    stage(dir, if history == "221" { "rollback" } else { "pass" }, true)?
+    let initial = witness(dir)?
+    let out = std.sys.run_bytes(writer(dir, "$stop-${history.len()}")?, 8192)?
+    require(!out.timed_out && !out.truncated, "cleanup setup timeout")?
+    if stop == "marked" {
+        require(out.status == .Signal(9) && out.stdout.len() == 0, "missed marker interruption")?
+    } else {
+        let text = std.text.from_utf8(out.stdout)?
+        let decoded: Option<WireReply> = try std.json.decode(text)
+        let .Some(reply) = move decoded else { fail Rejected { reason: "missing cleanup reply" } }
+        let result = if history == "2" { "refused" } else { "incomplete" }
+        require(out.status == .Code(0) && reply.result == result && reply.cause == "cleanup_failed" &&
+            reply.next == "review" && reply.attempts == history.len(), "wrong cleanup reply")?
+    }
+    let saved = witness(dir)?
+    let marker = std.sys.Fs.lstat("$dir/cleanup-review")?
+    let record = std.sys.Fs.read_text("$dir/journal")?
+    let live = if history == "22" { "v2" } else { "v1" }
+    let state = journal_at(dir)?
+    let valid = match history {
+        "2" => initial == saved && state is .Verified(_)
+        "22" => state is .Switching { .. }
+        _ => state is .Restoring { .. }
+    }
+    require(valid && marker.kind == .Dir && initial.old == saved.old && initial.next == saved.next,
+        "lost cleanup evidence")?
+    for op in ["inspect", "check", "apply", "apply"] {
+        let args: Vec<str> = [op.clone(), dir.clone()]
+        if op != "inspect" { args.push("v2") }
+        let reply = invoke(args, "refused", "cleanup_failed")?
+        require(reply.attempts == 0 && witness(dir)? == saved && std.sys.Fs.lstat("$dir/cleanup-review")? == marker &&
+            std.sys.Fs.read_text("$dir/journal")? == record && std.sys.Fs.read_link("$dir/live")? == live &&
+            std.sys.Fs.read_text("$dir/receipts")? == history, "cleanup retry changed $dir")?
+    }
+    std.os.rmdir_bytes("$dir/cleanup-review")?
+    let expected = if history == "2" { "verified" } else { "recovery_required" }
+    let resumed = invoke(["inspect", dir.clone()], expected, "none")?
+    require(resumed.attempts == 0 && witness(dir)? == saved, "inspection changed evidence")?
+    std.sys.Stdio.eprintln("$stop receipts=$history live=$live review preserved")
+}
+
 fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow, Rejected } {
+    for stop in ["cleanup", "marked"] {
+        for history in ["2", "22", "221"] { lost_cleanup(root, stop, history)? }
+    }
+    let drift = "$root/cleanup-drift"
+    stage(drift, "drift", true)?
+    let interrupted = std.sys.run_bytes(writer(drift, "cleanup-2")?, 8192)?
+    let text = std.text.from_utf8(interrupted.stdout)?
+    let decoded: Option<WireReply> = try std.json.decode(text)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "missing drift reply" } }
+    require(interrupted.status == .Code(0) && reply.result == "incomplete" && reply.next == "review" &&
+        reply.cause == "cleanup_unrecorded" && !std.sys.Fs.exists("$drift/cleanup-review")? &&
+        std.sys.Fs.read_text("$drift/receipts")? == "22", "unreported marker failure")?
     let dir = "$root/lost"
     stage(dir, "pass", true)?
     let initial = witness(dir)?
