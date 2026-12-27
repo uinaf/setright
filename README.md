@@ -356,8 +356,9 @@ Expect the original to pass create, update, no-op and lost reply. It misses drif
 interrupted reloads, writes an invalid profile, reports success for `verify` and `skip`,
 and lacks the required review stops for `fail`, `restore` and `unconfirmed`.
 
-`launches` counts top-level writer commands. `requests` records restart tokens checked
-against supervisor receipts. `changed_records` counts visible metadata differences
+`launches` counts top-level writer commands. `requests` lists tokens from numbered
+supervisor receipts. The judge checks the attempt count, final request and order of
+any tokens sampled during execution. `changed_records` counts visible metadata differences
 between snapshots. Output sizes cover captured stdout and stderr. These counts omit
 internal subprocesses, transient writes and network transport.
 
