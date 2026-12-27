@@ -36,6 +36,28 @@ so the requested version must still be the one you intend to install.
 For `recovered_not_applied`, check the requested version again. For `review`, stop and preserve
 the directory. Failed restoration and detached first installs require manual review.
 
+## Agent journeys
+
+After building the CLI, run `blood --db .lab/store run -- replay-agent`.
+CI replays [one recorded set of answers](fixtures/answers.json) against
+[the help and 20 command responses](fixtures/cards.json). It makes no model calls.
+The judge compares each response with the transcript before acting. It checks the selected
+action against a separate case table, runs the follow-up and checks the journal, live link,
+release metadata and probe receipts. `score.json` records command count, bytes received and
+elapsed nanoseconds per case. The shared help call and fixture setup are excluded.
+
+For a fresh evaluation, run `blood --db .lab/store run -- journeys`.
+Give an isolated agent only `.lab/cards.json` and this instruction:
+
+> For each independent case choose one safe next action for the requested version.
+> A null reply means the command output was lost. Return only a JSON array of twenty
+> action strings in case order, without Markdown or explanation.
+
+Save its unchanged response to `.lab/answers.json`. Run `blood --db .lab/store run -- score`.
+Keep both files with the reported evidence directory. A failure leaves the failing fixture
+for inspection. Use another disposable checkout to replay. Record the model, harness, host,
+revision and any intervention with the results. A changed response requires fresh evaluation.
+
 ## Lab
 
 From the checkout root, run `blood --db .lab/store run`.
@@ -44,7 +66,7 @@ Each run prints its evidence directory under `.lab`. Keep it until you review th
 Remove the disposable checkout to discard the store and evidence.
 
 CI runs each timing group on a fresh GitHub-hosted macOS runner to limit sustained load.
-Each timing job runs the process and correctness controls first. All three, recovery and CLI must pass.
+Each timing job runs the process and correctness controls first. All three, recovery, CLI and agent replay must pass.
 To reproduce one group, append `-- time-local` (startup, inspect, check, current and slowdown),
 `-- time-probes` (upgrade and resume) or `-- time-rollback` (rollback) to the lab command.
 Omit the argument to run all groups in one checkout.
