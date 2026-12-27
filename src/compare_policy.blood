@@ -1,0 +1,132 @@
+namespace lab
+
+struct Comparison { arm: str, program: str, name: str, dir: str, trial: WorkerTrial }
+
+@derive(std.Json)
+struct Sample {
+    arm: str, scenario: str, step: str, a: WorkerProfile, b: WorkerProfile,
+    disk: str, loaded_a: str, loaded_b: str, review: str,
+    request: str, answer: str, requests: Vec<str>, changed_records: Vec<str>,
+    launches: u64, stdout_bytes: u64, stderr_bytes: u64, exit: str, outcome: str
+}
+
+fn compare_cases() -> Vec<str> {
+    ["create", "update", "noop", "drift", "interrupt", "lost", "invalid", "fail", "verify", "skip", "restore"]
+}
+
+fn compare_fault(step: str) -> str {
+    match step {
+        "fail" | "verify" | "skip" | "restore" | "interrupt" => step.clone()
+        _ => "normal"
+    }
+}
+
+struct CompareOutput { stdout: str, stderr: str }
+
+fn compare_result(arm: str, status: str, output: CompareOutput) -> str {
+    let out = output.stdout
+    let err = output.stderr
+    if arm == "setright" {
+        if status == "signal:9" && out == "" && err == "" { return "interrupted" }
+        if status == "code:1" && out == "" && err.starts_with("profile out of range\n") { return "invalid" }
+        if status != "code:0" || err != "" { return "unexpected exit" }
+        return match out {
+            "applied\n" | "current\n" => "success"
+            "rolled_back\n" => "rolled_back"
+            "restore_failed\n" => "restore_failed"
+            "review\n" => "review"
+            _ => "unknown reply"
+        }
+    }
+    if status == "marker" { return "interrupted" }
+    if status == "code:0" && out.contains("PLAY RECAP") && out.contains("failed=0") { return "success" }
+    if status != "code:2" || !out.contains("failed=1") { return "unexpected exit" }
+    if out.contains("invalid extra vars") { return "invalid" }
+    if out.contains("durable review required") { return "review" }
+    if out.contains("stopped for durable review") {
+        if out.contains("restoration_failed") { return "restore_failed" }
+        if out.contains("previous_restored") { return "rolled_back" }
+    }
+    "unknown failure"
+}
+
+priv fn compare_loaded(s: Sample, disk: WorkerProfile, live: Option<WorkerProfile>) fails { Rejected } {
+    require(s.disk == worker_config(disk), "wrong disk configuration")?
+    let a = if live == .Some(s.a) { worker_config(s.a) } else { "refused\n" }
+    let b = if live == .Some(s.b) { worker_config(s.b) } else { "refused\n" }
+    require(s.loaded_a == a && s.loaded_b == b, "loaded generation mismatch")?
+}
+
+fn compare_judge(s: Sample) fails { Rejected } {
+    let step = s.step
+    let failed = s.scenario == "restore"
+    let blocked = step == "review-a" || step == "review-b"
+    let rollback = step == "fail" || step == "verify" || step == "skip" || step == "restore"
+    let quiet = blocked || step == "invalid" || step == "noop" || step == "retry-lost"
+    if quiet {
+        require(s.changed_records.is_empty() && s.requests.is_empty(), "unexpected write or restart")?
+    }
+    if rollback || blocked {
+        let result = if failed { "restore_failed" } else { "rolled_back" }
+        require(s.outcome == (if blocked { "review" } else { result }), "unexpected failure or review response")?
+        require(s.review != "", "missing durable review")?
+        compare_loaded(s, s.a, if failed { .None } else { .Some(s.a) })?
+        if rollback {
+            let first = if failed { "fail" } else { step.clone() }
+            let last = if failed { "fail" } else { "restart" }
+            require(s.requests.len() == 2 && s.requests[0].starts_with("$first ") &&
+                s.requests[1].starts_with("$last "), "missing fault or restoration request")?
+        }
+    } else {
+        require(s.review == "", "unexpected review")?
+        if step == "interrupt" || step == "plant" {
+            require(step == "plant" || s.outcome == "interrupted", "missed interruption")?
+            require(s.requests.is_empty(), "premature restart")?
+            compare_loaded(s, s.b, .Some(s.a))?
+        } else {
+            let p = if step == "create" || step == "invalid" { s.a } else { s.b }
+            compare_loaded(s, p, .Some(p))?
+            let result = match step {
+                "invalid" => "invalid"
+                "lost" => "dropped"
+                _ => "success"
+            }
+            require(s.outcome == result, "unexpected response")?
+            if !quiet {
+                require(s.requests.len() == 1 && s.request.starts_with("restart "), "expected one restart")?
+            }
+        }
+    }
+    let reply = if failed && (rollback || blocked) { "failed" } else { "ok" }
+    require(s.answer == "${s.request} $reply", "unconfirmed manager reply")?
+}
+
+test "comparison rejects unrelated errors as invalid input or review" {
+    let output = CompareOutput { stdout: "", stderr: "missing executable" }
+    assert compare_result("setright", "code:1", output) != "invalid"
+    output.stdout = "failed=1"
+    assert compare_result("original", "code:2", output) == "unknown failure"
+    output.stdout = "TASK [stop for durable review] failed=1"
+    assert compare_result("corrected", "code:2", output) == "unknown failure"
+}
+
+test "comparison rejects stale live generation even with matching disk and successful restart" {
+    let a = WorkerProfile { port: 50001, workers: 1 }
+    let b = WorkerProfile { port: 50002, workers: 4 }
+    let s = Sample {
+        arm: "original", scenario: "drift", step: "drift", a, b, disk: worker_config(b),
+        loaded_a: worker_config(a), loaded_b: "refused\n", review: "", request: "restart 1",
+        answer: "restart 1 ok", requests: ["restart 1"], changed_records: [], launches: 1,
+        stdout_bytes: 0, stderr_bytes: 0, exit: "code:0", outcome: "success"
+    }
+    let .Err(e) = try compare_judge(s) else { assert false; return }
+    assert e.reason == "loaded generation mismatch"
+    s.loaded_a = "refused\n"
+    s.loaded_b = worker_config(b)
+    compare_judge(s)?
+    s.step = "noop"
+    s.requests = []
+    s.changed_records = ["worker.conf"]
+    let .Err(write) = try compare_judge(s) else { assert false; return }
+    assert write.reason == "unexpected write or restart"
+}

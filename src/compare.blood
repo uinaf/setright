@@ -1,0 +1,208 @@
+namespace lab
+
+@derive(Eq)
+struct CompareRecord { path: str, stat: std.sys.Stat }
+
+@derive(std.Json)
+struct CompareTeardown { manager_group_empty: bool, both_ports_refused: bool, removed: bool, failure: str }
+
+priv fn compare_snapshot(root: str) -> Vec<CompareRecord>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let records: Vec<CompareRecord> = []
+    for dir in [root.clone(), "$root-control", "$root/manager"] {
+        let fd = open_root(dir)?
+        defer std.sys.close_quiet(move fd)
+        records.push(CompareRecord { path: dir.clone(), stat: std.sys.Fs.stat_fd(fd)? })
+        for entry in std.sys.Fs.list(dir)? {
+            let path = "$dir/${entry.name}"
+            let stat = std.sys.Fs.lstat(path)?
+            if path == "$root/manager" { continue }
+            require(stat.kind == .File && stat.nlink == 1, "unexpected fixture entry")?
+            records.push(CompareRecord { path, stat })
+        }
+    }
+    move records
+}
+
+priv fn compare_observe(port: u16) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let out = worker_call(["observe", "$port"])?
+    if out.status != .Code(0) || out.stderr.len() != 0 { return "observer failed" }
+    std.text.from_utf8(out.stdout)?
+}
+
+priv fn compare_review(c: Comparison) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let root = c.trial.root
+    if c.arm == "setright" {
+        if worker_load(root)? is .Some(state) && state.phase == .Review { return std.json.encode(state) }
+        return ""
+    }
+    let path = "$root-control/review.json"
+    if !std.sys.Fs.exists(path)? { return "" }
+    let text = read_regular(path, 16384, .Record)?.to_str()?
+    let value: Option<std.json.Value> = try std.json.decode(text)
+    require(value is .Some(.Object { keys, .. }) && keys.len() > 0, "invalid review record")?
+    std.sys.write_text("${c.dir}/review.json", text)?
+    "review.json"
+}
+
+priv fn compare_step(c: Comparison, step: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let root = c.trial.root
+    let before = compare_snapshot(root)?
+    let s = Sample {
+        arm: c.arm.clone(), scenario: c.name.clone(), step: step.clone(), a: c.trial.a, b: c.trial.b,
+        disk: "", loaded_a: "", loaded_b: "", review: "", request: std.sys.Fs.read_text("$root/manager/request")?,
+        answer: "", requests: [], changed_records: [], launches: 0, stdout_bytes: 0, stderr_bytes: 0,
+        exit: "", outcome: ""
+    }
+    if step != "plant" { compare_run(c, mut s)? }
+    let after = compare_snapshot(root)?
+    for r in after { if !before.contains(r) { s.changed_records.push(r.path.clone()) } }
+    for r in before {
+        if !after.contains(r) && !s.changed_records.contains(r.path) { s.changed_records.push(r.path.clone()) }
+    }
+    if std.sys.Fs.exists("$root/worker.conf")? {
+        s.disk = read_regular("$root/worker.conf", 64, .Content)?.to_str()?
+    }
+    s.loaded_a = compare_observe(s.a.port)?
+    s.loaded_b = compare_observe(s.b.port)?
+    s.answer = std.sys.Fs.read_text("$root/manager/reply")?
+    s.review = compare_review(c)?
+    let evidence = std.json.encode(s)
+    std.sys.write_text("${c.dir}/$step.json", evidence)?
+    std.sys.Stdio.write_out("$evidence\n")?
+    compare_judge(s) catch {
+        Rejected { reason } => fail Rejected { reason: "$step: $reason" }
+    }
+}
+
+priv fn compare_steps(c: Comparison)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    compare_step(c, "create")?
+    if c.name == "create" { return }
+    if c.name == "noop" || c.name == "drift" {
+        compare_step(c, "update")?
+        if c.name == "drift" {
+            let root = c.trial.root
+            std.sys.write_text("$root/worker.conf", worker_config(c.trial.a))?
+            require(client(["restart", root.clone()])? == "", "drift setup failed")?
+            std.sys.write_text("$root/worker.conf", worker_config(c.trial.b))?
+            compare_step(c, "plant")?
+        }
+    }
+    compare_step(c, c.name)?
+    match c.name {
+        "lost" | "interrupt" => compare_step(c, "retry-${c.name}")?
+        "fail" | "verify" | "skip" | "restore" => {
+            compare_step(c, "review-a")?
+            compare_step(c, "review-b")?
+        }
+        _ => {}
+    }
+}
+
+priv fn compare_owned(c: Comparison, mut manager: std.sys.IoChild) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let ready = std.bytes.Bytes.with_capacity(1)
+    require(manager.read_stdout_within(mut ready, 2_000_000_000)? == 1 && ready.to_str()? == "R", "manager readiness")?
+    let reason = ""
+    compare_steps(c) catch {
+        Rejected { reason: why } => reason = why.clone()
+        std.sys.IoError { kind, .. } => reason = "fixture I/O: $kind"
+        std.os.Errno { code } => reason = "fixture errno: $code"
+        std.Malformed { at } => reason = "malformed fixture data at $at"
+    }
+    require(client(["stop", c.trial.root.clone()])? == "", "manager stop")?
+    require(manager.wait_within(2_000_000_000)? == .Some(.Code(0)), "manager exit")?
+    reason
+}
+
+priv fn compare_case(c: Comparison) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let root = c.trial.root
+    for dir in [c.dir.clone(), "${c.dir}/home", "${c.dir}/tmp", root.clone(), "$root-control"] {
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        let fd = open_root(dir)?
+        std.sys.close_quiet(move fd)
+    }
+    let cmd = std.sys.command(".lab/worker")
+    cmd.args = ["supervise", root.clone()]
+    cmd.env = .Some([])
+    let manager = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    let leader = manager.pid().to_i32()
+    let result = compare_owned(c, mut manager) catch {
+        Rejected { reason } => reason.clone()
+        std.sys.IoError { kind, .. } => "manager I/O: $kind"
+        std.Malformed { at } => "malformed manager data at $at"
+    }
+    manager.abort()
+    require(leader > 1 && group_empty(leader), "manager group teardown failed")?
+    for p in [c.trial.a, c.trial.b] { require(compare_observe(p.port)? == "refused\n", "port still active")? }
+    require(result != "writer group teardown failed", result)?
+    if result == "" {
+        for dir in [root.clone(), "$root-control", "${c.dir}/home", "${c.dir}/tmp"] {
+            std.sys.Fs.remove_tree(dir)?
+            require(!std.sys.Fs.exists(dir)?, "fixture cleanup failed")?
+        }
+    }
+    result
+}
+
+priv fn compare_fixture(path: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    require(std.sys.Fs.resolve(path)? == "${std.sys.Fs.resolve(".")?}/$path", "noncanonical fixture")?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    require(std.os.current_euid() == .Some(file_owner(fd)?) && (stat.mode & 18u16) == 0u16,
+        "unsafe fixture ownership or permissions")?
+    if path == ".lab" { require(stat.kind == .Dir, "expected lab directory")? }
+    else {
+        require(stat.kind == .File && stat.nlink == 1 && (stat.mode & 3648u16) == 64u16,
+            "unsafe fixture binary")?
+    }
+}
+
+pub fn compare.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let args = std.os.args()
+        let cases = compare_cases()
+        require(args.len() == 2 || (args.len() == 3 && cases.contains(args[2])), "compare ARM ANSIBLE_ABSOLUTE_PATH [CASE]")?
+        let arm = args[0]
+        require(arm == "setright" || arm == "original" || arm == "corrected", "unknown arm")?
+        compare_fixture(".lab")?
+        compare_fixture(".lab/worker")?
+        let program = if arm == "setright" { ".lab/worker-writer" } else { args[1].clone() }
+        if arm == "setright" { compare_fixture(program)? }
+        else { require(program.starts_with("/") && program.ends_with("/ansible-playbook"), "expected absolute ansible-playbook")? }
+        let base = ".lab/compare-$arm-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        std.sys.Stdio.eprintln("comparison evidence: $base")
+        let failures: Vec<str> = []
+        for name in cases {
+            if args.len() == 3 && args[2] != name { continue }
+            let dir = "$base/$name"
+            let trial = trial_ports("$dir/service")?
+            let result = compare_case(Comparison { arm: arm.clone(), program: program.clone(), name: name.clone(), dir: dir.clone(), trial })?
+            let teardown = CompareTeardown {
+                manager_group_empty: true, both_ports_refused: true, removed: result == "", failure: result.clone()
+            }
+            std.sys.write_text("$dir/teardown.json", std.json.encode(teardown))?
+            if result == "" { std.sys.Stdio.eprintln("$arm $name: passed; manager gone, both ports refused") }
+            else {
+                failures.push("$name: $result")
+                std.sys.Stdio.eprintln("$arm $name: $result; preserved $dir")
+            }
+        }
+        std.sys.write_text("$base/failures.json", std.json.encode(failures))?
+        require(failures.is_empty(), "comparison failed")?
+    }
+}
