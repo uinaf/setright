@@ -1,0 +1,102 @@
+namespace lab
+
+@derive(Eq)
+struct Release {
+    name: str, digest: [u8; 32], owner: u64, mode: u64,
+    arguments: Vec<str>, timeout_ns: u64
+}
+
+enum Artifact {
+    Missing, Unsafe, Present { release: Release }
+}
+
+enum Journal {
+    Empty, Partial, Verified { release: Release },
+    Switching { target: Release, previous: Option<Release> },
+    Restoring { target: Release, previous: Release },
+    Detached { target: Release },
+    RestoreFailed { previous: Release, target: Release }
+}
+
+enum Candidate { Unread, Missing, Unsafe, Rejected, Staged { release: Release } }
+
+@derive(Copy, Eq)
+enum Decision {
+    ReadCandidate, Current, Preflight, BeginRestore, RestoreLink, ProbeRestored,
+    RecordRestoreFailure, Detach, RecordDetached, NoActiveRelease, ReviewFailure,
+    UnsafePath, PartialRecord, LiveMismatch, CandidateMissing, CandidateRejected,
+    ChangedInPlace
+}
+
+@derive(Copy, Eq)
+enum Restoration { RecoveredNotApplied, Failed }
+
+fn confirm_restore(journal: Journal, live: Artifact, probed: Release, passed: bool) -> Restoration {
+    if journal is .Restoring { previous, target } {
+        if target.name != previous.name && passed && probed == previous && live is .Present(actual) && actual == previous {
+            return .RecoveredNotApplied
+        }
+    }
+    .Failed
+}
+
+fn decide(journal: Journal, live: Artifact, fallback: Artifact, candidate: Candidate) -> Decision {
+    if live is .Unsafe { return .UnsafePath }
+    match journal {
+        .Partial => return .PartialRecord
+        .RestoreFailed { .. } => return .ReviewFailure
+        .Detached { .. } => {
+            if live is .Missing { return .NoActiveRelease }
+            return .LiveMismatch
+        }
+        .Switching { target, previous } => {
+            match previous {
+                .None => {
+                    if live is .Missing { return .RecordDetached }
+                    if live is .Present(actual) {
+                        if actual == target { return .Detach }
+                    }
+                    return .LiveMismatch
+                }
+                .Some(old) => {
+                    if old.name == target.name { return .PartialRecord }
+                    if live is .Present(actual) {
+                        if actual != old && actual != target { return .LiveMismatch }
+                    }
+                    return .BeginRestore
+                }
+            }
+        }
+        .Restoring { target, previous: old } => {
+            if old.name == target.name { return .PartialRecord }
+            if live is .Present(actual) {
+                if actual == old { return .ProbeRestored }
+                if actual != target { return .LiveMismatch }
+            }
+            if fallback is .Present(saved) {
+                if saved == old { return .RestoreLink }
+            }
+            return .RecordRestoreFailure
+        }
+        .Empty => {
+            if !(live is .Missing) { return .LiveMismatch }
+        }
+        .Verified(expected) => {
+            let .Present(actual) = live else { return .LiveMismatch }
+            if expected != actual { return .LiveMismatch }
+        }
+    }
+    match candidate {
+        .Unread => .ReadCandidate
+        .Missing => .CandidateMissing
+        .Unsafe => .UnsafePath
+        .Rejected => .CandidateRejected
+        .Staged(wanted) => {
+            if live is .Present(actual) {
+                if actual == wanted { return .Current }
+                if actual.name == wanted.name { return .ChangedInPlace }
+            }
+            .Preflight
+        }
+    }
+}

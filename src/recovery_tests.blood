@@ -1,0 +1,173 @@
+namespace lab
+
+priv fn staged(name: str) -> Candidate { .Staged(release(name)) }
+priv fn linked(name: str) -> Artifact { .Present(release(name)) }
+priv fn switching() -> Journal { .Switching { target: release("v2"), previous: .Some(release("v1")) } }
+priv fn restoring() -> Journal { .Restoring { target: release("v2"), previous: release("v1") } }
+
+test "only proven content and execution settings are current" {
+    let journal: Journal = .Verified(release("v1"))
+    let live = linked("v1")
+    assert decide(journal, live, .Missing, .Unread) == .ReadCandidate
+    assert decide(journal, live, .Missing, staged("v1")) == .Current
+    assert decide(journal, live, .Missing, staged("v2")) == .Preflight
+    assert decide(journal, live, .Missing, .Rejected) == .CandidateRejected
+    assert decide(journal, live, .Missing, .Missing) == .CandidateMissing
+    assert decide(journal, live, .Missing, .Unsafe) == .UnsafePath
+    for change in 0..5 {
+        let changed = release("v1")
+        match change {
+            0 => changed.digest = std.crypto.sha256("other bytes")
+            1 => changed.arguments = ["--different"]
+            2 => changed.mode = 493
+            3 => changed.owner = 502
+            _ => changed.timeout_ns += 1
+        }
+        assert decide(journal, live, .Missing, .Staged(changed.clone())) == .ChangedInPlace
+        assert decide(journal, .Present(changed.clone()), .Missing, .Staged(move changed)) == .LiveMismatch
+    }
+}
+
+test "refuse unrelated links and incomplete records" {
+    let wanted = staged("v2")
+    assert decide(.Empty, .Missing, .Missing, wanted) == .Preflight
+    assert decide(.Empty, linked("v2"), .Missing, wanted) == .LiveMismatch
+    assert decide(.Verified(release("v1")), .Missing, .Missing, wanted) == .LiveMismatch
+    assert decide(.Partial, linked("v2"), .Missing, wanted) == .PartialRecord
+    assert decide(switching(), .Unsafe, .Missing, wanted) == .UnsafePath
+    assert decide(switching(), linked("v3"), .Missing, wanted) == .LiveMismatch
+    assert decide(restoring(), linked("v3"), linked("v1"), wanted) == .LiveMismatch
+}
+
+test "recover before looking at the next candidate and stop after restore" {
+    for next in [Candidate.Unread, .Missing, .Rejected, .Unsafe, staged("v3"), staged("v2")] {
+        assert decide(switching(), linked("v2"), .Missing, next) == .BeginRestore
+        assert decide(restoring(), linked("v2"), linked("v1"), next) == .RestoreLink
+        assert decide(restoring(), .Missing, linked("v1"), next) == .RestoreLink
+        assert decide(restoring(), linked("v1"), .Missing, next) == .ProbeRestored
+        assert decide(restoring(), linked("v2"), .Unsafe, next) == .RecordRestoreFailure
+        assert decide(restoring(), linked("v2"), .Missing, next) == .RecordRestoreFailure
+        assert decide(restoring(), linked("v2"), linked("v3"), next) == .RecordRestoreFailure
+    }
+    assert confirm_restore(restoring(), linked("v1"), release("v1"), true) == .RecoveredNotApplied
+    assert confirm_restore(restoring(), linked("v1"), release("v1"), false) == .Failed
+    assert confirm_restore(restoring(), linked("v1"), release("v2"), true) == .Failed
+    assert confirm_restore(restoring(), linked("v2"), release("v1"), true) == .Failed
+}
+
+test "failed restore requires review while interrupted install has no fallback" {
+    let failed: Journal = .RestoreFailed { previous: release("v1"), target: release("v2") }
+    let first: Journal = .Switching { target: release("v2"), previous: .None }
+    assert decide(failed, linked("v1"), .Missing, staged("v1")) == .ReviewFailure
+    assert decide(failed, .Missing, .Missing, .Unread) == .ReviewFailure
+    assert decide(first, linked("v2"), .Missing, .Unread) == .Detach
+    assert decide(first, linked("v1"), .Missing, .Unread) == .LiveMismatch
+    assert decide(first, .Missing, .Missing, .Unread) == .RecordDetached
+    assert decide(.Detached(release("v2")), .Missing, .Missing, staged("v3")) == .NoActiveRelease
+}
+
+@derive(Copy, Eq)
+priv enum Event { Prepare, Switch, ReplaceBytes, Crash, BeginRestore, RestoreLink, FailProbe }
+
+priv fn replay_events(events: Vec<Event>) -> bool {
+    let journal: Journal = .Verified(release("v1"))
+    let live = linked("v1")
+    let active = "v1"
+    let verified = true
+    let false_current = false
+    for event in events {
+        match event {
+            .Prepare => {
+                if !verified { return false }
+                journal = switching()
+                verified = false
+            }
+            .Switch => {
+                if !(journal is .Switching { .. }) || active != "v1" { return false }
+                live = linked("v2")
+                active = "v2"
+            }
+            .ReplaceBytes => {
+                let changed = release(active)
+                changed.digest = std.crypto.sha256("unexpected replacement")
+                live = .Present(move changed)
+                verified = false
+            }
+            .Crash => {
+                let observed = decide(journal, live, linked("v1"), staged(active))
+                assert (observed == .Current) == verified
+                if live is .Present(actual) && actual.name == active && !verified {
+                    false_current = true
+                }
+            }
+            .BeginRestore => {
+                if !(journal is .Switching { .. }) { return false }
+                journal = restoring()
+            }
+            .RestoreLink => {
+                if !(journal is .Restoring { .. }) { return false }
+                live = linked("v1")
+                active = "v1"
+            }
+            .FailProbe => {
+                if !(journal is .Restoring { .. }) || active != "v1" { return false }
+                journal = .RestoreFailed { previous: release("v1"), target: release("v2") }
+            }
+        }
+    }
+    false_current
+}
+
+test "generate crash prefixes and minimize a name-only false current" {
+    let alphabet: Vec<Event> = [.Prepare, .Switch, .ReplaceBytes, .Crash, .BeginRestore, .RestoreLink, .FailProbe]
+    let count = 1u64
+    let witness: Vec<Event> = []
+    for length in 1u64..7 {
+        count *= alphabet.len()
+        for code in 0u64..count {
+            let trace: Vec<Event> = []
+            let rest = code
+            for _ in 0u64..length {
+                trace.push(alphabet[rest % alphabet.len()])
+                rest /= alphabet.len()
+            }
+            if replay_events(trace) && witness.is_empty() { witness = move trace }
+        }
+    }
+    assert witness == [.Prepare, .Crash]
+    assert replay_events([.ReplaceBytes, .Crash])
+    assert replay_events([.Prepare, .Switch, .BeginRestore, .RestoreLink, .FailProbe, .Crash])
+}
+
+pub fn bench_decide_current(mut b: std.perf.Bencher) -> u64 {
+    let journal: Journal = .Verified(release("v1"))
+    let live = linked("v1")
+    let wanted = staged("v1")
+    let n = 0u64
+    while b.step() {
+        if decide(journal, live, .Missing, wanted) == .Current { n += 1 }
+    }
+    n
+}
+
+pub fn bench_decide_upgrade(mut b: std.perf.Bencher) -> u64 {
+    let journal: Journal = .Verified(release("v1"))
+    let live = linked("v1")
+    let wanted = staged("v2")
+    let n = 0u64
+    while b.step() {
+        if decide(journal, live, .Missing, wanted) == .Preflight { n += 1 }
+    }
+    n
+}
+
+pub fn bench_decide_restore(mut b: std.perf.Bencher) -> u64 {
+    let journal = restoring()
+    let live = linked("v2")
+    let saved = linked("v1")
+    let n = 0u64
+    while b.step() {
+        if decide(journal, live, saved, .Unread) == .RestoreLink { n += 1 }
+    }
+    n
+}
