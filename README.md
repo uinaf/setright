@@ -18,6 +18,8 @@ Use only a trusted private `0700` directory relative to the checkout. Stage trus
 arm64 Mach-O executables named `v` followed by 1–31 digits. Setright hashes the bytes and
 runs `--version` with an empty environment, a three-second timeout and a 1024-byte output limit.
 The header check does not authenticate the program. The probe must tolerate repeated execution.
+Use probes that stop their children before returning. On macOS, Blood 0.0.24 can report
+success while a grandchild is still running, even when the output pipe has reached EOF.
 
 | Command | Effect |
 | --- | --- |
@@ -70,6 +72,10 @@ Each timing job runs the process and correctness controls first. All three, reco
 To reproduce one group, append `-- time-local` (startup, inspect, check, current and slowdown),
 `-- time-probes` (upgrade and resume) or `-- time-rollback` (rollback) to the lab command.
 Omit the argument to run all groups in one checkout.
+
+Run `blood --db .lab/store run -- descendants` to check process cleanup. Timeout, abort and
+output overflow must stop the whole fixture group. After a successful exit, the lab checks
+that the grandchild still answers with and without inherited pipes, then releases it and verifies exit.
 
 | Change | Check | Expected failure replay |
 | --- | --- | --- |
