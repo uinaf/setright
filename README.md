@@ -233,7 +233,15 @@ under the reported evidence directory. A separate child calls the production res
 with a filesystem layer that kills the writer at selected operations. The public CLI checks the
 result. Work deltas count changed directory and file records between snapshots. They cannot
 count every system call or detect all transient changes. `residue_probes` sums the two
-reported attempt counts. The separate example checks probe receipts independently.
+reported attempt counts. `launch_trials` checks receipts from staged executables separately.
+Each planted launch must produce a receipt even when the command reported zero attempts.
+These receipts cannot detect other processes.
+
+The CLI lab covers all six orders of preview, declaration edit and an early interruption.
+Each ends with another interruption during publication. The seed selects the order and
+fault points. To replay, use the `replay` command in the evidence file. Remove
+`.lab/resource-seed` to restore the default seed of 1. The lab covers Unix sockets as
+unsupported entries. It does not test device nodes or interruptions inside a system call.
 
 Run `blood --db .lab/store run -- recovery` in a disposable checkout. It stages copies of the
 native lab binary in private directories. The writer takes a nonblocking directory lock,
