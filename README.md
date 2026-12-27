@@ -31,7 +31,8 @@ attempts. `cause` describes the last failure without including probe output.
 Follow `next`: `help`, `inspect`, `check`, `apply`, `done` or `review`.
 After missing output or `incomplete`, inspect before retrying. A change may already be live.
 If the directory is busy, inspect again when the other command finishes.
-For `recovery_required`, apply with any valid version name. Recovery runs first.
+For `recovery_required`, repeat the original apply. Another writer may finish recovery first,
+so the requested version must still be the one you intend to install.
 For `recovered_not_applied`, check the requested version again. For `review`, stop and preserve
 the directory. Failed restoration and detached first installs require manual review.
 
