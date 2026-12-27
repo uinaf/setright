@@ -10,12 +10,15 @@ priv fn compare_command(c: Comparison, step: str) -> std.sys.Command
     let cwd = std.sys.Fs.resolve(".")?
     cmd.env = .Some(["HOME=$cwd/${c.dir}/home", "TMPDIR=$cwd/${c.dir}/tmp", "PATH=/usr/bin:/bin",
         "LANG=en_US.UTF-8", "ANSIBLE_CONFIG=$cwd/reference/ansible/ansible.cfg", "PYTHONNOUSERSITE=1"])
-    if c.arm == "setright" {
+    if step == "startup" {
+        cmd.args = ["--version"]
+    } else if c.arm == "setright" {
         cmd.args = [root.clone(), "${p.port}", workers, fault]
     } else {
         cmd.args = ["-i", "localhost,", "-c", "local", "-e", "root=$root", "-e", "worker_port=${p.port}",
             "-e", "workers=$workers", "-e", "fault=$fault", "reference/ansible/${c.arm}.yml"]
     }
+    if c.delay { cmd.args.push("--cost-delay") }
     move cmd
 }
 
@@ -34,10 +37,12 @@ priv fn compare_watch(mut child: std.sys.IoChild, root: str, mut s: Sample,
             e => { if e.kind != .TimedOut { fail e }; 0u64 }
         }
         if stdout.len() > 262144 || stderr.len() > 262144 { return "overflow" }
-        let token = std.sys.Fs.read_text("$root/manager/request")?
-        if token != s.request {
-            s.requests.push(token.clone())
-            s.request = token.clone()
+        if s.step != "startup" {
+            let token = std.sys.Fs.read_text("$root/manager/request")?
+            if token != s.request {
+                s.requests.push(token.clone())
+                s.request = token.clone()
+            }
         }
         if s.arm != "setright" && s.step == "interrupt" && status is .None && std.sys.Fs.exists(marker)? {
             return "marker"
@@ -61,7 +66,9 @@ fn compare_run(c: Comparison, mut s: Sample)
     fails { std.sys.IoError, std.Malformed, Rejected } {
     let out = std.bytes.Bytes.with_capacity(4096)
     let err = std.bytes.Bytes.with_capacity(4096)
-    let child = std.sys.spawn_io(compare_command(c, s.step)?, std.sys.SpawnOptions {
+    let cmd = compare_command(c, s.step)?
+    let start = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
     })?
     let leader = child.pid().to_i32()
@@ -69,6 +76,7 @@ fn compare_run(c: Comparison, mut s: Sample)
         std.sys.IoError { kind, .. } => "capture error: $kind"
         std.Malformed { at } => "malformed manager request at $at"
     }
+    s.writer_ns = std.sys.Clock.now() - start
     child.abort()
     require(leader > 1 && group_empty(leader), "writer group teardown failed")?
     s.launches = 1
@@ -80,6 +88,8 @@ fn compare_run(c: Comparison, mut s: Sample)
         s.outcome = "dropped"
     } else {
         std.sys.write_text("${c.dir}/${s.step}.stdout", out.to_str()?)?
-        s.outcome = compare_result(c.arm, s.exit, CompareOutput { stdout: out.to_str()?, stderr: err.to_str()? })
+        let output = CompareOutput { stdout: out.to_str()?, stderr: err.to_str()? }
+        s.outcome = if s.step == "startup" { cost_version(c.arm, s.exit, output) }
+            else { compare_result(c.arm, s.exit, output) }
     }
 }

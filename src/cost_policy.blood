@@ -1,0 +1,93 @@
+namespace lab
+
+fn cost_version(arm: str, status: str, output: CompareOutput) -> str {
+    if status != "code:0" || output.stderr != "" { return "unexpected version exit" }
+    if arm == "setright" && output.stdout == "worker-writer 1\n" { return "success" }
+    if arm == "corrected" && output.stdout.starts_with("ansible-playbook [core ") { return "success" }
+    "unknown version"
+}
+
+fn cost_steps(name: str) -> Vec<str> {
+    let steps: Vec<str> = ["create"]
+    if name == "create" { return move steps }
+    if name == "noop" || name == "drift" { steps.push("update") }
+    if name == "drift" { steps.push("plant") }
+    steps.push(name.clone())
+    if name == "lost" || name == "interrupt" { steps.push("retry-$name") }
+    if name == "fail" || name == "verify" || name == "skip" || name == "restore" {
+        steps.push("review-a")
+        steps.push("review-b")
+    }
+    move steps
+}
+
+fn cost_first(i: u64) -> bool { (i / 8 + i % 8) % 2 == 0 }
+
+fn cost_batch(move samples: Vec<Pair>) -> Series fails { Rejected } {
+    require(samples.len() == 240, "incomplete cost series")?
+    for p in samples {
+        require(p.baseline > 0 && p.candidate > 0 && p.baseline <= 61_000_000_000 &&
+            p.candidate <= 61_000_000_000, "invalid writer duration")?
+    }
+    batch(move samples)
+}
+
+fn cost_control(s: Series, label: str, margin: u64) fails { Rejected } {
+    let verdict = judge(s, margin)
+    require(verdict != .Noisy, "$label inconclusive")?
+    if label == "slow" { require(verdict == .Slow, "missed 4 ms slowdown")? }
+    else { require(verdict == .Pass, "$label regression")? }
+}
+
+fn cost_verdict(s: Series, corrected: u64, setright: u64) -> str {
+    let reverse: Vec<Pair> = []
+    for p in s.samples { reverse.push(Pair { baseline: p.candidate, candidate: p.baseline }) }
+    let forward = judge(s, corrected)
+    let backward = judge(batch(move reverse), setright)
+    if forward == .Noisy || backward == .Noisy { return "inconclusive" }
+    if forward == .Slow && s.delta_median > setright.to_i64() { return "setright slower" }
+    if backward == .Slow && s.delta_median < -corrected.to_i64() { return "corrected slower" }
+    "no demonstrated difference"
+}
+
+test "worker cost alternates within batches and reverses the opening side" {
+    for i in 0u64..30 {
+        for j in 0u64..8 { assert cost_first(i * 8 + j) == (i % 2 == j % 2) }
+    }
+    let .Err(_) = try cost_batch([]) else { assert false; return }
+    assert cost_steps("drift") == ["create", "update", "plant", "drift"]
+    assert cost_steps("restore") == ["create", "restore", "review-a", "review-b"]
+    assert cost_steps("lost") == ["create", "lost", "retry-lost"]
+}
+
+test "worker cost requires independent controls and rejects noisy wins" {
+    let samples: Vec<Pair> = []
+    for i in 0u64..240 { samples.push(Pair { baseline: 10, candidate: 50 }) }
+    let s = cost_batch(samples.clone())?
+    assert cost_verdict(s, 3, 1) == "setright slower"
+    assert cost_verdict(s, 4, 1) == "inconclusive"
+    assert cost_verdict(s, 3, 17) == "inconclusive"
+    let .Err(_) = try cost_control(s, "identical", 1) else { assert false; return }
+    cost_control(s, "slow", 1)?
+    for i in 0u64..240 { samples[i] = Pair { baseline: 10, candidate: 10 } }
+    let identical = cost_batch(samples.clone())?
+    cost_control(identical, "identical", 1)?
+    let .Err(missed) = try cost_control(identical, "slow", 1) else { assert false; return }
+    assert missed.reason == "missed 4 ms slowdown"
+    for i in 0u64..240 { samples[i] = Pair { baseline: 50, candidate: 10 } }
+    assert cost_verdict(cost_batch(samples.clone())?, 2, 1) == "corrected slower"
+    for i in 0u64..15 { samples[i * 8].candidate = 32 }
+    assert cost_verdict(cost_batch(move samples)?, 2, 1) == "inconclusive"
+}
+
+test "startup requires the expected CLI version and a clean exit" {
+    let output = CompareOutput { stdout: "worker-writer 1\n", stderr: "" }
+    assert cost_version("setright", "code:0", output) == "success"
+    assert cost_version("corrected", "code:0", output) != "success"
+    output.stdout = "ansible-playbook [core 2.19.0]\n"
+    assert cost_version("corrected", "code:0", output) == "success"
+    assert cost_version("original", "code:0", output) != "success"
+    assert cost_version("corrected", "code:1", output) != "success"
+    output.stderr = "warning"
+    assert cost_version("corrected", "code:0", output) != "success"
+}
