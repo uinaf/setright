@@ -56,7 +56,7 @@ fn release_probe() needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.S
         defer std.sys.Fs.close(move root)?
         std.sys.set_file_mode(root, 493)?
     } else if phase == "activation" && mode != "pass" { fail Rejected { reason: "activation failed" } }
-    if phase == "restoration" && mode == "fail" { fail Rejected { reason: "restoration failed" } }
+    if phase == "restoration" && mode == "fail" { std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9)? }
     std.sys.Stdio.write_out("ready")?
 }
 
@@ -88,18 +88,20 @@ priv fn replaced(before: Option<std.sys.Stat>, after: Option<std.sys.Stat>) -> b
 priv fn verify_stop(dir: str, initial: Witness, stopped: Witness, phase: str, first: bool)
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     require(initial.old == stopped.old && initial.next == stopped.next, "release changed at $phase")?
-    if phase == "preflight" {
-        require(initial == stopped, "preflight mutation")?
-        return
-    }
     require(replaced(initial.record, stopped.record), "missing record at $phase")?
     let state = journal_at(dir)?
     let valid = match phase {
-        "committed" | "recovered" => state is .Verified(_)
-        "failed" => state is .RestoreFailed { .. }
-        "detached" => state is .Detached(_)
-        "restoring" | "restore-link" | "restore-rename" | "restoration" => state is .Restoring { .. }
-        _ => state is .Switching { .. }
+        "committed" => state is .Verified(_)
+        "recovered" => state is .RolledBack { original: .exit_failure, .. }
+        "failed" => state is .Failed { original: .Some(.exit_failure), restoration: .signal, .. }
+        "detach" => state is .Removing { original: .exit_failure, .. }
+        "detached" => state is .Uninstalled { original: .exit_failure, .. }
+        "testing" | "preflight" | "preflight-result" => state is .Preflight { .. }
+        "declined" => state is .Declined { original: .exit_failure, .. }
+        "activating" | "activation" | "activation-result" => state is .Activating { .. }
+        "confirming" | "restoration" | "restore-result" => state is .Confirming { original: .Some(.exit_failure), .. }
+        "restoring" | "restore-link" | "restore-rename" => state is .Returning { original: .Some(.exit_failure), .. }
+        _ => state is .Prepared { .. }
     }
     require(valid, "wrong journal at $phase")?
     if phase == "activate-link" || phase == "restore-link" {
@@ -108,12 +110,13 @@ priv fn verify_stop(dir: str, initial: Witness, stopped: Witness, phase: str, fi
     } else {
         require(stopped.pending is .None, "unexpected pending link at $phase")?
     }
-    if phase == "switching" || phase == "activate-link" || phase == "discard-pending" {
+    if phase == "switching" || phase == "activate-link" || phase == "discard-pending" ||
+        state is .Preflight { .. } || state is .Declined { .. } {
         require(initial.live == stopped.live, "premature switch at $phase")?
     } else if phase == "detach" || phase == "detached" {
         require(first && stopped.live is .None, "unexpected live at $phase")?
     } else {
-        let restored = phase == "restore-rename" || phase == "restoration" || phase == "recovered" || phase == "failed"
+        let restored = phase == "restore-rename" || state is .Confirming { .. } || phase == "recovered" || phase == "failed"
         let target = if restored { "v1" } else { "v2" }
         require(replaced(initial.live, stopped.live) && std.sys.Fs.read_link("$dir/live")? == target, "wrong switch at $phase")?
     }
@@ -142,14 +145,19 @@ priv fn kill_writer(dir: str, phase: str, plant: bool)
     let rival = std.sys.run_bytes(writer(dir, ""), 1024) catch { e => { child.abort(); fail e } }
     std.sys.Process.kill(pid, 9) catch { e => { child.abort(); fail e } }
     require(child.wait()? == .Signal(9) && gone(pid)?, "writer survived $phase")?
-    let recovery = lock_root(dir)?
-    defer std.sys.Fs.close(move recovery)?
     let stopped = witness(dir)?
     let detail = std.text.from_utf8(rival.stderr)?
     require(rival.status != .Code(0) && detail.starts_with("writer busy\n"), "second writer at $phase: ${rival.status} $detail")?
-    let contender = std.sys.run_bytes(writer(dir, ""), 1024)?
-    require(contender.status != .Code(0) && std.text.from_utf8(contender.stderr)?.starts_with("writer busy\n"),
-        "recovery rival not refused at $phase")?
+    {
+        let recovery = lock_root(dir)?
+        defer std.sys.Fs.close(move recovery)?
+        let contender = std.sys.run_bytes(writer(dir, ""), 1024)?
+        require(contender.status != .Code(0) && std.text.from_utf8(contender.stderr)?.starts_with("writer busy\n"),
+            "recovery rival not refused at $phase")?
+    }
+    let takeover = std.sys.run_bytes(writer(dir, ""), 1024)?
+    require(takeover.status == .Code(0) && std.text.from_utf8(takeover.stdout)? == std.json.encode(Outcome.Unconfirmed),
+        "unlocked recovery missed orphan at $phase")?
     require(!std.sys.Fs.exists("$dir/answer")?, "premature orphan answer at $phase")?
     std.sys.write_text("$dir/challenge", "")?
     await_file("$dir/answer")?
@@ -194,7 +202,12 @@ priv fn interrupted(root: str, phase: str, first: bool)
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, std.Overflow } {
     let dir = if first { "$root/first-$phase" } else { "$root/$phase" }
     let blocked = phase == "preflight" || phase == "activation" || phase == "restoration"
-    let mode = if blocked { phase } else if phase == "failed" { "fail" } else if phase == "committed" { "pass" } else { "rollback" }
+    let mode = match phase {
+        "failed" | "restore-result" => "fail"
+        "preflight-result" | "declined" => "reject"
+        "committed" => "pass"
+        _ => if blocked { phase } else { "rollback" }
+    }
     stage(dir, mode, !first)?
     let initial = witness(dir)?
     if blocked {
@@ -233,17 +246,27 @@ priv fn interrupted(root: str, phase: str, first: bool)
     let journal = journal_at(dir)?
     let after = std.sys.Fs.read_text("$dir/receipts")?
     require(!std.sys.Fs.exists("$dir/pending")?, "pending after $phase")?
-    if first {
-        require(result == .NoActiveRelease && journal is .Detached(_) && !std.sys.Fs.exists("$dir/live")?, "first install $phase")?
+    if blocked || phase == "testing" || phase == "activating" || phase == "confirming" || phase.ends_with("-result") {
+        require(result == .Unconfirmed && stopped == final && before == after, "unsafe probe retry at $phase")?
+    } else if first {
+        let detached = if phase == "detach" || phase == "detached" {
+            journal is .Uninstalled { original: .exit_failure, .. }
+        } else { journal is .Detached(_) }
+        require(result == .NoActiveRelease && detached && !std.sys.Fs.exists("$dir/live")?, "first install $phase")?
         require(std.sys.Fs.exists("$dir/v2")? && after == before, "first evidence")?
     } else {
         let expected = if phase == "committed" { "v2" } else { "v1" }
         require(std.sys.Fs.read_link("$dir/live")? == expected, "wrong link after $phase")?
         if phase == "failed" {
-            require(result == .ReviewRequired && journal is .RestoreFailed { .. } && before == after, "failure lost")?
+            require(result == .ReviewRequired && journal is .Failed { original: .Some(.exit_failure), restoration: .signal, .. } && before == after, "failure lost")?
+        } else if phase == "declined" {
+            require(result == .RejectedCandidate && journal is .Declined { original: .exit_failure, .. } && before == after, "preflight lost")?
+        } else if phase == "restoring" || phase == "restore-link" || phase == "restore-rename" || phase == "recovered" {
+            require(result == .RolledBack && journal is .RolledBack { active, target, original: .exit_failure } &&
+                active.name == "v1" && target.name == "v2" && after == "221", "rollback lost at $phase")?
         } else {
             require(journal is .Verified(old) && old.name == expected, "wrong journal after $phase")?
-            if phase == "preflight" || phase == "committed" || phase == "recovered" {
+            if phase == "committed" {
                 require(result == .RejectedCandidate && before == after, "stable state $phase")?
             } else {
                 require(result == .RecoveredNotApplied && after == "${before}1", "not recovered $phase")?
@@ -261,7 +284,7 @@ priv fn repeated_recovery(root: str, mode: str)
     let initial = witness(dir)?
     let .Verified(old) = journal_at(dir)? else { fail Rejected { reason: "missing verified release" } }
     let .Present(target) = artifact(dir, "v2")? else { fail Rejected { reason: "missing staged release" } }
-    let restoring: Journal = .Restoring { previous: old.clone(), target: target.clone() }
+    let restoring: Journal = .Returning { previous: old.clone(), target: target.clone(), original: .Some(.exit_failure) }
     let missing = Request { dir: dir.clone(), name: "v3" }
     let prior = initial.clone()
     for phase in ["restoring", "restore-link", "restore-rename", "restoration"] {
@@ -273,6 +296,18 @@ priv fn repeated_recovery(root: str, mode: str)
         }
         let stopped = witness(dir)?
         verify_stop(dir, initial, stopped, phase, false)?
+        if phase == "restoration" {
+            require(journal_at(dir)? == .Confirming { previous: old.clone(), target: target.clone(), original: .Some(.exit_failure) },
+                "lost restoration barrier")?
+            require(reconcile(missing, false)? == .Unconfirmed && reconcile(missing, true)? == .Unconfirmed &&
+                witness(dir)? == stopped && prior.live == stopped.live && std.sys.Fs.read_text("$dir/receipts")? == "221",
+                "unsafe restoration takeover")?
+            // The fixture operator witnessed the orphan exit and restores the saved recovery record.
+            std.sys.write_text("$dir/reviewed", std.sys.Fs.read_text("$dir/journal")?)?
+            std.sys.write_text("$dir/journal", std.json.encode(restoring))?
+            prior = witness(dir)?
+            continue
+        }
         require(journal_at(dir)? == restoring, "lost recovery identity at $phase")?
         if phase != "restoring" {
             require(prior.record == stopped.record, "redundant recovery journal write at $phase")?
@@ -283,10 +318,8 @@ priv fn repeated_recovery(root: str, mode: str)
             let .Some(live) = stopped.live else { fail Rejected { reason: "missing restored link" } }
             require(link.file_id() is .Some(_) && link.file_id() == live.file_id(), "pending link replaced")?
         }
-        if phase == "restoration" { require(prior == stopped, "restore probe changed installation")? }
         require(reconcile(missing, false)? == .RecoveryRequired && witness(dir)? == stopped, "unsafe preview at $phase")?
-        let receipts = if phase == "restoration" { "221" } else { "22" }
-        require(std.sys.Fs.read_text("$dir/receipts")? == receipts, "unexpected probes at $phase")?
+        require(std.sys.Fs.read_text("$dir/receipts")? == "22", "unexpected probes at $phase")?
         prior = move stopped
     }
     std.sys.write_text("$dir/scenario", mode)?
@@ -297,12 +330,13 @@ priv fn repeated_recovery(root: str, mode: str)
     require(prior == final && std.sys.Fs.read_link("$dir/live")? == "v1", "changed restored installation")?
     let journal = journal_at(dir)?
     if mode == "fail" {
-        require(result == .RestoreFailed && journal == .RestoreFailed { previous: old.clone(), target: target.clone() }, "lost repeated failure")?
+        require(result == .RestoreFailed && journal == .Failed { previous: old.clone(), target: target.clone(),
+            original: .Some(.exit_failure), restoration: .signal }, "lost repeated failure")?
     } else {
-        require(result == .RecoveredNotApplied && journal == .Verified(old.clone()), "wrong repeated recovery")?
+        require(result == .RolledBack && journal == .RolledBack { active: old.clone(), target: target.clone(), original: .exit_failure }, "wrong repeated recovery")?
     }
     let retry = reconcile(Request { dir: dir.clone(), name: "v1" }, true)?
-    require(retry == (if mode == "fail" { .ReviewRequired } else { .Current }), "unsafe retry")?
+    require(retry == (if mode == "fail" { .ReviewRequired } else { .RolledBack }), "unsafe retry")?
     require(witness(dir)? == final && std.sys.Fs.read_text("$dir/receipts")? == "2211", "extra work after recovery")?
     std.sys.Stdio.eprintln("four writer kills: ${std.json.encode(result)} retry=${std.json.encode(retry)} receipts=2211")
 }
@@ -313,7 +347,20 @@ fn stage(dir: str, mode: str, installed: bool)
     std.sys.Fs.create_dir_mode(dir, 448)?
     for name in ["v1", "v2"] {
         let path = "$dir/$name"
-        let _ = std.sys.Fs.copy_file(std.sys.Process.self_path()?, path)?
+        if name == "v1" {
+            // A one-slice universal binary keeps the signed arm64 image intact.
+            let image = std.sys.Fs.read(std.sys.Process.self_path()?)?
+            let size = image.len()
+            let header: Vec<u8> = [202u8, 254, 186, 190, 0, 0, 0, 1, 1, 0, 0, 12, 0, 0, 0, 0,
+                0, 0, 64, 0, (size / 16777216).to_u8(), (size / 65536 % 256).to_u8(),
+                (size / 256 % 256).to_u8(), (size % 256).to_u8(), 0, 0, 0, 14]
+            std.sys.Fs.write(path, header)?
+            let file = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close(move file)?
+            std.sys.Fs.write_at(file, 16384, image.view_of())?
+        } else {
+            let _ = std.sys.Fs.copy_file(std.sys.Process.self_path()?, path)?
+        }
         let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close(move fd)?
         std.sys.set_file_mode(fd, 448)?
@@ -381,7 +428,8 @@ fn recovery_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, s
             require(before == std.sys.Fs.read_text("$dir/journal")? && std.sys.Fs.read_text("$dir/receipts")? == "221", "failure lost")?
         }
     }
-    for phase in ["preflight", "activation", "restoration", "switching", "activate-link", "activate-rename",
+    for phase in ["testing", "preflight", "preflight-result", "declined", "activating", "activation", "activation-result",
+        "confirming", "restoration", "restore-result", "switching", "activate-link", "activate-rename",
         "committed", "discard-pending", "restoring", "restore-link", "restore-rename", "recovered", "failed"] {
         interrupted(root, phase, false)?
     }
