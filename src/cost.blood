@@ -3,12 +3,51 @@ namespace lab
 @derive(std.Json)
 struct CostRun {
     revision: str, program: str, corrected: str, setright: str, scenario: str, scope: str
+    corrected_id: str, setright_id: str, runner: str
+    environment: str, sensitivity: str
+}
+
+fn trial_hash(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    let resolved = std.sys.Fs.resolve(path)?
+    let st = std.sys.Fs.lstat(resolved)?
+    require(st.kind == .File && st.len <= 16_777_216, "invalid trial artifact")?
+    let bytes = std.sys.Fs.read(resolved)?
+    digest(bytes.view_of())
+}
+
+fn trial_stamp(arm: str, program: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, Rejected, std.Malformed } {
+    let hashes: Vec<str> = [trial_hash(".lab/worker")?, trial_hash(program)?, trial_hash(".lab/compare")?,
+        trial_hash(".lab/environment.txt")?]
+    if arm != "setright" {
+        for file in ["ansible.cfg", "fixture.yml", "guard.yml", "interrupt.yml", "$arm.yml"] {
+            hashes.push(trial_hash("reference/ansible/$file")?)
+        }
+    }
+    let dir = ".lab/version-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    defer std.sys.Fs.remove_tree(dir)?
+    let cwd = std.sys.Fs.resolve(".")?
+    let cmd = std.sys.command(program)
+    cmd.args = ["--version"]
+    cmd.env = .Some(["HOME=$cwd/$dir", "TMPDIR=$cwd/$dir", "PATH=/usr/bin:/bin", "LANG=en_US.UTF-8",
+        "ANSIBLE_CONFIG=$cwd/reference/ansible/ansible.cfg", "PYTHONNOUSERSITE=1"])
+    cmd.timeout_ns = 10_000_000_000
+    let out = std.sys.run_bytes(cmd, 16384)?
+    require(!out.timed_out && !out.truncated && out.status == .Code(0), "version probe failed")?
+    let lines = std.text.split(out.stdout.to_str()?, "\n")
+    require(lines.len() > 1 && lines[0] != "", "missing version")?
+    hashes.push(lines[0].clone())
+    hashes.push(digest(std.sys.Fs.resolve(program)?))
+    std.json.encode(hashes)
 }
 
 @derive(std.Json)
 struct CostReport {
     controls: str, corrected_margin_ns: u64, setright_margin_ns: u64,
     raw_corrected: Stats, raw_setright: Stats, verdict: str
+    sensitivity: str
 }
 
 priv fn cost_study(base: str, run: CostRun, arm: str, label: str) -> Series
@@ -62,7 +101,17 @@ pub fn cost.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejecte
         for path in [args[3].clone(), args[4].clone()] {
             require(std.sys.Fs.read_text("$path/revision")? == revision, "parity revision differs")?
         }
+        let corrected_id = trial_stamp("corrected", program)?
+        let setright_id = trial_stamp("setright", ".lab/worker-writer")?
+        require(std.sys.Fs.read_text("${args[3]}/stamp.json")? == corrected_id &&
+            std.sys.Fs.read_text("${args[4]}/stamp.json")? == setright_id, "trial inputs changed")?
+        let environment = std.sys.Fs.read_text(".lab/environment.txt")?
+        require(environment.contains("blood ") && environment.contains("ProductVersion"), "missing toolchain or OS version")?
+        let sensitivity = "4 ms slowdown tested on Setright only; Ansible sensitivity at 4 ms untested"
+        std.sys.Stdio.eprintln(sensitivity)
         let run = CostRun {
+            environment, sensitivity: sensitivity.clone(),
+            corrected_id, setright_id, runner: trial_hash(std.sys.Process.self_path()?)?,
             revision, program: program.clone(), corrected: args[3].clone(), setright: args[4].clone(),
             scenario: name.clone(), scope: match name {
                 "startup" => "CLI --version only; no playbook or convergence; OS caches uncontrolled"
@@ -95,7 +144,7 @@ pub fn cost.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejecte
         let verdict = cost_verdict(series, corrected, setright)
         let report = CostReport {
             controls, corrected_margin_ns: corrected, setright_margin_ns: setright,
-            raw_corrected: a, raw_setright: b, verdict: verdict.clone()
+            raw_corrected: a, raw_setright: b, verdict: verdict.clone(), sensitivity
         }
         std.sys.write_text("$base/report.json", std.json.encode(report))?
         std.sys.Stdio.eprintln("$name: $verdict")
