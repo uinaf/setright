@@ -12,7 +12,7 @@ struct Reply {
 }
 
 @derive(Copy, Eq)
-enum Step { Preview, Publish, LoseOutput, Verify, Repeat, Refuse }
+enum Step { Preview, Publish, LoseOutput, Verify, Repeat, Refuse, Busy }
 
 fn step(root: str, action: Step, observed: str)
     needs { std.sys.Process, std.sys.Stdio }
@@ -36,12 +36,14 @@ fn step(root: str, action: Step, observed: str)
     let (result, next) = match action {
         .Preview => ("change_required", "apply")
         .Refuse => ("refused", "review")
+        .Busy => ("refused", "check")
         .Publish | .LoseOutput => ("applied", "done")
         .Verify | .Repeat => ("current", "done")
     }
-    let cause = if result == "refused" { "unsafe_state" } else { "none" }
+    let cause = if action == .Busy { "busy" } else if action == .Refuse { "unsafe_state" } else { "none" }
+    let error = if action == .Preview && observed == "file" { "expected change after lock release" } else { "unexpected CLI reply" }
     expect(reply.version == 1 && reply.result == result && reply.observed == observed &&
-        reply.next == next && reply.cause == cause && reply.attempts == 0, "unexpected CLI reply")?
+        reply.next == next && reply.cause == cause && reply.attempts == 0, error)?
 }
 
 fn read_file(path: str, text: str) -> std.sys.Stat
@@ -74,20 +76,26 @@ fn stage(root: str, literal: str) needs { std.sys.Fs, std.sys.Process } fails { 
 enum Scenario { Cache, Initial, Edit }
 
 fn exercise(root: str, scenario: Scenario, literal: str, fault: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed, Failed } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
     let target = if scenario == .Cache { "cache" } else { "worker.conf" }
     let path = "$root/$target"
     let source = "$root/desired.json"
     let spec = read_file(source, literal)?
     let parent = directory(root)?
+    check_owner(root, false)?
+    check_owner(source, false)?
     let editing = scenario == .Edit
     let kind = if scenario == .Cache { "directory" } else { "file" }
     let old = "listen=127.0.0.1:8080\nworkers=4\n"
     let text = if editing { "listen=127.0.0.1:9090\nworkers=4\n" } else { old.clone() }
     let prior: Option<std.sys.Stat> = if editing { .Some(read_file(path, old)?) } else { .None }
     let observed = if editing { "file" } else { "missing" }
-    step(root, .Preview, observed)?
+    if editing {
+        contend(root, literal, fault)?
+    } else {
+        step(root, .Preview, observed)?
+    }
     expect(directory(root)? == parent && read_file(source, literal)? == spec, "check changed root")?
     if prior is .Some(previous) {
         expect(old.len() == text.len() && read_file(path, old)? == previous, "expected equal-length edit")?
@@ -96,6 +104,12 @@ fn exercise(root: str, scenario: Scenario, literal: str, fault: str)
     }
     step(root, if editing { .LoseOutput } else { .Publish }, observed)?
     if fault == "wrong" { std.sys.write_text(path, "listen=127.0.0.1:8081\nworkers=4\n")? }
+    check_owner(path, fault == "owner")?
+    if fault == "mode" {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 256)?
+    }
     let keep: Option<std.sys.Stat> = if scenario == .Cache {
         let _ = directory(path)?
         std.sys.write_text("$path/keep", "unmanaged")?
@@ -116,8 +130,8 @@ fn exercise(root: str, scenario: Scenario, literal: str, fault: str)
 }
 
 fn run(base: str, fault: str, rendered: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed, Failed } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
     let web = "$base/web"
     let data = "$base/data"
     let file = std.sys.Fs.read_text("examples/file/desired.json")?
@@ -129,10 +143,11 @@ fn run(base: str, fault: str, rendered: str)
     let web_receipts = read_file("$web/receipts", "")?
     let data_receipts = read_file("$data/receipts", "")?
     exercise(data, .Cache, dir, "")?
+    reject_links(web, file, fault)?
     exercise(web, .Initial, file, fault)?
     std.sys.write_text("$web/desired.json", rendered)?
     let new = "listen=127.0.0.1:9090\nworkers=4\n"
-    exercise(web, .Edit, rendered, "")?
+    exercise(web, .Edit, rendered, fault)?
     let final = read_file("$web/worker.conf", new)?
     let conflict = "{\"kind\":\"directory\",\"name\":\"worker.conf\"}"
     std.sys.write_text("$web/desired.json", conflict)?
@@ -153,11 +168,12 @@ fn run(base: str, fault: str, rendered: str)
     expect(std.sys.Fs.lstat("$web/v1")? == probe && std.sys.Fs.lstat("$data/v1")? == other, "unrelated entry changed")?
     expect(read_file("$web/receipts", "")? == web_receipts &&
         read_file("$data/receipts", "")? == data_receipts, "probe receipts changed")?
+    std.sys.Stdio.eprintln("owners match effective uid; busy apply unchanged; edit verified after release")
     std.sys.Stdio.eprintln("worker.conf: 8080 -> 9090; cache/keep unchanged; probes=0")
 }
 
-pub fn main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
-    provide { std.sys.Host } {
+pub fn main() fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed, InvalidProfile } {
+    provide { std.sys.Host, std.os.Libc } {
         let args = std.os.args()
         if args == ["--version"] {
             expect(std.sys.Fs.resolve("v1")? == std.sys.Fs.resolve(std.sys.Process.self_path()?)?, "unexpected probe")?
@@ -166,8 +182,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
             std.sys.Fs.write_all(fd, "1")?
             return
         }
-        if args.len() != 0 && args != ["wrong"] && args != ["rewrite"] && args != ["probe"] {
+        if args.len() != 0 && args != ["wrong"] && args != ["rewrite"] && args != ["probe"] &&
+            args != ["owner"] && args != ["mode"] && args != ["symlink"] && args != ["hardlink"] &&
+            args != ["busy"] && args != ["release"] {
             std.sys.Stdio.eprintln("usage: .lab/example [wrong|rewrite|probe]")
+            std.sys.Stdio.eprintln("       .lab/example [owner|mode|symlink|hardlink|busy|release]")
             fail Failed { reason: "invalid arguments" }
         }
         let fault = if args.len() == 0 { "" } else { args[0].clone() }
