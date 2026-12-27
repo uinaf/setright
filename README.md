@@ -99,6 +99,7 @@ Processes that start another group or session, or outlive a killed Setright writ
 | `.lab/setright inspect ROOT` | Read the journal and live release. |
 | `.lab/setright check ROOT v2` | Preview the change without launching a probe. |
 | `.lab/setright apply ROOT v2` | Lock, recheck, then recover or apply. |
+| `.lab/setright acknowledge ROOT JOURNAL_SHA256` | Clear a reviewed rejection after archiving the journal. |
 
 Read the single version 1 JSON response (at most 8192 bytes). A successful command transport
 can report a refused change. `observed` names the initial live release. `attempts` counts probe
@@ -109,7 +110,10 @@ an empty `ROOT/cleanup-review` directory before replying. While that entry exist
 and apply return `review` without running probes. Only an operator should remove the empty directory,
 after confirming the processes are gone and checking the journal and live link. Then inspect again.
 For `cleanup_unrecorded`, stop for the same review. Setright could not save the warning.
-If the writer dies before creating the directory, later commands may also miss the warning.
+Before starting each probe, Setright records its phase in the journal. If the writer dies before
+recording the outcome, `probe_unconfirmed` stops further probes even without a cleanup marker.
+Treat older `Switching` and `Restoring` records the same way. Check for surviving processes
+and reconcile offline. A stored PID alone cannot identify a process after the writer dies.
 After missing output or other `incomplete` results, inspect before retrying.
 A change may already be live.
 If the directory is busy, inspect again when the other command finishes.
@@ -117,6 +121,24 @@ For `recovery_required`, repeat the original apply. Another writer may finish re
 so the requested version must still be the one you intend to install.
 For `recovered_not_applied`, check the requested version again. For `review`, stop and preserve
 the directory. Failed restoration and detached first installs require manual review.
+
+### After a rejected executable
+
+`candidate_rejected` can mean preflight failed. `rolled_back` means the previous executable
+passed restoration. Neither permits an automatic retry. Inspect the journal for the rejected
+release and cause. A `Declined` or `RolledBack` record blocks all candidates, including changed
+bytes, until an operator reviews the failure. A verified identity describes the last successful
+probe. It does not establish current health.
+
+After resolving the cause, archive the exact `ROOT/journal` bytes outside the root.
+Use `shasum -a 256` on that archive and pass the lowercase digest to `acknowledge`.
+The command checks the journal and active identity under lock. It clears only the rejection.
+After a lost acknowledgement reply, inspect again. Check the desired version before applying.
+
+For `restore_failed`, preserve both releases and the journal. The reply gives the restoration
+cause. The `Failed` record also preserves the original failure when known. Older records
+can lack that information. `acknowledge` cannot clear a failed restoration, an unconfirmed
+probe or a detached installation.
 
 ## Agent journeys
 
