@@ -1,0 +1,75 @@
+namespace lab
+
+@derive(Copy, Eq, std.Json)
+struct WorkerProfile { port: u16, workers: u16 }
+
+@derive(Copy, Eq, std.Json)
+enum WorkerPhase { Prepared, Starting, Restoring, Returning, Verified, Review }
+
+@derive(Copy, Eq, std.Json)
+enum WorkerFailure { None, Activation, Verification }
+
+@derive(Copy, Eq, std.Json)
+enum WorkerRecovery { None, NoPrevious, RolledBack, RestoreFailed }
+
+@derive(Copy, Eq, std.Json)
+struct WorkerState {
+    phase: WorkerPhase
+    target: WorkerProfile
+    previous: Option<WorkerProfile>
+    retired: Option<WorkerProfile> = .None
+    cause: WorkerFailure = .None
+    recovery: WorkerRecovery = .None
+}
+
+fn worker_valid(p: WorkerProfile) -> bool {
+    p.port >= 1024 && p.workers >= 1 && p.workers <= 64
+}
+
+fn worker_profile(port: str, count: str) -> WorkerProfile fails { Rejected } {
+    let a: Option<u64> = try std.num.parse_u64(port)
+    let b: Option<u64> = try std.num.parse_u64(count)
+    let .Some(n) = a else { fail Rejected { reason: "invalid port" } }
+    let .Some(k) = b else { fail Rejected { reason: "invalid workers" } }
+    require(n <= 65535 && k <= 64, "profile out of range")?
+    let p = WorkerProfile { port: n.to_u16(), workers: k.to_u16() }
+    require(worker_valid(p) && "$n" == port && "$k" == count, "invalid profile")?
+    p
+}
+
+fn worker_config(p: WorkerProfile) -> str {
+    "listen=127.0.0.1:${p.port}\nworkers=${p.workers}\n"
+}
+
+fn worker_declaration(p: WorkerProfile) -> str {
+    let file: Resource = .file { name: "worker.conf", text: worker_config(p) }
+    std.json.encode(file)
+}
+
+@derive(Copy, Eq)
+enum WorkerPlan { Begin, Inspect, Publish, Restore, Changed, Unconfirmed, Blocked }
+
+fn worker_plan(saved: Option<WorkerState>, want: WorkerProfile) -> WorkerPlan {
+    let .Some(s) = saved else { return .Begin }
+    match s.phase {
+        .Verified => if s.target == want { .Inspect } else { .Begin }
+        .Prepared => if s.target == want { .Publish } else { .Changed }
+        .Restoring => .Restore
+        .Starting | .Returning => .Unconfirmed
+        .Review => .Blocked
+    }
+}
+
+test "worker rejection and outstanding restart block a different request" {
+    let a = WorkerProfile { port: 51000, workers: 1 }
+    let b = WorkerProfile { port: 52000, workers: 4 }
+    let s = WorkerState { phase: .Prepared, target: b, previous: .Some(a) }
+    assert worker_plan(.Some(s), a) == .Changed
+    assert worker_plan(.Some(s), b) == .Publish
+    for phase in [WorkerPhase.Starting, WorkerPhase.Returning, WorkerPhase.Review] {
+        s.phase = phase
+        for profile in [a, b] {
+            assert worker_plan(.Some(s), profile) == (if phase == .Review { .Blocked } else { .Unconfirmed })
+        }
+    }
+}

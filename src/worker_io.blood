@@ -1,0 +1,210 @@
+namespace lab
+
+struct WorkerRequest { root: str, want: WorkerProfile, fault: str, cut: str }
+
+fn worker_exec(program: str, args: Vec<str>, timeout: u64) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = timeout
+    let out = std.sys.run_bytes(cmd, 2048)?
+    require(!out.timed_out && !out.truncated, "worker command limit")?
+    move out
+}
+
+fn worker_call(args: Vec<str>) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    worker_exec(".lab/worker", args, 7_000_000_000)?
+}
+
+priv fn worker_cut(req: WorkerRequest, point: str)
+    needs { std.sys.Process } fails { std.os.Errno } {
+    if req.cut == point || (req.cut == "" && req.fault == "interrupt" && point == "after-publish") {
+        std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9)?
+    }
+}
+
+priv fn worker_read(path: str) -> str needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { return "" }
+    read_regular(path, 65536, .Record)?.to_str()?
+}
+
+fn worker_load(root: str) -> Option<WorkerState> needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let path = "$root-control/state"
+    let text = worker_read(path)?
+    if text == "" { return .None }
+    let decoded: Option<WorkerState> = try std.json.decode(text)
+    let .Some(s) = decoded else { fail Rejected { reason: "damaged worker record" } }
+    require(std.json.encode(s) == text && worker_valid(s.target), "invalid worker record")?
+    if s.previous is .Some(p) { require(worker_valid(p), "invalid previous profile")? }
+    if s.retired is .Some(p) { require(worker_valid(p), "invalid retired profile")? }
+    .Some(s)
+}
+
+priv fn worker_write(req: WorkerRequest, path: str, text: str, label: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    worker_cut(req, "before-$label")?
+    let staged = std.sys.AtomicFile.create(path, 384)?
+    let bytes = std.bytes.of_str(text)
+    let error: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, bytes.view_of())?
+        .None
+    } catch { e => .Some(move e) }
+    match error {
+        .Some(e) => { std.sys.AtomicFile.abort(move staged); fail e }
+        .None => {}
+    }
+    std.sys.AtomicFile.commit_durable(move staged, .Stable)?
+    worker_cut(req, "after-$label")?
+    require(worker_read(path)? == text, "worker write mismatch")?
+}
+
+priv fn worker_save(req: WorkerRequest, s: WorkerState, label: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    worker_write(req, "${req.root}-control/state", std.json.encode(s), label)?
+}
+
+priv fn worker_publish(req: WorkerRequest, profile: WorkerProfile, prefix: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let path = "${req.root}/desired.json"
+    let raw = worker_declaration(profile)
+    if worker_read(path)? != raw { worker_write(req, path, raw, "${prefix}declare")? }
+    worker_cut(req, "before-${prefix}publish")?
+    let result = resource_command(["resource", "apply", req.root.clone()])
+    require(result.result == .current || result.result == .applied, "worker publication refused")?
+    worker_cut(req, "after-${prefix}publish")?
+}
+
+priv fn worker_observe(port: u16, expected: str, inspecting: bool) -> bool
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected, std.Malformed } {
+    let out = worker_call(["observe", "$port"])?
+    if inspecting { require(out.status == .Code(0) && out.stderr.len() == 0, "unconfirmed observation")? }
+    out.status == .Code(0) && out.stderr.len() == 0 && std.text.from_utf8(out.stdout)? == expected
+}
+
+priv fn worker_matches(root: str, p: WorkerProfile, old: Option<WorkerProfile>, inspecting: bool) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    if worker_read("$root/desired.json")? != worker_declaration(p) ||
+        resource_command(["resource", "check", root.clone()]).result != .current { return false }
+    if !worker_observe(p.port, worker_config(p), inspecting)? { return false }
+    if old is .Some(prior) && prior.port != p.port { return worker_observe(prior.port, "refused\n", inspecting)? }
+    true
+}
+
+priv fn worker_restart(req: WorkerRequest, restoring: bool) -> bool
+    needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let label = if restoring { "restore-restart" } else { "restart" }
+    let args: Vec<str> = ["restart", req.root.clone()]
+    if req.fault == "restore" { args.push("fail") }
+    else if !restoring && req.fault != "normal" && req.fault != "interrupt" { args.push(req.fault.clone()) }
+    let dir = "${req.root}/manager"
+    let prior = std.sys.Fs.read_text("$dir/request")?
+    worker_cut(req, "before-$label")?
+    let out = worker_call(args)?
+    worker_cut(req, "after-$label")?
+    let token = std.sys.Fs.read_text("$dir/request")?
+    let answer = std.sys.Fs.read_text("$dir/reply")?
+    require(token != prior && (answer == "$token ok" || answer == "$token failed"), "unconfirmed manager action")?
+    out.status == .Code(0) && answer == "$token ok" && out.stdout.len() == 0 && out.stderr.len() == 0
+}
+
+priv fn worker_restore(req: WorkerRequest, state: WorkerState) -> str
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let s = state
+    let .Some(old) = s.previous else {
+        s.phase = .Review
+        s.recovery = .NoPrevious
+        worker_save(req, s, "review")?
+        return "no_previous"
+    }
+    worker_publish(req, old, "restore-")?
+    s.phase = .Returning
+    worker_save(req, s, "returning")?
+    let other: Option<WorkerProfile> = if old.port == s.target.port { s.retired } else { .Some(s.target) }
+    let restored = worker_restart(req, true)? && worker_matches(req.root, old, other, false)?
+    s.phase = .Review
+    s.recovery = if restored { .RolledBack } else { .RestoreFailed }
+    worker_save(req, s, "review")?
+    if restored { "rolled_back" } else { "restore_failed" }
+}
+
+fn reconcile_worker(req: WorkerRequest) -> str
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let control = "${req.root}-control"
+    let lock = lock_root(control)?
+    defer std.sys.close_quiet(move lock)
+    let root = open_root(req.root)?
+    defer std.sys.close_quiet(move root)
+    let manager = open_root("${req.root}/manager")?
+    defer std.sys.close_quiet(move manager)
+    for entry in std.sys.Fs.list(control)? {
+        require(entry.name == "state" && std.sys.Fs.lstat("$control/state")?.kind == .File, "control residue")?
+    }
+    let saved = worker_load(req.root)?
+    let s = WorkerState { phase: .Prepared, target: req.want, previous: .None }
+    if saved is .Some(record) {
+        match worker_plan(saved, req.want) {
+            .Unconfirmed => return "unconfirmed"
+            .Blocked => return "review"
+            .Changed => return "changed_intent"
+            .Restore => return worker_restore(req, record)?
+            .Publish => s = record
+            .Inspect => {
+                if worker_matches(req.root, req.want, record.retired, true)? { return "current" }
+                s.previous = .Some(record.target)
+                s.retired = record.retired
+            }
+            .Begin => {
+                s.previous = .Some(record.target)
+                s.retired = if record.target.port == req.want.port { record.retired } else { s.previous }
+            }
+        }
+    }
+    if saved != .Some(s) { worker_save(req, s, "intent")? }
+    worker_publish(req, req.want, "")?
+    s.phase = .Starting
+    worker_save(req, s, "starting")?
+    if !worker_restart(req, false)? { s.cause = .Activation }
+    else if !worker_matches(req.root, s.target, s.retired, false)? { s.cause = .Verification }
+    else {
+        s.phase = .Verified
+        worker_save(req, s, "verified")?
+        return "applied"
+    }
+    s.phase = .Restoring
+    worker_save(req, s, "restoring")?
+    worker_restore(req, s)?
+}
+
+pub fn worker_writer.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let args = std.os.args()
+        require(args.len() >= 3 && args.len() <= 5, "worker-writer ROOT PORT WORKERS [normal|fail|verify|restore|skip|interrupt [CUT]]")?
+        let fault = if args.len() >= 4 { args[3].clone() } else { "normal" }
+        require(fault == "normal" || fault == "fail" || fault == "verify" || fault == "restore" ||
+            fault == "skip" || fault == "interrupt", "invalid fault")?
+        let want = worker_profile(args[1], args[2]) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+        }
+        let cut = if args.len() == 5 { args[4].clone() } else { "" }
+        let result = reconcile_worker(WorkerRequest { root: args[0].clone(), want, fault, cut }) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln("review: $reason"); fail Rejected { reason } }
+            std.sys.IoError { kind, path } => {
+                if kind == .WouldBlock { std.sys.Stdio.eprintln("worker busy") }
+                fail std.sys.IoError { kind, path }
+            }
+            _ => ?
+        }
+        std.sys.Stdio.write_out("$result\n")?
+    }
+}

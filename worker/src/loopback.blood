@@ -1,0 +1,131 @@
+namespace worker
+
+struct Rejected { reason: str }
+
+fn require(ok: bool, reason: str) fails { Rejected } {
+    if !ok { fail Rejected { reason: reason.clone() } }
+}
+
+@derive(Copy)
+struct Profile { port: u16, workers: u64 }
+
+fn config(p: Profile) -> str {
+    "listen=127.0.0.1:${p.port}\nworkers=${p.workers}\n"
+}
+
+fn port_number(text: str) -> u16 fails { Rejected } {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    let .Some(port) = n else { fail Rejected { reason: "invalid port" } }
+    require(port >= 1024 && port <= 65535 && text == "$port", "expected unprivileged port")?
+    port.to_u16()
+}
+
+fn decode(text: str) -> Profile fails { Rejected } {
+    let lines = std.text.split(text, "\n")
+    require(lines.len() == 3, "invalid line count")?
+    let port: Option<str> = try std.text.strip_prefix(lines[0], "listen=127.0.0.1:")
+    let .Some(number) = move port else { fail Rejected { reason: "expected loopback" } }
+    let digits: Option<str> = try std.text.strip_prefix(lines[1], "workers=")
+    let .Some(value) = move digits else { fail Rejected { reason: "missing workers" } }
+    let count: Option<u64> = try std.num.parse_u64(value)
+    let .Some(workers) = count else { fail Rejected { reason: "invalid workers" } }
+    let profile = Profile { port: port_number(number)?, workers }
+    require(workers >= 1 && workers <= 64 && config(profile) == text, "invalid configuration")?
+    profile
+}
+
+fn ports() -> (u16, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(0)
+    let options = std.sys.ListenOptions { backlog: 1 }
+    let first = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move second)
+    (std.sys.Net.local_port(first)?, std.sys.Net.local_port(second)?)
+}
+
+fn owned(wait_ns: u64) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(1)
+    let _ = std.sys.read_fd_within(0, "owner", mut bytes, wait_ns, false) catch {
+        e => { if e.kind == .TimedOut { return true }; fail e }
+    }
+    false
+}
+
+fn serve(root: str, corrupt: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    require(owned(0)?, "missing supervisor")?
+    let file = std.sys.Fs.open("$root/worker.conf", .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file)?
+    require(stat.kind == .File && stat.nlink == 1 && stat.len <= 64, "invalid worker file")?
+    let bytes = std.bytes.Bytes.with_capacity(64)
+    require(std.sys.Fs.read_at(file, 0, stat.len, mut bytes)? == stat.len, "short config")?
+    let loaded = decode(bytes.to_str()?)?
+    let response = std.bytes.Bytes.with_capacity(64)
+    response.push_str(config(loaded))
+    if corrupt { response.push_str("extra\n") }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(loaded.port), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Stdio.write_out("R")?
+    while owned(0)? {
+        let client = std.sys.Net.accept_nonblocking(listener) catch {
+            e => {
+                if e.kind != .WouldBlock { fail e }
+                if !owned(2_000_000)? { return }
+                continue
+            }
+        }
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, response.view_of()) catch {
+            e => {
+                if e.kind == .BrokenPipe || e.kind == .WouldBlock || e.kind == (.Other { code: std.os.ECONNRESET }) {
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+}
+
+fn observe(port: u16) -> str needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0i64, nsec: 250_000_000i64 })
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout) catch {
+        e => {
+            if e.kind == (.Other { code: std.os.ECONNREFUSED }) { return "refused\n" }
+            fail e
+        }
+    }
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.set_nonblocking(client, true)?
+    let start = std.sys.Clock.now()
+    let response = std.bytes.Bytes.with_capacity(64)
+    while std.sys.Clock.now() - start < 500_000_000 && response.len() < 64 {
+        let n = std.sys.Net.recv_upto(client, mut response, 64 - response.len()) catch {
+            e => {
+                if e.kind != .WouldBlock { fail e }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        if n == 0 {
+            let profile = decode(response.to_str()?)?
+            require(profile.port == port, "unexpected port")?
+            return config(profile)
+        }
+    }
+    fail Rejected { reason: "response deadline or size exceeded" }
+}
+
+test "one canonical loopback response" {
+    let valid = "listen=127.0.0.1:65535\nworkers=64\n"
+    assert config(decode(valid)?) == valid
+    for bad in ["", "$valid!", "listen=0.0.0.0:50000\nworkers=1\n", "listen=127.0.0.1:65536\nworkers=1\n",
+        "listen=127.0.0.1:50000\nworkers=01\n", "listen=127.0.0.1:50000\nworkers=65\n"] {
+        let result: Option<Profile> = try decode(bad)
+        assert result is .None
+    }
+}
