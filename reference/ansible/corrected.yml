@@ -1,354 +1,118 @@
 ---
-- name: Worker fixture corrected Ansible baseline
+- name: Reconcile the file and its running consumer
   hosts: localhost
   connection: local
   gather_facts: false
   become: false
+  vars_files: [fixture.yml]
   vars:
-    checkout_root: "{{ playbook_dir | dirname | dirname }}"
-    root_value: "{{ root | default('') }}"
-    root_parent: "{{ (root | default('')) | regex_replace('/service$', '') }}"
-    control: "{{ root | default('') }}-control"
-    root_abs: "{{ checkout_root }}/{{ root_value }}"
-    root_parent_abs: "{{ checkout_root }}/{{ root_parent }}"
-    control_abs: "{{ checkout_root }}/{{ control }}"
-    port_value: "{{ port | default('') }}"
-    workers_value: "{{ workers | default('') }}"
-    fault_name: "{{ fault | default('normal') }}"
+    verified: "{{ control }}/verified.json"
+    pending: "{{ control }}/pending.json"
+    review: "{{ control }}/review.json"
+    candidate: {port: "{{ worker_port }}", workers: "{{ workers }}", config: "{{ desired }}"}
   tasks:
-    - name: validate fixture inputs
+    - ansible.builtin.import_tasks: guard.yml
+    - name: Validate the requested profile and stop on outstanding review
       ansible.builtin.assert:
         that:
-          - "root_value is string"
-          - "(root_value | string) is match('^[.]lab/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*service$')"
-          - "(port_value | string) is match('^[0-9]+$')"
-          - "(port_value | string) == (port_value | int | string)"
-          - "(port_value | int) >= 1024"
-          - "(port_value | int) <= 65535"
-          - "(workers_value | string) is match('^[0-9]+$')"
-          - "(workers_value | string) == (workers_value | int | string)"
-          - "(workers_value | int) >= 1"
-          - "(workers_value | int) <= 64"
-          - "fault_name is string"
-          - "fault_name in ['normal', 'fail', 'verify', 'restore', 'skip', 'interrupt']"
-          - "inventory_hostname == 'localhost'"
-        fail_msg: "invalid extra vars: require relative root .lab/.../service, canonical port 1024-65535, canonical workers 1-64, fault, and localhost inventory"
+          - worker_port | string == worker_port | int | string and 1024 <= worker_port | int <= 65535
+          - workers | string == workers | int | string and 1 <= workers | int <= 64
+          - review is not exists
+          - pending is not exists or lookup('ansible.builtin.file', pending) | from_json == candidate
 
-    - name: read current uid
+    - name: Save the previous verified profile for recovery
+      ansible.builtin.set_fact:
+        previous: "{{ lookup('ansible.builtin.file', verified) | from_json if verified is file else {} }}"
+
+    - name: Ask the running worker for its loaded configuration
       ansible.builtin.command:
-        argv: [id, -u]
-      register: current_uid_result
+        argv: [".lab/worker", "observe", "{{ worker_port }}"]
+        chdir: "{{ checkout }}"
+        strip_empty_ends: false
+      register: loaded
       changed_when: false
-      check_mode: false
 
-    - name: record current uid
-      ansible.builtin.set_fact:
-        current_uid_num: "{{ current_uid_result.stdout | trim | int }}"
-
-    - name: inspect fixture root
-      ansible.builtin.stat:
-        path: "{{ root_abs }}"
-        follow: false
-        get_checksum: false
-      register: root_check
-
-    - name: inspect fixture root parent
-      ansible.builtin.stat:
-        path: "{{ root_parent_abs }}"
-        follow: false
-        get_checksum: false
-      register: root_parent_check
-
-    - name: inspect worker config path
-      ansible.builtin.stat:
-        path: "{{ root_abs }}/worker.conf"
-        follow: false
-        get_checksum: false
-      register: conf_check
-
-    - name: inspect fixture manager directory
-      ansible.builtin.stat:
-        path: "{{ root_abs }}/manager"
-        follow: false
-        get_checksum: false
-      register: manager_check
-
-    - name: inspect control directory
-      ansible.builtin.stat:
-        path: "{{ control_abs }}"
-        follow: false
-        get_checksum: false
-      register: control_check
-
-    - name: inspect worker CLI
-      ansible.builtin.stat:
-        path: "{{ checkout_root }}/.lab/worker"
-        follow: false
-        get_checksum: false
-      register: worker_cli_check
-
-    - name: require private fixture paths
-      ansible.builtin.assert:
-        that:
-          - "root_parent_check.stat.exists and root_parent_check.stat.isdir and not root_parent_check.stat.islnk and root_parent_check.stat.uid == current_uid_num"
-          - "root_check.stat.exists and root_check.stat.isdir and not root_check.stat.islnk and root_check.stat.uid == current_uid_num and root_check.stat.mode == '0700'"
-          - "not (conf_check.stat.exists | default(false)) or (conf_check.stat.isreg and not conf_check.stat.islnk and conf_check.stat.nlink == 1 and conf_check.stat.uid == current_uid_num and conf_check.stat.size <= 64 and not conf_check.stat.wgrp and not conf_check.stat.woth)"
-          - "manager_check.stat.exists and manager_check.stat.isdir and not manager_check.stat.islnk and manager_check.stat.uid == current_uid_num and manager_check.stat.mode == '0700'"
-          - "not (control_check.stat.exists | default(false)) or (control_check.stat.isdir and not control_check.stat.islnk and control_check.stat.uid == current_uid_num and control_check.stat.mode == '0700')"
-          - "worker_cli_check.stat.exists and worker_cli_check.stat.isreg and not worker_cli_check.stat.islnk and worker_cli_check.stat.uid == current_uid_num and worker_cli_check.stat.xusr"
-        fail_msg: "refusing fixture: root/control/manager must be owner-only 0700 directories under .lab, worker.conf must be a private regular file if present, and .lab/worker must be executable"
-
-    - name: inspect review marker
-      ansible.builtin.stat:
-        path: "{{ control_abs }}/review.json"
-        follow: false
-        get_checksum: false
-      register: review_check
-
-    - name: inspect verified state
-      ansible.builtin.stat:
-        path: "{{ control_abs }}/verified.json"
-        follow: false
-        get_checksum: false
-      register: verified_check
-
-    - name: inspect pending state
-      ansible.builtin.stat:
-        path: "{{ control_abs }}/pending.json"
-        follow: false
-        get_checksum: false
-      register: pending_check
-
-    - name: require private control state files
-      ansible.builtin.assert:
-        that:
-          - "not (review_check.stat.exists | default(false)) or (review_check.stat.isreg and not review_check.stat.islnk and review_check.stat.uid == current_uid_num and review_check.stat.size <= 4096 and not review_check.stat.wgrp and not review_check.stat.woth)"
-          - "not (verified_check.stat.exists | default(false)) or (verified_check.stat.isreg and not verified_check.stat.islnk and verified_check.stat.uid == current_uid_num and verified_check.stat.size <= 4096 and not verified_check.stat.wgrp and not verified_check.stat.woth)"
-          - "not (pending_check.stat.exists | default(false)) or (pending_check.stat.isreg and not pending_check.stat.islnk and pending_check.stat.uid == current_uid_num and pending_check.stat.size <= 4096 and not pending_check.stat.wgrp and not pending_check.stat.woth)"
-        fail_msg: "refusing fixture: control state files must be owner-only regular files"
-
-    - name: stop for durable review
-      ansible.builtin.fail:
-        msg: "durable review required before mutation: {{ control }}/review.json exists"
-      when: review_check.stat.exists
-
-    - name: compose desired configuration
-      ansible.builtin.set_fact:
-        desired_config: "listen=127.0.0.1:{{ port_value | int }}\nworkers={{ workers_value | int }}\n"
-
-    - name: read saved verified state
-      ansible.builtin.slurp:
-        path: "{{ control_abs }}/verified.json"
-      register: verified_raw
-      when: verified_check.stat.exists
-
-    - name: parse previous verified state
-      ansible.builtin.set_fact:
-        previous_verified: "{{ (verified_raw.content | b64decode | from_json) if verified_check.stat.exists else none }}"
-
-    - name: validate previous verified state
-      ansible.builtin.assert:
-        that:
-          - "previous_verified is mapping"
-          - "previous_verified.port is defined"
-          - "previous_verified.workers is defined"
-          - "previous_verified.config is defined"
-          - "previous_verified.config is string"
-        fail_msg: "refusing malformed verified state; preserve {{ control }} for review"
-      when: verified_check.stat.exists
-
-    - name: read current worker configuration
-      ansible.builtin.slurp:
-        path: "{{ root_abs }}/worker.conf"
-      register: worker_conf_raw
-      when: conf_check.stat.exists
-
-    - name: observe loaded generation for requested port
-      ansible.builtin.command:
-        argv: [".lab/worker", "observe", "{{ port_value | string }}"]
-        chdir: "{{ checkout_root }}"
-      register: loaded_before
-      changed_when: false
-      failed_when: false
-      check_mode: false
-
-    - name: compare disk and loaded state
-      ansible.builtin.set_fact:
-        disk_matches: "{{ conf_check.stat.exists and ((worker_conf_raw.content | default('') | b64decode) == desired_config) and conf_check.stat.mode == '0600' }}"
-        loaded_before_matches: "{{ loaded_before.rc == 0 and (loaded_before.stdout | trim) == (desired_config | trim) }}"
-        previous_matches: "{{ (previous_verified.config == desired_config and (previous_verified.port | int) == (port_value | int) and (previous_verified.workers | int) == (workers_value | int)) if previous_verified is not none else false }}"
-
-    - name: classify convergence work
-      ansible.builtin.set_fact:
-        needs_publish: "{{ not disk_matches }}"
-        needs_restart: "{{ not loaded_before_matches }}"
-        noop: "{{ loaded_before_matches and disk_matches and not pending_check.stat.exists and previous_matches }}"
-
-    - name: ensure private control directory
-      ansible.builtin.file:
-        path: "{{ control_abs }}"
-        state: directory
-        mode: "0700"
-      when: not noop
-
-    - name: clear interrupted-run markers
-      ansible.builtin.file:
-        path: "{{ item }}"
-        state: absent
-      loop:
-        - "{{ control_abs }}/interrupt.marker"
-        - "{{ control_abs }}/interrupt.release"
-      when: not noop
-
-    - name: converge worker with verified recovery
-      when: not noop
+    - name: Publish and confirm the change
+      when: >-
+        previous != candidate or pending is file or loaded.stdout != desired or config is not file
+        or lookup('ansible.builtin.file', config, rstrip=false) != desired
       block:
-        - name: mark publication stage
-          ansible.builtin.set_fact:
-            stage: publish
-
-        - name: record pending activation before mutation
+        - name: Persist the intended change
           ansible.builtin.copy:
-            dest: "{{ control_abs }}/pending.json"
-            content: "{{ {'port': port_value | int, 'workers': workers_value | int, 'config': desired_config} | to_nice_json }}\n"
+            dest: "{{ pending }}"
+            content: "{{ candidate | to_json }}\n"
             mode: "0600"
-          when: needs_publish or needs_restart
-
-        - name: publish desired worker configuration
+        - name: Publish the requested configuration
           ansible.builtin.copy:
-            dest: "{{ root_abs }}/worker.conf"
-            content: "{{ desired_config }}"
+            dest: "{{ config }}"
+            content: "{{ desired }}"
             mode: "0600"
-          when: needs_publish
-
-        - name: announce interruption point
+        - ansible.builtin.include_tasks: interrupt.yml
+          when: fault == 'interrupt'
+        - name: Block retries across an unconfirmed restart
           ansible.builtin.copy:
-            dest: "{{ control_abs }}/interrupt.marker"
-            content: "published\n"
+            dest: "{{ review }}"
+            content: '{"reason":"unconfirmed"}'
             mode: "0600"
-          when: fault_name == 'interrupt'
-
-        - name: wait for interrupt release or parent abort
-          ansible.builtin.wait_for:
-            path: "{{ control_abs }}/interrupt.release"
-            state: present
-            timeout: 30
-            sleep: 1
-          when: fault_name == 'interrupt'
-
-        - name: mark restart stage
-          ansible.builtin.set_fact:
-            stage: restart
-
-        - name: restart requested generation
+        - name: Restart when the loaded state differs
           ansible.builtin.command:
-            argv: [".lab/worker", "restart", "{{ root_value }}"]
-            chdir: "{{ checkout_root }}"
-          register: restart_plain_result
-          when: needs_restart and fault_name in ['normal', 'interrupt']
-
-        - name: restart requested generation with planted fault
+            argv: "{{ restart + injection }}"
+            chdir: "{{ checkout }}"
+          when: loaded.stdout != desired
+        - name: Verify the running generation
           ansible.builtin.command:
-            argv: [".lab/worker", "restart", "{{ root_value }}", "{{ 'fail' if fault_name in ['fail', 'restore'] else fault_name }}"]
-            chdir: "{{ checkout_root }}"
-          register: restart_fault_result
-          when: needs_restart and fault_name not in ['normal', 'interrupt']
-
-        - name: mark verification stage
-          ansible.builtin.set_fact:
-            stage: verify
-
-        - name: observe requested generation on loopback
-          ansible.builtin.command:
-            argv: [".lab/worker", "observe", "{{ port_value | string }}"]
-            chdir: "{{ checkout_root }}"
-          register: loaded_after
+            argv: [".lab/worker", "observe", "{{ worker_port }}"]
+            chdir: "{{ checkout }}"
+            strip_empty_ends: false
+          register: observed
           changed_when: false
-          failed_when: false
-          check_mode: false
-
-        - name: require requested generation to be served
-          ansible.builtin.assert:
-            that:
-              - "loaded_after.rc == 0"
-              - "(loaded_after.stdout | trim) == (desired_config | trim)"
-            fail_msg: "requested generation is not served on port {{ port_value }}"
-
-        - name: mark commit stage
-          ansible.builtin.set_fact:
-            stage: commit
-
-        - name: record verified generation
+          failed_when: observed.rc != 0 or observed.stdout != desired
+        - name: Record the verified profile
           ansible.builtin.copy:
-            dest: "{{ control_abs }}/verified.json"
-            content: "{{ {'port': port_value | int, 'workers': workers_value | int, 'config': desired_config} | to_nice_json }}\n"
+            dest: "{{ verified }}"
+            content: "{{ candidate | to_json }}\n"
             mode: "0600"
-          when: not previous_matches
-
-        - name: clear pending activation after verified convergence
-          ansible.builtin.file:
-            path: "{{ control_abs }}/pending.json"
-            state: absent
-          when: pending_check.stat.exists or needs_publish or needs_restart
-
-        - name: clear interrupt marker after verified convergence
+        - name: Clear completed work
           ansible.builtin.file:
             path: "{{ item }}"
             state: absent
-          loop:
-            - "{{ control_abs }}/interrupt.marker"
-            - "{{ control_abs }}/interrupt.release"
-          when: fault_name == 'interrupt'
-
+          loop: ["{{ pending }}", "{{ control }}/interrupt.marker", "{{ review }}"]
       rescue:
-        - name: restore previous verified configuration
+        - name: Restore the last verified file
           ansible.builtin.copy:
-            dest: "{{ root_abs }}/worker.conf"
-            content: "{{ previous_verified.config }}"
+            dest: "{{ config }}"
+            content: "{{ previous.config }}"
             mode: "0600"
-          register: restore_copy
-          ignore_errors: true
-          when: previous_verified is not none
-
-        - name: restart previous verified generation
+          when: previous | length > 0
+        - name: Restart the previous generation
           ansible.builtin.command:
-            argv: [".lab/worker", "restart", "{{ root_value }}"]
-            chdir: "{{ checkout_root }}"
-          register: restore_restart_plain
-          ignore_errors: true
-          when: previous_verified is not none and fault_name != 'restore'
-
-        - name: restart previous verified generation with planted restoration fault
+            argv: "{{ restart + (['fail'] if fault == 'restore' else []) }}"
+            chdir: "{{ checkout }}"
+          register: rollback
+          failed_when: false
+          when: previous | length > 0
+        - name: Verify restoration independently
           ansible.builtin.command:
-            argv: [".lab/worker", "restart", "{{ root_value }}", "fail"]
-            chdir: "{{ checkout_root }}"
-          register: restore_restart_fault
-          ignore_errors: true
-          when: previous_verified is not none and fault_name == 'restore'
-
-        - name: observe previous verified generation
-          ansible.builtin.command:
-            argv: [".lab/worker", "observe", "{{ previous_verified.port | string }}"]
-            chdir: "{{ checkout_root }}"
-          register: restore_observe
+            argv: [".lab/worker", "observe", "{{ previous.port }}"]
+            chdir: "{{ checkout }}"
+            strip_empty_ends: false
+          register: restored
+          failed_when: false
           changed_when: false
-          ignore_errors: true
-          when: previous_verified is not none
-
-        - name: evaluate restoration outcome
-          ansible.builtin.set_fact:
-            restore_ok: "{{ (not (restore_copy.failed | default(true)) and (restore_restart_plain.rc | default(restore_restart_fault.rc | default(1))) == 0 and (restore_observe.rc | default(1)) == 0 and (restore_observe.stdout | default('') | trim) == (previous_verified.config | default('') | trim)) if previous_verified is not none else false }}"
-
-        - name: classify durable review
-          ansible.builtin.set_fact:
-            review_reason: "{{ ('restoration_failed' if not restore_ok else ((stage | default('unknown')) ~ '_failed_previous_restored')) if previous_verified is not none else 'review_without_previous_verified' }}"
-
-        - name: write durable review record
+          when: previous | length > 0
+        - name: Retain the failed change and restoration outcome
           ansible.builtin.copy:
-            dest: "{{ control_abs }}/review.json"
+            dest: "{{ review }}"
             mode: "0600"
-            content: "{{ {'reason': review_reason, 'fault': fault_name, 'stage': stage | default('unknown'), 'failed_task': (ansible_failed_task | default({})).name | default(''), 'failed_message': (ansible_failed_result | default({})).msg | default(''), 'failed_rc': (ansible_failed_result | default({})).rc | default(none), 'failed_stdout': (ansible_failed_result | default({})).stdout | default(''), 'failed_stderr': (ansible_failed_result | default({})).stderr | default(''), 'observed_after': {'rc': (loaded_after | default({})).rc | default(none), 'stdout': (loaded_after | default({})).stdout | default(''), 'stderr': (loaded_after | default({})).stderr | default('')}, 'requested': {'port': port_value | int, 'workers': workers_value | int, 'config': desired_config}, 'previous': previous_verified, 'restore': {'attempted': previous_verified is not none, 'copy_failed': ((restore_copy.failed | default(true)) if previous_verified is not none else false), 'restart_rc': restore_restart_plain.rc | default(restore_restart_fault.rc | default(none)), 'observe_rc': restore_observe.rc | default(none), 'observe_stdout': restore_observe.stdout | default(''), 'verified': restore_ok}} | to_nice_json }}\n"
-
-        - name: stop for durable review
-          ansible.builtin.fail:
-            msg: "worker activation stopped for durable review ({{ review_reason }}): inspect {{ control }}/review.json and {{ root_value }}"
+            content: "{{ record | to_json }}\n"
+          vars:
+            record:
+              requested: "{{ candidate }}"
+              previous: "{{ previous }}"
+              stage: "{{ ansible_failed_task.name }}"
+              reason: >-
+                {{ 'no_previous' if not previous else
+                   'rolled_back' if rollback.rc == 0 and restored.rc == 0 and restored.stdout == previous.config
+                   else 'restoration_failed' }}
+        - ansible.builtin.fail:
+            msg: "Review the failed change and restoration outcome."
