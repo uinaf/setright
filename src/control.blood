@@ -1,0 +1,105 @@
+namespace lab
+
+@derive(Copy, std.Eq, std.Json)
+struct Work { launches: u64 = 0, writes: u64 = 0, bytes: u64 = 0 }
+
+@derive(std.Json)
+struct Report { result: str, work: Work }
+
+fn write(mut work: Work, dir: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/live", value)?
+    work.writes += 1
+    work.bytes += value.len()
+}
+
+fn launch(mut work: Work, dir: str) needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let out = std.sys.run_bytes(command("ping", dir)?, 16)?
+    require(out.status == .Code(0) && !out.truncated && out.stdout.len() == 1, "ping")?
+    work.launches += 1
+    work.bytes += out.stdout.len()
+}
+
+enum Step { Ping, Write { text: str }, Read, Delay }
+struct Script { result: str, steps: Vec<Step> = [] }
+
+fn script(name: str, fault: str) -> Script fails { Rejected } {
+    match name {
+        "startup" => Script { result: "ready" }
+        "inspect" => Script { result: "", steps: [.Read] }
+        "check" => Script { result: "preview" }
+        "current" => Script { result: "current", steps: match fault {
+            "extra" => [.Ping]
+            "slow" => [.Delay]
+            _ => []
+        } }
+        "upgrade" => if fault == "false" { Script { result: "current" } } else {
+            Script { result: "upgraded", steps: [.Ping, .Write("v2"), .Ping] }
+        }
+        "rollback" => Script { result: "restored", steps: [.Ping, .Write("v2"), .Ping, .Write("v1"), .Ping] }
+        "resume" => Script { result: "recovered", steps: [.Write("v1"), .Ping] }
+        _ => fail Rejected { reason: "unknown workload" }
+    }
+}
+
+fn workload(name: str, dir: str, fault: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected, std.Malformed } {
+    let plan = script(name, fault)?
+    let work = Work {}
+    let result = plan.result.clone()
+    for step in plan.steps {
+        match step {
+            .Read => result = std.sys.Fs.read_text("$dir/live")?
+            .Ping => launch(mut work, dir)?
+            .Write(text) => write(mut work, dir, text)?
+            .Delay => std.sys.Clock.sleep(std.time.millis(30))
+        }
+    }
+    std.sys.Stdio.write_out(std.json.encode(Report { result, work }))?
+}
+
+struct Case { name: str, result: str, before: str = "v1", after: str = "v1", budget: Work = Work {} }
+
+fn cases() -> Vec<Case> {
+    [
+        Case { name: "startup", result: "ready" },
+        Case { name: "inspect", result: "v1" },
+        Case { name: "check", result: "preview" },
+        Case { name: "current", result: "current" },
+        Case { name: "upgrade", result: "upgraded", after: "v2", budget: Work { launches: 2, writes: 1, bytes: 4 } },
+        Case { name: "rollback", result: "restored", budget: Work { launches: 3, writes: 2, bytes: 7 } },
+        Case { name: "resume", result: "recovered", before: "v2", budget: Work { launches: 1, writes: 1, bytes: 3 } },
+    ]
+}
+
+@derive(Copy)
+enum Observation { Wrong, Excess, Valid { ns: u64 } }
+
+fn trial(c: Case, dir: str, fault: str) -> Observation needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    std.sys.write_text("$dir/live", c.before)?
+    let cmd = command(c.name, dir)?
+    cmd.args.push(fault.clone())
+    let start = std.sys.Clock.now()
+    let out = std.sys.run_bytes(cmd, 1024)?
+    let elapsed = std.sys.Clock.now() - start
+    require(out.status == .Code(0) && !out.truncated && out.stderr.is_empty(), "fixture ${c.name} status=${out.status}")?
+    let report = std.json.decode<Report>(std.text.from_utf8(out.stdout)?) catch {
+        _ => fail Rejected { reason: "invalid report" }
+    }
+    let disk = std.sys.Fs.read_text("$dir/live")?
+    if fault != "clean" && fault != "slow" {
+        std.sys.write_text("$dir/../$fault.json", std.json.encode(report))?
+    }
+    if disk != c.after || report.result != c.result || std.sys.Fs.list(dir)?.len() != 1 { return .Wrong }
+    if report.work != c.budget { return .Excess }
+    .Valid(elapsed)
+}
+
+fn sample(c: Case, dir: str, fault: str) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    match trial(c, dir, fault)? {
+        .Valid(ns) => ns
+        .Wrong => fail Rejected { reason: "result or disk: ${c.name}/$fault" }
+        .Excess => fail Rejected { reason: "work: ${c.name}/$fault" }
+    }
+}

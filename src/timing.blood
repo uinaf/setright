@@ -1,0 +1,94 @@
+namespace lab
+
+@derive(Copy, std.Json)
+struct Pair { baseline: u64, candidate: u64 }
+
+@derive(Copy, std.Json)
+struct Stats { median: u64, p95: u64, low: u64, high: u64 }
+
+fn stats(move times: Vec<u64>) -> Stats {
+    times.sort()
+    Stats { median: (times[14] + times[15]) / 2, p95: times[28], low: times[0], high: times[29] }
+}
+
+@derive(std.Json)
+struct Series { baseline: Stats, candidate: Stats, losses: u64, noise: u64, pairs: Vec<Pair> }
+
+fn pairs(c: Case, dir: str, fault: str) -> Series needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let data: Vec<Pair> = []
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    let gaps: Vec<u64> = []
+    let losses = 0u64
+    for i in 0..30 {
+        let first = sample(c, dir, if i % 2 == 0 { "clean" } else { fault })?
+        let second = sample(c, dir, if i % 2 == 0 { fault } else { "clean" })?
+        let x = if i % 2 == 0 { first } else { second }
+        let y = if i % 2 == 0 { second } else { first }
+        if y > x { losses += 1 }
+        a.push(x)
+        b.push(y)
+        gaps.push(if x > y { x - y } else { y - x })
+        data.push(Pair { baseline: x, candidate: y })
+    }
+    Series { baseline: stats(move a), candidate: stats(move b), losses, noise: stats(move gaps).p95, pairs: data }
+}
+
+@derive(Copy, std.Eq)
+enum Verdict { Pass, Slow, Noisy }
+
+fn judge(s: Series, margin: u64) -> Verdict {
+    if margin > s.baseline.median || s.baseline.p95 > s.baseline.median * 3 ||
+        s.candidate.p95 > s.candidate.median * 3 { return .Noisy }
+    if s.candidate.median > s.baseline.median + margin {
+        if s.losses >= 24 { return .Slow }
+        return .Noisy
+    }
+    .Pass
+}
+
+fn measure(c: Case, root: str, label: str, fault: str) -> Series
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let s = pairs(c, "$root/disk", fault)?
+    std.sys.write_text("$root/${c.name}-$label.json", std.json.encode(s))?
+    std.sys.Stdio.eprintln("${c.name} $label ns median=${s.baseline.median}/${s.candidate.median} p95=${s.baseline.p95}/${s.candidate.p95} losses=${s.losses}/30 noise=${s.noise}")
+    s
+}
+
+fn controls(root: str, replay: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let dir = "$root/disk"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    for c in cases() {
+        let first = sample(c, dir, "clean")?
+        let line = "${c.name} first_ns=$first work=${std.json.encode(c.budget)}"
+        std.sys.Stdio.eprintln(line)
+        std.sys.write_text("$root/${c.name}.txt", line)?
+        if c.name == "upgrade" {
+            if replay == "false" { let _ = sample(c, dir, replay)? }
+            require(trial(c, dir, "false")? is .Wrong, "false current escaped")?
+            std.sys.Stdio.eprintln("rejected false current: result/disk")
+        }
+        if c.name == "current" {
+            if replay == "extra" { let _ = sample(c, dir, replay)? }
+            require(trial(c, dir, "extra")? is .Excess, "extra probe escaped")?
+            std.sys.Stdio.eprintln("rejected extra probe: work")
+        }
+    }
+    for c in cases() {
+        let calibration = measure(c, root, "noise", "clean")?
+        let margin = calibration.noise
+        let control = measure(c, root, "identical", "clean")?
+        require(judge(control, margin) == .Pass, "${c.name}: identical failed or inconclusive")?
+        if c.name == "current" {
+            let planted = measure(c, root, "slow", "slow")?
+            let verdict = judge(planted, margin)
+            if replay == "slow" { require(verdict == .Pass, "time: slowdown or inconclusive")? }
+            require(verdict == .Slow, "slowdown missed or inconclusive")?
+            std.sys.Stdio.eprintln("rejected slowdown: paired time")
+        }
+    }
+    std.sys.Fs.remove_tree(dir)?
+}
