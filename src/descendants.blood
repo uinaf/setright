@@ -1,0 +1,72 @@
+namespace lab
+
+fn tree_parent(dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected } {
+    publish_pid("$dir/parent")?
+    let holder = std.sys.spawn_io(command("pipe-holder", dir)?, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true
+    })?
+    await_file("$dir/holder") catch { e => { holder.abort(); fail e } }
+    if dir.ends_with("/overflow") {
+        let block = "01234567890123456789012345678901"
+        std.sys.Stdio.write_out("${block}${block}${block}${block}!") catch { e => { holder.abort(); fail e } }
+    }
+    let _ = holder.wait()?
+    fail Rejected { reason: "holder finished before supervision" }
+}
+
+fn supervise_tree(dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, Rejected } {
+    let cmd = command("tree-parent", dir)?
+    // Keep the EOF witness outside the driver's capture and abort paths.
+    cmd.stderr = .Inherit
+    if dir.ends_with("/cancel") {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true
+        })?
+        await_file("$dir/holder") catch { e => { child.abort(); fail e } }
+        child.abort()
+    } else if dir.ends_with("/timeout") {
+        cmd.timeout_ns = 500_000_000
+        let .Err(error) = try std.sys.run_bytes(cmd, 128) else { fail Rejected { reason: "missing tree timeout" } }
+        if error.kind != .TimedOut { fail error }
+    } else {
+        let out = std.sys.run_bytes(cmd, 128)?
+        require(out.truncated && out.stdout.len() == 128 && !out.timed_out && out.status == .Signal(9), "missing tree overflow")?
+    }
+}
+
+fn descendant_suite(root: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected, std.os.Errno, std.Malformed, std.Overflow } {
+    for mode in ["timeout", "cancel", "overflow"] {
+        let dir = "$root/$mode"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        let start = std.sys.Clock.now()
+        let cmd = command("tree-driver", dir)?
+        cmd.timeout_ns = 3_000_000_000
+        let driver = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true
+        })?
+        let marker = std.bytes.Bytes.with_capacity(1)
+        let n = driver.read_stderr_within(mut marker, 2_000_000_000) catch { e => { driver.abort(); fail e } }
+        let more = driver.read_stderr_within(mut marker, 2_000_000_000) catch {
+            e => {
+                driver.abort()
+                if e.kind == .TimedOut { fail Rejected { reason: "descendant held pipe at $mode" } }
+                fail e
+            }
+        }
+        require(driver.wait()? == .Code(0), "tree driver failed at $mode")?
+        require(n == 1 && marker.to_str()? == "\n" && more == 0, "missing marker or EOF at $mode")?
+        let parent = std.num.parse_u64(std.sys.Fs.read_text("$dir/parent")?)?
+        let holder = std.num.parse_u64(std.sys.Fs.read_text("$dir/holder")?)?
+        require(parent != holder && gone(parent)?, "parent survived $mode")?
+        while !gone(holder)? {
+            require(std.sys.Clock.now() - start < 3_000_000_000, "descendant survived $mode")?
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        let elapsed = std.sys.Clock.now() - start
+        require(elapsed < 3_000_000_000, "slow tree cleanup at $mode")?
+        std.sys.Stdio.eprintln("$mode EOF; parent=$parent holder=$holder gone ns=$elapsed")
+    }
+}
