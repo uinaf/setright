@@ -37,7 +37,9 @@ Use a quiet machine. Each sample includes native startup. The judge checks the r
 work and final directory before comparing times. Each of 30 pairs compares two means
 over eight runs per side. Order alternates within each batch and the starting side
 alternates between batches. JSON retains all 240 raw pairs in order as `samples`.
-The median, p95 and loss count describe the 30 batch pairs.
+The reported median, p95 and loss count describe the 30 batch pairs.
+If p95 exceeds three times the median on either side, for raw runs or batch means,
+the result is inconclusive.
 The median absolute gap between paired identical runs sets the margin for a fresh identical series
 and the planted 4 ms of busy work. Subtract the baseline from the candidate within each pair.
 A regression needs the median of those differences above the margin and at least 24 losses.
