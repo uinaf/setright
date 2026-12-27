@@ -1,0 +1,258 @@
+namespace lab
+
+fn release_probe() needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    require(std.sys.Fs.resolve(".")?.contains("/.lab/run-"), "outside lab")?
+    let mode = std.sys.Fs.read_text("scenario")?
+    let prior = std.sys.Fs.read_text("receipts")?
+    let phase = if prior == "" { "preflight" } else if prior.len() == 1 { "activation" } else { "restoration" }
+    let executable = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    require(executable == std.sys.Fs.resolve("v1")? || executable == std.sys.Fs.resolve("v2")?, "unexpected executable")?
+    append("receipts", if executable.ends_with("/v1") { "1" } else { "2" })?
+    if mode == phase {
+        publish_pid("blocked")?
+        await_file("release")?
+    }
+    if phase == "preflight" && mode == "reject" { fail Rejected { reason: "preflight failed" } }
+    if phase == "activation" && mode != "pass" { fail Rejected { reason: "activation failed" } }
+    if phase == "restoration" && mode == "fail" { fail Rejected { reason: "restoration failed" } }
+    std.sys.Stdio.write_out("ready")?
+}
+
+@derive(Eq)
+struct Witness {
+    old: std.sys.Stat, next: std.sys.Stat, live: Option<std.sys.Stat>,
+    record: Option<std.sys.Stat>, pending: Option<std.sys.Stat>
+}
+
+priv fn entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(std.sys.Fs.lstat(path)?)
+}
+
+priv fn witness(dir: str) -> Witness needs { std.sys.Fs } fails { std.sys.IoError } {
+    Witness {
+        old: std.sys.Fs.lstat("$dir/v1")?, next: std.sys.Fs.lstat("$dir/v2")?,
+        live: entry("$dir/live")?, record: entry("$dir/journal")?, pending: entry("$dir/pending")?
+    }
+}
+
+priv fn replaced(before: Option<std.sys.Stat>, after: Option<std.sys.Stat>) -> bool {
+    let .Some(new) = after else { return false }
+    if new.file_id() is .None { return false }
+    if before is .Some(old) { return old.file_id() is .Some(_) && old.file_id() != new.file_id() }
+    true
+}
+
+priv fn verify_stop(dir: str, initial: Witness, stopped: Witness, phase: str, first: bool)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    require(initial.old == stopped.old && initial.next == stopped.next, "release changed at $phase")?
+    if phase == "preflight" {
+        require(initial == stopped, "preflight mutation")?
+        return
+    }
+    require(replaced(initial.record, stopped.record), "missing record at $phase")?
+    let state = journal_at(dir)?
+    let valid = match phase {
+        "committed" | "recovered" => state is .Verified(_)
+        "failed" => state is .RestoreFailed { .. }
+        "detached" => state is .Detached(_)
+        "restoring" | "restore-link" | "restore-rename" | "restoration" => state is .Restoring { .. }
+        _ => state is .Switching { .. }
+    }
+    require(valid, "wrong journal at $phase")?
+    if phase == "activate-link" || phase == "restore-link" {
+        let target = if phase == "activate-link" { "v2" } else { "v1" }
+        require(std.sys.Fs.read_link("$dir/pending")? == target, "wrong pending link at $phase")?
+    } else {
+        require(stopped.pending is .None, "unexpected pending link at $phase")?
+    }
+    if phase == "switching" || phase == "activate-link" || phase == "discard-pending" {
+        require(initial.live == stopped.live, "premature switch at $phase")?
+    } else if phase == "detach" || phase == "detached" {
+        require(first && stopped.live is .None, "unexpected live at $phase")?
+    } else {
+        let restored = phase == "restore-rename" || phase == "restoration" || phase == "recovered" || phase == "failed"
+        let target = if restored { "v1" } else { "v2" }
+        require(replaced(initial.live, stopped.live) && std.sys.Fs.read_link("$dir/live")? == target, "wrong switch at $phase")?
+    }
+}
+
+priv fn kill_writer(dir: str, phase: str, plant: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, std.Overflow } {
+    let child = std.sys.spawn_io(writer(dir, ""), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true
+    })?
+    let pid = child.pid().to_u64()
+    errdefer {
+        std.sys.write_text("$dir/release", "") catch { _ => std.sys.Stdio.eprintln("probe release failed") }
+    }
+    await_file("$dir/blocked") catch { e => { child.abort(); fail e } }
+    let held = witness(dir) catch { e => { child.abort(); fail e } }
+    if plant {
+        let bytes = std.sys.Fs.read("$dir/journal") catch { e => { child.abort(); fail e } }
+        std.sys.Fs.write("$dir/journal", bytes) catch { e => { child.abort(); fail e } }
+    }
+    let rival = std.sys.run_bytes(writer(dir, ""), 1024) catch { e => { child.abort(); fail e } }
+    std.sys.Process.kill(pid, 9) catch { e => { child.abort(); fail e } }
+    require(child.wait()? == .Signal(9) && gone(pid)?, "writer survived $phase")?
+    let stopped = witness(dir)?
+    let detail = std.text.from_utf8(rival.stderr)?
+    require(rival.status != .Code(0) && detail.starts_with("writer busy\n"), "second writer at $phase: ${rival.status} $detail")?
+    let probe_pid = std.num.parse_u64(std.sys.Fs.read_text("$dir/blocked")?)?
+    require(!gone(probe_pid)?, "probe not running at $phase")?
+    std.sys.write_text("$dir/release", "")?
+    let start = std.sys.Clock.now()
+    while !gone(probe_pid)? {
+        require(std.sys.Clock.now() - start < 4000000000, "probe survived release")?
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    std.sys.Stdio.eprintln("$phase killed writer=$pid probe=$probe_pid gone; rival refused")
+    require(held == stopped, "mutation during blocked $phase")?
+}
+
+priv fn interrupted(root: str, phase: str, first: bool)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, std.Overflow } {
+    let dir = if first { "$root/first-$phase" } else { "$root/$phase" }
+    let blocked = phase == "preflight" || phase == "activation" || phase == "restoration"
+    let mode = if blocked { phase } else if phase == "failed" { "fail" } else if phase == "committed" { "pass" } else { "rollback" }
+    stage(dir, mode, !first)?
+    let initial = witness(dir)?
+    if blocked {
+        kill_writer(dir, phase, false)?
+    } else {
+        if phase == "discard-pending" {
+            let setup = std.sys.run_bytes(writer(dir, "activate-link"), 1024)?
+            require(setup.status == .Signal(9), "pending setup")?
+        }
+        let out = std.sys.run_bytes(writer(dir, phase), 1024)?
+        require(out.status == .Signal(9), "did not kill at $phase")?
+    }
+    let stopped = witness(dir)?
+    verify_stop(dir, initial, stopped, phase, first)?
+    std.sys.write_text("$dir/scenario", "pass")?
+    let missing = Request { dir: dir.clone(), name: "v3" }
+    let before = std.sys.Fs.read_text("$dir/receipts")?
+    let preview = reconcile(missing, false)?
+    require(stopped == witness(dir)? && before == std.sys.Fs.read_text("$dir/receipts")?, "preview changed $phase")?
+    let result = reconcile(missing, true)?
+    let final = witness(dir)?
+    require(initial.old == final.old && initial.next == final.next, "release changed after $phase")?
+    if preview != .RecoveryRequired {
+        require(stopped == final && preview == result, "stable record changed after $phase")?
+    } else {
+        require(replaced(stopped.record, final.record), "missing journal change after $phase")?
+        if !first {
+            if phase == "activate-rename" || phase == "activation" || phase == "restoring" || phase == "restore-link" {
+                require(replaced(stopped.live, final.live), "missing restore rename after $phase")?
+            } else {
+                require(stopped.live == final.live, "extra rename after $phase")?
+            }
+        }
+    }
+    let journal = journal_at(dir)?
+    let after = std.sys.Fs.read_text("$dir/receipts")?
+    require(!std.sys.Fs.exists("$dir/pending")?, "pending after $phase")?
+    if first {
+        require(result == .NoActiveRelease && journal is .Detached(_) && !std.sys.Fs.exists("$dir/live")?, "first install $phase")?
+        require(std.sys.Fs.exists("$dir/v2")? && after == before, "first evidence")?
+    } else {
+        let expected = if phase == "committed" { "v2" } else { "v1" }
+        require(std.sys.Fs.read_link("$dir/live")? == expected, "wrong link after $phase")?
+        if phase == "failed" {
+            require(result == .ReviewRequired && journal is .RestoreFailed { .. } && before == after, "failure lost")?
+        } else {
+            require(journal is .Verified(old) && old.name == expected, "wrong journal after $phase")?
+            if phase == "preflight" || phase == "committed" || phase == "recovered" {
+                require(result == .RejectedCandidate && before == after, "stable state $phase")?
+            } else {
+                require(result == .RecoveredNotApplied && after == "${before}1", "not recovered $phase")?
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("restart $phase first=$first ${std.json.encode(result)} receipts=$after")
+}
+
+fn stage(dir: str, mode: str, installed: bool)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    for name in ["v1", "v2"] {
+        let path = "$dir/$name"
+        let _ = std.sys.Fs.copy_file(std.sys.Process.self_path()?, path)?
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 448)?
+    }
+    std.sys.write_text("$dir/receipts", "")?
+    std.sys.write_text("$dir/scenario", mode)?
+    if installed {
+        let .Present(old) = artifact(dir, "v1")? else { fail Rejected { reason: "missing v1" } }
+        std.sys.Fs.symlink("v1", "$dir/live")?
+        let verified: Journal = .Verified(move old)
+        std.sys.write_text("$dir/journal", std.json.encode(verified))?
+    }
+}
+
+fn writer(dir: str, stop: str) -> std.sys.Command needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = command("writer", dir)?
+    cmd.args.push(stop.clone())
+    cmd.timeout_ns = 10000000000
+    cmd
+}
+
+fn recovery_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, std.Overflow } {
+    activation_controls(root)?
+    let planted = "$root/extra-journal"
+    stage(planted, "activation", true)?
+    try {
+        kill_writer(planted, "activation", true)?
+        fail Rejected { reason: "missed extra journal write" }
+    } catch {
+        Rejected { reason } => {
+            require(reason == "mutation during blocked activation", reason)?
+            std.sys.Stdio.eprintln("rejected redundant journal publication during activation")
+        }
+        _ => ?
+    }
+    let fresh = "$root/fresh"
+    stage(fresh, "pass", false)?
+    require(reconcile(Request { dir: fresh.clone(), name: "v2" }, true)? == .Applied &&
+        journal_at(fresh)? is .Verified(installed) && installed.name == "v2" &&
+        std.sys.Fs.read_link("$fresh/live")? == "v2" && std.sys.Fs.read_text("$fresh/receipts")? == "22", "first install")?
+    for mode in ["pass", "rollback", "fail", "reject"] {
+        let dir = "$root/$mode"
+        stage(dir, mode, true)?
+        let start = std.sys.Clock.now()
+        let out = std.sys.run_bytes(writer(dir, ""), 1024)?
+        let ns = std.sys.Clock.now() - start
+        let text = std.text.from_utf8(out.stdout)?
+        let error = std.text.from_utf8(out.stderr)?
+        let expected: Outcome = match mode {
+            "pass" => .Applied
+            "fail" => .RestoreFailed
+            "reject" => .RejectedCandidate
+            _ => .RolledBack
+        }
+        let receipts = std.sys.Fs.read_text("$dir/receipts")?
+        std.sys.Stdio.eprintln("$mode $text ns=$ns receipts=$receipts error=$error")
+        require(out.status == .Code(0) && text == std.json.encode(expected), "wrong result: $mode")?
+        require(receipts == (if mode == "pass" { "22" } else if mode == "reject" { "2" } else { "221" }), "probe count: $mode")?
+        require(std.sys.Fs.read_link("$dir/live")? == (if mode == "pass" { "v2" } else { "v1" }), "wrong live: $mode")?
+        if mode == "fail" {
+            let before = std.sys.Fs.read_text("$dir/journal")?
+            require(reconcile(Request { dir: dir.clone(), name: "v2" }, true)? == .ReviewRequired, "automatic retry")?
+            require(before == std.sys.Fs.read_text("$dir/journal")? && std.sys.Fs.read_text("$dir/receipts")? == "221", "failure lost")?
+        }
+    }
+    for phase in ["preflight", "activation", "restoration", "switching", "activate-link", "activate-rename",
+        "committed", "discard-pending", "restoring", "restore-link", "restore-rename", "recovered", "failed"] {
+        interrupted(root, phase, false)?
+    }
+    for phase in ["switching", "activate-link", "activate-rename", "activation", "discard-pending", "detach", "detached"] {
+        interrupted(root, phase, true)?
+    }
+    activation_cost(root)?
+}

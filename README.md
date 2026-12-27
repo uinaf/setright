@@ -17,7 +17,7 @@ Each run prints its evidence directory under `.lab`. Keep it until you review th
 Remove the disposable checkout to discard the store and evidence.
 
 CI runs each timing group on a fresh GitHub-hosted macOS runner to limit sustained load.
-Every job runs the full process and correctness controls first. All three must pass.
+Each timing job runs the process and correctness controls first. All three and the recovery job must pass.
 To reproduce one group, append `-- time-local` (startup, inspect, check, current and slowdown),
 `-- time-probes` (upgrade and resume) or `-- time-rollback` (rollback) to the lab command.
 Omit the argument to run all groups in one checkout.
@@ -37,7 +37,28 @@ The fixture appends two-byte versions to `live`. Each probe appends one byte to 
 The judge reads both histories, checks the directory, and compares file identities and metadata.
 It counts version records, probe markers and their payload bytes. These counts exclude judge setup,
 reporting and allocations. They cannot count arbitrary system calls. Crash cases exercise supervision at three fixture phases.
-Product recovery, power loss and live machines remain untested.
+Power loss and live machines remain untested.
+
+## Recovery lab
+
+Run `blood --db .lab/store run -- recovery` in a disposable checkout. It stages copies of the
+native lab binary in private directories. The writer takes a nonblocking directory lock,
+reads the journal and live symlink, then either repairs the interrupted switch or checks
+the candidate. Only the fixture runs these commands. Never use an installed executable.
+
+The lab kills writers during probes and after journal writes, link creation, renames and
+removals. Restart requests a missing v3. A successful restore stops before considering v3.
+Failed restoration preserves the journal and releases for review. Interrupted first install
+detaches only the recorded target. Probe receipts identify which executable actually ran.
+
+The four `*-cost.json` files compare 30 alternating pairs for current, upgrade, rollback
+and failed restoration. Failed restoration uses the synthetic rollback baseline.
+They measure different work: the filesystem run also hashes executables,
+locks the directory and publishes records. Treat these as cost measurements, not a regression gate.
+The standard Blood `fstat` binding needs the package FFI capability for owner checks.
+The package declares no external symbols.
+
+## Synthetic timing controls
 
 Use a quiet machine. Each sample includes native startup. The judge checks the result,
 work and final directory before comparing times. Each of 30 pairs compares two means
