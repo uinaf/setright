@@ -16,6 +16,12 @@ The judge launches copies of itself as fixtures. It gives them an empty environm
 Each run prints its evidence directory under `.lab`. Keep it until you review the result.
 Remove the disposable checkout to discard the store and evidence.
 
+CI runs each timing group on a fresh GitHub-hosted macOS runner to limit sustained load.
+Every job runs the full process and correctness controls first. All three must pass.
+To reproduce one group, append `-- time-local` (startup, inspect, check, current and slowdown),
+`-- time-probes` (upgrade and resume) or `-- time-rollback` (rollback) to the lab command.
+Omit the argument to run all groups in one checkout.
+
 | Change | Check | Expected failure replay |
 | --- | --- | --- |
 | Process ownership | `blood --db .lab/store run` | Each killed parent leaves a probe that must answer before release |
