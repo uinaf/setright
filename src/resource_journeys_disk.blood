@@ -1,0 +1,103 @@
+namespace lab
+
+fn worker_text(port: str) -> str { "listen=127.0.0.1:$port\nworkers=4\n" }
+
+fn stage_route(route: Route, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if route == .Missing { return }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let spec = match route {
+        .Empty => ""
+        .Directory | .Keep | .Conflict => std.sys.Fs.read_text("examples/directory/desired.json")?
+        _ => std.sys.Fs.read_text("examples/file/desired.json")?
+    }
+    std.sys.write_text("$dir/desired.json", spec)?
+    match route {
+        .Mode => {
+            let fd = std.sys.Fs.open("$dir/desired.json", .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.set_file_mode(fd, 420)?
+        }
+        .Keep => {
+            std.sys.Fs.create_dir_mode("$dir/cache", 448)?
+            std.sys.write_text("$dir/cache/keep", "private-keep")?
+        }
+        .Conflict => std.sys.write_text("$dir/cache", "private-conflict")?
+        .Review => std.sys.Fs.create_dir_mode("$dir/cleanup-review", 448)?
+        .Current => std.sys.write_text("$dir/worker.conf", worker_text("8080"))?
+        .Edit => std.sys.write_text("$dir/worker.conf", worker_text("9090"))?
+        _ => {}
+    }
+}
+
+fn plant_drift(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/desired.json",
+        "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:9090\\nworkers=4\\n\"}")?
+}
+
+fn route_snapshot(route: Route, dir: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    if route == .Missing {
+        require(resource_entry(dir)? is .None, "missing root created")?
+        return ""
+    }
+    let snapshot = snapshot_plan_root(dir)?
+    for child in ["cache", "cleanup-review"] {
+        let path = "$dir/$child"
+        if std.sys.Fs.exists(path)? && std.sys.Fs.lstat(path)?.kind == .Dir {
+            snapshot.push(snapshot_plan_root(path)?)
+        }
+    }
+    move snapshot
+}
+
+fn verify_publication(route: Route, dir: str, root: std.sys.Stat, source: std.sys.Stat, old: Option<std.sys.Stat>)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let current = std.sys.Fs.lstat(dir)?
+    require(current.file_id() == root.file_id() && current.mode == root.mode &&
+        std.sys.Fs.list(dir)?.len() == 2 && std.sys.Fs.lstat("$dir/desired.json")? == source,
+        "publication changed unrelated entries")?
+    let directory = route == .Directory
+    let fixture = if directory { "directory" } else { "file" }
+    require(std.sys.Fs.read_text("$dir/desired.json")? == std.sys.Fs.read_text("examples/$fixture/desired.json")?,
+        "declaration changed")?
+    let path = if directory { "$dir/cache" } else { "$dir/worker.conf" }
+    let target = std.sys.Fs.lstat(path)?
+    require(target.file_id() is .Some(_) &&
+        std.os.current_euid() == .Some(std.sys.stat_uid(std.os.lstat_bytes(path)?)), "wrong target identity")?
+    if directory {
+        require(target.kind == .Dir && (target.mode & 4095u16) == 448u16 &&
+            std.sys.Fs.list(path)?.len() == 0, "wrong directory")?
+    } else {
+        require(target.kind == .File && (target.mode & 4095u16) == 384u16 && target.nlink == 1,
+            "wrong file metadata")?
+        require(std.sys.Fs.read_text(path)? == worker_text("8080"), "wrong file bytes")?
+        if old is .Some(prior) { require(prior.file_id() != target.file_id(), "in-place edit")? }
+    }
+}
+
+fn false_success_control(dir: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    stage_route(.Edit, dir)?
+    std.sys.write_text("$dir/worker.conf", "private-witness")?
+    let reason = try {
+        verify_publication(.Create, dir, std.sys.Fs.lstat(dir)?, std.sys.Fs.lstat("$dir/desired.json")?, .None)?
+        ""
+    } catch { Rejected { reason } => reason.clone(), _ => ? }
+    require(reason == "wrong file bytes", "accepted false success")?
+}
+
+priv layer VerifyFailure(dir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "$dir/worker.conf" { fail std.sys.io(.Denied, "verification fault") }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+fn incomplete_attempt(args: Vec<str>) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected } {
+    let dir = resource_dir(14)
+    require(args.len() == 5 && args == bound_command(dir, args[4]), "unexpected fault command")?
+    let reply = provide { VerifyFailure(dir) } { plan_command(args) }
+    std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
+}
