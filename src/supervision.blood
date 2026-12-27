@@ -1,0 +1,64 @@
+namespace lab
+
+@derive(Copy)
+struct CleanupFailed {}
+
+priv fn group_empty(leader: i32) -> bool needs { std.sys.Clock, std.sys.ProcSys } {
+    let start = std.sys.Clock.now()
+    loop {
+        let _ = std.sys.ProcSys.send_signal(0 - leader, 0) catch {
+            e => {
+                if e.code == std.os.ESRCH { return true }
+                if e.code != std.os.EPERM && e.code != std.os.EINTR { return false }
+                0i32
+            }
+        }
+        if std.sys.Clock.now() - start >= 500_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn observe_probe(mut child: std.sys.IoChild, leader: i32, deadline: u64) -> Cause
+    needs { std.sys.Clock, std.sys.ProcSys } fails { std.sys.IoError } {
+    let stdout = std.bytes.Bytes.with_capacity(1024)
+    let stderr = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        // Leave the leader unreaped so its group ID cannot be reused before abort.
+        let status = std.sys.peek_child_exit(leader)?
+        let out = child.read_stdout_within(mut stdout, 0) catch {
+            e => { if e.kind != .TimedOut { fail e }; 0u64 }
+        }
+        let err = child.read_stderr_within(mut stderr, 0) catch {
+            e => { if e.kind != .TimedOut { fail e }; 0u64 }
+        }
+        if std.sys.Clock.now() >= deadline { return .timeout }
+        if stdout.len() > 1024 || stderr.len() > 1024 { return .output_limit }
+        if out + err == 0 {
+            if status is .Some(exit) {
+                return match exit {
+                    .Code(0) => .none
+                    .Signal(_) => .signal
+                    _ => .exit_failure
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+}
+
+fn supervise_probe(cmd: std.sys.Command) -> Cause
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys } fails { std.sys.IoError, CleanupFailed } {
+    let deadline = std.sys.Clock.now() + cmd.timeout_ns
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    })?
+    let leader = child.pid().to_i32()
+    if leader <= 1 { child.abort(); fail CleanupFailed {} }
+    let result = try observe_probe(mut child, leader, deadline)
+    child.abort()
+    if !group_empty(leader) { fail CleanupFailed {} }
+    match result {
+        .Ok(cause) => cause
+        .Err(e) => if e.kind == .TimedOut { .timeout } else { .io_error }
+    }
+}
