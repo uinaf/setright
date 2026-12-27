@@ -1,0 +1,63 @@
+namespace lab
+
+@derive(std.Json)
+struct ReportData {
+    version: u64 = 1, result: str = "refused", cause: str = "none", next: str = "review",
+    observed: str = "", attempts: u64 = 0, help: str = ""
+}
+
+fn answer(args: Vec<str>) -> ReportData needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let report = ReportData {}
+    if args.len() == 1 && args[0] == "--help" {
+        report.result = "help"
+        report.next = "inspect"
+        report.help = "setright inspect ROOT | check ROOT VERSION | apply ROOT VERSION. Use a private 0700 directory relative to this checkout and a staged 0700 executable named v followed by digits. Probes run --version. observed is the initial live name. After lost output inspect before retry. Recovery uses apply with the original request. review means stop and preserve evidence."
+        return move report
+    }
+    report.cause = "invalid_input"
+    report.next = "help"
+    let inspect = args.len() == 2 && args[0] == "inspect"
+    if !inspect && !(args.len() == 3 && (args[0] == "check" || args[0] == "apply") && valid_name(args[2])) {
+        return move report
+    }
+    if args[1].len() == 0 || args[1].len() > 1024 { return move report }
+    let name = if inspect { "" } else { args[2].clone() }
+    let req = Request { dir: args[1].clone(), name }
+    report.cause = "none"
+    report.next = "review"
+    let outcome = execute_request(req, args[0] == "apply", mut report) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock {
+                report.cause = "busy"
+                report.next = "inspect"
+            } else { report.cause = "io_error" }
+            return move report
+        }
+        std.os.Errno { .. } => { report.cause = "metadata_error"; return move report }
+        Rejected { .. } => { report.cause = "unsafe_state"; return move report }
+    }
+    let (result, next) = match outcome {
+        .Empty => ("empty", "check")
+        .Verified => ("verified", "check")
+        .Current => ("current", "done")
+        .Preview => ("change_required", "apply")
+        .RecoveryRequired => ("recovery_required", "apply")
+        .Applied => ("applied", "done")
+        .RejectedCandidate => ("candidate_rejected", "review")
+        .RecoveredNotApplied => ("recovered_not_applied", "check")
+        .RolledBack => ("rolled_back", "review")
+        .RestoreFailed => ("restore_failed", "review")
+        .NoActiveRelease => ("no_active_release", "review")
+        .ReviewRequired => ("restore_failed", "review")
+    }
+    report.result = result
+    report.next = next
+    move report
+}
+
+pub fn agent.main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let reply = std.json.encode(answer(std.os.args()))
+        std.sys.Stdio.write_out("$reply\n")?
+    }
+}

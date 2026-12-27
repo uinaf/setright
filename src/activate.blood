@@ -2,7 +2,7 @@ namespace lab
 
 @derive(Copy, Eq, std.Json)
 enum Outcome {
-    Current, Preview, RecoveryRequired, Applied, RejectedCandidate,
+    Current, Preview, RecoveryRequired, Applied, RejectedCandidate, Empty, Verified,
     RecoveredNotApplied, RolledBack, RestoreFailed, NoActiveRelease, ReviewRequired
 }
 
@@ -21,24 +21,38 @@ priv fn persist(req: Request, root: std.os.Fd, before: Journal, after: Journal, 
     require(journal_at(req.dir)? == after, "journal publication failed")?
 }
 
-priv fn probe(dir: str, file: str, expected: Release) -> bool
-    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+test "a missing probe program reports spawn failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = ".lab/spawn-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.sys.Fs.remove_tree(dir)?
+        let report = ReportData {}
+        assert !probe(dir, "v2", release("v2"), mut report)?
+        assert report.cause == "spawn_failure" && report.attempts == 1
+    }
+}
+
+priv fn probe(dir: str, file: str, expected: Release, mut report: ReportData) -> bool
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     let cwd = std.sys.Fs.resolve(dir)?
     let cmd = std.sys.command("$cwd/$file")
     cmd.cwd = cwd.clone()
     cmd.args = expected.arguments.clone()
     cmd.env = .Some([])
     cmd.timeout_ns = expected.timeout_ns
+    report.attempts += 1
     let out = std.sys.run_bytes(cmd, 1024) catch {
         e => {
-            std.sys.Stdio.eprintln("probe $file: ${e.kind}")
+            report.cause = if e.kind == .TimedOut { "timeout" } else { "spawn_failure" }
             return false
         }
     }
-    if out.status != .Code(0) || out.truncated {
-        std.sys.Stdio.eprintln("probe $file: ${out.status} truncated=${out.truncated}")
-    }
-    out.status == .Code(0) && !out.truncated
+    if out.timed_out { report.cause = "timeout"; return false }
+    if out.spawn is .Some(_) { report.cause = "spawn_failure"; return false }
+    if out.truncated { report.cause = "output_limit"; return false }
+    if out.status == .Code(0) { return true }
+    report.cause = if out.status is .Signal(_) { "signal" } else { "exit_failure" }
+    false
 }
 
 priv fn publish(req: Request, root: std.os.Fd, record: Journal, from: Artifact, to: Release, phase: str)
@@ -59,8 +73,8 @@ priv fn publish(req: Request, root: std.os.Fd, record: Journal, from: Artifact, 
     require(observe_live(dir)? == .Present(to.clone()), "live publication failed")?
 }
 
-priv fn recover(req: Request, root: std.os.Fd, rollback: bool) -> Outcome
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Rejected, std.sys.IoError, std.os.Errno } {
+priv fn recover(req: Request, root: std.os.Fd, rollback: bool, mut report: ReportData) -> Outcome
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Rejected, std.sys.IoError, std.os.Errno } {
     let dir = req.dir
     for _ in 0..4 {
         check_root(dir, root)?
@@ -99,7 +113,8 @@ priv fn recover(req: Request, root: std.os.Fd, rollback: bool) -> Outcome
                     continue
                 }
                 require(step == .ProbeRestored || step == .RecordRestoreFailure, "ambiguous restoration")?
-                let ok = step == .ProbeRestored && probe(dir, "live", previous)?
+                if step == .RecordRestoreFailure { report.cause = "invalid_fallback" }
+                let ok = step == .ProbeRestored && probe(dir, "live", previous, mut report)?
                 let after = observe_live(dir) catch { Rejected { .. } => Artifact.Unsafe, _ => ? }
                 if confirm_restore(state, after, previous, ok) == .RecoveredNotApplied {
                     persist(req, root, state, .Verified(previous.clone()), "recovered")?
@@ -116,29 +131,40 @@ priv fn recover(req: Request, root: std.os.Fd, rollback: bool) -> Outcome
 }
 
 fn reconcile(req: Request, apply: bool) -> Outcome
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Rejected, std.sys.IoError, std.os.Errno } {
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Rejected, std.sys.IoError, std.os.Errno } {
+    let report = ReportData {}
+    execute_request(req, apply, mut report)?
+}
+
+fn execute_request(req: Request, apply: bool, mut report: ReportData) -> Outcome
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Rejected, std.sys.IoError, std.os.Errno } {
     let dir = req.dir
     let root = if apply { lock_root(dir)? } else { open_root(dir)? }
     defer std.sys.Fs.close(move root)?
     let state = journal_at(dir)?
     let live = observe_live(dir)?
+    if live is .Present(actual) { report.observed = actual.name.clone() }
     match decide(state, live, .Missing, .Unread) {
         .ReviewFailure => return .ReviewRequired
         .NoActiveRelease => return .NoActiveRelease
         .ReadCandidate => {}
         .BeginRestore | .Detach | .RecordDetached | .RecordRestoreFailure | .ProbeRestored => {
             if !apply { return .RecoveryRequired }
-            return recover(req, root, false)?
+            return recover(req, root, false, mut report)?
         }
         _ => fail Rejected { reason: "unsafe or inconsistent installation" }
     }
     require(!std.sys.Fs.exists("$dir/pending")?, "unowned pending link")?
-    let .Present(target) = artifact(dir, req.name)? else { return .RejectedCandidate }
+    if !apply && req.name == "" { return if state is .Empty { .Empty } else { .Verified } }
+    let .Present(target) = artifact(dir, req.name)? else {
+        report.cause = "missing_candidate"
+        return .RejectedCandidate
+    }
     let action = decide(state, live, .Missing, .Staged(target.clone()))
     if action == .Current { return .Current }
     require(action == .Preflight, "invalid candidate")?
     if !apply { return .Preview }
-    if !probe(dir, target.name, target)? { return .RejectedCandidate }
+    if !probe(dir, target.name, target, mut report)? { return .RejectedCandidate }
     require(observe_live(dir)? == live && artifact(dir, target.name)? == .Present(target.clone()), "preflight drift")?
     let previous: Option<Release> = match live {
         .Present(old) => .Some(old.clone())
@@ -148,9 +174,9 @@ fn reconcile(req: Request, apply: bool) -> Outcome
     let switching: Journal = .Switching { target: target.clone(), previous: move previous }
     persist(req, root, state, switching, "switching")?
     publish(req, root, switching, live, target, "activate")?
-    if probe(dir, "live", target)? && observe_live(dir)? == .Present(target.clone()) {
+    if probe(dir, "live", target, mut report)? && observe_live(dir)? == .Present(target.clone()) {
         persist(req, root, switching, .Verified(target.clone()), "committed")?
         return .Applied
     }
-    recover(req, root, true)?
+    recover(req, root, true, mut report)?
 }

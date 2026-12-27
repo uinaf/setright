@@ -1,0 +1,79 @@
+namespace lab
+
+priv fn invoke(args: Vec<str>, expected: str, cause: str) -> ReportData
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let cmd = std.sys.command(".lab/setright")
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    let start = std.sys.Clock.now()
+    let out = std.sys.run_bytes(cmd, 8192)?
+    let elapsed = std.sys.Clock.now() - start
+    require(out.status == .Code(0) && !out.truncated && out.stderr.len() == 0, "CLI transport: $expected")?
+    let text = std.text.from_utf8(out.stdout)?
+    let decoded: Option<ReportData> = try std.json.decode(text)
+    let .Some(report) = move decoded else { fail Rejected { reason: "invalid CLI JSON" } }
+    require(report.version == 1 && text == "${std.json.encode(report)}\n" && !text.contains("private probe"), "CLI envelope")?
+    std.sys.Stdio.eprintln("${report.result} ${report.cause} next=${report.next} probes=${report.attempts} bytes=${text.len()} ns=$elapsed")
+    require(report.result == expected && report.cause == cause, "expected $expected $cause")?
+    move report
+}
+
+fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let help = invoke(["--help"], "help", "none")?
+    require(help.help.contains("inspect") && help.attempts == 0, "missing help")?
+    let dir = "$root/lost"
+    stage(dir, "pass", true)?
+    let bad: Vec<Vec<str>> = [[], ["inspect"], ["apply", dir.clone()], ["inspect", dir.clone(), "v2"],
+        ["writer", dir.clone(), "switching"], ["check", dir.clone(), "../v2"], ["apply", dir.clone(), "v"]]
+    for args in bad {
+        let invalid = invoke(args, "refused", "invalid_input")?
+        require(invalid.attempts == 0 && invalid.next == "help", "invalid input ran work")?
+    }
+    let preview = invoke(["check", dir.clone(), "v2"], "change_required", "none")?
+    require(preview.next == "apply" && preview.observed == "v1" && std.sys.Fs.read_text("$dir/receipts")? == "", "preview")?
+    let cmd = std.sys.command(".lab/setright")
+    cmd.args = ["apply", dir.clone(), "v2"]
+    cmd.stdout = .Null
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    let lost = std.sys.run_bytes(cmd, 8192)?
+    require(lost.stdout.len() == 0 && lost.status == .Code(0), "lost reply setup")?
+    let inspected = invoke(["inspect", dir.clone()], "verified", "none")?
+    require(inspected.observed == "v2" && inspected.next == "check" && inspected.attempts == 0, "lost reply inspection")?
+    let current = invoke(["check", dir.clone(), "v2"], "current", "none")?
+    require(current.next == "done" && std.sys.Fs.read_text("$dir/receipts")? == "22", "lost reply repeated probes")?
+    let unchanged = invoke(["apply", dir.clone(), "v2"], "current", "none")?
+    require(unchanged.attempts == 0 && std.sys.Fs.read_text("$dir/receipts")? == "22", "current ran probes")?
+    let resume = "$root/resume"
+    stage(resume, "pass", true)?
+    let killed = std.sys.run_bytes(writer(resume, "activate-rename"), 1024)?
+    require(killed.status == .Signal(9), "interruption setup")?
+    let pending = invoke(["inspect", resume.clone()], "recovery_required", "none")?
+    require(pending.next == "apply" && pending.attempts == 0, "missing recovery instruction")?
+    let restored = invoke(["apply", resume.clone(), "v3"], "recovered_not_applied", "none")?
+    require(restored.next == "check" && std.sys.Fs.read_link("$resume/live")? == "v1" &&
+        std.sys.Fs.read_text("$resume/receipts")? == "21", "wrong recovery")?
+    let broken = "$root/spawn"
+    stage(broken, "pass", true)?
+    std.sys.Fs.write("$broken/v2", [0u8, 1u8, 2u8])?
+    let invalid = invoke(["apply", broken.clone(), "v2"], "refused", "unsafe_state")?
+    require(invalid.attempts == 0 && std.sys.Fs.read_text("$broken/receipts")? == "", "invalid executable ran")?
+    for mode in ["signal", "overflow", "timeout", "reject", "rollback", "fail", "pass"] {
+        let path = "$root/$mode"
+        stage(path, mode, true)?
+        let (result, cause) = match mode {
+            "pass" => ("applied", "none")
+            "rollback" => ("rolled_back", "exit_failure")
+            "fail" => ("restore_failed", "exit_failure")
+            "reject" => ("candidate_rejected", "exit_failure")
+            "overflow" => ("candidate_rejected", "output_limit")
+            _ => ("candidate_rejected", mode.clone())
+        }
+        let reply = invoke(["apply", path.clone(), "v2"], result, cause)?
+        require(reply.attempts == std.sys.Fs.read_text("$path/receipts")?.len(), "wrong attempt count")?
+    }
+    std.sys.write_text("$root/cli.json", std.json.encode(inspected))?
+}
