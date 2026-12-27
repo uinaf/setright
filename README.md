@@ -325,6 +325,7 @@ from the disposable checkout. CI runs the Setright arm. The two local reference 
 require an absolute path to `ansible-playbook` (tested with Ansible 15.1.0).
 
 ```sh
+git rev-parse HEAD > .lab/revision
 blood --db .lab/store build compare.main -o .lab/compare
 .lab/compare setright - > .lab/setright.jsonl
 .lab/compare corrected "$ANSIBLE_PLAYBOOK" > .lab/corrected.jsonl
@@ -335,6 +336,10 @@ Use the runner. It creates private roots, starts the supervisor, clears the inhe
 environment and selects only `localhost` with a local connection. Never supply a real
 inventory or service. Keep `.lab/compare-*/` with the JSON lines and revision.
 Append a case name such as `interrupt` to replay one trial.
+The Ansible arms end the play after publication so Ansible can reap its own workers.
+Setright kills the writer at that boundary. This tests recovery from the same file and
+live state. It does not test killing the Ansible controller. Each trial has one writer.
+The playbooks do not request a writer lock or explicit durable sync.
 
 The [original](reference/ansible/original.yml) reloads on file change. It should fail
 the interruption trial: look for `retry-interrupt` reporting success while `loaded_a`
@@ -345,6 +350,9 @@ twelve cases. `lost` discards the writer’s final answer. `unconfirmed` withhol
 supervisor’s restart acknowledgement. The latter must leave the new profile intact
 and block both old and new requests for review.
 Read `failures.json` and each `teardown.json` before discarding the checkout.
+Expect the original to pass create, update, no-op and lost reply. It misses drift and
+interrupted reloads, writes an invalid profile, reports success for `verify` and `skip`,
+and lacks the required review stops for `fail`, `restore` and `unconfirmed`.
 
 `launches` counts top-level writer commands. `requests` records restart tokens checked
 against supervisor receipts. `changed_records` counts visible metadata differences
