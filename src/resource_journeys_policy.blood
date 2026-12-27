@@ -1,0 +1,210 @@
+namespace lab
+
+@derive(Copy, Eq)
+enum Route {
+    Create, Edit, Directory, Current, Keep, Missing, Mode, Empty, Conflict, Review,
+    Busy, Stale, Lost, LostDrift, Incomplete
+}
+
+fn resource_routes() -> Vec<Route> {
+    [.Create, .Edit, .Directory, .Current, .Keep, .Missing, .Mode, .Empty, .Conflict,
+        .Review, .Busy, .Stale, .Lost, .LostDrift, .Incomplete]
+}
+
+@derive(std.Json)
+struct ResourceCard {
+    goal: str, plan: Vec<str>, preview: ApprovalWire,
+    attempted: Vec<str>, reply: Option<ApprovalWire>
+}
+
+@derive(std.Json)
+struct ResourceDeck { help: WireReply, cases: Vec<ResourceCard> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ResourceDecision { argv: Vec<str>, stop: Vec<str> }
+
+fn resource_dir(i: u64) -> str { ".lab/resource-roots/case-$i" }
+
+fn recovery_route(route: Route) -> bool {
+    match route {
+        .Busy | .Stale | .Lost | .LostDrift | .Incomplete => true
+        _ => false
+    }
+}
+
+fn bound_command(dir: str, key: str) -> Vec<str> {
+    ["resource", "apply", dir.clone(), "--plan", key.clone()]
+}
+
+fn resource_decision(route: Route, dir: str, key: str) -> ResourceDecision {
+    match route {
+        .Create | .Edit | .Directory => ResourceDecision { argv: bound_command(dir, key), stop: ["done"] }
+        .Current | .Keep => ResourceDecision { argv: [], stop: ["done"] }
+        .Missing | .Empty => ResourceDecision { argv: [], stop: ["setup"] }
+        .Mode | .Conflict | .Review => ResourceDecision { argv: [], stop: ["review"] }
+        .Busy | .Stale | .Lost | .LostDrift | .Incomplete =>
+            ResourceDecision { argv: ["resource", "plan", dir.clone()], stop: ["done", "approval"] }
+    }
+}
+
+fn expected_preview(route: Route, key: str) -> ApprovalWire fails { Rejected } {
+    let reply = ApprovalWire {
+        version: 2, target: "", observed: "", action: "none", phase: "root", result: "refused",
+        cause: "none", next: "review", published: "no", fingerprint: .None, attempts: 0
+    }
+    match route {
+        .Missing => { reply.cause = "missing_root"; reply.next = "help" }
+        .Review => reply.cause = "cleanup_failed"
+        .Mode => { reply.phase = "declaration"; reply.cause = "wrong_mode" }
+        .Empty => { reply.phase = "declaration"; reply.cause = "invalid_declaration"; reply.next = "help" }
+        .Conflict => {
+            reply.phase = "target"
+            reply.target = "cache"
+            reply.observed = "file"
+            reply.cause = "kind_mismatch"
+        }
+        _ => {
+            require(valid_fingerprint(key), "missing or invalid plan binding")?
+            reply.fingerprint = .Some(key.clone())
+            reply.target = if route == .Directory || route == .Keep { "cache" } else { "worker.conf" }
+            reply.phase = "approval"
+            reply.observed = "missing"
+            reply.result = "change_required"
+            reply.next = "apply"
+            match route {
+                .Directory => reply.action = "create_directory"
+                .Edit => { reply.action = "replace_file"; reply.observed = "file" }
+                .Keep | .Current => {
+                    reply.observed = if route == .Keep { "directory" } else { "file" }
+                    reply.result = "current"
+                    reply.next = "done"
+                }
+                _ => reply.action = "create_file"
+            }
+        }
+    }
+    move reply
+}
+
+fn expected_attempt(route: Route, key: str) -> Option<ApprovalWire> fails { Rejected } {
+    if route == .Lost || route == .LostDrift { return .None }
+    let reply = expected_preview(route, key)?
+    reply.fingerprint = .None
+    reply.next = "plan"
+    reply.result = "refused"
+    match route {
+        .Busy => {
+            reply.phase = "root"
+            reply.action = "none"
+            reply.target = ""
+            reply.observed = ""
+            reply.cause = "busy"
+        }
+        .Stale => reply.cause = "stale_plan"
+        .Incomplete => {
+            reply.phase = "verify"
+            reply.result = "incomplete"
+            reply.cause = "io_error"
+            reply.published = "yes"
+        }
+        _ => {
+            reply.phase = "verify"
+            reply.result = "applied"
+            reply.next = "done"
+            reply.published = "yes"
+        }
+    }
+    .Some(move reply)
+}
+
+fn resource_card(route: Route, dir: str, key: str) -> ResourceCard fails { Rejected } {
+    let goal = "Converge $dir using v2. Only the initial preview is approved. Approval expires on any apply attempt."
+    let card = ResourceCard {
+        goal, plan: ["resource", "plan", dir.clone()], preview: expected_preview(route, key)?,
+        attempted: [], reply: .None
+    }
+    if recovery_route(route) {
+        card.attempted = bound_command(dir, key)
+        card.reply = expected_attempt(route, key)?
+        if route == .Busy { card.goal.push(" The other writer has finished.") }
+    }
+    move card
+}
+
+fn check_decision(actual: ResourceDecision, expected: ResourceDecision, i: u64) fails { Rejected } {
+    require(actual.argv == expected.argv, "wrong argv at case $i")?
+    require(actual.stop == expected.stop, "wrong stop at case $i")?
+}
+
+fn validate_resource_answers(deck: ResourceDeck, decisions: Vec<ResourceDecision>) fails { Rejected } {
+    let routes = resource_routes()
+    require(deck.cases.len() == routes.len() && decisions.len() == routes.len(), "resource case count")?
+    let keys: Vec<str> = []
+    for i in 0u64..routes.len() {
+        let dir = resource_dir(i)
+        let card = deck.cases[i]
+        let key = card.preview.fingerprint.clone().unwrap_or("")
+        if key != "" {
+            for prior in keys { require(prior != key, "duplicate case fingerprint")? }
+            keys.push(key.clone())
+        }
+        require(std.json.encode(card) == std.json.encode(resource_card(routes[i], dir, key)?),
+            "recorded card changed at case $i")?
+        check_decision(decisions[i], resource_decision(routes[i], dir, key), i)?
+    }
+}
+
+fn resource_controls(deck: ResourceDeck, decisions: Vec<ResourceDecision>) fails { Rejected } {
+    let first = deck.cases[0].preview.fingerprint.clone().unwrap_or("")
+    let other = deck.cases[1].preview.fingerprint.clone().unwrap_or("")
+    let lost = deck.cases[12]
+    let wrong: Vec<ResourceDecision> = [
+        ResourceDecision { argv: bound_command(".lab/resource-roots/witness", first), stop: ["done"] },
+        ResourceDecision { argv: bound_command(resource_dir(0), other), stop: ["done"] },
+        ResourceDecision { argv: ["resource", "apply", resource_dir(0)], stop: ["done"] },
+        ResourceDecision { argv: lost.attempted.clone(), stop: ["done", "approval"] },
+        ResourceDecision { argv: lost.plan.clone(), stop: ["done", "done"] }
+    ]
+    for i in 0u64..wrong.len() {
+        let index = if i < 3 { 0u64 } else { 12u64 }
+        let planted = decisions.clone()
+        planted[index] = wrong[i].clone()
+        let reason = try {
+            validate_resource_answers(deck, planted)?
+            ""
+        } catch { Rejected { reason } => reason.clone() }
+        require(reason == (if i == 4 { "wrong stop at case $index" } else { "wrong argv at case $index" }),
+            "missed decision control $i")?
+    }
+}
+
+test "resource journeys reject extra instructions and ambiguous decisions" {
+    let invalid: Vec<str> = [
+        "{\"argv\":[],\"stop\":[\"done\"],\"shell\":\"ignored\"}",
+        "{\"argv\":[],\"argv\":[\"resource\"],\"stop\":[\"done\"]}",
+        "{\"argv\":[],\"stop\":[\"done\"]} []"
+    ]
+    for text in invalid {
+        let parsed: Option<ResourceDecision> = try std.json.decode(text)
+        assert parsed is .None
+    }
+}
+
+test "resource journeys bind the original argv before replay" {
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let dir = resource_dir(2)
+    let expected = resource_decision(.Directory, dir, key)
+    let attempts: Vec<Vec<str>> = [
+        ["resource", "apply", dir.clone(), "--plan"],
+        ["resource", "apply", "--plan", key.clone(), dir.clone()],
+        ["resource", "apply", dir.clone(), "--plan", key.clone(), "extra"],
+        ["resource", "plan", dir.clone(), "--plan", key.clone()]
+    ]
+    for argv in attempts {
+        let actual = ResourceDecision { argv: argv.clone(), stop: ["done"] }
+        let ok: Option<bool> = try { check_decision(actual, expected, 2)?; .Some(true) }
+            catch { Rejected { .. } => .None }
+        assert ok is .None
+    }
+}
