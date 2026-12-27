@@ -19,7 +19,17 @@ enum Journal {
     Switching { target: Release, previous: Option<Release> },
     Restoring { target: Release, previous: Release },
     Detached { target: Release },
-    RestoreFailed { previous: Release, target: Release }
+    RestoreFailed { previous: Release, target: Release },
+    Preflight { target: Release, previous: Option<Release> },
+    Prepared { target: Release, previous: Option<Release> },
+    Activating { target: Release, previous: Option<Release> },
+    Returning { target: Release, previous: Release, original: Option<Cause> },
+    Confirming { target: Release, previous: Release, original: Option<Cause> },
+    Removing { target: Release, original: Cause },
+    Uninstalled { target: Release, original: Cause },
+    Declined { target: Release, previous: Option<Release>, original: Cause, occurrence: str },
+    RolledBack { target: Release, active: Release, original: Cause, occurrence: str },
+    Failed { target: Release, previous: Release, original: Option<Cause>, restoration: Cause }
 }
 
 enum Candidate { Unread, Missing, Unsafe, Rejected, Staged { release: Release } }
@@ -29,14 +39,14 @@ enum Decision {
     ReadCandidate, Current, Preflight, BeginRestore, RestoreLink, ProbeRestored,
     RecordRestoreFailure, Detach, RecordDetached, NoActiveRelease, ReviewFailure,
     UnsafePath, PartialRecord, LiveMismatch, CandidateMissing, CandidateRejected,
-    ChangedInPlace
+    ChangedInPlace, ReviewProbe, ReviewRejection
 }
 
 @derive(Copy, Eq)
 enum Restoration { RecoveredNotApplied, Failed }
 
 fn confirm_restore(journal: Journal, live: Artifact, probed: Release, passed: bool) -> Restoration {
-    if journal is .Restoring { previous, target } {
+    if journal is .Returning { previous, target, .. } {
         if target.name != previous.name && passed && probed == previous && live is .Present(actual) && actual == previous {
             return .RecoveredNotApplied
         }
@@ -48,12 +58,32 @@ fn decide(journal: Journal, live: Artifact, fallback: Artifact, candidate: Candi
     if live is .Unsafe { return .UnsafePath }
     match journal {
         .Partial => return .PartialRecord
-        .RestoreFailed { .. } => return .ReviewFailure
-        .Detached { .. } => {
+        .RestoreFailed { .. } | .Failed { .. } => return .ReviewFailure
+        .Switching { .. } | .Restoring { .. } | .Preflight { .. } |
+        .Activating { .. } | .Confirming { .. } => return .ReviewProbe
+        .RolledBack { active, occurrence, .. } => {
+            if !hex64(occurrence) { return .PartialRecord }
+            if live != .Present(active.clone()) { return .LiveMismatch }
+            return .ReviewRejection
+        }
+        .Declined { previous, occurrence, .. } => {
+            if !hex64(occurrence) { return .PartialRecord }
+            match previous {
+                .Some(old) => if live != .Present(old.clone()) { return .LiveMismatch }
+                .None => if !(live is .Missing) { return .LiveMismatch }
+            }
+            return .ReviewRejection
+        }
+        .Uninstalled { .. } | .Detached { .. } => {
             if live is .Missing { return .NoActiveRelease }
             return .LiveMismatch
         }
-        .Switching { target, previous } => {
+        .Removing { target, .. } => {
+            if live is .Missing { return .RecordDetached }
+            if live == .Present(target.clone()) { return .Detach }
+            return .LiveMismatch
+        }
+        .Prepared { target, previous } => {
             match previous {
                 .None => {
                     if live is .Missing { return .RecordDetached }
@@ -71,7 +101,7 @@ fn decide(journal: Journal, live: Artifact, fallback: Artifact, candidate: Candi
                 }
             }
         }
-        .Restoring { target, previous: old } => {
+        .Returning { target, previous: old, .. } => {
             if old.name == target.name { return .PartialRecord }
             if live is .Present(actual) {
                 if actual == old { return .ProbeRestored }

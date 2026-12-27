@@ -1,7 +1,7 @@
 namespace lab
 
 @derive(Copy, Eq)
-enum Operation { Inspect, Check, Apply }
+enum Operation { Inspect, Check, Apply, Acknowledge }
 
 @derive(Copy, Eq, std.Json)
 enum Action { help, inspect, check, apply, review, done }
@@ -9,7 +9,8 @@ enum Action { help, inspect, check, apply, review, done }
 @derive(Copy, Eq, std.Json)
 enum Cause {
     none, invalid_input, busy, io_error, metadata_error, unsafe_state, invalid_fallback,
-    missing_candidate, timeout, spawn_failure, signal, exit_failure, output_limit, cleanup_failed, cleanup_unrecorded
+    missing_candidate, timeout, spawn_failure, signal, exit_failure, output_limit, cleanup_failed, cleanup_unrecorded,
+    unknown, probe_unconfirmed, entropy_unavailable
 }
 
 @derive(Copy, Eq, std.Json)
@@ -26,24 +27,34 @@ struct ReportData {
 
 enum Parsed { Immediate { reply: ReportData }, Run { operation: Operation, request: Request } }
 
+fn hex64(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if !(c >= 48u8 && c <= 57u8) && !(c >= 97u8 && c <= 102u8) { return false }
+    }
+    true
+}
+
 fn parse_command(args: Vec<str>) -> Parsed {
     let report = ReportData {}
     if args.len() == 1 && args[0] == "--help" {
         report.result = .help
         report.next = .inspect
-        report.help = "For files and directories run setright resource --help. For executables: setright inspect ROOT | check ROOT VERSION | apply ROOT VERSION. Use a private 0700 directory relative to this checkout and a trusted 0700 arm64 Mach-O executable named v followed by 1-31 digits. Probes run --version. observed is the initial live name. After lost output inspect before retry. Recovery uses apply with the original request. review means stop and preserve evidence."
+        report.help = "For files and directories run setright resource --help. For executables: setright inspect ROOT | check ROOT VERSION | apply ROOT VERSION. Use a private 0700 directory relative to this checkout and a trusted 0700 arm64 Mach-O executable named v followed by 1-31 digits. Probes run --version. observed is the initial live name. After lost output inspect before retry. Recovery uses apply with the original request. review means stop and preserve evidence. Only an operator who reviewed and archived a Declined or RolledBack journal may run setright acknowledge ROOT JOURNAL_SHA256 to clear that rejection. Then check again."
         return .Immediate(move report)
     }
     report.cause = .invalid_input
     report.next = .help
     let inspect = args.len() == 2 && args[0] == "inspect"
-    if !inspect && !(args.len() == 3 && (args[0] == "check" || args[0] == "apply") && valid_name(args[2])) {
+    let acknowledge = args.len() == 3 && args[0] == "acknowledge" && hex64(args[2])
+    if !inspect && !acknowledge && !(args.len() == 3 && (args[0] == "check" || args[0] == "apply") && valid_name(args[2])) {
         return .Immediate(move report)
     }
     if args[1].len() == 0 || args[1].len() > 1024 { return .Immediate(move report) }
     let name = if inspect { "" } else { args[2].clone() }
     let req = Request { dir: args[1].clone(), name }
-    let operation: Operation = if inspect { .Inspect } else if args[0] == "apply" { .Apply } else { .Check }
+    let operation: Operation = if inspect { .Inspect } else if acknowledge { .Acknowledge } else if args[0] == "apply" { .Apply } else { .Check }
     .Run { operation, request: move req }
 }
 
@@ -51,14 +62,15 @@ test "help and malformed requests finish without filesystem or process services"
     let .Immediate(help) = parse_command(["--help"]) else { assert false; return }
     assert help.result == .help && help.attempts == 0
     let invalid: Vec<Vec<str>> = [[], ["apply", "root", "v0", "stop"], ["check", "root", "v1/../v2"],
-        ["inspect", ""], ["apply", "root", "v12345678901234567890123456789012"]]
+        ["inspect", ""], ["apply", "root", "v12345678901234567890123456789012"],
+        ["acknowledge", "root", "v2"], ["acknowledge", "root", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]]
     for args in invalid {
         let .Immediate(reply) = parse_command(args) else { assert false; return }
         assert reply.cause == .invalid_input && reply.next == .help && reply.attempts == 0
     }
 }
 
-fn answer(request: Request, operation: Operation) -> ReportData needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.ProcSys } {
+fn answer(request: Request, operation: Operation) -> ReportData needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.ProcSys, std.sys.Random } {
     let report = ReportData {}
     let outcome = execute_request(request, operation, mut report) catch {
         std.sys.IoError { kind, .. } => {
@@ -88,6 +100,7 @@ fn answer(request: Request, operation: Operation) -> ReportData needs { std.sys.
         .RolledBack => (.rolled_back, .review)
         .RestoreFailed | .ReviewRequired => (.restore_failed, .review)
         .NoActiveRelease => (.no_active_release, .review)
+        .Unconfirmed => (.refused, .review)
     }
     report.result = result
     report.next = next

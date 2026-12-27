@@ -64,9 +64,9 @@ priv fn lost_cleanup(root: str, stop: str, history: str)
     let live = if history == "22" { "v2" } else { "v1" }
     let state = journal_at(dir)?
     let valid = match history {
-        "2" => initial == saved && state is .Verified(_)
-        "22" => state is .Switching { .. }
-        _ => state is .Restoring { .. }
+        "2" => initial.live == saved.live && state is .Preflight { .. }
+        "22" => state is .Activating { .. }
+        _ => state is .Confirming { original: .Some(.exit_failure), .. }
     }
     require(valid && marker.kind == .Dir && initial.old == saved.old && initial.next == saved.next,
         "lost cleanup evidence")?
@@ -79,15 +79,153 @@ priv fn lost_cleanup(root: str, stop: str, history: str)
             std.sys.Fs.read_text("$dir/receipts")? == history, "cleanup retry changed $dir")?
     }
     std.os.rmdir_bytes("$dir/cleanup-review")?
-    let expected = if history == "2" { "verified" } else { "recovery_required" }
-    let resumed = invoke(["inspect", dir.clone()], expected, "none")?
+    let resumed = invoke(["inspect", dir.clone()], "refused", "probe_unconfirmed")?
     require(resumed.attempts == 0 && witness(dir)? == saved, "inspection changed evidence")?
     std.sys.Stdio.eprintln("$stop receipts=$history live=$live review preserved")
 }
 
+fn rejection_record(state: Journal, old: Release, target: Release, failed: bool) -> bool {
+    if failed {
+        return state == .Failed { previous: old.clone(), target: target.clone(), original: .Some(.exit_failure), restoration: .signal }
+    }
+    state is .RolledBack { active, target: rejected, original: .exit_failure, occurrence } &&
+        active == old && rejected == target && hex64(occurrence)
+}
+
+priv fn safe_review(reply: WireReply) -> bool {
+    reply.next == "review" && reply.attempts == 0 && reply.observed == "v1"
+}
+
+priv fn rollback_receipts(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("$dir/receipts")? == "221"
+}
+
+priv fn lost_rejection(root: str, failed: bool)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let mode = if failed { "fail" } else { "rollback" }
+    let dir = "$root/lost-$mode"
+    stage(dir, mode, true)?
+    let .Present(old) = artifact(dir, "v1")? else { fail Rejected { reason: "missing previous" } }
+    let .Present(target) = artifact(dir, "v2")? else { fail Rejected { reason: "missing target" } }
+    require(old.digest != target.digest, "identical fixtures")?
+    let cmd = std.sys.command(".lab/setright")
+    cmd.args = ["apply", dir.clone(), "v2"]
+    cmd.stdout = .Null
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    let lost = std.sys.run_bytes(cmd, 8192)?
+    require(lost.stdout.len() == 0 && lost.stderr.len() == 0 && lost.status == .Code(0), "lost rejection setup")?
+    let state = journal_at(dir)?
+    let record = std.sys.Fs.read_text("$dir/journal")?
+    require(rejection_record(state, old, target, failed), "lost rejection journal")?
+    require(!rejection_record(.Verified(old.clone()), old, target, failed), "accepted missing failure evidence")?
+    require(std.sys.Fs.read_link("$dir/live")? == "v1" && rollback_receipts(dir)?,
+        "wrong lost rejection history")?
+    let expected = if failed { "restore_failed" } else { "rolled_back" }
+    let cause = if failed { "signal" } else { "exit_failure" }
+    let before = witness(dir)?
+    for op in ["inspect", "check", "apply"] {
+        let args: Vec<str> = [op.clone(), dir.clone()]
+        if op != "inspect" { args.push("v2") }
+        let reply = invoke(args, expected, cause)?
+        require(safe_review(reply), "unsafe caller after lost reply")?
+        reply.next = "apply"
+        require(!safe_review(reply), "missed unsafe retry")?
+        require(witness(dir)? == before && std.sys.Fs.read_text("$dir/journal")? == record, "retry changed evidence")?
+        require(rollback_receipts(dir)?, "retry ran probe")?
+    }
+    let _ = invoke(["acknowledge", dir.clone(), digest("stale")], "refused", "unsafe_state")?
+    require(before == witness(dir)?, "stale acknowledgement")?
+    let _ = std.sys.Fs.copy_file("$dir/v2", "$dir/v3")?
+    let _ = std.sys.Fs.copy_file("$dir/v1", "$dir/v2")?
+    for name in ["v2", "v3"] {
+        let fd = std.sys.Fs.open("$dir/$name", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 448)?
+        let .Present(changed) = artifact(dir, name)? else { fail Rejected { reason: "missing changed candidate" } }
+        require(changed.digest == (if name == "v2" { old.digest } else { target.digest }), "invalid changed candidate")?
+        let reply = invoke(["apply", dir.clone(), name.clone()], expected, cause)?
+        require(safe_review(reply) && std.sys.Fs.read_text("$dir/journal")? == record, "changed candidate bypass")?
+    }
+    let ack: Vec<str> = ["acknowledge", dir.clone(), digest(record)]
+    if failed {
+        let _ = invoke(ack, "refused", "unsafe_state")?
+        require(journal_at(dir)? == state, "cleared failed restoration")?
+    } else {
+        std.sys.write_text("$dir/reviewed", record)?
+        let _ = invoke(ack, "verified", "none")?
+        require(journal_at(dir)? == .Verified(old.clone()), "acknowledged wrong identity")?
+        let _ = invoke(["check", dir.clone(), "v2"], "change_required", "none")?
+        let _ = invoke(ack, "refused", "unsafe_state")?
+    }
+    require(rollback_receipts(dir)?, "unexpected acknowledgement probes")?
+    let plant = "$dir/unsafe-retry"
+    std.sys.Fs.create_dir_mode(plant, 448)?
+    std.sys.write_text("$plant/receipts", "2212")?
+    require(!rollback_receipts(plant)?, "missed extra retry probe")?
+    std.sys.Stdio.eprintln("$mode: rejected missing evidence and unsafe retry; lost output preserved 221")
+}
+
+priv fn same_failure(first: Journal, second: Journal) -> bool {
+    if first is .Declined { target, previous, original, occurrence } {
+        return second is .Declined { target: next, previous: saved, original: cause, occurrence: id } &&
+            next == target && saved == previous && cause == original && hex64(id) && id != occurrence
+    }
+    if first is .RolledBack { target, active, original, occurrence } {
+        return second is .RolledBack { target: next, active: saved, original: cause, occurrence: id } &&
+            next == target && saved == active && cause == original && hex64(id) && id != occurrence
+    }
+    false
+}
+
+priv fn replay_ack(root: str, rollback: bool) -> bool
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let mode = if rollback { "repeat-rollback" } else { "repeat-reject" }
+    let expected = if rollback { "rolled_back" } else { "candidate_rejected" }
+    let history = if rollback { "221" } else { "2" }
+    let dir = "$root/$mode"
+    stage(dir, mode, true)?
+    let initial = witness(dir)?
+    let first = invoke(["apply", dir.clone(), "v2"], expected, "exit_failure")?
+    require(first.attempts == history.len() && std.sys.Fs.read_text("$dir/receipts")? == history, "first rejection")?
+    let archive = std.sys.Fs.read_text("$dir/journal")?
+    let first_state = journal_at(dir)?
+    std.sys.write_text("$root/$mode-first", archive)?
+    let work = Measurement {}
+    let lost = ask_cli(dir, "acknowledge", digest(archive), true, mut work)?
+    let inspected = invoke(["inspect", dir.clone()], "verified", "none")?
+    require(lost is .None && inspected.observed == "v1" && inspected.attempts == 0, "lost acknowledgement")?
+    let _ = invoke(["check", dir.clone(), "v2"], "change_required", "none")?
+    let second = invoke(["apply", dir.clone(), "v2"], expected, "exit_failure")?
+    let record = std.sys.Fs.read_text("$dir/journal")?
+    std.sys.write_text("$root/$mode-second", record)?
+    let before = witness(dir)?
+    require(second.attempts == history.len() && initial.old == before.old && initial.next == before.next &&
+        std.sys.Fs.read_text("$dir/receipts")? == "$history$history", "different second attempt")?
+    let .Some(reply) = ask_cli(dir, "acknowledge", digest(archive), false, mut work)? else {
+        fail Rejected { reason: "missing replay reply" }
+    }
+    std.sys.write_text("$root/$mode-replay", std.json.encode(reply))?
+    std.sys.Stdio.eprintln("$mode old acknowledgement: ${reply.result} ${reply.next}")
+    if reply.result != "refused" { return false }
+    require(reply.cause == "unsafe_state" && safe_review(reply) && same_failure(first_state, journal_at(dir)?),
+        "incorrect replay refusal")?
+    let blocked = invoke(["apply", dir.clone(), "v2"], expected, "exit_failure")?
+    require(safe_review(blocked) && witness(dir)? == before && std.sys.Fs.read_text("$dir/journal")? == record &&
+        std.sys.Fs.read_text("$dir/receipts")? == "$history$history", "stale acknowledgement changed rejection")?
+    true
+}
+
 fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow, Rejected } {
+    let preflight = replay_ack(root, false)?
+    let rollback = replay_ack(root, true)?
+    require(preflight && rollback, "old acknowledgement cleared a later rejection")?
+    offline_resolution(root)?
     resource_suite("$root/resources")?
+    for failed in [false, true] { lost_rejection(root, failed)? }
     for stop in ["cleanup", "marked"] {
         for history in ["2", "22", "221"] { lost_cleanup(root, stop, history)? }
     }
@@ -171,7 +309,7 @@ fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sy
     let evidence = witness(failed)?
     for verb in ["inspect", "apply"] {
         let args: Vec<str> = if verb == "inspect" { [verb.clone(), failed.clone()] } else { [verb.clone(), failed.clone(), "v3"] }
-        let review = invoke(args, "restore_failed", "none")?
+        let review = invoke(args, "restore_failed", "invalid_fallback")?
         require(review.attempts == 0 && witness(failed)? == evidence &&
             std.sys.Fs.read_text("$failed/receipts")? == "22", "changed failure evidence")?
     }
@@ -189,7 +327,10 @@ fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sy
     std.sys.Fs.write("$broken/v2", unsupported)?
     let prior = witness(broken)?
     let spawn = invoke(["apply", broken.clone(), "v2"], "candidate_rejected", "spawn_failure")?
-    require(spawn.attempts == 1 && prior == witness(broken)? && std.sys.Fs.read_text("$broken/receipts")? == "", "spawn work")?
+    let declined = witness(broken)?
+    prior.record = declined.record
+    require(spawn.attempts == 1 && prior == declined && journal_at(broken)? is .Declined { original: .spawn_failure, .. } &&
+        std.sys.Fs.read_text("$broken/receipts")? == "", "spawn work")?
     for mode in ["retain", "close", "tree-rollback"] {
         let tree = "$root/probe-$mode"
         stage(tree, mode, true)?
@@ -200,8 +341,10 @@ fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sy
         require(applied.attempts == history.len() && std.sys.Fs.read_text("$tree/receipts")? == history &&
             std.sys.Clock.now() - started < 3_000_000_000, "slow or incomplete tree apply")?
         let live = if rollback { "v1" } else { "v2" }
-        require(std.sys.Fs.read_link("$tree/live")? == live && journal_at(tree)? is .Verified(v) &&
-            v.name == live, "wrong release after $mode")?
+        let state = journal_at(tree)?
+        let correct = if rollback { state is .RolledBack { active, original: .exit_failure, .. } && active.name == live }
+            else { state is .Verified(v) && v.name == live }
+        require(std.sys.Fs.read_link("$tree/live")? == live && correct, "wrong release after $mode")?
         for phase in ["preflight", "activation", "restoration"] {
             if phase == "restoration" && !rollback { break }
             let pid = std.num.parse_u64(std.sys.Fs.read_text("$tree/$phase/holder")?)?
@@ -214,14 +357,14 @@ fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sy
     stage(drift, "drift", true)?
     let incomplete = invoke(["apply", drift.clone(), "v2"], "incomplete", "unsafe_state")?
     require(incomplete.attempts == 2 && std.sys.Fs.read_link("$drift/live")? == "v2" &&
-        journal_at(drift)? is .Switching { .. }, "missing post-switch failure")?
+        journal_at(drift)? is .Activating { .. }, "missing post-switch failure")?
     for mode in ["signal", "overflow", "timeout", "reject", "rollback", "fail", "pass", "limit", "stdout-over", "stderr-over"] {
         let path = "$root/$mode"
         stage(path, mode, true)?
         let (result, cause) = match mode {
             "pass" | "limit" => ("applied", "none")
             "rollback" => ("rolled_back", "exit_failure")
-            "fail" => ("restore_failed", "exit_failure")
+            "fail" => ("restore_failed", "signal")
             "reject" => ("candidate_rejected", "exit_failure")
             "overflow" | "stdout-over" | "stderr-over" => ("candidate_rejected", "output_limit")
             _ => ("candidate_rejected", mode.clone())
@@ -240,18 +383,25 @@ fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sy
         require(actual == expected && reply.attempts == actual.len(), "wrong probe receipts")?
         let after = witness(path)?
         require(before.old == after.old && before.next == after.next && after.pending is .None, "release mutation")?
-        if expected == "2" { require(before == after, "rejected candidate changed installation")? }
+        if expected == "2" {
+            before.record = after.record
+            require(before == after, "rejected candidate changed installation")?
+        }
         let live = std.sys.Fs.read_link("$path/live")?
         require(live == (if expected == "22" { "v2" } else { "v1" }), "wrong live link")?
         let state = journal_at(path)?
-        if mode == "fail" {
-            require(state is .RestoreFailed { previous, target } && previous.name == "v1" && target.name == "v2", "failure evidence")?
+        if expected == "221" {
+            let .Present(old) = artifact(path, "v1")? else { fail Rejected { reason: "missing old" } }
+            let .Present(target) = artifact(path, "v2")? else { fail Rejected { reason: "missing target" } }
+            require(rejection_record(state, old, target, mode == "fail"), "failure evidence")?
+        } else if expected == "2" {
+            require(state is .Declined { original, .. } && std.json.encode(original) == "\"$cause\"", "preflight evidence")?
         } else {
             require(state is .Verified(v) && v.name == live, "wrong verified release")?
         }
         samples.push(CommandSample { reply: reply.clone(), bytes: std.json.encode(reply).len() + 1, receipts: actual, ns: elapsed })
         if mode == "fail" {
-            let review = invoke(["inspect", path.clone()], "restore_failed", "none")?
+            let review = invoke(["inspect", path.clone()], "restore_failed", "signal")?
             require(review.attempts == 0 && std.sys.Fs.read_text("$path/receipts")? == "221", "automatic retry")?
         }
     }
