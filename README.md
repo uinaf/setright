@@ -91,7 +91,8 @@ type changes. It does not delete resources, preserve extended metadata or run pr
 Use separate roots for resources and executable upgrades.
 
 An interrupted write can leave a private staging file named `.<name>.blood-tmp-<pid>-<number>`.
-Setright stops for review if it finds such a name anywhere in the root’s direct entries.
+If a check finds such a name directly under the root, Setright stops for review.
+If apply finds one after publication, it returns `incomplete`. Check again before proceeding.
 Preserve the root and inspect both the target and staging file before deciding what to keep.
 The name alone cannot establish ownership. Never delete files by pattern.
 
@@ -192,7 +193,8 @@ The CLI lab records file and directory interruptions in `resources/crash/resourc
 under the reported evidence directory. A separate child calls the production resource command
 with a filesystem layer that kills the writer at selected operations. The public CLI checks the
 result. Work deltas count changed directory and file records between snapshots. They cannot
-count every system call or detect all transient changes.
+count every system call or detect all transient changes. `residue_probes` sums the two
+reported attempt counts. The separate example checks probe receipts independently.
 
 Run `blood --db .lab/store run -- recovery` in a disposable checkout. It stages copies of the
 native lab binary in private directories. The writer takes a nonblocking directory lock,
