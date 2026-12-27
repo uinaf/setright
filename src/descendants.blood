@@ -69,4 +69,74 @@ fn descendant_suite(root: str) needs { std.sys.Process, std.sys.Fs, std.sys.Cloc
         require(elapsed < 3_000_000_000, "slow tree cleanup at $mode")?
         std.sys.Stdio.eprintln("$mode EOF; parent=$parent holder=$holder gone ns=$elapsed")
     }
+    for mode in ["retain", "close"] { normal_exit(root, mode)? }
+}
+
+fn exit_driver(dir: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected } {
+    let cmd = command("exit-parent", dir)?
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 1_000_000_000
+    let out = std.sys.run_bytes(cmd, 128)?
+    let expected = if dir.ends_with("/retain") { "HP" } else { "P" }
+    require(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stdout == std.bytes.of_str(expected),
+        "normal exit capture")?
+    std.sys.Stdio.eprintln("")
+}
+
+fn exit_parent(dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected } {
+    publish_pid("$dir/parent")?
+    let stream: std.sys.Stream = if dir.ends_with("/retain") { .Inherit } else { .Null }
+    let holder = std.sys.spawn_io(command("exit-holder", dir)?, std.sys.SpawnOptions {
+        stdin: .Null, stdout: stream.clone(), stderr: stream.clone(), own_group: false, reset_sigpipe: true
+    })?
+    await_file("$dir/ready") catch { e => { holder.abort(); fail e } }
+    match std.sys.IoChild.detach(move holder) {
+        .Ok(_) => {}
+        .Err { error: std.sys.IoDetachError { child, error } } => { child.abort(); fail error }
+    }
+    std.sys.Stdio.write_out("P")?
+}
+
+priv fn normal_exit(root: str, mode: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected, std.os.Errno, std.Malformed, std.Overflow } {
+    let dir = "$root/$mode"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let start = std.sys.Clock.now()
+    let driver = std.sys.spawn_io(command("exit-driver", dir)?, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true
+    })?
+    errdefer {
+        for file in ["challenge", "release"] {
+            std.sys.write_text("$dir/$file", "") catch { _ => std.sys.Stdio.eprintln("cleanup failed: $file") }
+        }
+    }
+    try {
+        let marker = std.bytes.Bytes.with_capacity(1)
+        require(driver.read_stderr_within(mut marker, 2_000_000_000)? == 1 && marker.to_str()? == "\n", "driver marker at $mode")?
+        require(driver.wait_within(1_000_000_000)? == .Some(.Code(0)), "driver exit at $mode")?
+        let parent = std.num.parse_u64(std.sys.Fs.read_text("$dir/parent")?)?
+        let holder = std.num.parse_u64(std.sys.Fs.read_text("$dir/ready")?)?
+        require(parent != holder && gone(parent)?, "parent survived $mode")?
+        let eof = match try driver.read_stderr_within(mut marker, 50_000_000) {
+            .Ok(n) => { require(n == 0, "unexpected pipe data at $mode")?; true }
+            .Err(e) => { if e.kind != .TimedOut { fail e }; false }
+        }
+        require(eof == (mode == "close"), "unexpected EOF at $mode")?
+        std.sys.write_text("$dir/challenge", "")?
+        await_file("$dir/answer")?
+        require(std.sys.Fs.read_text("$dir/answer")? == "$holder" && !gone(holder)?, "missing survivor at $mode")?
+        std.sys.write_text("$dir/release", "")?
+        require(driver.read_stderr_within(mut marker, 1_000_000_000)? == 0, "no EOF after $mode release")?
+        while !gone(holder)? {
+            require(std.sys.Clock.now() - start < 3_000_000_000, "holder survived $mode release")?
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        let elapsed = std.sys.Clock.now() - start
+        require(elapsed < 3_000_000_000, "slow $mode release")?
+        std.sys.Stdio.eprintln("$mode exit=0 parent=$parent gone; EOF before release=$eof; holder=$holder answered; released EOF and gone ns=$elapsed")
+    } catch {
+        e => { driver.abort(); fail e }
+    }
+    let _ = driver.wait()?
 }
