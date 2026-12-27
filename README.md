@@ -9,6 +9,7 @@ It can manage one local file or directory, or switch one executable and recover 
 
 From a clean, disposable Apple Silicon checkout, use [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
 on `PATH` and the Apple command line tools. [CI pins the Apple Silicon archive checksum](.github/blood.sha256).
+For local resources on Debian 12 x86_64, see the [Linux replay](examples/README.md).
 
 ```sh
 blood --db .lab/store build agent.main -o .lab/setright &&

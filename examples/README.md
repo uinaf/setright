@@ -2,13 +2,13 @@
 
 Use a clean checkout in a disposable Debian 12 x86_64 sandbox with `clang-16`, `lld-16`
 and `libc6-dev`. Use a local filesystem and one writer. Set `BLOOD_ARCHIVE` to the
-Blood v0.0.24 Linux x86_64 release tarball. From the checkout root:
+[Blood v0.0.24 Linux x86_64 release tarball](https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz).
+From the checkout root:
 
 ```sh
 set -eu
 uname -srm
 stat -f -c %T .
-git rev-parse HEAD
 printf '%s  %s\n' e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94 "$BLOOD_ARCHIVE" | sha256sum -c -
 mkdir -p .lab/compiler
 tar -xzf "$BLOOD_ARCHIVE" -C .lab/compiler
@@ -20,10 +20,10 @@ blood --db .lab/store build agent.main -o .lab/setright
 (cd examples && blood --db ../.lab/example-store build -o ../.lab/example)
 .lab/example
 .lab/example
-git status --short
 ```
 
-Each run creates a new root. Expect both runs to remove their roots and leave Git clean.
+Record `git rev-parse HEAD` before syncing a clean checkout to a sandbox.
+Each run creates new roots. Expect both runs to remove their roots and leave Git clean.
 Check the [transcript](../README.md#try-a-file-and-a-directory) for the edit and lost reply.
 Both link types must return `unsafe_state` without changing the link or peer. With the root
 locked, apply must return `busy` and leave the original file intact. After release, check
