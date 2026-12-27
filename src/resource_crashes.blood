@@ -1,0 +1,113 @@
+namespace lab
+
+@derive(Copy, Eq)
+enum CrashFault {
+    None, Locked, FileBeforeOpen, FilePartialTemp, FileBeforeRename, FileAfterRename,
+    CorruptAfterRename, StaleDeclaration, DirBeforeMkdir, DirAfterMkdir, ExtraWriteCheck
+}
+
+priv fn parse_crash_fault(raw: str) -> CrashFault fails { Rejected } {
+    match raw {
+        "none" => .None,
+        "locked" => .Locked,
+        "file-before-open" => .FileBeforeOpen,
+        "file-partial-temp" => .FilePartialTemp,
+        "file-before-rename" => .FileBeforeRename,
+        "file-after-rename" => .FileAfterRename,
+        "corrupt-after-rename" => .CorruptAfterRename,
+        "stale-declaration" => .StaleDeclaration,
+        "dir-before-mkdir" => .DirBeforeMkdir,
+        "dir-after-mkdir" => .DirAfterMkdir,
+        "extra-write-check" => .ExtraWriteCheck,
+        _ => fail Rejected { reason: "unknown crash fault" },
+    }
+}
+
+priv fn die() needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9) catch {
+        e => fail std.sys.io_of(e.code, "kill")
+    }
+}
+
+priv fn corrupt_first_byte(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, 0u64, b"X")?
+}
+
+priv layer CrashFs(fault: CrashFault): std.sys.Fs needs { std.sys.Fs, std.sys.Process } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("/desired.json") || path == "desired.json" {
+            if fault is .StaleDeclaration {
+                let next = provide { std.sys.SystemFs } {
+                    let current = std.sys.Fs.read(path)?
+                    let one = std.bytes.of_str("{\"kind\":\"file\",\"name\":\"config\",\"text\":\"one\"}")
+                    if current == one {
+                        "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"two\"}"
+                    } else {
+                        "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"three\"}"
+                    }
+                };
+                provide { std.sys.SystemFs } {
+                    std.sys.Fs.write(path, std.bytes.of_str(next))?
+                }
+            }
+            if fault is .ExtraWriteCheck {
+                provide { std.sys.SystemFs } {
+                    std.sys.Fs.write("$path.extra", std.bytes.of_str("unexpected"))?
+                }
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        std.sys.Fs.lock(fd, how)?
+        if fault is .Locked { die()? }
+    }
+
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, bits: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if fault is .FileBeforeOpen && how is .CreateNew { die()? }
+        std.sys.Fs.open_mode_os(path, how, bits)?
+    }
+
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if fault is .FilePartialTemp {
+            let half = bytes.len / 2u64
+            if half > 0u64 { std.sys.Fs.write_all(fd, bytes[0..half])? }
+            die()?
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if fault is .FileBeforeRename { die()? }
+        let target = to.display_safe()
+        std.sys.Fs.rename_os(from, to)?
+        if fault is .FileAfterRename { die()? }
+        if fault is .CorruptAfterRename { corrupt_first_byte(target)? }
+    }
+
+    fn create_dir_mode(path: str, bits: u32) fails { std.sys.IoError } {
+        if fault is .DirBeforeMkdir { die()? }
+        std.sys.Fs.create_dir_mode(path, bits)?
+        if fault is .DirAfterMkdir { die()? }
+    }
+
+    ..
+}
+
+pub fn resource_crash.main() fails { std.sys.IoError, Rejected } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let args = std.os.args()
+        require(args.len() == 3 && (args[1] == "check" || args[1] == "apply"),
+            "usage: resource-crash FAULT check|apply ROOT")?
+        let fault = parse_crash_fault(args[0].clone())?
+        let command_args: Vec<str> = ["resource", args[1].clone(), args[2].clone()]
+        let response = provide { CrashFs(fault) } {
+            resource_command(command_args)
+        }
+        let reply = std.json.encode(response)
+        std.sys.Stdio.write_out("$reply\n")?
+    }
+}
