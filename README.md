@@ -8,7 +8,7 @@ It can manage one local file or directory, or switch one executable and recover 
 ## Try a file and a directory
 
 From a clean, disposable Apple Silicon checkout, use [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
-on `PATH` and the Apple command line tools:
+on `PATH` and the Apple command line tools. [CI pins the Apple Silicon archive checksum](.github/blood.sha256).
 
 ```sh
 blood --db .lab/store build agent.main -o .lab/setright &&
@@ -19,7 +19,7 @@ blood --db .lab/store build agent.main -o .lab/setright &&
 The [example](examples/src/main.blood) creates private roots under `.lab` and runs the CLI you just built.
 Both resources go through `check → apply → check → apply`:
 `change_required → applied → current → current`. The example changes the port without changing
-the file length, discards the apply reply and checks again. It ends with a deliberate type conflict:
+the file length, discards the apply reply and checks again. It ends with a deliberate type conflict (excerpt):
 
 ```text
 refused observed=file next=review cause=unsafe_state
@@ -37,10 +37,12 @@ The example copies literal declarations for a [file](examples/file/desired.json)
 to the same file format before any fixture writes. It requires exactly two integers:
 `port` (1–65535) and `workers` (1–64). Invalid input stops the run. Keep secrets out of both formats.
 Preview the literal with `(cd examples && blood --db ../.lab/example-store run render.main)`.
-The example checks the supplied 9090/4 profile against fixed expected bytes.
+Use the renderer alone to try other values. The full example expects port 9090 and four workers.
+Changing either value makes its independent check fail with `wrong bytes`.
 
-Success removes the example roots. Failure prints the evidence path. Inspect it before discarding
-the disposable checkout. To test the checks, run `.lab/example wrong` and `.lab/example rewrite`
+Success removes the example roots. After profile validation, the example prints the evidence path.
+If a check fails, inspect that directory before discarding the disposable checkout.
+To test the checks, run `.lab/example wrong` and `.lab/example rewrite`
 separately. Expect nonzero exits with `wrong bytes` and `redundant rewrite`, respectively.
 `.lab/example probe` runs a disposable copy of the example as a probe. Expect `wrong bytes`
 on `web/receipts`. This counts calls to the staged probe, not arbitrary system calls.
@@ -211,6 +213,8 @@ and `sw_vers`. The first invocation does not imply a cold OS cache.
 ## Contributing
 
 Run `blood --db .lab/store check`, `blood --db .lab/store lint` and the checks above.
+For the separate example package, run `blood --db ../.lab/example-store check` from `examples/`,
+then repeat with `lint` and `test`.
 Include the failing case, the replay command and the result in your pull request.
 
 Released under the [MIT license](LICENSE).
