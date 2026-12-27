@@ -318,6 +318,36 @@ requests received by the [supervisor](worker/src/manager.blood). These checks co
 local process death at the named boundaries. They do not establish power-loss durability
 or recovery on a remote host.
 
+### Compare reload behavior
+
+After building the three worker binaries above, run the [comparison](src/compare.blood)
+from the disposable checkout. CI runs the Setright arm. The two local reference arms
+require an absolute path to `ansible-playbook` (tested with Ansible 15.1.0).
+
+```sh
+blood --db .lab/store build compare.main -o .lab/compare
+.lab/compare setright - > .lab/setright.jsonl
+.lab/compare corrected "$ANSIBLE_PLAYBOOK" > .lab/corrected.jsonl
+.lab/compare original "$ANSIBLE_PLAYBOOK" > .lab/original.jsonl
+```
+
+Use the runner. It creates private roots, starts the supervisor, clears the inherited
+environment and selects only `localhost` with a local connection. Never supply a real
+inventory or service. Keep `.lab/compare-*/` with the JSON lines and revision.
+Append a case name such as `interrupt` to replay one trial.
+
+The [original](reference/ansible/original.yml) reloads on file change. It should fail
+the interruption trial: look for `retry-interrupt` reporting success while `loaded_a`
+still serves the old profile. A setup error provides no evidence. The
+[corrected playbook](reference/ansible/corrected.yml) also checks the running generation.
+The [same judge](src/compare_policy.blood) checks all three arms against the same
+eleven cases. Read `failures.json` and each `teardown.json` before discarding the checkout.
+
+`launches` counts top-level writer commands. `requests` records restart tokens checked
+against supervisor receipts. `changed_records` counts visible metadata differences
+between snapshots. Output sizes cover captured stdout and stderr. These counts omit
+internal subprocesses, transient writes and network transport.
+
 ## Recovery lab
 
 The CLI lab records file and directory interruptions in `resources/crash/resource.json`
