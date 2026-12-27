@@ -38,11 +38,12 @@ fn supervise_tree(dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
 
 fn descendant_suite(root: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, Rejected, std.os.Errno, std.Malformed, std.Overflow } {
-    for mode in ["timeout", "cancel", "overflow"] {
+    for mode in ["timeout", "cancel", "overflow", "group-retain", "group-close"] {
         let dir = "$root/$mode"
         std.sys.Fs.create_dir_mode(dir, 448)?
         let start = std.sys.Clock.now()
-        let cmd = command("tree-driver", dir)?
+        let grouped = mode.starts_with("group-")
+        let cmd = command(if grouped { "group-driver" } else { "tree-driver" }, dir)?
         cmd.timeout_ns = 3_000_000_000
         let driver = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true
@@ -61,13 +62,18 @@ fn descendant_suite(root: str) needs { std.sys.Process, std.sys.Fs, std.sys.Cloc
         let parent = std.num.parse_u64(std.sys.Fs.read_text("$dir/parent")?)?
         let holder = std.num.parse_u64(std.sys.Fs.read_text("$dir/holder")?)?
         require(parent != holder && gone(parent)?, "parent survived $mode")?
+        if grouped {
+            require(std.sys.Fs.read_text("$dir/answer")? == "$holder" && !std.sys.Fs.exists("$dir/release")?,
+                "missing post-exit response at $mode")?
+        }
         while !gone(holder)? {
             require(std.sys.Clock.now() - start < 3_000_000_000, "descendant survived $mode")?
             std.sys.Clock.sleep(std.time.millis(2))
         }
         let elapsed = std.sys.Clock.now() - start
         require(elapsed < 3_000_000_000, "slow tree cleanup at $mode")?
-        std.sys.Stdio.eprintln("$mode EOF; parent=$parent holder=$holder gone ns=$elapsed")
+        let action = if grouped { "exit=0 holder answered; abort without release; " } else { "" }
+        std.sys.Stdio.eprintln("$mode ${action}EOF; parent=$parent holder=$holder gone ns=$elapsed")
     }
     for mode in ["retain", "close"] { normal_exit(root, mode)? }
 }
@@ -83,14 +89,35 @@ fn exit_driver(dir: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sy
     std.sys.Stdio.eprintln("")
 }
 
-fn exit_parent(dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+fn group_driver(dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected } {
+    let child = std.sys.spawn_io(command("group-parent", dir)?, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+    defer child.abort()
+    require(child.wait_within(1_000_000_000)? == .Some(.Code(0)), "group leader exit")?
+    let retain = dir.ends_with("/group-retain")
+    let expected = if retain { "HP" } else { "P" }
+    let output = std.bytes.Bytes.with_capacity(2)
+    while output.len() < expected.len() {
+        require(child.read_stdout_within(mut output, 500_000_000)? > 0, "early group EOF")?
+    }
+    require(std.bytes.Bytes.into_vec(move output) == std.bytes.of_str(expected), "group capture")?
+    std.sys.write_text("$dir/challenge", "")?
+    await_file("$dir/answer")?
+    if !retain { std.sys.Stdio.eprintln("") }
+}
+
+fn exit_parent(dir: str, grouped: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, Rejected } {
     publish_pid("$dir/parent")?
-    let stream: std.sys.Stream = if dir.ends_with("/retain") { .Inherit } else { .Null }
-    let holder = std.sys.spawn_io(command("exit-holder", dir)?, std.sys.SpawnOptions {
+    let stream: std.sys.Stream = if dir.ends_with("/retain") || dir.ends_with("/group-retain") { .Inherit } else { .Null }
+    let role = if grouped { "group-holder" } else { "exit-holder" }
+    let holder = std.sys.spawn_io(command(role, dir)?, std.sys.SpawnOptions {
         stdin: .Null, stdout: stream.clone(), stderr: stream.clone(), own_group: false, reset_sigpipe: true
     })?
-    await_file("$dir/ready") catch { e => { holder.abort(); fail e } }
+    let ready = if grouped { "$dir/holder" } else { "$dir/ready" }
+    await_file(ready) catch { e => { holder.abort(); fail e } }
     match std.sys.IoChild.detach(move holder) {
         .Ok(_) => {}
         .Err { error: std.sys.IoDetachError { child, error } } => { child.abort(); fail error }
