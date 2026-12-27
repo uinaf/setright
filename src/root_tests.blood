@@ -1,5 +1,51 @@
 namespace lab
 
+test "damaged journal and unrelated live file stay untouched" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = ".lab/damaged-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.sys.Fs.remove_tree(dir)?
+        let request = Request { dir: dir.clone(), name: "v2" }
+        std.sys.write_text("$dir/journal", "{")?
+        let record = std.sys.Fs.lstat("$dir/journal")?
+        assert journal_at(dir)? is .Partial
+        let bad: Option<Outcome> = try reconcile(request, true)
+        assert bad is .None && record == std.sys.Fs.lstat("$dir/journal")?
+        std.sys.Fs.remove("$dir/journal")?
+        std.sys.write_text("$dir/live", "unmanaged")?
+        let live = std.sys.Fs.lstat("$dir/live")?
+        let unexpected: Option<Outcome> = try reconcile(request, true)
+        assert unexpected is .None && live == std.sys.Fs.lstat("$dir/live")?
+        assert std.sys.Fs.read_text("$dir/live")? == "unmanaged"
+    }
+}
+
+test "a missing fallback records failure before looking at another candidate" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = ".lab/missing-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.sys.Fs.remove_tree(dir)?
+        std.sys.write_text("$dir/v2", "staged fixture")?
+        let fd = std.sys.Fs.open("$dir/v2", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 448)?
+        std.sys.Fs.symlink("v2", "$dir/live")?
+        let .Present(next) = artifact(dir, "v2")? else { assert false; return }
+        let old = next.clone()
+        old.name = "v1"
+        let state: Journal = .Switching { target: next.clone(), previous: .Some(old.clone()) }
+        std.sys.write_text("$dir/journal", std.json.encode(state))?
+        let request = Request { dir: dir.clone(), name: "v3" }
+        let record = std.sys.Fs.lstat("$dir/journal")?
+        assert reconcile(request, false)? == .RecoveryRequired
+        assert record == std.sys.Fs.lstat("$dir/journal")?
+        assert reconcile(request, true)? == .RestoreFailed
+        assert journal_at(dir)? == .RestoreFailed { target: next.clone(), previous: old.clone() }
+        assert reconcile(request, true)? == .ReviewRequired
+        assert std.sys.Fs.read_link("$dir/live")? == "v2"
+    }
+}
+
 test "lock refuses a symlink, a regular file and a shared directory" {
     provide { std.sys.Host, std.os.Libc } {
         let path = ".lab/unsafe-${std.sys.Process.pid()}"

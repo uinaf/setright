@@ -51,11 +51,14 @@ removals. Restart requests a missing v3. A successful restore stops before consi
 Failed restoration preserves the journal and releases for review. Interrupted first install
 detaches only the recorded target. Probe receipts identify which executable actually ran.
 
-`upgrade-cost.json` and `rollback-cost.json` compare 30 alternating pairs of synthetic
-and filesystem runs. They measure different work: the filesystem run also hashes executables,
+The four `*-cost.json` files compare 30 alternating pairs for current, upgrade, rollback
+and failed restoration. Failed restoration uses the synthetic rollback baseline.
+They measure different work: the filesystem run also hashes executables,
 locks the directory and publishes records. Treat these as cost measurements, not a regression gate.
 The standard Blood `fstat` binding needs the package FFI capability for owner checks.
 The package declares no external symbols.
+
+## Synthetic timing controls
 
 Use a quiet machine. Each sample includes native startup. The judge checks the result,
 work and final directory before comparing times. Each of 30 pairs compares two means
