@@ -1,146 +1,22 @@
 ---
-- name: Worker fixture original changed-triggered reload
+- name: Reload on a changed file
   hosts: localhost
   connection: local
   gather_facts: false
   become: false
-  vars:
-    checkout_root: "{{ playbook_dir | dirname | dirname }}"
-    root_value: "{{ root | default('') }}"
-    root_parent: "{{ (root | default('')) | regex_replace('/service$', '') }}"
-    control: "{{ root | default('') }}-control"
-    root_abs: "{{ checkout_root }}/{{ root_value }}"
-    root_parent_abs: "{{ checkout_root }}/{{ root_parent }}"
-    control_abs: "{{ checkout_root }}/{{ control }}"
-    port_value: "{{ port | default('') }}"
-    workers_value: "{{ workers | default('') }}"
-    fault_name: "{{ fault | default('normal') }}"
+  vars_files: [fixture.yml]
   tasks:
-    - name: validate fixture inputs
-      ansible.builtin.assert:
-        that:
-          - "root_value is string"
-          - "(root_value | string) is match('^[.]lab/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*service$')"
-          - "port is defined"
-          - "workers is defined"
-          - "fault_name is string"
-          - "fault_name in ['normal', 'fail', 'verify', 'restore', 'skip', 'interrupt']"
-          - "inventory_hostname == 'localhost'"
-        fail_msg: "invalid extra vars: require relative root .lab/.../service, port, workers, fault, and localhost inventory"
-
-    - name: read current uid
-      ansible.builtin.command:
-        argv: [id, -u]
-      register: current_uid_result
-      changed_when: false
-      check_mode: false
-
-    - name: record current uid
-      ansible.builtin.set_fact:
-        current_uid_num: "{{ current_uid_result.stdout | trim | int }}"
-
-    - name: inspect fixture root
-      ansible.builtin.stat:
-        path: "{{ root_abs }}"
-        follow: false
-        get_checksum: false
-      register: root_check
-
-    - name: inspect fixture root parent
-      ansible.builtin.stat:
-        path: "{{ root_parent_abs }}"
-        follow: false
-        get_checksum: false
-      register: root_parent_check
-
-    - name: inspect worker config path
-      ansible.builtin.stat:
-        path: "{{ root_abs }}/worker.conf"
-        follow: false
-        get_checksum: false
-      register: conf_check
-
-    - name: inspect fixture manager directory
-      ansible.builtin.stat:
-        path: "{{ root_abs }}/manager"
-        follow: false
-        get_checksum: false
-      register: manager_check
-
-    - name: inspect control directory
-      ansible.builtin.stat:
-        path: "{{ control_abs }}"
-        follow: false
-        get_checksum: false
-      register: control_check
-
-    - name: inspect worker CLI
-      ansible.builtin.stat:
-        path: "{{ checkout_root }}/.lab/worker"
-        follow: false
-        get_checksum: false
-      register: worker_cli_check
-
-    - name: require private fixture paths
-      ansible.builtin.assert:
-        that:
-          - "root_parent_check.stat.exists and root_parent_check.stat.isdir and not root_parent_check.stat.islnk and root_parent_check.stat.uid == current_uid_num"
-          - "root_check.stat.exists and root_check.stat.isdir and not root_check.stat.islnk and root_check.stat.uid == current_uid_num and root_check.stat.mode == '0700'"
-          - "not (conf_check.stat.exists | default(false)) or (conf_check.stat.isreg and not conf_check.stat.islnk and conf_check.stat.nlink == 1 and conf_check.stat.uid == current_uid_num and conf_check.stat.size <= 64 and not conf_check.stat.wgrp and not conf_check.stat.woth)"
-          - "manager_check.stat.exists and manager_check.stat.isdir and not manager_check.stat.islnk and manager_check.stat.uid == current_uid_num and manager_check.stat.mode == '0700'"
-          - "not (control_check.stat.exists | default(false)) or (control_check.stat.isdir and not control_check.stat.islnk and control_check.stat.uid == current_uid_num and control_check.stat.mode == '0700')"
-          - "worker_cli_check.stat.exists and worker_cli_check.stat.isreg and not worker_cli_check.stat.islnk and worker_cli_check.stat.uid == current_uid_num and worker_cli_check.stat.xusr"
-        fail_msg: "refusing fixture: root/control/manager must be owner-only 0700 directories under .lab, worker.conf must be a private regular file if present, and .lab/worker must be executable"
-
-    - name: ensure interrupt control directory
-      ansible.builtin.file:
-        path: "{{ control_abs }}"
-        state: directory
-        mode: "0700"
-      when: fault_name == 'interrupt'
-
-    - name: clear stale interrupt markers
-      ansible.builtin.file:
-        path: "{{ item }}"
-        state: absent
-      loop:
-        - "{{ control_abs }}/interrupt.marker"
-        - "{{ control_abs }}/interrupt.release"
-      when: fault_name != 'interrupt' and control_check.stat.exists
-
-    - name: publish worker configuration
+    - ansible.builtin.import_tasks: guard.yml
+    - name: Publish the worker configuration
       ansible.builtin.copy:
-        dest: "{{ root_abs }}/worker.conf"
-        content: "listen=127.0.0.1:{{ port_value }}\nworkers={{ workers_value }}\n"
+        dest: "{{ config }}"
+        content: "{{ desired }}"
         mode: "0600"
-      notify: reload worker
-
-    - name: announce interruption point
-      ansible.builtin.copy:
-        dest: "{{ control_abs }}/interrupt.marker"
-        content: "published\n"
-        mode: "0600"
-      when: fault_name == 'interrupt'
-
-    - name: wait for interrupt release or parent abort
-      ansible.builtin.wait_for:
-        path: "{{ control_abs }}/interrupt.release"
-        state: present
-        timeout: 30
-        sleep: 1
-      when: fault_name == 'interrupt'
-
+      notify: Reload
+    - ansible.builtin.include_tasks: interrupt.yml
+      when: fault == 'interrupt'
   handlers:
-    - name: reload worker
+    - name: Reload
       ansible.builtin.command:
-        argv: [".lab/worker", "restart", "{{ root_value }}"]
-        chdir: "{{ checkout_root }}"
-      listen: reload worker
-      when: fault_name in ['normal', 'interrupt']
-
-    - name: reload worker with planted fault
-      ansible.builtin.command:
-        argv: [".lab/worker", "restart", "{{ root_value }}", "{{ 'fail' if fault_name in ['fail', 'restore'] else fault_name }}"]
-        chdir: "{{ checkout_root }}"
-      listen: reload worker
-      when: fault_name not in ['normal', 'interrupt']
+        argv: "{{ restart + injection }}"
+        chdir: "{{ checkout }}"

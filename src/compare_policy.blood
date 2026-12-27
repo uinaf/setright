@@ -15,7 +15,7 @@ struct Sample {
 }
 
 fn compare_cases() -> Vec<str> {
-    ["create", "update", "noop", "drift", "interrupt", "lost", "invalid", "fail", "verify", "skip", "restore"]
+    ["create", "update", "noop", "drift", "interrupt", "lost", "invalid", "fail", "verify", "skip", "restore", "unconfirmed"]
 }
 
 fn compare_fault(step: str) -> str {
@@ -33,12 +33,14 @@ fn compare_result(arm: str, status: str, output: CompareOutput) -> str {
     if arm == "setright" {
         if status == "signal:9" && out == "" && err == "" { return "interrupted" }
         if status == "code:1" && out == "" && err.starts_with("profile out of range\n") { return "invalid" }
+        if status == "code:1" && out == "" && err.starts_with("review: unconfirmed manager action\n") { return "unconfirmed" }
         if status != "code:0" || err != "" { return "unexpected exit" }
         return match out {
             "applied\n" | "current\n" => "success"
             "rolled_back\n" => "rolled_back"
             "restore_failed\n" => "restore_failed"
             "review\n" => "review"
+            "unconfirmed\n" => "review"
             _ => "unknown reply"
         }
     }
@@ -46,6 +48,7 @@ fn compare_result(arm: str, status: str, output: CompareOutput) -> str {
     if status == "code:0" && out.contains("PLAY RECAP") && out.contains("failed=0") { return "success" }
     if status != "code:2" || !out.contains("failed=1") { return "unexpected exit" }
     if out.contains("invalid extra vars") { return "invalid" }
+    if out.contains("unconfirmed manager action") { return "unconfirmed" }
     if out.contains("durable review required") { return "review" }
     if out.contains("stopped for durable review") {
         if out.contains("restoration_failed") { return "restore_failed" }
@@ -54,10 +57,49 @@ fn compare_result(arm: str, status: str, output: CompareOutput) -> str {
     "unknown failure"
 }
 
+fn compare_old(port: u16) -> str { "listen=127.0.0.1:$port\nworkers=1\n" }
+fn compare_new(port: u16) -> str { "listen=127.0.0.1:$port\nworkers=4\n" }
+
+@derive(std.Json, Eq)
+struct ReferenceProfile { port: str, workers: str, config: str }
+
+@derive(std.Json)
+struct ReferenceReview { requested: ReferenceProfile, previous: ReferenceProfile, stage: str, reason: str }
+
+fn compare_record(t: WorkerTrial, record: ReferenceReview) -> str fails { Rejected } {
+    require(record.previous == ReferenceProfile { port: "${t.a.port}", workers: "1", config: compare_old(t.a.port) } &&
+        record.requested == ReferenceProfile { port: "${t.b.port}", workers: "4", config: compare_new(t.b.port) },
+        "wrong review profiles")?
+    let cause = match record.stage {
+        "Restart when the loaded state differs" => "activation"
+        "Verify the running generation" => "verification"
+        _ => "unexpected stage"
+    }
+    "$cause:${record.reason}"
+}
+
+fn compare_state(t: WorkerTrial, state: WorkerState) -> str fails { Rejected } {
+    require(state.target == t.b && state.previous == .Some(t.a), "wrong review profiles")?
+    if state.phase == .Starting && state.cause == .None && state.recovery == .None { return "unconfirmed" }
+    let cause = match state.cause {
+        .Activation => "activation"
+        .Verification => "verification"
+        .None => "unexpected stage"
+    }
+    let reason = match state.recovery {
+        .RolledBack => "previous_restored"
+        .RestoreFailed => "restoration_failed"
+        _ => "unexpected recovery"
+    }
+    "$cause:$reason"
+}
+
 priv fn compare_loaded(s: Sample, disk: WorkerProfile, live: Option<WorkerProfile>) fails { Rejected } {
-    require(s.disk == worker_config(disk), "wrong disk configuration")?
-    let a = if live == .Some(s.a) { worker_config(s.a) } else { "refused\n" }
-    let b = if live == .Some(s.b) { worker_config(s.b) } else { "refused\n" }
+    let old = compare_old(s.a.port)
+    let new = compare_new(s.b.port)
+    require(s.disk == (if disk == s.a { old.clone() } else { new.clone() }), "wrong disk configuration")?
+    let a = if live == .Some(s.a) { old.clone() } else { "refused\n" }
+    let b = if live == .Some(s.b) { new.clone() } else { "refused\n" }
     require(s.loaded_a == a && s.loaded_b == b, "loaded generation mismatch")?
 }
 
@@ -70,17 +112,28 @@ fn compare_judge(s: Sample) fails { Rejected } {
     if quiet {
         require(s.changed_records.is_empty() && s.requests.is_empty(), "unexpected write or restart")?
     }
+    if s.scenario == "unconfirmed" && (blocked || step == "unconfirmed") {
+        require(s.outcome == (if blocked { "review" } else { "unconfirmed" }) && s.review == "unconfirmed",
+            "unconfirmed restart did not stop for review")?
+        require(s.request.starts_with("restart ") && s.answer != "${s.request} ok" && s.answer != "${s.request} failed" &&
+            (blocked || s.requests.len() == 1), "unexpected restart or confirmation")?
+        return compare_loaded(s, s.b, .Some(s.b))?
+    }
     if rollback || blocked {
         let result = if failed { "restore_failed" } else { "rolled_back" }
-        require(s.outcome == (if blocked { "review" } else { result }), "unexpected failure or review response")?
-        require(s.review != "", "missing durable review")?
-        compare_loaded(s, s.a, if failed { .None } else { .Some(s.a) })?
         if rollback {
             let first = if failed { "fail" } else { step.clone() }
+            require(!s.requests.is_empty() && s.requests[0].starts_with("$first "), "fault request not observed")?
+            require(s.outcome != "success", "reported success after planted fault")?
+            require(s.review != "", "no durable review after fault")?
             let last = if failed { "fail" } else { "restart" }
-            require(s.requests.len() == 2 && s.requests[0].starts_with("$first ") &&
-                s.requests[1].starts_with("$last "), "missing fault or restoration request")?
+            require(s.requests.len() == 2 && s.requests[1].starts_with("$last "), "missing restoration request")?
         }
+        require(s.outcome == (if blocked { "review" } else { result }), "unexpected failure or review response")?
+        let cause = if s.scenario == "verify" || s.scenario == "skip" { "verification" } else { "activation" }
+        let recovery = if failed { "restoration_failed" } else { "previous_restored" }
+        require(s.review == "$cause:$recovery", "missing or incorrect durable review")?
+        compare_loaded(s, s.a, if failed { .None } else { .Some(s.a) })?
     } else {
         require(s.review == "", "unexpected review")?
         if step == "interrupt" || step == "plant" {
@@ -118,19 +171,35 @@ test "comparison rejects stale live generation even with matching disk and succe
     let a = WorkerProfile { port: 50001, workers: 1 }
     let b = WorkerProfile { port: 50002, workers: 4 }
     let s = Sample {
-        arm: "original", scenario: "drift", step: "drift", a, b, disk: worker_config(b),
-        loaded_a: worker_config(a), loaded_b: "refused\n", review: "", request: "restart 1",
+        arm: "original", scenario: "drift", step: "drift", a, b, disk: compare_new(b.port),
+        loaded_a: compare_old(a.port), loaded_b: "refused\n", review: "", request: "restart 1",
         answer: "restart 1 ok", requests: ["restart 1"], changed_records: [], launches: 1,
         stdout_bytes: 0, stderr_bytes: 0, exit: "code:0", outcome: "success"
     }
     let .Err(e) = try compare_judge(s) else { assert false; return }
     assert e.reason == "loaded generation mismatch"
     s.loaded_a = "refused\n"
-    s.loaded_b = worker_config(b)
+    s.loaded_b = compare_new(b.port)
     compare_judge(s)?
     s.step = "noop"
     s.requests = []
     s.changed_records = ["worker.conf"]
     let .Err(write) = try compare_judge(s) else { assert false; return }
     assert write.reason == "unexpected write or restart"
+}
+
+test "comparison rejects the same wrong worker count on disk and loopback" {
+    let wrong = "listen=127.0.0.1:50002\nworkers=5\n"
+    let s = Sample {
+        arm: "setright", scenario: "update", step: "update",
+        a: WorkerProfile { port: 50001, workers: 1 }, b: WorkerProfile { port: 50002, workers: 5 },
+        disk: wrong.clone(), loaded_a: "refused\n", loaded_b: wrong.clone(), review: "",
+        request: "restart 1", answer: "restart 1 ok", requests: ["restart 1"], changed_records: [],
+        launches: 1, stdout_bytes: 0, stderr_bytes: 0, exit: "code:0", outcome: "success"
+    }
+    let .Err(e) = try compare_judge(s) else { assert false; return }
+    assert e.reason == "wrong disk configuration"
+    s.disk = "listen=127.0.0.1:50002\nworkers=4\n"
+    let .Err(live) = try compare_judge(s) else { assert false; return }
+    assert live.reason == "loaded generation mismatch"
 }

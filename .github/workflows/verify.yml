@@ -52,8 +52,49 @@ jobs:
       - run: .lab/compiler/blood --db .lab/store check
       - run: .lab/compiler/blood --db .lab/store lint
       - run: .lab/compiler/blood --db .lab/store test
+      - name: Interrupt a writer with a running loopback consumer
+        if: matrix.group == 'recovery'
+        shell: bash
+        run: |
+          export PATH="$PWD/.lab/compiler:$PATH"
+          (
+            cd worker
+            blood --db ../.lab/fixture-store check
+            blood --db ../.lab/fixture-store lint
+            blood --db ../.lab/fixture-store test
+            blood --db ../.lab/fixture-store build -o ../.lab/worker
+          )
+          blood --db .lab/store build worker_writer.main -o .lab/worker-writer
+          blood --db .lab/store build worker_lab.main -o .lab/worker-lab
+          .lab/worker smoke
+          .lab/worker-lab > .lab/worker.jsonl
+          jq -se 'length >= 106 and ([.[] | select(.reply == "SIGKILL") | .step] | unique | length >= 25)
+            and ([.[] | select(.reply == "dropped")] | length >= 5)
+            and ([.[] | select(.step == "blocked")] | length >= 19)' .lab/worker.jsonl
+          for fault in stale missing-restart false-success wrong-count; do
+            if .lab/worker-lab "$fault" >".lab/worker-$fault.log" 2>&1; then exit 1; fi
+            grep -Fx "$fault: loaded generation mismatch" ".lab/worker-$fault.log"
+          done
+          if compgen -G '.lab/workers-*' || compgen -G 'trial-*'; then exit 1; fi
+      - name: Check the local comparison judge with Setright
+        if: matrix.group == 'recovery'
+        shell: bash
+        run: |
+          git rev-parse HEAD > .lab/revision
+          .lab/compiler/blood --db .lab/store build compare.main -o .lab/compare
+          .lab/compare setright - > .lab/compare.jsonl
+          jq -se 'length == 38 and ([.[].scenario] | unique | length == 12)' .lab/compare.jsonl
+          jq -se 'length == 12 and all(.manager_group_empty and .both_ports_refused and .removed and .failure == "")' \
+            .lab/compare-setright-*/*/teardown.json
       - if: matrix.group == 'cli' || matrix.group == 'replay-agent'
         run: .lab/compiler/blood --db .lab/store build agent.main -o .lab/setright
+      - name: Replay resource decisions
+        if: matrix.group == 'replay-agent'
+        shell: bash
+        run: |
+          .lab/compiler/blood --db .lab/store run resource_journeys.main -- replay 2>&1 | tee .lab/resource-replay.log
+          jq -e 'length == 15' .lab/resource-run-*/score.json
+          test ! -e .lab/resource-roots
       - name: Run the resource example and its controls
         if: matrix.group == 'cli'
         shell: bash
@@ -92,6 +133,10 @@ jobs:
         run: |
           git rev-parse HEAD > .lab/revision
           .lab/compiler/blood --db .lab/store build resource_crash.main -o .lab/resource-crashes
+      - name: Verify approved resource changes
+        if: matrix.group == 'cli'
+        shell: bash
+        run: .lab/compiler/blood --db .lab/store run resource_plan_lab.main 2>&1 | tee .lab/approval.log
       - shell: bash
         env:
           GROUP: ${{ matrix.group }}
@@ -102,7 +147,16 @@ jobs:
         run: test -s .lab/run-*/"$EVIDENCE.json"
       - name: Check resource evidence
         if: matrix.group == 'cli'
-        run: jq -e --arg revision "$GITHUB_SHA" '.revision == $revision and (.cases | length >= 16)' .lab/run-*/resources/crash/resource.json
+        run: |
+          jq -e --arg revision "$GITHUB_SHA" '
+            .revision == $revision and (.cases | length >= 26) and
+            ([.cases[].name | select(startswith("repeated-"))] | unique | length == 6) and
+            ([.cases[].phase | select(startswith("repeated:")) | ltrimstr("repeated:") |
+              split("->")[:3] | map(if . == "locked" or . == "file-before-open" then "kill" else . end)]
+              | unique | length == 6) and
+            ([.launch_trials[] | select(.receipt_bytes == 1 and .reported_attempts == 0)] | length == 2) and
+            ([.launch_trials[] | select(.verdict == "quiet" and .receipt_bytes == 0)] | length == 8)
+          ' .lab/run-*/resources/crash/resource.json
       - name: Preserve lab evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -110,7 +164,13 @@ jobs:
           name: lab-${{ matrix.group }}-${{ github.sha }}-${{ github.run_attempt }}
           path: |
             .lab/run-*/
+            .lab/resource-run-*/
+            .lab/resource-roots/
             .lab/environment.txt
+            .lab/worker.jsonl
+            .lab/compare.jsonl
+            .lab/compare-setright-*/
+            .lab/workers-*/
             .lab/*.log
             .lab/example-[0-9]*/
             !.lab/example-[0-9]*/**/v1

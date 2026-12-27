@@ -6,7 +6,7 @@ struct WorkerScenario { name: str, cut: str = "", retry: str = "", disk: str = "
 @derive(std.Json)
 struct WorkerEvidence {
     root: str, a: u16, b: u16, step: str, reply: str, disk: str, loaded_a: str, loaded_b: str,
-    request: str, state: Option<WorkerState>
+    request: str, attempts: u64, state: Option<WorkerState>
 }
 
 priv fn client(args: Vec<str>) -> str needs { std.sys.Process }
@@ -28,20 +28,39 @@ priv fn trial_ports(root: str) -> WorkerTrial needs { std.sys.Process }
 }
 
 priv fn run_worker(t: WorkerTrial, p: WorkerProfile, fault: str, cut: str, expected: str) -> str
-    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected, std.Malformed } {
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, Rejected, std.Malformed } {
     let args: Vec<str> = [t.root.clone(), "${p.port}", "${p.workers}", fault.clone(), cut.clone()]
-    let out = worker_exec(".lab/worker-writer", args, 20_000_000_000)?
+    let path = "${t.root}/manager/attempts"
+    let before = std.sys.Fs.lstat(path)?.len
+    let cmd = std.sys.command(".lab/worker-writer")
+    cmd.args = move args
+    cmd.env = .Some([])
+    cmd.timeout_ns = 20_000_000_000
+    let drop = expected == "lost" || expected == "lost-recovery"
+    if drop { cmd.stdout = .Null }
+    let out = std.sys.run_bytes(cmd, 2048)?
+    require(!out.timed_out && !out.truncated, "worker writer limit")?
+    let attempts = std.sys.Fs.lstat(path)?.len - before
     let reply = std.text.from_utf8(out.stdout)?
     if expected == "killed" {
+        require(attempts <= 2, "excess restart attempts before interruption")?
         require(out.status == .Signal(9) && reply == "" && out.stderr.len() == 0, "missed $cut interruption")?
         return "SIGKILL"
     }
-    if expected == "refused" {
-        require(out.status is .Code(n) && n != 0 && reply == "", "unexpected writer acceptance")?
-        return "refused"
+    if expected == "profile out of range" || expected == "invalid profile" || expected == "worker busy" ||
+        expected == "review: unconfirmed observation" {
+        require(out.status is .Code(n) && n != 0 && reply == "" && attempts == 0 &&
+            std.text.from_utf8(out.stderr)?.starts_with("$expected\n"), "unexpected refusal: $expected")?
+        return expected.clone()
     }
-    if expected == "lost" {
-        require(out.status == .Code(0), "lost reply transport")?
+    let wanted = match expected {
+        "applied" | "lost" | "no_previous" => 1u64
+        "rolled_back" | "restore_failed" | "lost-recovery" => if fault == "normal" { 1u64 } else { 2u64 }
+        _ => 0u64
+    }
+    require(attempts == wanted, "unexpected restart attempts: $attempts for $expected")?
+    if drop {
+        require(out.status == .Code(0) && reply == "", "lost reply transport")?
         return "dropped"
     }
     if out.status != .Code(0) || out.stderr.len() != 0 || reply != "$expected\n" {
@@ -58,7 +77,8 @@ priv fn inspect_worker(t: WorkerTrial, step: str, reply: str) -> WorkerEvidence
     let evidence = WorkerEvidence {
         root: t.root.clone(), a: t.a.port, b: t.b.port, step: step.clone(), reply: reply.clone(), disk,
         loaded_a: client(["observe", "${t.a.port}"])?, loaded_b: client(["observe", "${t.b.port}"])?,
-        request: std.sys.Fs.read_text("${t.root}/manager/request")?, state: worker_load(t.root)?
+        request: std.sys.Fs.read_text("${t.root}/manager/request")?,
+        attempts: std.sys.Fs.lstat("${t.root}/manager/attempts")?.len, state: worker_load(t.root)?
     }
     std.sys.Stdio.write_out("${std.json.encode(evidence)}\n")?
     move evidence
@@ -66,9 +86,11 @@ priv fn inspect_worker(t: WorkerTrial, step: str, reply: str) -> WorkerEvidence
 
 priv fn judge_worker(t: WorkerTrial, e: WorkerEvidence, disk: WorkerProfile, active: Option<WorkerProfile>)
     fails { Rejected } {
-    require(e.disk == worker_config(disk), "wrong worker bytes")?
-    let expected_a = if active == .Some(t.a) { worker_config(t.a) } else { "refused\n" }
-    let expected_b = if active == .Some(t.b) { worker_config(t.b) } else { "refused\n" }
+    let first = "listen=127.0.0.1:${t.a.port}\nworkers=1\n"
+    let second = "listen=127.0.0.1:${t.b.port}\nworkers=4\n"
+    require(e.disk == (if disk == t.a { first } else { second }), "wrong worker bytes")?
+    let expected_a = if active == .Some(t.a) { first } else { "refused\n" }
+    let expected_b = if active == .Some(t.b) { second } else { "refused\n" }
     require(e.loaded_a == expected_a && e.loaded_b == expected_b, "loaded generation mismatch")?
     if e.reply == "current\n" || e.reply == "applied\n" {
         require(active == .Some(disk) && e.state is .Some(s) && s.phase == .Verified && s.target == disk,
@@ -99,12 +121,12 @@ priv fn unchanged(t: WorkerTrial, p: WorkerProfile, expected: str)
     }
 }
 
-priv fn worker_failures(t: WorkerTrial, fault: str)
+priv fn worker_failures(t: WorkerTrial, fault: str, drop: bool)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     let failed = fault == "restore"
     let result = if failed { "restore_failed" } else { "rolled_back" }
-    let reply = run_worker(t, t.b, fault, "", result)?
+    let reply = run_worker(t, t.b, fault, "", if drop { "lost-recovery" } else { result })?
     let e = inspect_worker(t, fault, reply)?
     judge_worker(t, e, t.a, if failed { .None } else { .Some(t.a) })?
     let cause: WorkerFailure = if fault == "verify" || fault == "skip" { .Verification } else { .Activation }
@@ -113,6 +135,7 @@ priv fn worker_failures(t: WorkerTrial, fault: str)
         "lost failure evidence")?
     unchanged(t, t.a, "review")?
     unchanged(t, t.b, "review")?
+    judge_worker(t, inspect_worker(t, "blocked", "review")?, t.a, if failed { .None } else { .Some(t.a) })?
 }
 
 priv fn worker_interruption(t: WorkerTrial, fault: str, cut: str, retry: str, disk: WorkerProfile,
@@ -125,6 +148,7 @@ priv fn worker_interruption(t: WorkerTrial, fault: str, cut: str, retry: str, di
     if retry == "unconfirmed" || retry == "review" {
         unchanged(t, t.a, retry)?
         unchanged(t, t.b, retry)?
+        judge_worker(t, inspect_worker(t, "blocked", retry)?, disk, loaded)?
         return
     }
     if retry == "applied" && cut != "before-intent" { unchanged(t, t.a, "changed_intent")? }
@@ -142,12 +166,12 @@ priv fn worker_interruption(t: WorkerTrial, fault: str, cut: str, retry: str, di
 priv fn worker_controls(t: WorkerTrial, name: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
-    unchanged(t, WorkerProfile { port: t.b.port, workers: 65 }, "refused")?
-    unchanged(t, WorkerProfile { port: 0, workers: 1 }, "refused")?
+    unchanged(t, WorkerProfile { port: t.b.port, workers: 65 }, "profile out of range")?
+    unchanged(t, WorkerProfile { port: 0, workers: 1 }, "invalid profile")?
     {
         let lock = lock_root("${t.root}-control")?
         defer std.sys.close_quiet(move lock)
-        unchanged(t, t.b, "refused")?
+        unchanged(t, t.b, "worker busy")?
     }
     let _ = run_worker(t, t.b, "interrupt", "", "killed")?
     let stale = inspect_worker(t, "interrupt", "SIGKILL")?
@@ -162,14 +186,31 @@ priv fn worker_controls(t: WorkerTrial, name: str)
     let lost = run_worker(t, t.b, "normal", "", "lost")?
     unchanged(t, t.b, "current")?
     judge_worker(t, inspect_worker(t, "lost", lost)?, t.b, .Some(t.b))?
-    std.sys.write_text("${t.root}/worker.conf", worker_config(t.a))?
+    let wrong_count = "listen=127.0.0.1:${t.b.port}\nworkers=1\n"
+    let drifted = if name == "wrong-count" { wrong_count } else { "listen=127.0.0.1:${t.a.port}\nworkers=1\n" }
+    std.sys.write_text("${t.root}/worker.conf", drifted)?
     require(client(["restart", t.root.clone()])? == "", "drift setup")?
-    std.sys.write_text("${t.root}/worker.conf", worker_config(t.b))?
+    std.sys.write_text("${t.root}/worker.conf", "listen=127.0.0.1:${t.b.port}\nworkers=4\n")?
     let drift = inspect_worker(t, "stale", "")?
+    if name == "wrong-count" {
+        require(drift.loaded_b == wrong_count && drift.loaded_a == "refused\n", "wrong count setup")?
+        return plant_success(t, drift)?
+    }
     judge_worker(t, drift, t.b, .Some(t.a))?
     if name == "stale" { return plant_success(t, drift)? }
+    if name == "repair-failure" {
+        let reply = run_worker(t, t.b, "fail", "", "rolled_back")?
+        let evidence = inspect_worker(t, name, reply)?
+        judge_worker(t, evidence, t.b, .Some(t.b))?
+        require(evidence.state == .Some(WorkerState { phase: .Review, target: t.b, previous: .Some(t.b),
+            retired: .Some(t.a), cause: .Activation, recovery: .RolledBack }), "last verified profile lost")?
+        unchanged(t, t.a, "review")?
+        return judge_worker(t, inspect_worker(t, "blocked", "review")?, t.b, .Some(t.b))?
+    }
     let fixed = run_worker(t, t.b, "normal", "", "applied")?
     judge_worker(t, inspect_worker(t, "repair", fixed)?, t.b, .Some(t.b))?
+    require(client(["restart", t.root.clone(), "verify"])? == "", "malformed observation setup")?
+    unchanged(t, t.b, "review: unconfirmed observation")?
 }
 
 priv fn worker_case(t: WorkerTrial, scenario: WorkerScenario)
@@ -178,8 +219,12 @@ priv fn worker_case(t: WorkerTrial, scenario: WorkerScenario)
     let name = scenario.name
     if name == "first-failure" {
         let reply = run_worker(t, t.a, "fail", "", "no_previous")?
-        judge_worker(t, inspect_worker(t, name, reply)?, t.a, .None)?
-        return unchanged(t, t.b, "review")?
+        let e = inspect_worker(t, name, reply)?
+        judge_worker(t, e, t.a, .None)?
+        require(e.state == .Some(WorkerState { phase: .Review, target: t.a, previous: .None,
+            cause: .Activation, recovery: .NoPrevious }), "first failure evidence")?
+        unchanged(t, t.b, "review")?
+        return judge_worker(t, inspect_worker(t, "blocked", "review")?, t.a, .None)?
     }
     let first = run_worker(t, t.a, "normal", "", "applied")?
     judge_worker(t, inspect_worker(t, "create", first)?, t.a, .Some(t.a))?
@@ -193,7 +238,7 @@ priv fn worker_case(t: WorkerTrial, scenario: WorkerScenario)
         return worker_interruption(t, name, scenario.cut, scenario.retry, disk, active)?
     }
     if name == "fail" || name == "verify" || name == "restore" || name == "skip" {
-        return worker_failures(t, name)?
+        return worker_failures(t, name, scenario.retry == "drop")?
     }
     worker_controls(t, name)?
 }
@@ -213,7 +258,7 @@ priv fn worker_owned(t: WorkerTrial, scenario: WorkerScenario, mut planted: bool
     worker_case(t, scenario) catch {
         Rejected { reason } => {
             require(reason == "planted loaded generation mismatch" && (scenario.name == "missing-restart" ||
-                scenario.name == "false-success" || scenario.name == "stale"), reason)?
+                scenario.name == "false-success" || scenario.name == "stale" || scenario.name == "wrong-count"), reason)?
             planted = true
         }
         _ => ?
@@ -252,11 +297,15 @@ pub fn worker_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Ma
         let planted = false
         if args.len() != 0 {
             require(args.len() == 1 && (args[0] == "missing-restart" || args[0] == "false-success" ||
-                args[0] == "stale" || args[0] == "smoke"), "worker-lab [stale|missing-restart|false-success|smoke]")?
+                args[0] == "stale" || args[0] == "wrong-count" || args[0] == "smoke"),
+                "worker-lab [stale|missing-restart|false-success|wrong-count|smoke]")?
             planted = worker_trial(base, WorkerScenario { name: args[0].clone() })?
         } else {
-            for name in ["controls", "first-failure", "fail", "verify", "skip", "restore"] {
+            for name in ["controls", "first-failure", "repair-failure", "fail", "verify", "skip", "restore"] {
                 let _ = worker_trial(base, WorkerScenario { name: name.clone() })?
+            }
+            for name in ["fail", "verify", "restore"] {
+                let _ = worker_trial(base, WorkerScenario { name: name.clone(), retry: "drop" })?
             }
             for side in ["before", "after"] {
                 let after = side == "after"

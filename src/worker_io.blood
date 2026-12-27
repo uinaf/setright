@@ -81,19 +81,20 @@ priv fn worker_publish(req: WorkerRequest, profile: WorkerProfile, prefix: str)
     worker_cut(req, "after-${prefix}publish")?
 }
 
-priv fn worker_observe(port: u16, expected: str) -> bool
+priv fn worker_observe(port: u16, expected: str, inspecting: bool) -> bool
     needs { std.sys.Process } fails { std.sys.IoError, Rejected, std.Malformed } {
     let out = worker_call(["observe", "$port"])?
+    if inspecting { require(out.status == .Code(0) && out.stderr.len() == 0, "unconfirmed observation")? }
     out.status == .Code(0) && out.stderr.len() == 0 && std.text.from_utf8(out.stdout)? == expected
 }
 
-priv fn worker_matches(root: str, p: WorkerProfile, old: Option<WorkerProfile>) -> bool
+priv fn worker_matches(root: str, p: WorkerProfile, old: Option<WorkerProfile>, inspecting: bool) -> bool
     needs { std.sys.Process, std.sys.Fs, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     if worker_read("$root/desired.json")? != worker_declaration(p) ||
         resource_command(["resource", "check", root.clone()]).result != .current { return false }
-    if !worker_observe(p.port, worker_config(p))? { return false }
-    if old is .Some(prior) && prior.port != p.port { return worker_observe(prior.port, "refused\n")? }
+    if !worker_observe(p.port, worker_config(p), inspecting)? { return false }
+    if old is .Some(prior) && prior.port != p.port { return worker_observe(prior.port, "refused\n", inspecting)? }
     true
 }
 
@@ -129,7 +130,7 @@ priv fn worker_restore(req: WorkerRequest, state: WorkerState) -> str
     s.phase = .Returning
     worker_save(req, s, "returning")?
     let other: Option<WorkerProfile> = if old.port == s.target.port { s.retired } else { .Some(s.target) }
-    let restored = worker_restart(req, true)? && worker_matches(req.root, old, other)?
+    let restored = worker_restart(req, true)? && worker_matches(req.root, old, other, false)?
     s.phase = .Review
     s.recovery = if restored { .RolledBack } else { .RestoreFailed }
     worker_save(req, s, "review")?
@@ -159,7 +160,7 @@ fn reconcile_worker(req: WorkerRequest) -> str
             .Restore => return worker_restore(req, record)?
             .Publish => s = record
             .Inspect => {
-                if worker_matches(req.root, req.want, record.retired)? { return "current" }
+                if worker_matches(req.root, req.want, record.retired, true)? { return "current" }
                 s.previous = .Some(record.target)
                 s.retired = record.retired
             }
@@ -174,7 +175,7 @@ fn reconcile_worker(req: WorkerRequest) -> str
     s.phase = .Starting
     worker_save(req, s, "starting")?
     if !worker_restart(req, false)? { s.cause = .Activation }
-    else if !worker_matches(req.root, s.target, s.retired)? { s.cause = .Verification }
+    else if !worker_matches(req.root, s.target, s.retired, false)? { s.cause = .Verification }
     else {
         s.phase = .Verified
         worker_save(req, s, "verified")?
@@ -206,6 +207,10 @@ pub fn worker_writer.main() fails { std.sys.IoError, std.os.Errno, Rejected, std
         let cut = if args.len() == 5 { args[4].clone() } else { "" }
         let result = reconcile_worker(WorkerRequest { root: args[0].clone(), want, fault, cut }) catch {
             Rejected { reason } => { std.sys.Stdio.eprintln("review: $reason"); fail Rejected { reason } }
+            std.sys.IoError { kind, path } => {
+                if kind == .WouldBlock { std.sys.Stdio.eprintln("worker busy") }
+                fail std.sys.IoError { kind, path }
+            }
             _ => ?
         }
         std.sys.Stdio.write_out("$result\n")?
