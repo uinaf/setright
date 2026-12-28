@@ -196,7 +196,8 @@ This lab measures neither network latency nor fleet throughput.
 
 The [rollout fixture](examples/src/remote_rollout_lab.blood) installs runners
 on three separate targets. It writes `.lab/fleet/inventory.json` with mode
-`0600` under a `0700` directory. Use `all`, `host:NAME` or `group:NAME`:
+`0600` under a `0700` directory. List one to six hosts. Use `all`, `host:NAME`
+or `group:NAME`:
 
 ```sh
 .lab/remote-rollout plan group:web
@@ -207,7 +208,9 @@ The [controller](src/remote_rollout.blood) preflights every selected host
 before applying any change. Approval covers the exact inventory bytes,
 selector and ordered SSH plans. Each host rechecks its plan before writing.
 The first failure stops the rollout. Check `completed` and each host's
-`attempted` flag. Earlier changes remain in place. Inspect uncertain outcomes
+`attempted` flag. A lost preflight reply can return `incomplete` before any
+apply attempt. On `busy`, plan again after the other controller stops.
+Earlier changes remain in place. Inspect uncertain outcomes
 before planning again. Installation and service restarts need separate commands.
 
 ## Recover a supervised worker over SSH
