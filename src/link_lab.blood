@@ -1,0 +1,209 @@
+namespace lab
+
+priv fn judge_bytes(path: str, st: std.sys.Stat) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = if st.kind == .Symlink {
+        let dir = std.os.DirFd.open_dir_nofollow(".")?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.os.readlinkat(dir, path, mut buf)?
+    } else {
+        require(st.kind == .File, "unexpected entry $path")?
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        fd.pread(mut buf, 0)?
+    }
+    require(n < buf.len && n == st.len, "incomplete read $path")?
+    std.enc.hex_str(buf[0..n])
+}
+
+priv fn judge_disk(path: str) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let st = std.sys.Fs.lstat(path)?
+    let uid = std.sys.stat_uid(std.os.lstat_bytes(path)?)
+    require(st.file_id() is .Some(_) && std.os.current_euid() == .Some(uid), "identity or owner $path")?
+    let out = "${path.len()}:$path ${st.kind} ${st.mode} $uid ${st.dev}:${st.inode}:${st.inode_hi} ${st.nlink} ${st.len} ${st.modified.ns} ${st.changed.ns}\n"
+    if st.kind == .Dir {
+        let names: Vec<str> = []
+        for item in std.sys.Fs.list(path)? { names.push(item.name.clone()) }
+        names.sort()
+        for name in names { out.push(judge_disk("$path/$name")?) }
+    } else {
+        out.push("${judge_bytes(path, st)?}\n")
+    }
+    move out
+}
+
+priv fn judge_mode(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn judge_root(root: str, live: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    require((std.sys.Fs.lstat(root)?.mode & 4095u16) == 448u16, "root mode")?
+    for name in ["blue", "green"] {
+        let path = "$root/$name"
+        std.sys.write_text(path, "$name\n")?
+        judge_mode(path, 384)?
+        let st = std.sys.Fs.lstat(path)?
+        require(st.kind == .File && st.nlink == 1 && (st.mode & 4095u16) == 384u16 &&
+            judge_bytes(path, st)? == std.enc.hex_str("$name\n"), "bad fixture $path")?
+    }
+    if live != "" { std.sys.Fs.symlink(live, "$root/live")? }
+}
+
+priv fn judge_preview(root: str) -> LinkSnapshot
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let before = judge_disk(root)?
+    let prior = link_preview(root)?
+    require(before == judge_disk(root)?, "preview mutated $root")?
+    prior
+}
+
+priv fn judge_publish(root: str, current: str, want: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let before = judge_disk(root)?
+    let parent = std.sys.Fs.lstat(root)?
+    let blue = judge_disk("$root/blue")?
+    let green = judge_disk("$root/green")?
+    let old: Option<std.sys.FileId> = if current == "" { .None } else { std.sys.Fs.lstat("$root/live")?.file_id() }
+    let changed = link_apply(root, judge_preview(root)?, want)?
+    let after = judge_disk(root)?
+    let live = std.sys.Fs.lstat("$root/live")?
+    let dir = std.sys.Fs.lstat(root)?
+    require(dir.file_id() == parent.file_id() && dir.mode == parent.mode && std.sys.Fs.list(root)?.len() == 3 &&
+        blue == judge_disk("$root/blue")? && green == judge_disk("$root/green")?, "layout or targets $root")?
+    require(live.kind == .Symlink && live.nlink == 1 && judge_bytes("$root/live", live)? == std.enc.hex_str(want) &&
+        changed == (current != want) && changed == (old != live.file_id()) &&
+        changed == (before != after), "publication $current -> $want")?
+}
+
+priv fn judge_plant(dir: str, name: str, value: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let root = "$dir/root"
+    let path = "$root/$name"
+    match value {
+        "stale-root" => {
+            std.sys.Fs.rename(root, "$dir/old")?
+            judge_root(root, "green")?
+        }
+        "stale-root-only" => {
+            std.sys.Fs.rename(root, "$dir/old")?
+            std.sys.Fs.create_dir_mode(root, 448)?
+            for item in ["blue", "green", "live"] { std.sys.Fs.rename("$dir/old/$item", "$root/$item")? }
+        }
+        "stale-identity" => {
+            std.sys.Fs.rename("$root/live", "$dir/old")?
+            std.sys.Fs.symlink("blue", "$root/live")?
+        }
+        "stale-live" => {
+            std.sys.Fs.remove("$root/live")?
+            std.sys.Fs.symlink("green", "$root/live")?
+        }
+        "stale-missing" => std.sys.Fs.symlink("blue", "$root/live")?
+        "hardlink" => {
+            let from = std.os.DirFd.open_dir_nofollow(root)?
+            defer std.os.DirFd.close_quiet(move from)
+            let to = std.os.DirFd.open_dir_nofollow(dir)?
+            defer std.os.DirFd.close_quiet(move to)
+            from.link_at_bytes("blue", to, "alias", 0)?
+            let alias = std.sys.Fs.lstat("$dir/alias")?
+            require(alias.nlink == 2 && alias.file_id() == std.sys.Fs.lstat("$root/blue")?.file_id(), "alias")?
+        }
+        "root-mode" => judge_mode(root, 493)?
+        "file-mode" => judge_mode("$root/blue", 420)?
+        "file" => std.sys.write_text(path, "keep\n")?
+        "dir" => {
+            if name == "blue" { std.sys.Fs.remove(path)? }
+            std.sys.Fs.create_dir_mode(path, 448)?
+            std.sys.write_text("$path/keep", "keep\n")?
+        }
+        "absolute" => std.sys.Fs.symlink(std.sys.Fs.resolve("$root/blue")?, path)?
+        "escape" => {
+            std.sys.write_text("$dir/outside", "outside\n")?
+            std.sys.Fs.symlink("../outside", path)?
+        }
+        "chain" => {
+            std.sys.Fs.remove("$root/green")?
+            std.sys.Fs.symlink("blue", "$root/green")?
+            std.sys.Fs.symlink("green", path)?
+        }
+        "long" => {
+            let text = ""
+            for _ in 0..1023 { text.push("a") }
+            std.sys.Fs.symlink(text, path)?
+        }
+        _ => std.sys.Fs.symlink(value, path)?
+    }
+}
+
+priv fn judge_refusal(base: str, name: str, value: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let dir = "$base/$name-$value"
+    let root = "$dir/root"
+    std.sys.Stdio.eprintln("refusal $name $value")
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let missing = name == "live" || value == "stale-missing"
+    judge_root(root, if missing { "" } else { "blue" })?
+    let prior = judge_preview(root)?
+    judge_plant(dir, name, value)?
+    let before = judge_disk(dir)?
+    if !value.starts_with("stale-") {
+        let refused = try { let _ = link_preview(root)?; false } catch { Rejected { .. } => true, _ => ? }
+        require(before == judge_disk(dir)? && refused, "preview $dir")?
+    }
+    let want = if missing || value == "stale-root" { "blue" } else { "green" }
+    let refused = try { let _ = link_apply(root, prior, want)?; false } catch { Rejected { .. } => true, _ => ? }
+    require(before == judge_disk(dir)? && refused, "apply $dir")?
+}
+
+priv fn judge_lock(root: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    judge_root(root, "blue")?
+    let prior = judge_preview(root)?
+    let before = judge_disk(root)?
+    {
+        let fd = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        let busy = try { let _ = link_apply(root, prior, "green")?; false } catch {
+            std.sys.IoError { kind, .. } => kind == .WouldBlock, _ => ?
+        }
+        require(before == judge_disk(root)? && busy, "lock contention")?
+    }
+    judge_publish(root, "blue", "green")?
+}
+
+pub fn link_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.sys.Fs.exists(".lab")? { std.sys.Fs.create_dir_mode(".lab", 448)? }
+        let base = ".lab/link-judge-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        std.sys.Stdio.eprintln("link judge evidence: $base")
+        let root = "$base/lifecycle"
+        judge_root(root, "")?
+        let current = ""
+        for want in ["blue", "blue", "green", "green", "blue"] {
+            judge_publish(root, current, want)?
+            current = want.clone()
+        }
+        judge_root("$base/create-green", "")?
+        judge_publish("$base/create-green", "", "green")?
+        judge_lock("$base/lock")?
+        for value in ["absolute", "escape", "missing", "chain", "greenx", "long", "file", "dir"] {
+            judge_refusal(base, "live", value)?
+        }
+        for value in ["blue", "green", "missing", "file", "dir"] { judge_refusal(base, "pending", value)? }
+        judge_refusal(base, "extra", "green")?
+        judge_refusal(base, "blue", "dir")?
+        for value in ["stale-live", "stale-missing", "stale-root", "stale-root-only", "stale-identity",
+            "hardlink", "root-mode", "file-mode"] {
+            judge_refusal(base, "root", value)?
+        }
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.eprintln("link judge passed; fixture removed; foreign owner not planted")
+    }
+}
