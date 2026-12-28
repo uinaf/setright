@@ -1,0 +1,102 @@
+namespace example
+
+priv fn ssh_config(port: u64, workers: u64) -> str {
+    "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:${port}\\nworkers=${workers}\\n\"}"
+}
+
+test "ssh inventory defines web and db groups and host overrides" {
+    let input = ssh_inventory()
+    assert input.defaults.port == 8080 && input.defaults.workers == 2
+    assert input.groups.len() == 2
+    assert input.groups[0].name == "web" &&
+        input.groups[0].settings.port is .None && input.groups[0].settings.workers is .None
+    assert input.groups[1].name == "db" &&
+        input.groups[1].settings.port is .Some(db_port) && db_port == 7070 &&
+        input.groups[1].settings.workers is .Some(db_workers) && db_workers == 3
+    assert input.hosts.len() == 3
+    assert input.hosts[0].name == "node1" && input.hosts[0].group == "web" &&
+        input.hosts[0].settings.port is .None && input.hosts[0].settings.workers is .None
+    assert input.hosts[1].name == "node2" && input.hosts[1].group == "web" &&
+        input.hosts[1].settings.port is .Some(node2_port) && node2_port == 8080 &&
+        input.hosts[1].settings.workers is .None
+    assert input.hosts[2].name == "node3" && input.hosts[2].group == "db" &&
+        input.hosts[2].settings.port is .Some(node3_port) && node3_port == 8080 &&
+        input.hosts[2].settings.workers is .Some(node3_workers) && node3_workers == 2
+}
+
+test "prepare ssh workers writes exact selection and roles under an existing private root" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".ssh-inventory-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.sys.Fs.remove_tree(root)?
+        let rendered = prepare_ssh_workers(root, ssh_inventory())?
+        let selection = "{\"hosts\":[{\"name\":\"node1\",\"group\":\"web\"},{\"name\":\"node2\",\"group\":\"web\"},{\"name\":\"node3\",\"group\":\"db\"}]}"
+        let cache = "{\"kind\":\"directory\",\"name\":\"cache\"}"
+        let config = ssh_config(8080, 2)
+        assert rendered.selection == selection && rendered.hosts.len() == 3
+        let _ = directory(root)?
+        let _ = directory("$root/fleet")?
+        let _ = read_file("$root/fleet/inventory.json", selection)?
+        assert std.sys.Fs.list(root)?.len() == 4
+        for host in ["node1", "node2", "node3"] {
+            let _ = directory("$root/$host")?
+            let _ = directory("$root/$host/data")?
+            let _ = directory("$root/$host/web")?
+            let _ = read_file("$root/$host/data/desired.json", cache)?
+            let _ = read_file("$root/$host/web/desired.json", config)?
+        }
+    }
+}
+
+test "prepare ssh workers writes a moved node2 in db with inherited workers" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".ssh-inventory-move-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.sys.Fs.remove_tree(root)?
+        let input = ssh_inventory()
+        input.hosts[1].group = "db"
+        let rendered = prepare_ssh_workers(root, input)?
+        let selection = "{\"hosts\":[{\"name\":\"node1\",\"group\":\"web\"},{\"name\":\"node2\",\"group\":\"db\"},{\"name\":\"node3\",\"group\":\"db\"}]}"
+        let cache = "{\"kind\":\"directory\",\"name\":\"cache\"}"
+        assert rendered.selection == selection && rendered.hosts.len() == 3
+        assert rendered.hosts[1].name == "node2" &&
+            rendered.hosts[1].role.config == ssh_config(8080, 3)
+        let _ = directory("$root/fleet")?
+        let _ = read_file("$root/fleet/inventory.json", selection)?
+        assert std.sys.Fs.list(root)?.len() == 4
+        let _ = read_file("$root/node1/data/desired.json", cache)?
+        let _ = read_file("$root/node1/web/desired.json", ssh_config(8080, 2))?
+        let _ = read_file("$root/node2/data/desired.json", cache)?
+        let _ = read_file("$root/node2/web/desired.json", ssh_config(8080, 3))?
+        let _ = read_file("$root/node3/data/desired.json", cache)?
+        let _ = read_file("$root/node3/web/desired.json", ssh_config(8080, 2))?
+    }
+}
+
+test "prepare ssh workers rejects invalid final host and fleet collision without writing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let unknown_group = ssh_inventory()
+        unknown_group.hosts[2].group = "missing"
+        let invalid_name = ssh_inventory()
+        invalid_name.hosts[2].name = "Bad"
+        let invalid_value = ssh_inventory()
+        invalid_value.hosts[2].settings = Settings { port: .Some(8080), workers: .Some(65) }
+        let fleet_collision = ssh_inventory()
+        fleet_collision.hosts[2].name = "fleet"
+        let cases: Vec<WorkerInventory> = [unknown_group, invalid_name, invalid_value, fleet_collision]
+        let root = ".ssh-inventory-reject-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let before = directory(root)?
+        for input in cases {
+            let rejected = try {
+                let _ = prepare_ssh_workers(root, input)?
+                false
+            } catch {
+                InvalidProfile {} => true
+                _ => ?
+            }
+            assert rejected && directory(root)? == before && std.sys.Fs.list(root)?.is_empty()
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}

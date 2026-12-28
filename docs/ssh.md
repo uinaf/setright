@@ -97,15 +97,22 @@ revision plan. On `review`, preserve the evidence and stop.
 
 ## Approve an ordered SSH rollout
 
-The [rollout fixture](../examples/src/remote_rollout_lab.blood) installs runners
-on three separate targets. It writes `.lab/fleet/inventory.json` with mode
-`0600` under a `0700` directory. List one to six hosts. Use `all`, `host:NAME`
-or `group:NAME`:
+The [rollout fixture](../examples/src/remote_rollout_lab.blood) renders group
+membership and worker declarations from [one inventory](../examples/src/ssh_inventory.blood)
+before installing any runners. It writes `.lab/fleet/inventory.json` with mode
+`0600` under a `0700` directory and prepares each host under `.lab/NAME`.
+SSH ports and host keys stay separate. The fixture reserves `fleet` for the
+inventory directory. List one to six hosts. Use `all`, `host:NAME` or `group:NAME`:
 
 ```sh
 .lab/remote-rollout plan group:web
 .lab/remote-rollout apply group:web --plan "$FINGERPRINT"
 ```
+
+Moving `node2` from `web` to `db` changes its worker count from two to three.
+Its port override keeps it on `8080`. The fixture approves the declaration,
+checks that the live file still has two workers, then approves the live change.
+It moves `node2` back and checks both peers after each step.
 
 Use `.lab/remote-rollout audit group:web` to check both kinds of drift in
 inventory order. Each selected host gets one login. The audit accepts neither
