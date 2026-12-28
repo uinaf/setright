@@ -1,0 +1,141 @@
+namespace lab
+
+@derive(Copy, Eq)
+enum LinkColor { Blue, Green }
+
+@derive(Copy, Eq)
+struct LinkEntry { id: std.sys.FileId, color: LinkColor }
+
+@derive(Eq)
+struct LinkSnapshot {
+    root: std.sys.FileId,
+    blue: std.sys.FileId,
+    green: std.sys.FileId,
+    live: Option<LinkEntry>
+}
+
+priv fn link_color(text: [u8]) -> LinkColor fails { Rejected } {
+    if std.bytes.eq(text, "blue") { return .Blue }
+    if std.bytes.eq(text, "green") { return .Green }
+    fail Rejected { reason: "unknown link target" }
+}
+
+test "link targets must be exact sibling names" {
+    assert (try link_color("blue")) is .Ok(.Blue)
+    assert (try link_color("green")) is .Ok(.Green)
+    for text in ["", "/blue", "../blue", "./blue", "greenx", "blue\n", "live", "other"] {
+        assert (try link_color(text)) is .Err(_)
+    }
+    assert (try link_color([255u8])) is .Err(_)
+}
+
+priv fn link_id(stat: std.sys.Stat) -> std.sys.FileId fails { Rejected } {
+    let .Some(id) = stat.file_id() else { fail Rejected { reason: "missing identity" } }
+    id
+}
+
+priv fn link_stat(dir: std.os.DirFd, name: str) -> Option<std.sys.Stat>
+    needs { std.os.Libc } fails { std.os.Errno, Rejected } {
+    let raw = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        e => { if e.code == std.os.ENOENT { return .None }; fail e }
+    }
+    let stat = std.sys.stat_meta(raw)
+    require(stat.nlink == 1 && std.os.current_euid() == .Some(std.sys.stat_uid(raw)), "unowned or shared entry")?
+    .Some(stat)
+}
+
+priv fn link_file(dir: std.os.DirFd, name: str, expected: str) -> std.sys.FileId
+    needs { std.os.Libc } fails { std.os.Errno, Rejected } {
+    let .Some(stat) = link_stat(dir, name)? else { fail Rejected { reason: "missing sibling" } }
+    require(stat.kind == .File && (stat.mode & 4095u16) == 384u16 && stat.len == expected.len(), "unsafe sibling")?
+    let fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move fd)
+    let buf: [u8; 6] = [0u8; 6]
+    let n = fd.pread(mut buf, 0)?
+    require(std.bytes.eq(buf[0..n], expected) && std.sys.stat_meta(fd.fstat()?) == stat &&
+        link_stat(dir, name)? == .Some(stat), "unexpected sibling contents or identity")?
+    link_id(stat)?
+}
+
+priv fn read_link_entry(dir: std.os.DirFd, name: str) -> Option<LinkEntry>
+    needs { std.os.Libc } fails { std.os.Errno, Rejected } {
+    let .Some(stat) = link_stat(dir, name)? else { return .None }
+    require(stat.kind == .Symlink, "expected symlink")?
+    let buf: [u8; 6] = [0u8; 6]
+    let n = std.os.readlinkat(dir, name, mut buf)?
+    require(n < buf.len && link_stat(dir, name)? == .Some(stat), "long or changed link")?
+    .Some(LinkEntry { id: link_id(stat)?, color: link_color(buf[0..n])? })
+}
+
+priv fn link_snapshot(root: str, dir: std.os.DirFd) -> LinkSnapshot
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    require(link_stat(dir, "pending")? is .None, "pending entry exists")?
+    for entry in std.sys.Fs.list(root)? {
+        require(entry.name == "blue" || entry.name == "green" || entry.name == "live", "unrelated entry")?
+    }
+    let snapshot = LinkSnapshot {
+        root: link_id(std.sys.stat_meta(dir.borrow().fstat()?))?,
+        blue: link_file(dir, "blue", "blue\n")?,
+        green: link_file(dir, "green", "green\n")?,
+        live: read_link_entry(dir, "live")?
+    }
+    let current = open_root(root)?
+    defer std.sys.Fs.close(move current)?
+    require(std.sys.Fs.stat_fd(current)?.file_id() == .Some(snapshot.root), "root changed")?
+    snapshot
+}
+
+fn link_preview(root: str) -> LinkSnapshot
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let dir = std.os.DirFd.from_raw(std.os.into_raw(move open_root(root)?))
+    defer std.os.DirFd.close_quiet(move dir)
+    link_snapshot(root, dir)?
+}
+
+fn link_apply(root: str, prior: LinkSnapshot, want: str) -> bool
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let color = link_color(want)?
+    let dir = std.os.DirFd.from_raw(std.os.into_raw(move lock_root(root)?))
+    defer std.os.DirFd.close_quiet(move dir)
+    let expected = link_snapshot(root, dir)?
+    require(expected == prior, "stale link preview")?
+    if prior.live is .Some(live) {
+        if live.color == color { return false }
+        std.os.symlinkat(want, dir, "pending")?
+        let .Some(stage) = read_link_entry(dir, "pending")? else { fail Rejected { reason: "lost staging link" } }
+        require(stage.color == color && read_link_entry(dir, "live")? == prior.live, "link changed before rename")?
+        dir.rename_at_bytes("pending", dir, "live")?
+        expected.live = .Some(stage)
+    } else {
+        std.os.symlinkat(want, dir, "live")?
+        expected.live = read_link_entry(dir, "live")?
+    }
+    let .Some(entry) = expected.live else { fail Rejected { reason: "missing published link" } }
+    require(entry.color == color && link_snapshot(root, dir)? == expected, "link publication failed")?
+    true
+}
+
+test "replacing the inactive sibling with identical bytes invalidates even a no-op" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = ".lab/link-io-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        defer std.sys.Fs.remove_tree(base)?
+        let root = "$base/root"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        for name in ["blue", "green"] {
+            std.sys.write_text("$root/$name", "$name\n")?
+        }
+        assert link_apply(root, link_preview(root)?, "blue")?
+        let prior = link_preview(root)?
+        let before = std.sys.Fs.lstat("$root/live")?
+        std.sys.Fs.rename("$root/green", "$base/saved")?
+        std.sys.write_text("$root/green", "green\n")?
+        let result = try { let _ = link_apply(root, prior, "blue")?; "accepted" }
+            catch { Rejected { reason } => reason.clone(), _ => ? }
+        assert result == "stale link preview"
+        assert std.sys.Fs.lstat("$root/live")? == before
+        assert link_apply(root, link_preview(root)?, "green")?
+        assert std.sys.Fs.read_link("$root/live")? == "green"
+        assert !link_apply(root, link_preview(root)?, "green")?
+    }
+}
