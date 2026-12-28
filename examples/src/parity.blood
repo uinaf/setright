@@ -2,20 +2,26 @@ namespace example
 
 priv fn role_tree(name: str, text: str, mode: str) -> str
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    observed_tree("one", name, text, mode == "644")?
+}
+
+fn observed_tree(host: str, name: str, text: str, public_file: bool) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let mode = if public_file { "644" } else { "600" }
     let file = "$name/web/worker.conf"
     let cache = "$name/data/cache"
-    let records = docker("one", ["find", cache.clone(), file.clone(), "-printf", "%p %y %m %u %D:%i %T@ %C@\\n"])?
+    let records = docker(host, ["find", cache.clone(), file.clone(), "-printf", "%p %y %m %u %D:%i %T@ %C@\\n"])?
     let lines = std.text.split(records, "\n")
     expect(lines.len() == 3 && lines[0].starts_with("$cache d 700 tester ") &&
         lines[1].starts_with("$file f $mode tester "), "$name: unexpected role metadata: $records")?
-    expect(docker("one", ["cat", file])? == text, "$name: wrong role bytes")?
+    expect(docker(host, ["cat", file])? == text, "$name: wrong role bytes")?
     move records
 }
 
-priv fn ssh_counts() -> (u64, u64)
+fn ssh_counts(host: str) -> (u64, u64)
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let cmd = std.sys.command("/usr/bin/docker")
-    cmd.args = ["logs", "setright-one"]
+    cmd.args = ["logs", "setright-$host"]
     cmd.env = .Some([])
     cmd.timeout_ns = 5000000000
     let out = std.sys.run_bytes(cmd, 524288)?
@@ -30,10 +36,19 @@ priv fn ssh_counts() -> (u64, u64)
     (auth, sessions)
 }
 
-priv fn setright_role(changed: bool) needs { std.sys.Process, std.sys.Stdio }
+fn setright_role(host: str, changed: bool) needs { std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, Failed } {
-    let key = remote("one", if changed { .Preview } else { .Verify }, "")?
-    let _ = remote("one", if changed { .Publish } else { .Repeat }, key)?
+    let key = remote(host, if changed { .Preview } else { .Verify }, "")?
+    let _ = remote(host, if changed { .Publish } else { .Repeat }, key)?
+}
+
+fn close_master(port: u64) needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    let close = std.sys.command("/usr/bin/ssh")
+    close.args = ["-F", "/dev/null", "-S", "/dev/shm/setright/ansible-$port", "-O", "exit", "-p", "$port", "tester@127.0.0.1"]
+    close.env = .Some([])
+    close.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(close, 1024)?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated, "control socket shutdown")?
 }
 
 priv fn parity_trial(base: str, port: u64, name: str, text: str)
@@ -78,12 +93,12 @@ priv fn parity_trial(base: str, port: u64, name: str, text: str)
                 continue
             }
         }
-        let (a, s) = ssh_counts()?
+        let (a, s) = ssh_counts("one")?
         let changed = phase != "repeat"
-        if name == "setright" { setright_role(changed)? }
+        if name == "setright" { setright_role("one", changed)? }
         else if name == "pyinfra" { pyinfra(base, port, changed)? }
         else { ansible_role(base, port, name, if phase == "create" { 2u64 } else if changed { 1u64 } else { 0u64 })? }
-        let (b, t) = ssh_counts()?
+        let (b, t) = ssh_counts("one")?
         expect(t > s && b >= a, "$name: missing session evidence")?
         std.sys.Stdio.write_out("$name $phase: ${b - a} authentications, ${t - s} sessions\n")?
         if name == "mitogen" {
@@ -99,33 +114,38 @@ priv fn parity_trial(base: str, port: u64, name: str, text: str)
         saved = now.clone()
     }
     if name == "ansible" {
-        let close = std.sys.command("/usr/bin/ssh")
-        close.args = ["-F", "/dev/null", "-S", "/dev/shm/setright/ansible", "-O", "exit", "-p", "$port", "tester@127.0.0.1"]
-        close.env = .Some([])
-        close.timeout_ns = 5000000000
-        let out = std.sys.run_bytes(close, 1024)?
-        expect(out.status == .Code(0) && !out.timed_out && !out.truncated, "control socket shutdown")?
+        close_master(port)?
         let original = role_tree(name, text, "600")?
-        let (before, _) = ssh_counts()?
+        let (before, _) = ssh_counts("one")?
         ansible_role(base, port, "control", 0)?
-        let (after, _) = ssh_counts()?
+        let (after, _) = ssh_counts("one")?
         expect(after > before + 1 && role_tree(name, text, "600")? == original, "invalid SSH control")?
         std.sys.Stdio.write_out("control: ${after - before} authentications and module uploads without reuse or pipelining\n")?
     }
 }
 
-priv fn parity_run() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed, Failed } {
-    let base = std.sys.Fs.resolve(".lab")?
-    let port: Option<u64> = try std.json.decode(std.sys.Fs.read_text(".lab/one.port")?)
+fn role_port(host: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let port: Option<u64> = try std.json.decode(std.sys.Fs.read_text(".lab/$host.port")?)
     let .Some(n) = port else { fail Failed { reason: "invalid port" } }
     expect(n >= 1024 && n <= 65535, "unexpected port")?
+    n
+}
+
+fn role_payload(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = "listen=127.0.0.1:8080\nworkers=2\n"
     for dir in ["home", "payload", "payload/data", "payload/data/cache", "payload/web"] {
         std.sys.Fs.create_dir_mode("$base/$dir", 448)?
     }
     std.sys.write_text("$base/payload/web/worker.conf", text)?
     std.sys.write_text("$base/ssh_config", "")?
+    text
+}
+
+priv fn parity_run() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let base = std.sys.Fs.resolve(".lab")?
+    let n = role_port("one")?
+    let text = role_payload(base)?
     for name in ["setright", "ansible", "mitogen", "pyinfra"] {
         parity_trial(base, n, name, text)?
     }

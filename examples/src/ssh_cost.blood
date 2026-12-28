@@ -1,0 +1,100 @@
+namespace example
+
+struct SweepTarget { base: str, host: str, index: u64, port: u64, text: str }
+
+priv fn timed_role(target: SweepTarget, round: u64, arm: str, phase: str) -> SweepSample
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let (a, s) = ssh_counts(target.host)?
+    let changed = phase != "repeat"
+    let start = std.sys.Clock.now()
+    if phase == "install" { let _ = remote(target.host, .Install, "")? }
+    else if arm == "setright" { setright_role(target.host, changed)? }
+    else if arm == "pyinfra" { pyinfra(target.base, target.port, changed)? }
+    else {
+        let count = if phase == "create" { 2u64 } else if changed { 1u64 } else { 0u64 }
+        ansible_role(target.base, target.port, arm, count)?
+    }
+    let ns = std.sys.Clock.now() - start
+    let (b, t) = ssh_counts(target.host)?
+    expect(t > s && b >= a, "$arm: invalid SSH counters")?
+    let auth = b - a
+    let sessions = t - s
+    if arm == "ansible" {
+        expect(auth == (if phase == "create" { 1u64 } else { 0u64 }) && sessions > 1, "missing Ansible reuse")?
+    } else if arm == "mitogen" {
+        expect(auth == 1 && sessions == 1, "missing Mitogen reuse")?
+    } else if arm == "pyinfra" {
+        expect(auth == 1 && sessions > 1, "missing pyinfra reuse")?
+    } else { expect(auth > 0, "missing Setright login")? }
+    SweepSample { round, host: target.index, arm: arm.clone(), phase: phase.clone(), ns, auth, sessions }
+}
+
+priv fn record_sample(mut samples: Vec<SweepSample>, sample: SweepSample)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("sample ${std.json.encode(sample)}\n")?
+    samples.push(sample.clone())
+}
+
+priv fn run_arm(target: SweepTarget, round: u64, arm: str, mut samples: Vec<SweepSample>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let host = target.host
+    let file = "$arm/web/worker.conf"
+    if round == 2 {
+        let _ = observed_tree(host, arm, target.text, false)?
+        let _ = docker(host, ["unlink", file.clone()])?
+        let _ = docker(host, ["rmdir", "$arm/data/cache"])?
+    } else if arm == "setright" {
+        let role = worker(Profile { port: 8080, workers: 2 })?
+        prepare(".lab/$host", role)?
+        let install = timed_role(target, round, arm, "install")?
+        let hash = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(".lab/batch")?))
+        let _ = snapshot(host, role, "", hash)?
+        record_sample(mut samples, install)?
+    } else {
+        let _ = docker(host, ["mkdir", "-m", "700", arm.clone(), "$arm/data", "$arm/web"])?
+    }
+    let saved = ""
+    for phase in ["create", "repeat", "repair"] {
+        if phase == "repair" {
+            let _ = docker(host, ["sed", "-i", "s/8080/9090/", file.clone()])?
+            let _ = observed_tree(host, arm, "listen=127.0.0.1:9090\nworkers=2\n", false)?
+        }
+        let sample = timed_role(target, round, arm, phase)?
+        let now = observed_tree(host, arm, target.text, false)?
+        if phase == "create" { saved = now.clone() }
+        if phase == "repeat" { expect(saved == now, "$host $arm: repeat changed disk")? }
+        if phase == "repair" {
+            expect(std.text.split(saved, "\n")[0] == std.text.split(now, "\n")[0], "$host $arm: cache changed")?
+        }
+        record_sample(mut samples, sample)?
+    }
+    if arm == "ansible" { close_master(target.port)? }
+}
+
+priv fn run_sweeps() needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let base = std.sys.Fs.resolve(".lab")?
+    let text = role_payload(base)?
+    let samples: Vec<SweepSample> = []
+    for round in [1u64, 2u64] {
+        for i in 1u64..21 {
+            let host = "node$i"
+            let target = SweepTarget { base: base.clone(), host: host.clone(), index: i, port: role_port(host)?, text: text.clone() }
+            let names: Vec<str> = if round == 1 { ["setright", "ansible", "mitogen", "pyinfra"] }
+                else { ["pyinfra", "mitogen", "ansible", "setright"] }
+            for arm in names { run_arm(target, round, arm, mut samples)? }
+        }
+    }
+    for line in summarize_sweeps(samples)? { std.sys.Stdio.write_out("$line\n")? }
+}
+
+pub fn ssh_cost.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    provide { std.sys.Host } {
+        run_sweeps() catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}
