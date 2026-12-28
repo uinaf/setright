@@ -1,9 +1,10 @@
 namespace lab
 
-priv fn revision_pipe(host: str, raw: str, key: str, lost: bool) -> str
+priv fn revision_pipe(host: str, raw: str, key: str, lost: bool, cut: str = "") -> str
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
-    let cmd = std.sys.command(".lab/batch")
-    cmd.args = if key == "" { ["revision-plan", host.clone()] }
+    let cmd = std.sys.command(if cut == "" { ".lab/batch" } else { ".lab/revision-cut" })
+    cmd.args = if cut != "" { [cut.clone(), host.clone(), key.clone()] }
+        else if key == "" { ["revision-plan", host.clone()] }
         else { ["revision-apply", host.clone(), "--plan", key.clone()] }
     cmd.env = .Some([])
     cmd.timeout_ns = 12000000000
@@ -22,6 +23,10 @@ priv fn revision_pipe(host: str, raw: str, key: str, lost: bool) -> str
         }
     }
     let status = child.wait_within(12000000000)?
+    if cut != "" {
+        require(status == .Some(.Signal(9)) && output.len() == 0, "missed revision cut")?
+        return ""
+    }
     require(status == .Some(.Code(0)) && output.len() <= 8192, "revision transport")?
     output.to_str()?
 }
@@ -163,6 +168,30 @@ priv fn revision_trials(base: str) needs { std.sys.Process, std.sys.Fs, std.os.L
     revision_resource(host, initial, "applied")?
     require(std.sys.Fs.read_text("$host/web/worker.conf")? == worker_text("8080"), "ordinary apply disk")?
     let _ = revision_resource(host, "", "current")?
+    for fault in ["file-before-rename", "file-after-rename"] {
+        let dir = "$base/$fault"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        stage_route(.Current, "$dir/web")?
+        let spec = "$dir/web/desired.json"
+        let live = judge_disk("$dir/web/worker.conf")?
+        let old = judge_disk(spec)?
+        let token = revision_case(dir, raw, .Plan, "change_required")?
+        let _ = revision_pipe(dir, raw, token, false, fault)?
+        if fault == "file-before-rename" {
+            require(judge_disk(spec)? == old, "early cut changed declaration")?
+            let disk = judge_disk(dir)?
+            for approval in ["", token.clone()] {
+                let refusal = decode_approval(revision_pipe(dir, raw, approval, false)?)?
+                require(refusal.result == "refused" && refusal.cause == "unsafe_state" && refusal.next == "review" &&
+                    refusal.fingerprint is .None && judge_disk(dir)? == disk, "revision residue bypass")?
+            }
+        } else {
+            require(std.sys.Fs.read_text(spec)? == raw, "late cut lost declaration")?
+            let _ = revision_case(dir, raw, .Plan, "current")?
+        }
+        require(judge_disk("$dir/web/worker.conf")? == live, "interruption changed live file")?
+        std.sys.Stdio.eprintln("revision $fault: verified declaration and live file")
+    }
     std.sys.Stdio.eprintln("ordinary batch plan, apply and current verified; checking revision-plan")
     let foreign = revision_case(other, raw, .Plan, "change_required")?
     revision_case(host, raw, .Apply(foreign), "stale_plan")?

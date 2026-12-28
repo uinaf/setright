@@ -13,16 +13,24 @@ priv fn file_target(raw: str) -> str fails { Rejected } {
     move name
 }
 
+priv fn revision_root(dir: str) -> std.os.Fd
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let .Some(entry) = resource_entry(dir)? else { fail Rejected { reason: "missing root" } }
+    check_entry(entry)?
+    require(entry.kind == .Dir, "resource kind mismatch")?
+    lock_root(dir)?
+}
+
 priv fn revise(host: str, raw: str, approval: Option<str>, mut reply: PlanReply)
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     reply.phase = .declaration
     let invalid = PlanReply { phase: .declaration, target: "desired.json", cause: .invalid_declaration, next: .help }
     let target = file_target(raw) catch { Rejected { .. } => { reply = move invalid; return } }
     reply.phase = .root
-    let root = lock_root(host)?
-    defer std.sys.close_quiet(move root)
     let slot = "$host/web"
-    let web = lock_root(slot)?
+    let root = revision_root(host)?
+    defer std.sys.close_quiet(move root)
+    let web = revision_root(slot)?
     defer std.sys.close_quiet(move web)
     check_resource_root(slot)?
     reply.phase = .declaration
@@ -81,6 +89,8 @@ fn revision_run(host: str, raw: str, approval: Option<str>) -> PlanReply needs {
         std.os.Errno { .. } => { reply.cause = .metadata_error }
         Rejected { reason } => {
             reply.cause = match reason {
+                "missing root" => { reply.next = .help; .missing_root }
+                "resource kind mismatch" => .kind_mismatch
                 "hard link" => .hard_link
                 "symlink" => .symlink
                 "cleanup failed" => .cleanup_failed
@@ -129,6 +139,11 @@ test "a busy host, busy slot or interrupted publication blocks revision approval
         std.sys.Fs.create_dir_mode(host, 448)?
         defer std.sys.Fs.remove_tree(host)?
         let slot = "$host/web"
+        let missing = revision_run(host, revised_config(), .None)
+        assert missing.cause == .missing_root && missing.next == .help
+        std.sys.write_text(slot, "occupied")?
+        assert revision_run(host, revised_config(), .None).cause == .kind_mismatch
+        std.sys.Fs.remove(slot)?
         std.sys.Fs.create_dir_mode(slot, 448)?
         let path = "$slot/desired.json"
         std.sys.write_text(path, "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"old\"}")?
