@@ -33,8 +33,17 @@ priv fn revision_exchange(cmd: std.sys.Command, input: str) -> str
     output.to_str()?
 }
 
-pub fn revision_stall.main() {
-    provide { std.sys.Host } { std.sys.Clock.sleep(std.time.millis(3000)) }
+pub fn revision_stall.main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        if !std.os.args().is_empty() {
+            for _ in 0..10 {
+                std.sys.Clock.sleep(std.time.millis(100))
+                std.sys.Stdio.write_out("x")?
+            }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(3000))
+    }
 }
 
 pub fn revision_deadline.main() fails { std.sys.IoError, std.Malformed, Rejected, Transport } {
@@ -52,6 +61,32 @@ pub fn revision_deadline.main() fails { std.sys.IoError, std.Malformed, Rejected
             let elapsed = std.sys.Clock.now() - start
             std.sys.Stdio.eprintln("stalled receiver: $size bytes, $elapsed ns")
             require(timed == "deadline" && elapsed < 2000000000, "revision deadline missed")?
+        }
+        cmd.args = ["trickle"]
+        let start = std.sys.Clock.now()
+        let timed = revision_exchange(cmd, "") catch {
+            std.sys.IoError { kind: .TimedOut, .. } => "deadline"
+            _ => ?
+        }
+        let elapsed = std.sys.Clock.now() - start
+        std.sys.Stdio.eprintln("slow reply: $elapsed ns")
+        require(timed == "deadline" && elapsed < 800000000, "slow reply extended deadline")?
+    }
+}
+
+test "SSH revision lock contention requests a fresh plan before any transfer" {
+    provide { std.sys.Host, std.os.Libc } {
+        let name = "busy-${std.sys.Process.pid()}"
+        let host = Endpoint { name: name.clone(), port: 0, runner: "", pins: "" }
+        let dir = ".lab/$name"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.create_dir_mode("$dir/web", 448)?
+        for path in [dir.clone(), "$dir/web"] {
+            let held = lock_root(path)?
+            defer std.sys.close_quiet(move held)
+            let reply = remote_revision(host, .None)?
+            assert reply.result == "refused" && reply.cause == "busy" && reply.next == .plan
         }
     }
 }
@@ -106,13 +141,23 @@ priv fn revision_reply(r: PlanReply) -> RemoteReply fails { Transport } {
     RemoteReply { result: move status, cause: move reason, next: r.next, revision: .Some(r.clone()) }
 }
 
+priv fn revision_lock(path: str) -> Option<std.os.Fd>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let fd = lock_root(path) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .None
+        _ => ?
+    }
+    .Some(move fd)
+}
+
 fn remote_revision(host: Endpoint, approval: Option<str>) -> RemoteReply
     needs { std.sys.Process, std.sys.Fs, std.os.Libc }
     fails { Transport, Rejected, std.sys.IoError, std.os.Errno } {
     let root = ".lab/${host.name}"
-    let lock = lock_root(root)?
+    let busy = RemoteReply { cause: "busy", next: .plan }
+    let .Some(lock) = revision_lock(root)? else { return move busy }
     defer std.sys.close_quiet(move lock)
-    let slot = lock_root("$root/web")?
+    let .Some(slot) = revision_lock("$root/web")? else { return move busy }
     defer std.sys.close_quiet(move slot)
     let raw = resource_text("$root/web/desired.json", .Record)?
     let parsed: Option<(Resource, FileMode)> = try resource_intent(raw)
