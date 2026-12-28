@@ -32,7 +32,7 @@ roles, selection and monitoring declaration from the same membership.
 Pass `MonitorDefaults { port: 9100, enabled: true }` and set `monitor` on
 groups or hosts. A host can override the exporter port and still inherit
 its group's enabled flag. Each loopback exporter reserves a unique port
-different from its own worker's port, even when disabled. Ordinary worker
+outside the inventory's worker ports, even when disabled. Ordinary worker
 rendering ignores monitoring settings. `prepare_discovery` writes only
 the discovery declaration and returns the worker roles in memory.
 
