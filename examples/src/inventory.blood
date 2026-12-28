@@ -1,0 +1,168 @@
+namespace example
+
+@derive(std.Json)
+struct HostReply { name: str, attempted: bool, batch: BatchReply }
+
+@derive(std.Json)
+struct RolloutReply {
+    version: u64, result: str, cause: str, next: str, fingerprint: Option<str>,
+    completed: u64, hosts: Vec<HostReply>
+}
+
+struct Selection { selector: str, names: Vec<str>, changes: Vec<str> = [] }
+
+@derive(Copy, Eq, std.Show)
+enum RolloutPhase { Invalid, Preview, Stale, Publish, Lost, Verify, Repeat }
+
+fn check_rollout(reply: RolloutReply, selection: Selection, phase: RolloutPhase) -> str fails { Failed } {
+    let (result, cause, next) = match phase {
+        .Invalid => ("refused", "invalid_input", "help")
+        .Preview => ("change_required", "none", "apply")
+        .Stale => ("refused", "stale_plan", "plan")
+        .Publish | .Lost => ("applied", "none", "done")
+        .Verify | .Repeat => ("current", "none", "done")
+    }
+    let applied = phase == .Publish || phase == .Repeat
+    let plan = phase == .Preview || phase == .Verify
+    expect(reply.version == 1 && reply.result == result && reply.cause == cause && reply.next == next &&
+        reply.completed == (if applied { selection.names.len() } else { 0u64 }), "unexpected rollout reply")?
+    if phase != .Stale {
+        expect(reply.hosts.len() == selection.names.len(), "wrong host count")?
+    }
+    for i in 0u64..reply.hosts.len() {
+        let host = reply.hosts[i]
+        expect(i < selection.names.len() && host.name == selection.names[i] && host.attempted == applied,
+            "unexpected host: ${host.name}")?
+        let changed = selection.changes.contains(host.name)
+        let expected = if !changed { "current" } else if applied { "applied" } else { "change_required" }
+        let b = host.batch
+        expect(b.version == 1 && b.result == expected && b.cause == "none" &&
+            b.completed == (if applied { 2u64 } else { 0u64 }) && b.steps.len() == 2 &&
+            b.steps[0].slot == "data" && b.steps[0].target == "cache" &&
+            b.steps[1].slot == "web" && b.steps[1].target == "worker.conf", "wrong batch: ${host.name}")?
+        for step in b.steps {
+            expect(step.attempted == applied && step.published == (if applied && changed { "yes" } else { "no" }),
+                "wrong publication: ${host.name}/${step.slot}")?
+        }
+    }
+    if reply.fingerprint is .Some(hex) {
+        expect(plan && hex.len() == 64, "unexpected rollout fingerprint")?
+        for i in 0u64..hex.len() {
+            let c = hex.byte(i)
+            expect((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8), "invalid rollout fingerprint")?
+        }
+        return hex.clone()
+    }
+    expect(!plan, "missing rollout fingerprint")?
+    ""
+}
+
+fn rollout(root: str, selection: Selection, phase: RolloutPhase, key: str) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let selector = selection.selector
+    let cmd = std.sys.command(".lab/rollout")
+    cmd.args = if key == "" { ["plan", root.clone(), selector.clone()] }
+        else { ["apply", root.clone(), selector.clone(), "--plan", key.clone()] }
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0,
+        "$selector $phase: rollout transport ${out.status}")?
+    if phase == .Lost {
+        std.sys.Stdio.eprintln("$selector apply: output discarded")
+        return ""
+    }
+    let decoded: Option<RolloutReply> = try std.json.decode(std.text.from_utf8(out.stdout)?)
+    let .Some(reply) = move decoded else { fail Failed { reason: "invalid rollout reply" } }
+    std.sys.Stdio.eprintln("$selector $phase: ${reply.result} cause=${reply.cause} next=${reply.next}")
+    check_rollout(reply, selection, phase)?
+}
+
+fn inventory_text() -> str {
+    "{\"hosts\":[{\"name\":\"one\",\"group\":\"blue\"},{\"name\":\"two\",\"group\":\"green\"},{\"name\":\"three\",\"group\":\"blue\"}]}"
+}
+
+@derive(Eq)
+struct InventoryDisk {
+    one: Vec<std.sys.Stat>, two: Vec<std.sys.Stat>, three: Vec<std.sys.Stat>
+}
+
+fn inventory_disk(root: str, small: Role, last: Role, installed: Vec<str>) -> InventoryDisk
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let text = "listen=127.0.0.1:8080\nworkers=2\n"
+    InventoryDisk {
+        one: evidence("$root/one", small, if installed.contains("one") { text.clone() } else { "" })?,
+        two: evidence("$root/two", small, if installed.contains("two") { text.clone() } else { "" })?,
+        three: evidence("$root/three", last, if installed.contains("three") { "listen=127.0.0.1:9090\nworkers=4\n" } else { "" })?
+    }
+}
+
+fn exercise_inventory(root: str, small: Role, large: Role)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let path = "$root/inventory.json"
+    let initial = inventory_disk(root, small, small, [])?
+    std.sys.write_text(path, "{\"hosts\":[{\"name\":\"one\",\"group\":\"blue\"},{\"name\":\"one\",\"group\":\"green\"}]}")?
+    let _ = rollout(root, Selection { selector: "all", names: [] }, .Invalid, "")?
+    expect(inventory_disk(root, small, small, [])? == initial, "invalid inventory changed hosts")?
+    std.sys.write_text(path, inventory_text())?
+    let inventory = read_file(path, inventory_text())?
+    let base = directory(root)?
+    check_owner(root, false)?
+    check_owner(path, false)?
+    let _ = rollout(root, Selection { selector: "group:missing", names: [] }, .Invalid, "")?
+    let names: Vec<str> = ["one", "two", "three"]
+    let fresh = Selection { selector: "all", names: names.clone(), changes: names.clone() }
+    let old = rollout(root, fresh, .Preview, "")?
+    expect(inventory_disk(root, small, small, [])? == initial, "plan changed hosts")?
+    std.sys.write_text("$root/three/web/desired.json", large.config)?
+    let edited = inventory_disk(root, small, large, [])?
+    let _ = rollout(root, fresh, .Stale, old)?
+    expect(inventory_disk(root, small, large, [])? == edited, "stale approval changed hosts")?
+
+    let single = Selection { selector: "host:one", names: ["one"], changes: ["one"] }
+    let first = rollout(root, single, .Preview, "")?
+    expect(inventory_disk(root, small, large, [])? == edited, "host plan changed disk")?
+    let _ = rollout(root, single, .Publish, first)?
+    let one = inventory_disk(root, small, large, single.names)?
+    expect(one.two == edited.two && one.three == edited.three, "host apply changed another host")?
+
+    let blue = Selection { selector: "group:blue", names: ["one", "three"], changes: ["three"] }
+    let group = rollout(root, blue, .Preview, "")?
+    expect(inventory_disk(root, small, large, single.names)? == one, "group plan changed disk")?
+    let _ = rollout(root, blue, .Publish, group)?
+    let pair = inventory_disk(root, small, large, blue.names)?
+    expect(pair.one == one.one && pair.two == one.two, "group apply changed one or two")?
+
+    let remaining = Selection { selector: "all", names: names.clone(), changes: ["two"] }
+    let approval = rollout(root, remaining, .Preview, "")?
+    expect(inventory_disk(root, small, large, blue.names)? == pair, "all plan changed disk")?
+    let _ = rollout(root, remaining, .Lost, approval)?
+    let saved = inventory_disk(root, small, large, names)?
+    expect(saved.one == pair.one && saved.three == pair.three, "all apply rewrote blue")?
+    let all = Selection { selector: "all", names: names.clone() }
+    let current = rollout(root, all, .Verify, "")?
+    expect(inventory_disk(root, small, large, names)? == saved, "replan changed disk")?
+    let _ = rollout(root, all, .Repeat, current)?
+    expect(inventory_disk(root, small, large, names)? == saved, "redundant rewrite")?
+    expect(directory(root)? == base && read_file(path, inventory_text())? == inventory &&
+        std.sys.Fs.list(root)?.len() == 4, "inventory changed")?
+}
+
+pub fn inventory.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed, InvalidProfile } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        expect(args.is_empty() || args == ["prepare"], "usage: .lab/inventory [prepare]")?
+        let small = worker(Profile { port: 8080, workers: 2 })?
+        let root = ".lab/inventory-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        if args.is_empty() { std.sys.Stdio.eprintln("evidence on failure: $root") }
+        std.sys.write_text("$root/inventory.json", inventory_text())?
+        for name in ["one", "two", "three"] { prepare("$root/$name", small)? }
+        if args == ["prepare"] { return std.sys.Stdio.write_out("$root\n")? }
+        let large = worker(Profile { port: 9090, workers: 4 })?
+        exercise_inventory(root, small, large)?
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Stdio.write_out("3 hosts current; invalid inventory and stale plan refused; lost reply recovered\n")?
+    }
+}
