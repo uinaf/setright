@@ -1,7 +1,13 @@
 namespace lab
 
 priv fn unit_reply(out: std.sys.BytesOutput, expected: str) -> bool {
-    if out.spawn is .Some(_) || out.timed_out || out.truncated || out.stderr.len() != 0 { return false }
+    if out.spawn is .Some(_) || out.timed_out || out.truncated { return false }
+    if expected == "rejected" {
+        let err: Option<str> = try std.text.from_utf8(out.stderr)
+        let .Some(text) = move err else { return false }
+        return out.status == .Code(1) && out.stdout.len() == 0 && text.ends_with("blood failure: lab.Rejected\n")
+    }
+    if out.stderr.len() != 0 { return false }
     if expected == "SIGKILL" { return out.status == .Signal(9) && out.stdout.len() == 0 }
     out.status == .Code(0) && out.stdout == std.bytes.of_str("$expected\n")
 }
@@ -111,6 +117,53 @@ fn unit_rollback(unit: UnitLab)
         require(unit_snapshot(unit, state, b, false)? == restored, "review retry restarted unit")?
     }
     unit_receipts([failed.clone(), restored.clone()])?
+}
+
+fn unit_startup_exit(unit: UnitLab)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let a = worker_profile("${unit.a}", "1")?
+    let b = worker_profile("${unit.b}", "4")?
+    let verified = WorkerState { phase: .Verified, target: b, previous: .Some(a), retired: .Some(a) }
+    let prior = unit_snapshot(unit, verified, b, false)?
+    let root = ".lab/unit-root"
+    std.sys.write_text("$root/exit-before-listen", "exit")?
+    unit_request(unit, "a", "none", "rejected")?
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while !unit_absent(unit)? {
+        require(std.sys.Clock.now() < end, "exited unit still present")?
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let starts = std.sys.Fs.list("$root/invocations")?
+    require(starts.len() == 1 && starts[0].name != prior, "unexpected startup count")?
+    let refused = open_root("$root/invocations/${starts[0].name}/refused")?
+    defer std.sys.close_quiet(move refused)
+    let exited = open_root("$root/invocations/${starts[0].name}/exited")?
+    defer std.sys.close_quiet(move exited)
+    let state = WorkerState { phase: .Starting, target: a, previous: .Some(b), retired: .Some(b) }
+    let record = std.sys.Fs.lstat("$root-control/state")?
+    let config = std.sys.Fs.lstat("$root/worker.conf")?
+    let desired = std.sys.Fs.lstat("$root/desired.json")?
+    for target in ["", "a", "b"] {
+        if target != "" { unit_request(unit, target, "none", "unconfirmed")? }
+        require(unit_absent(unit)? && unit_health(unit.a, unit.b, "refused\n", "refused\n", false)?, "worker returned")?
+        require(unit_disk(state, worker_load(root)?, read_regular("$root/worker.conf", 64, .Record)?.to_str()?,
+            read_regular("$root/desired.json", 256, .Record)?.to_str()?), "startup evidence mismatch")?
+        require(record == std.sys.Fs.lstat("$root-control/state")? && config == std.sys.Fs.lstat("$root/worker.conf")? &&
+            desired == std.sys.Fs.lstat("$root/desired.json")?, "retry rewrote evidence")?
+        unit_receipts([starts[0].name.clone()])?
+    }
+    std.sys.Stdio.write_out("startup exit: both requests blocked; unit absent and evidence preserved\n")?
+}
+
+test "startup exit requires a rejected writer without a successful reply" {
+    let out = std.sys.BytesOutput { status: .Code(1), stdout: [], stderr: std.bytes.of_str("blood failure: lab.Rejected\n") }
+    assert unit_reply(out, "rejected")
+    out.stdout = std.bytes.of_str("applied\n")
+    assert !unit_reply(out, "rejected")
+    out.stdout = []
+    out.status = .Signal(9)
+    assert !unit_reply(out, "rejected")
 }
 
 test "rollback retains the failed target in evidence and restores the previous files" {
