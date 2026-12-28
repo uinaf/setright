@@ -1,0 +1,127 @@
+namespace lab
+
+priv fn mode_spec(name: str, text: str, mode: str) -> str {
+    let field = if mode == "" { "" } else { ",\"mode\":\"$mode\"" }
+    "{\"kind\":\"file\",\"name\":\"$name\",\"text\":\"$text\"$field}"
+}
+
+priv fn mode_cycle(host: str, batch: bool, mode: str, text: str, action: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let root = "$host/web"
+    let name = if batch { "current" } else { "config" }
+    let path = "$root/$name"
+    let create = action == "create_file"
+    let observed = if create { "missing" } else { "file" }
+    let prior: Option<std.sys.FileId> = if create { .None } else { std.sys.Fs.lstat(path)?.file_id() }
+    std.sys.write_text("$root/desired.json", mode_spec(name, text, mode))?
+    let spec = judge_disk("$root/desired.json")?
+    let parent = std.sys.Fs.lstat(root)?
+    link_v1(root, false, "change_required", observed)?
+    if batch {
+        let key = link_batch_cli(host, LinkBatchCase { action: action.clone(), result: "change_required" })?
+        let _ = link_batch_cli(host, LinkBatchCase { key: move key, action: action.clone(), result: "applied" })?
+    } else {
+        let key = preview(root, action, observed)?
+        approve_key(root, key, action)?
+    }
+    let st = std.sys.Fs.lstat(path)?
+    let expected = if mode == "0400" { 256u16 } else { 384u16 }
+    require(st.kind == .File && st.nlink == 1 && st.file_id() != prior &&
+        (st.mode & 4095u16) == expected && judge_bytes(path, st)? == std.enc.hex_str(text) &&
+        std.sys.Fs.list(host)?.len() == 1 && std.sys.Fs.list(root)?.len() == 2 &&
+        std.sys.Fs.lstat(root)?.file_id() == parent.file_id() && spec == judge_disk("$root/desired.json")?,
+        "$path $action expected $mode $text")?
+    let before = judge_disk(host)?
+    link_v1(root, false, "current", "file")?
+    link_v1(root, true, "current", "file")?
+    if batch {
+        let key = link_batch_cli(host, LinkBatchCase { action: "none", result: "current" })?
+        let _ = link_batch_cli(host, LinkBatchCase { key: move key, action: "none", result: "current" })?
+    } else { approve_key(root, preview(root, "none", "file")?, "none")? }
+    require(before == judge_disk(host)?, "no-op wrote $path")?
+}
+
+priv fn mode_changes(host: str, batch: bool)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    std.sys.Fs.create_dir_mode(host, 448)?
+    let root = "$host/web"
+    std.sys.Fs.create_dir_mode(root, 448)?
+    let name = if batch { "current" } else { "config" }
+    let path = "$root/$name"
+    mode_cycle(host, batch, if batch { "0600" } else { "" }, "blue", "create_file")?
+    std.sys.Fs.remove(path)?
+    mode_cycle(host, batch, "0400", "blue", "create_file")?
+    mode_cycle(host, batch, "0600", "blue", "replace_file")?
+    mode_cycle(host, batch, "0400", "blue", "replace_file")?
+    mode_cycle(host, batch, "0400", "gold", "replace_file")?
+    std.sys.write_text("$root/desired.json", mode_spec(name, if batch { "gold" } else { "blue" }, "0600"))?
+    let key = if batch {
+        link_batch_cli(host, LinkBatchCase { action: "replace_file", result: "change_required" })?
+    } else { preview(root, "replace_file", "file")? }
+    let prior = std.sys.Fs.lstat(path)?
+    judge_mode(path, 384)?
+    let drift = std.sys.Fs.lstat(path)?
+    require(drift.file_id() == prior.file_id() && (drift.mode & 4095u16) == 384u16 &&
+        judge_bytes(path, drift)? == std.enc.hex_str("gold"), "mode drift plant $path")?
+    if batch {
+        let _ = link_batch_cli(host, LinkBatchCase { key: move key, action: "none", result: "refused" })?
+    } else {
+        refuse_key(root, key, "stale_plan")?
+        std.sys.write_text("$root/desired.json", mode_spec(name, "gold", "0400"))?
+        link_v1(root, true, "applied", "file")?
+        let applied = std.sys.Fs.lstat(path)?
+        require(applied.file_id() != drift.file_id() && (applied.mode & 4095u16) == 256u16 &&
+            judge_bytes(path, applied)? == std.enc.hex_str("gold"), "direct mode-only apply")?
+    }
+}
+
+priv fn mode_refusals(root: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    let spec = mode_spec("config", "blue", "0400")
+    for field in ["null", "400", "\"400\"", "\"0644\"", "\"0700\"", "\"0400\",\"mode\":\"0400\""] {
+        link_refusal(root, "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"blue\",\"mode\":$field}", "invalid_declaration")?
+    }
+    link_refusal(root, "{\"kind\":\"directory\",\"name\":\"config\",\"mode\":\"0600\"}", "invalid_declaration")?
+    link_refusal(root, "{\"kind\":\"symlink\",\"name\":\"config\",\"target\":\"blue\",\"mode\":\"0400\"}", "invalid_declaration")?
+    let path = "$root/config"
+    std.sys.write_text(path, "blue")?
+    judge_mode(path, 256)?
+    link_refusal(root, mode_spec("config", "blue", ""), "wrong_mode")?
+    for mode in [420u32, 448u32] {
+        judge_mode(path, mode)?
+        link_refusal(root, spec, "wrong_mode")?
+    }
+    judge_mode(path, 384)?
+    let dir = std.os.DirFd.open_dir_nofollow(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    dir.link_at_bytes("config", dir, "alias", 0)?
+    link_refusal(root, spec, "hard_link")?
+    std.sys.Fs.remove(path)?
+    std.sys.Fs.symlink("alias", path)?
+    link_refusal(root, spec, "symlink")?
+    std.sys.Fs.remove(path)?
+    std.sys.Fs.create_dir_mode(path, 448)?
+    link_refusal(root, spec, "kind_mismatch")?
+}
+
+pub fn mode_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = ".lab/mode-${std.enc.hex_str(std.sys.Random.bytes(12)?)}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        std.sys.Stdio.eprintln("mode evidence: $base")
+        try {
+            mode_changes("$base/cli", false)?
+            mode_changes("$base/batch", true)?
+            mode_refusals("$base/refusals")?
+        } catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason: reason.clone() } }
+            _ => ?
+        }
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.eprintln("file modes passed; fixtures removed")
+    }
+}

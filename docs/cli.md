@@ -36,6 +36,22 @@ the result from disk. It leaves directory contents alone. See `.lab/setright res
 After lost output or `incomplete`, run `resource check` again unless `next` says `review`.
 Apply reserves `--plan` and paths starting with `--plan=` to prevent an unapproved write.
 
+### Private file modes
+
+To make a file read-only for its owner, include `mode` in the declaration:
+
+```json
+{"kind":"file","name":"config.txt","text":"hello\n","mode":"0400"}
+```
+
+Use `"0600"` to restore owner write access. With either value, Setright
+accepts an existing file only at `0400` or `0600`. A mode change alone
+plans `replace_file`. Apply replaces the file atomically and checks its
+contents and permissions. Open descriptors still refer to the old file.
+
+Omit `mode` to require `0600` and refuse permission drift. Keep `desired.json`
+at `0600` in all cases. Directories and symlinks reject `mode`.
+
 ### Relative links
 
 To make `current` point to `release` in the same root, put this in `desired.json`:
@@ -82,7 +98,8 @@ fingerprint.
 
 ### Resource limits
 
-Use a trusted root with no other writers. Use mode `0600` for files and `0700` for directories.
+Use a trusted root with no other writers. Use `0700` for directories and `0600`
+for files unless you declare a [private file mode](#private-file-modes).
 Use UTF-8 for `desired.json` and managed text files. Link destinations can contain binary data.
 The declaration and target file each have a 65,536-byte limit. Use one direct child name
 of 1–128 lowercase ASCII letters, digits, dots, underscores or hyphens. No leading dot.
