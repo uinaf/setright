@@ -1,0 +1,230 @@
+namespace lab
+
+priv fn link_spec(name: str, target: str) -> str {
+    "{\"kind\":\"symlink\",\"name\":\"$name\",\"target\":\"$target\"}"
+}
+
+priv fn link_v1(root: str, apply: bool, result: str, observed: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let before = judge_disk(root)?
+    let cmd = std.sys.command(".lab/setright")
+    cmd.args = ["resource", if apply { "apply" } else { "check" }, root.clone()]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    require(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0, "link transport")?
+    let text = std.text.from_utf8(out.stdout)?
+    let decoded: Option<WireReply> = try std.json.decode(text)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "invalid link reply" } }
+    require(reply.version == 1 && reply.attempts == 0 && reply.help == "" &&
+        text == "${std.json.encode(reply)}\n" && reply.result == result, "${cmd.args[1]} expected $result: $text")?
+    if result != "applied" { require(before == judge_disk(root)?, "${cmd.args[1]} wrote to $root")? }
+    if result == "refused" {
+        let invalid = observed == "invalid_declaration"
+        require(reply.next == (if invalid { "help" } else { "review" }) &&
+            reply.cause == (if invalid { "invalid_input" } else { "unsafe_state" }), "unsafe refusal: $text")?
+    } else {
+        require(reply.observed == observed && reply.cause == "none" &&
+            reply.next == (if result == "change_required" { "apply" } else { "done" }), "link result: $text")?
+    }
+}
+
+priv fn link_plan(root: str, action: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let before = judge_disk(root)?
+    let reply = approval_cli(["resource", "plan", root.clone()])?
+    let current = action == "none"
+    require(before == judge_disk(root)? && reply.target == "current" && reply.action == action &&
+        reply.observed == (if action == "create_symlink" { "missing" } else { "symlink" }) &&
+        reply.result == (if current { "current" } else { "change_required" }) &&
+        reply.next == (if current { "done" } else { "apply" }) && reply.phase == "approval" &&
+        reply.cause == "none" && reply.published == "no", "link plan $action: ${std.json.encode(reply)}")?
+    let .Some(key) = move reply.fingerprint else { fail Rejected { reason: "missing link fingerprint" } }
+    require(hex64(key), "invalid link fingerprint")?
+    move key
+}
+
+priv fn link_cycle(root: str, old: str, want: str, approved: bool, lost: bool)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    std.sys.write_text("$root/desired.json", link_spec("current", want))?
+    let path = "$root/current"
+    let prior: Option<std.sys.FileId> = if old == "" { .None } else { std.sys.Fs.lstat(path)?.file_id() }
+    let parent = std.sys.Fs.lstat(root)?
+    let blue = judge_disk("$root/blue")?
+    let green = judge_disk("$root/green")?
+    let spec = judge_disk("$root/desired.json")?
+    let action = if old == "" { "create_symlink" } else { "replace_symlink" }
+    let observed = if old == "" { "missing" } else { "symlink" }
+    link_v1(root, false, "change_required", observed)?
+    let key = link_plan(root, action)?
+    if lost {
+        let cmd = std.sys.command(".lab/setright")
+        cmd.args = ["resource", "apply", root.clone()]
+        if approved { cmd.args.push("--plan"); cmd.args.push(key.clone()) }
+        cmd.stdout = .Null
+        cmd.env = .Some([])
+        cmd.timeout_ns = 12000000000
+        let out = std.sys.run_bytes(cmd, 8192)?
+        require(out.status == .Code(0) && !out.timed_out && !out.truncated &&
+            out.stdout.len() == 0 && out.stderr.len() == 0, "discard link output")?
+    } else if approved {
+        let reply = apply_key(root, key)?
+        require(reply.result == "applied" && reply.action == action && reply.observed == observed &&
+            reply.target == "current" && reply.phase == "verify" && reply.published == "yes" &&
+            reply.next == "done" && reply.cause == "none" && reply.fingerprint is .None, "link publication")?
+    } else { link_v1(root, true, "applied", observed)? }
+    let link = std.sys.Fs.lstat(path)?
+    let dir = std.sys.Fs.lstat(root)?
+    require(link.kind == .Symlink && link.nlink == 1 && link.file_id() != prior &&
+        judge_bytes(path, link)? == std.enc.hex_str(want) && std.sys.Fs.list(root)?.len() == 4 &&
+        parent.file_id() == dir.file_id() && parent.mode == dir.mode && blue == judge_disk("$root/blue")? &&
+        green == judge_disk("$root/green")? && spec == judge_disk("$root/desired.json")?, "link disk $want")?
+    if !approved { link_v1(root, false, "current", "symlink")? }
+    let noop = link_plan(root, "none")?
+    let before = judge_disk(root)?
+    let reply = apply_key(root, noop)?
+    require(reply.target == "current" && reply.result == "current" && reply.action == "none" &&
+        reply.observed == "symlink" && reply.phase == "approval" && reply.published == "no" &&
+        reply.next == "done" && reply.cause == "none" && reply.fingerprint is .None &&
+        before == judge_disk(root)?, "approved no-op")?
+    link_v1(root, true, "current", "symlink")?
+}
+
+priv fn link_drift(root: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    judge_root(root, "")?
+    std.sys.Fs.symlink("blue", "$root/current")?
+    std.sys.write_text("$root/desired.json", link_spec("current", "green"))?
+    for name in ["current", "blue", "green"] {
+        let path = "$root/$name"
+        let key = link_plan(root, "replace_symlink")?
+        let prior = std.sys.Fs.lstat(path)?
+        if name == "current" { std.sys.Fs.symlink("blue", "$root/spare")? }
+        else { std.sys.write_text("$root/spare", "$name\n")? }
+        std.sys.Fs.rename("$root/spare", path)?
+        require(std.sys.Fs.lstat(path)?.file_id() != prior.file_id(), "identity plant $name")?
+        let before = judge_disk(root)?
+        refuse_key(root, key, "stale_plan")?
+        require(before == judge_disk(root)?, "stale identity wrote $name")?
+        if name == "current" { continue }
+        let fresh = link_plan(root, "replace_symlink")?
+        let original = std.sys.Fs.lstat(path)?
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        require(std.sys.Fs.write_at(fd, 0, b"X")? == 1 &&
+            std.sys.Fs.lstat(path)?.file_id() == original.file_id(), "byte plant $name")?
+        let changed = judge_disk(root)?
+        refuse_key(root, fresh, "stale_plan")?
+        require(changed == judge_disk(root)?, "stale bytes wrote $name")?
+    }
+    let key = link_plan(root, "replace_symlink")?
+    let fd = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    refuse_key(root, key, "busy")?
+}
+
+priv fn link_refusal(root: str, spec: str, cause: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    std.sys.write_text("$root/desired.json", spec)?
+    let before = judge_disk(root)?
+    let reply = approval_cli(["resource", "plan", root.clone()])?
+    require(before == judge_disk(root)? && reply.result == "refused" && reply.published == "no" &&
+        reply.fingerprint is .None && reply.next == (if cause == "invalid_declaration" { "help" } else { "review" }) &&
+        (if cause == "" { reply.cause != "none" } else { reply.cause == cause }), "refusal $root $spec")?
+    for apply in [false, true] { link_v1(root, apply, "refused", cause)? }
+    if cause == "" {
+        let denied = apply_key(root, "0000000000000000000000000000000000000000000000000000000000000000")?
+        require(before == judge_disk(root)? && denied.result == "refused" && denied.next == "review" &&
+            denied.cause == reply.cause && denied.fingerprint is .None && denied.published == "no", "unsafe approval $root")?
+    }
+}
+
+priv fn link_plants(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let root = "$base/invalid"
+    judge_root(root, "")?
+    for name in ["", ".hidden", "../blue", "sub/blue", std.sys.Fs.resolve("$root/blue")?, "Blue", "desired.json",
+        "live", "pending", "journal", "cleanup-review", "v2"] {
+        link_refusal(root, link_spec(name, "green"), "invalid_declaration")?
+        link_refusal(root, link_spec("current", name), "invalid_declaration")?
+    }
+    for spec in [link_spec("current", "current"), "{\"kind\":\"symlink\",\"name\":\"current\"}",
+        "{\"kind\":\"symlink\",\"name\":\"current\",\"target\":\"blue\",\"text\":\"x\"}"] {
+        link_refusal(root, spec, "invalid_declaration")?
+    }
+    std.sys.Fs.symlink("blue", "$root/current")?
+    link_refusal(root, "{\"kind\":\"file\",\"name\":\"current\",\"text\":\"x\"}", "symlink")?
+    link_refusal(root, "{\"kind\":\"directory\",\"name\":\"current\"}", "symlink")?
+    let spec = link_spec("current", "green")
+    for item in ["file", "directory", "escape", "absolute", "self", "reserved", "hard-link", "residue"] {
+        let dir = "$base/$item"
+        judge_root(dir, "")?
+        let path = "$dir/current"
+        match item {
+            "file" => std.sys.write_text(path, "keep")?
+            "directory" => std.sys.Fs.create_dir_mode(path, 448)?
+            "escape" => std.sys.Fs.symlink("../invalid/blue", path)?
+            "absolute" => std.sys.Fs.symlink(std.sys.Fs.resolve("$dir/blue")?, path)?
+            "self" => std.sys.Fs.symlink("current", path)?
+            "reserved" => std.sys.Fs.symlink("desired.json", path)?
+            "hard-link" => {
+                std.sys.Fs.symlink("blue", path)?
+                let parent = std.os.DirFd.open_dir_nofollow(dir)?
+                defer std.os.DirFd.close_quiet(move parent)
+                parent.link_at_bytes("current", parent, "alias", 0)?
+            }
+            _ => std.sys.Fs.symlink("blue", "$dir/.current.blood-tmp-12-34")?
+        }
+        link_refusal(dir, spec, "")?
+    }
+    for name in ["blue", "green"] {
+        for item in ["mode", "hard", "chain", "missing", "directory"] {
+            let dir = "$base/$name-$item"
+            judge_root(dir, "")?
+            std.sys.Fs.symlink("blue", "$dir/current")?
+            let path = "$dir/$name"
+            if item == "mode" { judge_mode(path, 420)? }
+            else if item == "hard" {
+                let parent = std.os.DirFd.open_dir_nofollow(dir)?
+                defer std.os.DirFd.close_quiet(move parent)
+                parent.link_at_bytes(name, parent, "alias", 0)?
+            } else {
+                std.sys.Fs.remove(path)?
+                if item == "directory" { std.sys.Fs.create_dir_mode(path, 448)? }
+                if item == "chain" { std.sys.Fs.symlink(if name == "blue" { "green" } else { "blue" }, path)? }
+            }
+            link_refusal(dir, spec, "")?
+        }
+    }
+}
+
+pub fn link_cli_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = ".lab/link-cli-${std.enc.hex_str(std.sys.Random.bytes(12)?)}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        std.sys.Stdio.eprintln("link CLI evidence: $base")
+        let root = "$base/cycle"
+        judge_root(root, "")?
+        try {
+            link_cycle(root, "", "blue", true, false)?
+            link_cycle(root, "blue", "green", true, false)?
+            link_cycle(root, "green", "blue", false, false)?
+            link_cycle(root, "blue", "green", false, true)?
+            link_cycle(root, "green", "blue", true, true)?
+            link_drift("$base/drift")?
+            link_plants(base)?
+        } catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason: reason.clone() } }
+            _ => ?
+        }
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.eprintln("link CLI passed; fixtures removed")
+    }
+}
