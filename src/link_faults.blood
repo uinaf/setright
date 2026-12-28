@@ -3,14 +3,15 @@ namespace lab
 @derive(Copy, Eq)
 enum LinkFault { BetweenStagingAndRename, AfterRename }
 
-priv layer LinkFaultFs(root: str, target: str, fault: LinkFault): std.sys.Fs needs { std.sys.Fs } {
+priv layer LinkFaultFs(root: str, fault: LinkFault, drift: bool): std.sys.Fs needs { std.sys.Fs } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         if path == root {
             let staged = std.sys.Fs.exists("$root/pending")?
-            if fault is .BetweenStagingAndRename {
-                if staged { fail std.sys.io(.Other { code: 5 }, "injected link fault") }
-            } else if !staged && std.sys.Fs.read_link("$root/current")? == target {
-                fail std.sys.io(.Other { code: 5 }, "injected link fault")
+            let inject = if fault is .BetweenStagingAndRename { staged }
+                else { !staged && std.sys.Fs.read_link("$root/current")? == "green" }
+            if inject {
+                if !drift { fail std.sys.io(.Other { code: 5 }, "injected link fault") }
+                std.sys.Fs.set_times("$root/blue", .Omit, .At(std.time.Timestamp { ns: 946684800000000000 }))?
             }
         }
         std.sys.Fs.open(path, how)?
@@ -18,7 +19,7 @@ priv layer LinkFaultFs(root: str, target: str, fault: LinkFault): std.sys.Fs nee
     ..
 }
 
-priv fn link_fault_case(name: str, fault: LinkFault)
+priv fn link_fault_case(name: str, fault: LinkFault, drift: bool)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.Malformed, Rejected } {
     let base = ".lab/link-fault-$name-${std.sys.Process.pid()}"
@@ -40,14 +41,16 @@ priv fn link_fault_case(name: str, fault: LinkFault)
         plan.target == "current" && plan.observed == "symlink" && plan.published == .no,
         "link fault plan")?
     let .Some(key) = move plan.fingerprint else { fail Rejected { reason: "missing link fault fingerprint" } }
-    let reply = provide { LinkFaultFs(root, "green", fault) } {
+    let reply = provide { LinkFaultFs(root, fault, drift) } {
         run_resource(root, .Approved(key))
     }
     assert reply.target == "current" && reply.action == .replace_symlink
-    assert reply.cause == .io_error && reply.result == .incomplete && reply.next == .review
+    assert reply.cause == (if drift { .unsafe_state } else { .io_error }) && reply.result == .incomplete && reply.next == .review
     let root_after = std.sys.Fs.lstat(root)?
     assert root_after.file_id() == root_before.file_id() && root_after.mode == root_before.mode
-    assert std.sys.Fs.lstat("$root/blue")? == blue && std.sys.Fs.lstat("$root/green")? == green
+    let actual = std.sys.Fs.lstat("$root/blue")?
+    assert actual.file_id() == blue.file_id() && std.sys.Fs.lstat("$root/green")? == green
+    assert if drift { actual.modified.ns == 946684800000000000 } else { actual == blue }
     assert std.sys.Fs.read_text("$root/blue")? == "blue\n" &&
         std.sys.Fs.read_text("$root/green")? == "green\n" &&
         std.sys.Fs.read_text("$root/desired.json")? == spec
@@ -63,7 +66,7 @@ priv fn link_fault_case(name: str, fault: LinkFault)
         assert refused.result == .refused && refused.cause == .unsafe_state && refused.next == .review
         assert refused.published == .no
         assert std.sys.Fs.lstat("$root/pending")? == pending &&
-            std.sys.Fs.lstat("$root/blue")? == blue && std.sys.Fs.lstat("$root/green")? == green
+            std.sys.Fs.lstat("$root/blue")? == actual && std.sys.Fs.lstat("$root/green")? == green
     } else {
         assert reply.phase == .verify && reply.published == .yes
         assert !std.sys.Fs.exists("$root/pending")?
@@ -76,12 +79,12 @@ priv fn link_fault_case(name: str, fault: LinkFault)
 
 test "a failure between staging and rename preserves pending evidence" {
     provide { std.sys.Host, std.os.Libc } {
-        link_fault_case("staging", .BetweenStagingAndRename)?
+        for drift in [false, true] { link_fault_case("staging", .BetweenStagingAndRename, drift)? }
     }
 }
 
 test "a failure after rename reports publication and preserves siblings" {
     provide { std.sys.Host, std.os.Libc } {
-        link_fault_case("rename", .AfterRename)?
+        for drift in [false, true] { link_fault_case("rename", .AfterRename, drift)? }
     }
 }
