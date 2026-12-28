@@ -156,8 +156,8 @@ It gives no power-loss guarantee.
 ## Distribute a native runner over SSH
 
 The [SSH lab](.github/workflows/verify.yml) runs on a disposable Ubuntu 24.04
-runner. It starts [two Linux containers](.github/ssh/Dockerfile) with separate
-host keys. Both publish SSH only on loopback. The targets need OpenSSH with
+runner. It starts [five Linux containers](.github/ssh/Dockerfile) with separate
+host keys. All publish SSH only on loopback. The targets need OpenSSH with
 SFTP, a shell, coreutils and a compatible Linux runtime. They need no Blood
 compiler. Use only disposable targets with a trusted home directory and one writer.
 
@@ -192,9 +192,30 @@ It checks isolation, ownership, permissions, unchanged repeat applies and
 refusal of a wrong host key, stale plan, foreign approval or modified runner.
 This lab measures neither network latency nor fleet throughput.
 
+## Approve an ordered SSH rollout
+
+The [rollout fixture](examples/src/remote_rollout_lab.blood) installs runners
+on three separate targets. It writes `.lab/fleet/inventory.json` with mode
+`0600` under a `0700` directory. List one to six hosts. Use `all`, `host:NAME`
+or `group:NAME`:
+
+```sh
+.lab/remote-rollout plan group:web
+.lab/remote-rollout apply group:web --plan "$FINGERPRINT"
+```
+
+The [controller](src/remote_rollout.blood) preflights every selected host
+before applying any change. Approval covers the exact inventory bytes,
+selector and ordered SSH plans. Each host rechecks its plan before writing.
+The first failure stops the rollout. Check `completed` and each host's
+`attempted` flag. A lost preflight reply can return `incomplete` before any
+apply attempt. On `busy`, plan again after the other controller stops.
+Earlier changes remain in place. Inspect uncertain outcomes
+before planning again. Installation and service restarts need separate commands.
+
 ## Recover a supervised worker over SSH
 
-The [service lab](src/service_lab.blood) uses the same two disposable SSH
+The [service lab](src/service_lab.blood) uses the original two disposable SSH
 targets. It keeps a supervisor open through a dedicated SSH session. Closing
 its input stops the worker. The [service controller](src/service.blood)
 installs into fresh private directories and checks both executables before

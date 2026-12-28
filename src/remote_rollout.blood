@@ -1,0 +1,182 @@
+namespace lab
+
+priv service FleetRunner {
+    fn run(args: Vec<str>) -> RemoteReply
+}
+
+priv layer PinnedRunner: FleetRunner needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random } {
+    fn run(args: Vec<str>) -> RemoteReply { remote_reply(args) }
+}
+
+priv fn check_inventory(lock: std.os.Fd, plan: RolloutPlan) -> str needs { std.sys.Fs, std.os.Libc } {
+    check_root(plan.root, lock) catch {
+        std.sys.IoError { .. } => return "io_error"
+        std.os.Errno { .. } => return "metadata_error"
+        Rejected { .. } => return "unsafe_state"
+    }
+    let raw = inventory_text(plan.root) catch {
+        std.sys.IoError { .. } => return "io_error"
+        std.os.Errno { .. } => return "metadata_error"
+        Rejected { .. } => return "unsafe_state"
+    }
+    if digest(raw) == plan.inventory { "none" } else { "stale_plan" }
+}
+
+priv fn fleet_run(root: str, selector: str, approval: Option<str>) -> FleetReply
+    needs { std.sys.Fs, std.os.Libc, FleetRunner } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let lock = lock_root(root)?
+    defer std.sys.close_quiet(move lock)
+    let raw = inventory_text(root) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return FleetReply { cause: "missing_declaration", next: .help } }
+            return FleetReply { cause: "io_error" }
+        }
+        e => fail e
+    }
+    let .Some(names) = select_hosts(raw, selector) else {
+        return FleetReply { cause: "invalid_input", next: .help }
+    }
+    let plan = RolloutPlan { schema: "setright.ssh.rollout.v1", root: root.clone(),
+        selector: selector.clone(), inventory: digest(raw) }
+    let out = FleetReply {}
+    let changed = false
+    for name in names {
+        let preview = FleetRunner.run(["plan", name.clone()])
+        let .Some(key) = fleet_preview(mut out, name, preview) else { return move out }
+        plan.keys.push(move key)
+        if preview.result == "change_required" { changed = true }
+    }
+    let token = digest(std.json.encode(plan))
+    let .Some(expected) = approval else {
+        let cause = check_inventory(lock, plan)
+        if cause != "none" {
+            fleet_stop(mut out, cause, if cause == "stale_plan" { .plan } else { .review }, false)
+            return move out
+        }
+        out.result = if changed { "change_required" } else { "current" }
+        out.next = if changed { .apply } else { .done }
+        out.fingerprint = .Some(move token)
+        return move out
+    }
+    if expected != token {
+        fleet_stop(mut out, "stale_plan", .plan, false)
+        return move out
+    }
+    let applied = false
+    for i in 0u64..names.len() {
+        let cause = check_inventory(lock, plan)
+        if cause != "none" {
+            fleet_stop(mut out, cause, if cause == "stale_plan" { .plan } else { .review }, false)
+            return move out
+        }
+        let reply = FleetRunner.run(["apply", names[i].clone(), "--plan", plan.keys[i].clone()])
+        if !fleet_progress(mut out, i, reply) { return move out }
+        if reply.result == "applied" { applied = true }
+    }
+    out.result = if applied { "applied" } else { "current" }
+    out.next = .done
+    move out
+}
+
+priv fn fleet_command(args: Vec<str>, root: str = ".lab/fleet") -> FleetReply needs { std.sys.Fs, std.os.Libc, FleetRunner } {
+    let plan = args.len() == 2 && args[0] == "plan"
+    let apply = args.len() == 4 && args[0] == "apply" && args[2] == "--plan" && hex64(args[3])
+    if !plan && !apply { return FleetReply { cause: "invalid_input", next: .help } }
+    fleet_run(root, args[1], if apply { .Some(args[3].clone()) } else { .None }) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock { return FleetReply { cause: "busy", next: .plan } }
+            if kind == .NotFound { return FleetReply { cause: "missing_root", next: .help } }
+            FleetReply { cause: "io_error" }
+        }
+        std.os.Errno { .. } => FleetReply { cause: "metadata_error" }
+        Rejected { .. } => FleetReply { cause: "unsafe_state" }
+    }
+}
+
+pub fn remote_rollout.main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc, PinnedRunner } {
+        let reply = fleet_command(std.os.args())
+        std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
+    }
+}
+
+priv layer LateDrift: FleetRunner needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random } {
+    fn run(args: Vec<str>) -> RemoteReply {
+        if args[0] == "apply" && args[1] == "node2" {
+            let cmd = std.sys.command("/usr/bin/docker")
+            cmd.args = ["exec", "-u", "tester", "-w", "/home/tester", "setright-node2",
+                "sed", "-i", "s/9090/7070/", "setright/web/worker.conf"]
+            cmd.timeout_ns = 5000000000
+            cmd.env = .Some([])
+            let out = std.sys.run_bytes(cmd, 1024) catch {
+                std.sys.IoError { .. } => return RemoteReply { cause: "fixture_error" }
+            }
+            if out.status != .Code(0) || out.timed_out || out.truncated {
+                return RemoteReply { cause: "fixture_error" }
+            }
+        }
+        remote_reply(args)
+    }
+}
+
+pub fn remote_rollout_cut.main() fails { std.sys.IoError, Rejected } {
+    provide { std.sys.Host, std.os.Libc, LateDrift } {
+        let args = std.os.args()
+        require(args.len() == 4 && args[0] == "apply" && args[1] == "all", "expected fixture approval")?
+        let reply = fleet_command(args)
+        std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
+    }
+}
+
+priv layer LostReply: FleetRunner {
+    fn run(args: Vec<str>) -> RemoteReply {
+        if args[0] == "plan" {
+            return RemoteReply { result: "change_required", next: .apply, fingerprint: .Some(digest(args[1])) }
+        }
+        if args[3] != digest(args[1]) { return RemoteReply { cause: "wrong_approval" } }
+        if args[1] == "one" { return RemoteReply { result: "applied", next: .done } }
+        RemoteReply { result: "incomplete", cause: "transport" }
+    }
+}
+
+test "SSH rollout distinguishes missing setup from a busy controller before contact" {
+    provide { std.sys.Host, std.os.Libc, LostReply } {
+        let root = ".lab/fleet-lock-${std.sys.Process.pid()}"
+        let args: Vec<str> = ["plan", "all"]
+        let absent = fleet_command(args, root)
+        assert absent.cause == "missing_root" && absent.next == .help && absent.hosts.is_empty()
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.os.rmdir_bytes(root)?
+        let empty = fleet_command(args, root)
+        assert empty.cause == "missing_declaration" && empty.next == .help && empty.hosts.is_empty()
+        let lock = lock_root(root)?
+        defer std.sys.close_quiet(move lock)
+        let busy = fleet_command(args, root)
+        assert busy.cause == "busy" && busy.next == .plan && busy.hosts.is_empty()
+    }
+}
+
+test "SSH rollout stops at a lost second reply and never returns a reusable approval" {
+    provide { std.sys.Host, std.os.Libc, LostReply } {
+        let root = ".lab/fleet-test-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.os.rmdir_bytes(root)?
+        let path = "$root/inventory.json"
+        let raw = "{\"hosts\":[{\"name\":\"one\",\"group\":\"g\"},{\"name\":\"two\",\"group\":\"g\"},{\"name\":\"three\",\"group\":\"g\"}]}"
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.remove(path)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 384)?
+        std.sys.Fs.write_all(fd, raw)?
+        let plan = fleet_run(root, "all", .None)?
+        assert plan.result == "change_required" && plan.hosts.len() == 3
+        let .Some(key) = plan.fingerprint else { assert false; return }
+        let other = fleet_run(root, "group:g", .Some(key.clone()))?
+        assert other.cause == "stale_plan" && !other.hosts[0].attempted
+        let reply = fleet_run(root, "all", .Some(key.clone()))?
+        assert reply.result == "incomplete" && reply.cause == "transport" && reply.next == .review
+        assert reply.completed == 1 && reply.fingerprint is .None
+        assert reply.hosts[0].attempted && reply.hosts[1].attempted && !reply.hosts[2].attempted
+        assert fleet_command(["apply", "all", "--plan", "bad"]).next == .help
+    }
+}
