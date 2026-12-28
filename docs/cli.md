@@ -103,7 +103,9 @@ for files unless you declare a [private file mode](#private-file-modes).
 Use UTF-8 for `desired.json` and managed text files. Link destinations can contain binary data.
 The declaration and target file each have a 65,536-byte limit. Use one direct child name
 of 1–128 lowercase ASCII letters, digits, dots, underscores or hyphens. No leading dot.
-Setright reserves `desired.json`, `cleanup-review`, `live`, `pending`, `journal` and release names.
+Setright reserves `desired.json`, `cleanup-review`, `live`, `pending` and `journal`.
+Names such as `v1` and `v2` can identify data files, directories or links.
+Resource commands refuse executable files, including executable link targets.
 Only a symlink declaration can manage a link. Setright refuses multiple hard links, unexpected owners, permission mismatches and
 type changes. It does not delete resources, preserve extended metadata or run probes.
 Use separate roots for resources and executable upgrades.
@@ -118,7 +120,9 @@ The name alone cannot establish ownership. Never delete files by pattern.
 
 ## Executable upgrades
 
-Never use an installed program as a fixture. Use a separate private `0700` directory
+Never use an installed program as a fixture. Executable commands refuse any root
+containing `desired.json`, even a dangling link. Preserve mixed roots for review.
+Use a separate private `0700` directory
 relative to the checkout. Stage trusted `0700` Mach-O executables no larger than
 64 MiB. Each must include arm64 code. Name each release `v` followed by 1–31 digits.
 Setright hashes the bytes and
