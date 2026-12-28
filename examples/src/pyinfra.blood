@@ -1,0 +1,74 @@
+namespace example
+
+@derive(std.Json)
+struct PyinfraOperation { hosts: u64, success: Vec<str>, no_change: Vec<str>, error: Vec<str> }
+
+@derive(Copy, std.Json)
+struct PyinfraTotals { hosts: u64, success: u64, no_change: u64, error: u64 }
+
+@derive(std.Json)
+struct PyinfraResults { operations: Vec<PyinfraOperation>, totals: PyinfraTotals, failed_hosts: Vec<str> }
+
+@derive(std.Json)
+struct PyinfraReply { results: PyinfraResults }
+
+priv fn pyinfra_changed(text: str) -> bool fails { Failed } {
+    let decoded: Option<PyinfraReply> = try std.json.decode(text)
+    let .Some(reply) = move decoded else { fail Failed { reason: "invalid pyinfra results" } }
+    let results = move reply.results
+    expect(results.failed_hosts.len() == 0 && results.operations.len() == 1,
+        "pyinfra: expected one successful operation")?
+    let op = results.operations[0]
+    let totals = results.totals
+    expect(op.hosts == 1 && op.error.len() == 0 && totals.hosts == 1 && totals.error == 0 &&
+        totals.success == op.success.len() && totals.no_change == op.no_change.len() &&
+        op.success.len() + op.no_change.len() == 1, "pyinfra: inconsistent counts")?
+    let changed = op.success.len() == 1
+    let host = if changed { op.success[0] } else { op.no_change[0] }
+    expect(host == "127.0.0.1", "pyinfra: unexpected host")?
+    changed
+}
+
+fn pyinfra(base: str, port: u64, changed: bool)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(base.starts_with("/") && port > 1023 && port <= 65535, "invalid pyinfra fixture")?
+    let cmd = std.sys.command("$base/tools/bin/pyinfra")
+    cmd.cwd = "$base/home"
+    cmd.env = .Some(["HOME=$base/home", "PATH=/usr/bin:/bin", "LANG=C.UTF-8"])
+    cmd.args = ["127.0.0.1", "files.sync", "src=$base/payload", "dest=/home/tester/pyinfra",
+        "dir_mode=700", "mode=600", "delete=false", "--ssh-user", "tester", "--ssh-port", "$port",
+        "--ssh-key", "$base/client", "--data", "ssh_config_file=$base/ssh_config",
+        "--data", "ssh_known_hosts_file=$base/hosts", "--data", "ssh_strict_host_key_checking=yes",
+        "--data", "ssh_allow_agent=false", "--data", "ssh_look_for_keys=false",
+        "--data", "ssh_forward_agent=false", "--yes", "--json"]
+    cmd.timeout_ns = 30000000000
+    let out = std.sys.run_bytes(cmd, 16384)?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated,
+        "pyinfra: ${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr=${out.stderr.len()}")?
+    let actual = pyinfra_changed(std.text.from_utf8(out.stdout)?)?
+    std.sys.Stdio.write_out("pyinfra: changed=$actual\n")?
+    expect(actual == changed, "pyinfra: expected changed=$changed")?
+}
+
+test "pyinfra distinguishes changed and current and rejects inconsistent results" {
+    let op = PyinfraOperation { hosts: 1, success: ["127.0.0.1"], no_change: [], error: [] }
+    let totals = PyinfraTotals { hosts: 1, success: 1, no_change: 0, error: 0 }
+    let reply = PyinfraReply { results: PyinfraResults { operations: [move op], totals: totals, failed_hosts: [] } }
+    assert pyinfra_changed(std.json.encode(reply))?
+    reply.results.totals.success = 0
+    reply.results.totals.no_change = 1
+    let inconsistent: Option<bool> = try pyinfra_changed(std.json.encode(reply))
+    assert inconsistent is .None
+    reply.results.operations[0].success = []
+    reply.results.operations[0].no_change = ["127.0.0.1"]
+    assert !pyinfra_changed(std.json.encode(reply))?
+    reply.results.failed_hosts = ["127.0.0.1"]
+    let failed: Option<bool> = try pyinfra_changed(std.json.encode(reply))
+    assert failed is .None
+    reply.results.failed_hosts = []
+    reply.results.operations[0].no_change = ["other"]
+    let foreign: Option<bool> = try pyinfra_changed(std.json.encode(reply))
+    assert foreign is .None
+    let dry: Option<bool> = try pyinfra_changed("{\"results\":null}")
+    assert dry is .None
+}
