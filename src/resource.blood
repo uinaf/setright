@@ -2,13 +2,15 @@ namespace lab
 
 @derive(Eq, std.Json)
 @std.Json(tag: "kind", deny_unknown_fields)
-enum Resource { file { name: str, text: str }, directory { name: str } }
+enum Resource {
+    file { name: str, text: str }, directory { name: str }, symlink { name: str, target: str }
+}
 
 @derive(Eq, std.Json)
-enum Existing { Missing, File { text: str }, Directory }
+enum Existing { Missing, File { text: str }, Directory, Symlink { target: str } }
 
 @derive(Eq)
-enum Publication { CreateDirectory, WriteFile { text: str } }
+enum Publication { CreateDirectory, WriteFile { text: str }, WriteSymlink { target: str } }
 
 @derive(Eq)
 enum Change { Publish { change: Publication }, Current, Conflict }
@@ -17,12 +19,17 @@ fn plan_resource(want: Resource, have: Existing) -> Change {
     match have {
         .Missing => match want {
             .directory(_) => .Publish(.CreateDirectory),
-            .file { text, .. } => .Publish(.WriteFile(text.clone()))
+            .file { text, .. } => .Publish(.WriteFile(text.clone())),
+            .symlink { target, .. } => .Publish(.WriteSymlink(target.clone()))
         }
         .Directory => if want is .directory(_) { .Current } else { .Conflict }
         .File(actual) => {
             let .file { text, .. } = want else { return .Conflict }
             if text == actual { .Current } else { .Publish(.WriteFile(text.clone())) }
+        }
+        .Symlink(actual) => {
+            let .symlink { target, .. } = want else { return .Conflict }
+            if target == actual { .Current } else { .Publish(.WriteSymlink(target.clone())) }
         }
     }
 }
@@ -30,14 +37,12 @@ fn plan_resource(want: Resource, have: Existing) -> Change {
 fn resource_name(want: Resource) -> str {
     match want {
         .directory { name } => name.clone(),
-        .file { name, .. } => name.clone()
+        .file { name, .. } => name.clone(),
+        .symlink { name, .. } => name.clone()
     }
 }
 
-fn declaration(text: str) -> Resource fails { Rejected } {
-    let decoded: Option<Resource> = try std.json.decode(text)
-    let .Some(want) = move decoded else { fail Rejected { reason: "invalid declaration" } }
-    let name = resource_name(want)
+fn check_resource_name(name: str) fails { Rejected } {
     require(name.len() > 0 && name.len() <= 128 && !name.starts_with(".") && !valid_name(name) &&
         name != "desired.json" && name != "journal" && name != "pending" && name != "live" &&
         name != "cleanup-review", "reserved resource name")?
@@ -45,6 +50,20 @@ fn declaration(text: str) -> Resource fails { Rejected } {
         let c = name.byte(i)
         require((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95,
             "invalid resource name")?
+    }
+}
+
+fn declaration(text: str) -> Resource fails { Rejected } {
+    let decoded: Option<Resource> = try std.json.decode(text)
+    let .Some(want) = move decoded else { fail Rejected { reason: "invalid declaration" } }
+    match want {
+        .file { name, .. } => check_resource_name(name)?,
+        .directory { name } => check_resource_name(name)?,
+        .symlink { name, target } => {
+            check_resource_name(name)?
+            check_resource_name(target)?
+            require(name != target, "self link")?
+        }
     }
     move want
 }
@@ -71,6 +90,46 @@ test "reject ambiguous and unsafe declarations" {
         "cleanup-review", "desired.json", "DESIRED.JSON"] {
         let desired: Resource = .directory(name.clone())
         let bad: Option<Resource> = try declaration(std.json.encode(desired))
+        assert bad is .None
+    }
+}
+
+test "symlink plans compare targets and refuse other kinds" {
+    let link: Resource = .symlink { name: "current", target: "release" }
+    assert plan_resource(link, .Missing) == .Publish(.WriteSymlink("release"))
+    assert plan_resource(link, .Symlink("release")) == .Current
+    assert plan_resource(link, .Symlink("old")) == .Publish(.WriteSymlink("release"))
+    assert plan_resource(link, .File("release")) == .Conflict
+    assert plan_resource(link, .Directory) == .Conflict
+    let file: Resource = .file { name: "config", text: "one" }
+    let dir: Resource = .directory("cache")
+    assert plan_resource(file, .Symlink("release")) == .Conflict
+    assert plan_resource(dir, .Symlink("release")) == .Conflict
+    assert resource_name(link) == "current"
+}
+
+test "reject unsafe symlink declarations" {
+    let link: Resource = .symlink { name: "current", target: "release" }
+    let parsed: Option<Resource> = try declaration(std.json.encode(link))
+    assert parsed == .Some(link)
+    for name in ["", ".", "..", "/tmp", "a/b", ".hidden", "v2", "live", "journal", "pending",
+        "cleanup-review", "desired.json", "DESIRED.JSON"] {
+        let bad_name: Resource = .symlink { name: name.clone(), target: "release" }
+        let bad: Option<Resource> = try declaration(std.json.encode(bad_name))
+        assert bad is .None
+        let bad_target_name: Resource = .symlink { name: "current", target: name.clone() }
+        let bad_target: Option<Resource> = try declaration(std.json.encode(bad_target_name))
+        assert bad_target is .None
+    }
+    for target in ["current", "../release", "./release", "a/b", "/release", "a\n", "target with space"] {
+        let bad_target: Resource = .symlink { name: "current", target: target.clone() }
+        let bad: Option<Resource> = try declaration(std.json.encode(bad_target))
+        assert bad is .None
+    }
+    for text in ["{}", "{\"kind\":\"symlink\",\"name\":\"current\"}",
+        "{\"kind\":\"symlink\",\"name\":\"current\",\"target\":\"release\",\"text\":\"\"}",
+        "{\"kind\":\"symlink\",\"name\":\"current\",\"target\":\"release\",\"target\":\"other\"}"] {
+        let bad: Option<Resource> = try declaration(text)
         assert bad is .None
     }
 }
