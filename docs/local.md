@@ -223,7 +223,9 @@ container's root user. The helper has no Linux capabilities and runs only
 for the duration of a plan or an approved apply. Never install it on a host.
 
 The [display fixture](../.github/helper/theme.json) requests `theme`.
-The [archive fixture](../.github/helper/retention.json) requests `retention`.
+An [archive program](../src/retention_request.blood) requests
+[`retention`](../.github/helper/retention.json) for a nonempty list of
+record ages. Empty and malformed lists produce no request.
 Neither supplies paths, contents or commands. The operator owns `grants.json`
 and a private directory per slot. Each grant fixes the slot, filename and
 SHA-256 of the allowed file contents. The helper accepts only a regular
@@ -235,6 +237,14 @@ state under the slot lock. Keep operator files stable and use one writer.
 The fingerprint detects drift. Authority comes from separate operator
 invocation and filesystem permissions. The lab automates this decision for
 synthetic inputs and checks the files independently through Docker.
+
+The [operator report](../src/retention_report.blood) reads the published
+interval and lists the zero-based positions of records at least that old.
+For ages `[13,14,29,30,0,31]`, a 14-day interval selects `[1,2,3,5]`.
+Changing the grant and declaration leaves that result intact until the
+operator approves and applies a new plan. At 30 days the same report
+selects `[3,5]`. The project request stays the same. The trial deletes
+no records.
 
 ## Change the worker declaration
 
