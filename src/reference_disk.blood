@@ -1,0 +1,69 @@
+namespace lab
+
+priv fn reference_host(host: str) -> bool { host == "atlas" || host == "shoal" }
+
+priv fn reference_observe(host: str, args: Vec<str>) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    require(reference_host(host), "unknown reference fixture")?
+    let argv: Vec<str> = ["exec", "-u", "tester", "-w", "/home/tester", "setright-$host"]
+    for arg in args { argv.push(arg.clone()) }
+    let out = worker_exec("/usr/bin/docker", argv, 5000000000)?
+    require(out.status == .Code(0) && out.stderr.is_empty(), "reference observation failed")?
+    std.text.from_utf8(out.stdout)?
+}
+
+fn reference_absent(host: str) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let result = reference_observe(host, ["find", ".", "-maxdepth", "1", "-name", "reference-trial", "-printf", "present"])?
+    require(result.is_empty(), "reference trial directory still present")?
+}
+
+priv fn reference_tree(records: str, size: u64) -> bool {
+    let rows = records.split("\n")
+    rows.len() == 4 && rows[3] == "" &&
+        rows[0].starts_with("reference-trial d 700 tester ") &&
+        rows[1].starts_with("reference-trial/project d 700 tester ") &&
+        rows[2].starts_with("reference-trial/project/request.json f 600 tester 1 $size ") &&
+        rows[0].split(" ").len() == 5 && rows[1].split(" ").len() == 6 && rows[2].split(" ").len() == 9
+}
+
+fn reference_snapshot(host: str, request: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let root = "reference-trial"
+    let project = "$root/project"
+    let path = "$project/request.json"
+    // Creating and removing .operator changes both root times. Restoring the
+    // project mode changes its ctime. Keep all three identities and both file times.
+    let records = reference_observe(host, ["find", root.clone(),
+        "-path", root.clone(), "-printf", "%p %y %m %u %D:%i\\n",
+        "-o", "-path", project.clone(), "-printf", "%p %y %m %u %D:%i %T@\\n",
+        "-o", "-path", path.clone(), "-printf", "%p %y %m %u %n %s %D:%i %T@ %C@\\n",
+        "-o", "-printf", "unexpected\\n", "-quit"])?
+    require(reference_tree(records, request.len()), "unexpected reference tree or residue")?
+    let checksum = reference_observe(host, ["sha256sum", path.clone()])?
+    require(checksum == "${digest(request)}  $path\n", "reference request changed")?
+    move records
+}
+
+test "reference observations are confined to the two disposable hosts" {
+    assert reference_host("atlas") && reference_host("shoal")
+    for host in ["", "atlas2", "setright-atlas", "shoal\n", "localhost"] {
+        assert !reference_host(host)
+    }
+}
+
+test "reference observation rejects residue and unsafe request metadata before reading" {
+    let root = "reference-trial d 700 tester 1:2\n"
+    let project = "reference-trial/project d 700 tester 1:3 10.0\n"
+    let path = "reference-trial/project/request.json"
+    let file = "$path f 600 tester 1 42 1:4 11.0 12.0\n"
+    let tree = "$root$project$file"
+    assert reference_tree(tree, 42)
+    assert !reference_tree(tree, 41)
+    assert !reference_tree("${tree}unexpected\n", 42)
+    assert !reference_tree("$root$project", 42)
+    assert !reference_tree("reference-trial d 755 tester 1:2\n$project$file", 42)
+    assert !reference_tree("${root}reference-trial/project l 700 tester 1:3 10.0\n$file", 42)
+    for metadata in ["l 600 tester 1", "f 644 tester 1", "f 600 root 1", "f 600 tester 2"] {
+        assert !reference_tree("$root$project$path $metadata 42 1:4 11.0 12.0\n", 42)
+    }
+}

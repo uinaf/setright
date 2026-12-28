@@ -5,6 +5,22 @@ Run `.lab/remote --help`, `.lab/remote-rollout --help`, `.lab/service --help`
 or `.lab/deb --help` for the JSON command reference. All four work offline
 before you prepare the fixture. Malformed arguments also return usage.
 
+## Request a target-local input over SSH
+
+The [reference trial](../src/reference_ssh_lab.blood) runs the same
+[queue and report programs](local.md#request-a-target-local-input) on
+`atlas` and `shoal`. The workflow copies one trusted program into each
+container before the controller sends a request. The project cannot choose
+the executable. Both programs run as `tester`.
+
+Each host first receives a request naming the other service. The program
+must refuse it. A matching request then exercises slot remapping and value
+rotation on the target. Only the public request crosses SSH as a file.
+The controller expects a fixed reply and checks the request and directory
+contents through Docker before and after each run. The programs generate
+and remove synthetic values locally. This checks the data exchanged with
+trusted programs. It gives no isolation from the container administrator.
+
 ## Distribute a native runner over SSH
 
 The [SSH lab](../.github/workflows/verify.yml) runs on a disposable Ubuntu 24.04
