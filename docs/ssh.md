@@ -338,6 +338,10 @@ before reporting success. If the package is unpacked but unconfigured, both
 apply and remove return `incomplete` with `next: review` even when the
 payload matches. The same stop applies to partial installation or configuration,
 outstanding triggers and packages marked for reinstallation.
+Any entry in the private `var/lib/dpkg/updates` directory also stops work.
+On `shoal` the lab copies the installed status into `updates/0000`.
+The version and payload still match, but applying that version, upgrading
+and removing all require review. The journal stays until container teardown.
 Leave the private root intact for inspection. The lab
 assumes one writer, a trusted home and locally built archives.
 Never substitute third-party packages. This fixture does not resolve
