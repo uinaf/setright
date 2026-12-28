@@ -11,7 +11,7 @@ struct RemoteReply {
     fingerprint: Option<str> = .None, batch: Option<BatchReply> = .None
 }
 
-struct Endpoint { name: str, port: u64, runner: str, pins: str }
+struct Endpoint { name: str, port: u64, runner: str, pins: str, socket: str = "" }
 @derive(Copy)
 struct Transport { host_key: bool = false }
 
@@ -21,6 +21,17 @@ fn remote_args(host: Endpoint) -> Vec<str> {
         "-o", "UserKnownHostsFile=.lab/known_hosts", "-o", "HostKeyAlias=${host.name}",
         "-o", "IdentitiesOnly=yes", "-o", "IdentityFile=.lab/client", "-o", "Port=${host.port}",
         "-o", "ForwardAgent=no", "-o", "LogLevel=ERROR"]
+}
+
+priv fn session_args(host: Endpoint) -> Vec<str> {
+    let args = remote_args(host)
+    if host.socket != "" {
+        args.push("-o")
+        args.push("ControlPath=${host.socket}")
+        args.push("-o")
+        args.push("ProxyCommand=/usr/bin/false")
+    }
+    move args
 }
 
 priv fn transport(program: str, args: Vec<str>) -> str
@@ -43,14 +54,14 @@ priv fn transport(program: str, args: Vec<str>) -> str
 }
 
 fn ssh(host: Endpoint, command: str) -> str needs { std.sys.Process } fails { Transport } {
-    let args = remote_args(host)
+    let args = session_args(host)
     args.push("tester@127.0.0.1")
     args.push(command.clone())
     transport("/usr/bin/ssh", args)?
 }
 
 fn upload(host: Endpoint, source: str, target: str) needs { std.sys.Process } fails { Transport } {
-    let args = remote_args(host)
+    let args = session_args(host)
     args.push("-q")
     args.push("-p")
     args.push(source.clone())
@@ -174,24 +185,122 @@ fn ssh_port(name: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoErr
     .Some(n)
 }
 
-priv fn remote_command(args: Vec<str>) -> RemoteReply needs { std.sys.Fs, std.os.Libc, std.sys.Process }
-    fails { Transport, Rejected, std.sys.IoError, std.os.Errno, std.Malformed } {
+priv fn master_ready(mut master: std.sys.IoChild) fails { std.sys.IoError, Transport, std.Malformed } {
+    let ready = std.bytes.Bytes.with_capacity(1)
+    if master.read_stdout_within(mut ready, 15000000000)? == 1 {
+        if ready.to_str()? == "R" { return }
+        fail Transport {}
+    }
+    if master.wait_within(2000000000)? == .Some(.Code(255)) {
+        let error = std.bytes.Bytes.with_capacity(8192)
+        let _ = master.read_stderr_within(mut error, 1000000000)?
+        if error.len() < 8192 && error.to_str()?.contains("Host key verification failed.") {
+            fail Transport { host_key: true }
+        }
+    }
+    fail Transport {}
+}
+
+priv fn owned_role(host: Endpoint, args: Vec<str>) -> RemoteReply
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { Transport, Rejected, std.sys.IoError, std.os.Errno } {
+    let cmd = std.sys.command("/usr/bin/ssh")
+    cmd.args = remote_args(host)
+    for arg in ["-M", "-S", host.socket.clone(), "-T", "tester@127.0.0.1", "printf R; exec cat >/dev/null"] {
+        cmd.args.push(arg.clone())
+    }
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    let master = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    })?
+    defer master.abort()
+    master_ready(mut master) catch {
+        Transport { host_key } => fail Transport { host_key }
+        _ => fail Transport {}
+    }
+    let reply = if args[0] == "install" { install_runner(host)? }
+        else { remote_run(host, if args[0] == "apply" { .Some(args[3].clone()) } else { .None })? }
+    let clean = stop_master(mut master) catch { std.sys.IoError { .. } => false }
+    after_shutdown(reply, clean)
+}
+
+priv fn stop_master(mut master: std.sys.IoChild) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    master.close_stdin()
+    if master.wait_within(3000000000)? != .Some(.Code(0)) { return false }
+    let extra = std.bytes.Bytes.with_capacity(1)
+    master.read_stdout_within(mut extra, 1000000000)? == 0 &&
+        master.read_stderr_within(mut extra, 1000000000)? == 0
+}
+
+priv fn after_shutdown(reply: RemoteReply, clean: bool) -> RemoteReply {
+    if clean { return reply.clone() }
+    RemoteReply { result: "incomplete", cause: "transport", batch: reply.batch.clone() }
+}
+
+priv fn finish_role(dir: str, reply: RemoteReply) -> RemoteReply needs { std.sys.Fs, std.os.Libc } {
+    let socket = "$dir/control"
+    let failed = RemoteReply { result: "incomplete", cause: "cleanup", batch: reply.batch.clone() }
+    let exists = std.sys.Fs.exists(socket) catch { std.sys.IoError { .. } => return move failed }
+    if exists {
+        std.sys.Fs.remove(socket) catch { std.sys.IoError { .. } => return move failed }
+    }
+    std.os.rmdir_bytes(dir) catch { std.os.Errno { .. } => return move failed }
+    reply.clone()
+}
+
+priv fn remote_command(args: Vec<str>) -> RemoteReply needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random }
+    fails { Transport, std.sys.IoError, std.os.Errno, std.Malformed } {
     let simple = args.len() == 2 && (args[0] == "install" || args[0] == "plan")
     let apply = args.len() == 4 && args[0] == "apply" && args[2] == "--plan" && hex64(args[3])
     if (!simple && !apply) || !batch_slot(args[1]) { return RemoteReply { cause: "invalid_input", next: .help } }
     let .Some(n) = ssh_port(args[1])? else { return RemoteReply { cause: "invalid_input", next: .help } }
     let pins = std.sys.Fs.read(".lab/known_hosts")?
     let runner = std.sys.Fs.read(".lab/batch")?
-    let host = Endpoint { name: args[1].clone(), port: n, pins: digest(pins.view_of()), runner: digest(runner.view_of()) }
-    if args[0] == "install" { return install_runner(host)? }
-    remote_run(host, if apply { .Some(args[3].clone()) } else { .None })?
+    let token = std.sys.Random.bytes(16)?
+    if token.len() != 16 { fail Transport {} }
+    let dir = ".lab/mux-${std.enc.hex_str(token)}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let socket = "$dir/control"
+    let host = Endpoint { name: args[1].clone(), port: n, pins: digest(pins.view_of()),
+        runner: digest(runner.view_of()), socket: socket.clone() }
+    let reply = owned_role(host, args) catch {
+        Transport { host_key } => RemoteReply { result: "incomplete", cause: if host_key { "host_key" } else { "transport" } }
+        Rejected { .. } => RemoteReply { cause: "unsafe_state" }
+        std.sys.IoError { .. } => RemoteReply { result: "incomplete", cause: "io_error" }
+        std.os.Errno { .. } => RemoteReply { result: "incomplete", cause: "metadata_error" }
+    }
+    finish_role(dir, reply)
+}
+
+test "master shutdown failure retains publication but cannot issue approval" {
+    let applied = BatchReply { result: .applied, completed: 2, next: .done, steps: [] }
+    let reply = after_shutdown(RemoteReply { result: "applied", next: .done, batch: .Some(applied) }, false)
+    assert reply.result == "incomplete" && reply.cause == "transport" && reply.next == .review
+    assert reply.batch is .Some(batch) && batch.result == .applied && batch.completed == 2
+    let plan = RemoteReply { result: "change_required", next: .apply, fingerprint: .Some(digest("plan")) }
+    assert after_shutdown(plan, false).fingerprint is .None
+    assert after_shutdown(plan, true).fingerprint is .Some(_)
+}
+
+test "socket cleanup failure after publication requires review and retains batch evidence" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = ".lab/mux-test-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.os.rmdir_bytes(dir)?
+        std.sys.write_text("$dir/evidence", "published")?
+        defer std.sys.Fs.remove("$dir/evidence")?
+        let applied = BatchReply { result: .applied, completed: 2, next: .done, steps: [] }
+        let reply = finish_role(dir, RemoteReply { result: "applied", next: .done, batch: .Some(applied) })
+        assert reply.result == "incomplete" && reply.cause == "cleanup" && reply.next == .review
+        assert reply.batch is .Some(batch) && batch.completed == 2
+        assert std.sys.Fs.read_text("$dir/evidence")? == "published"
+    }
 }
 
 pub fn remote.main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
         let reply = remote_command(std.os.args()) catch {
             Transport { host_key } => RemoteReply { result: "incomplete", cause: if host_key { "host_key" } else { "transport" } }
-            Rejected { .. } => RemoteReply { cause: "unsafe_state" }
             std.sys.IoError { .. } => RemoteReply { cause: "io_error" }
             std.os.Errno { .. } => RemoteReply { cause: "metadata_error" }
             std.Malformed { .. } => RemoteReply { cause: "invalid_input", next: .help }

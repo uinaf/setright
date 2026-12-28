@@ -173,6 +173,11 @@ Inside that fixture the commands are:
 .lab/remote apply one --plan "$FINGERPRINT"
 ```
 
+Each invocation owns one SSH connection and a fresh private control socket.
+Plan and apply authenticate separately. A missing socket stops the command.
+If the controller dies, inspect any `.lab/mux-*` residue before discarding
+the checkout. Never reuse a socket from an earlier invocation.
+
 Install creates `setright` in the `tester` account's home, copies `.lab/batch`
 and the two declarations, then compares SHA-256 digests. Use a fresh target for
 each install. Plan reads the remote declarations. Inspect them before approving.
