@@ -1,0 +1,113 @@
+namespace lab
+
+priv fn unit_reply(out: std.sys.BytesOutput, expected: str) -> bool {
+    if out.spawn is .Some(_) || out.timed_out || out.truncated || out.stderr.len() != 0 { return false }
+    if expected == "SIGKILL" { return out.status == .Signal(9) && out.stdout.len() == 0 }
+    out.status == .Code(0) && out.stdout == std.bytes.of_str("$expected\n")
+}
+
+priv fn unit_request(unit: UnitLab, target: str, cut: str, expected: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected } {
+    let cmd = std.sys.command(".lab/unit-writer")
+    cmd.args = [target.clone(), cut.clone()]
+    cmd.env = .Some(["GITHUB_ACTIONS=true", "RUNNER_OS=Linux", "RUNNER_ENVIRONMENT=github-hosted",
+        "SETRIGHT_UNIT=${std.json.encode(unit)}"])
+    cmd.timeout_ns = 20_000_000_000
+    let out = std.sys.run_bytes(cmd, 2048)?
+    require(unit_reply(out, expected), "writer $target $cut: expected $expected, got ${out.status}")?
+    std.sys.Stdio.write_out("writer $target $cut: $expected\n")?
+}
+
+priv fn unit_disk(expected: WorkerState, saved: Option<WorkerState>, config: str, desired: str) -> bool {
+    saved == .Some(expected) && config == worker_config(expected.target) && desired == worker_declaration(expected.target)
+}
+
+priv fn unit_snapshot(unit: UnitLab, expected: WorkerState, live: WorkerProfile, wait: bool) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let root = ".lab/unit-root"
+    let config = read_regular("$root/worker.conf", 64, .Record)?.to_str()?
+    let desired = read_regular("$root/desired.json", 256, .Record)?.to_str()?
+    require(unit_disk(expected, worker_load(root)?, config, desired), "unit disk or recovery record mismatch")?
+    let a = if live.port.to_u64() == unit.a { worker_config(live) } else { "refused\n" }
+    let b = if live.port.to_u64() == unit.b { worker_config(live) } else { "refused\n" }
+    require(unit_health(unit.a, unit.b, a, b, wait)?, "unit recovery health mismatch")?
+    let id = running_unit(unit)?
+    std.sys.Stdio.write_out("invocation $id disk=${expected.target.port} state=${std.json.encode(expected.phase)}\n")?
+    move id
+}
+
+fn unit_recovery(unit: UnitLab)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let a = worker_profile("${unit.a}", "1")?
+    let b = worker_profile("${unit.b}", "4")?
+    let verified = WorkerState { phase: .Verified, target: b, previous: .Some(a), retired: .Some(a) }
+    let change = WorkerState { phase: .Prepared, target: a, previous: .Some(b), retired: .Some(b) }
+    let initial = unit_snapshot(unit, verified, b, false)?
+
+    unit_request(unit, "a", "after-publish", "SIGKILL")?
+    require(unit_snapshot(unit, change, b, false)? == initial, "publication restarted unit")?
+    unit_request(unit, "a", "none", "applied")?
+    change.phase = .Verified
+    let applied = unit_snapshot(unit, change, a, false)?
+    require(applied != initial, "publication retry missed restart")?
+
+    unit_request(unit, "b", "after-verified", "SIGKILL")?
+    let lost = unit_snapshot(unit, verified, b, false)?
+    require(lost != applied && lost != initial, "missing new verified invocation")?
+    unit_request(unit, "b", "none", "current")?
+    require(unit_snapshot(unit, verified, b, false)? == lost, "verified retry restarted unit")?
+
+    unit_request(unit, "a", "after-restart", "SIGKILL")?
+    change.phase = .Starting
+    let uncertain = unit_snapshot(unit, change, a, true)?
+    require(uncertain != lost && uncertain != applied && uncertain != initial, "missing unconfirmed invocation")?
+    for target in ["a", "b"] {
+        unit_request(unit, target, "none", "unconfirmed")?
+        require(unit_snapshot(unit, change, a, false)? == uncertain, "unconfirmed retry restarted unit")?
+    }
+    for id in [applied.clone(), lost.clone(), uncertain.clone()] {
+        let receipt = open_root(".lab/unit-root/invocations/$id")?
+        std.sys.Fs.close(move receipt)?
+    }
+    require(std.sys.Fs.list(".lab/unit-root/invocations")?.len() == 3, "unexpected worker invocation count")?
+    std.sys.Stdio.write_out("three worker invocations during recovery; no extra starts\n")?
+}
+
+test "unit recovery requires silent SIGKILL and exact retry replies" {
+    let out = std.sys.BytesOutput { status: .Signal(9), stdout: [] }
+    assert unit_reply(out, "SIGKILL")
+    out.timed_out = true
+    assert !unit_reply(out, "SIGKILL")
+    out.timed_out = false
+    out.status = .Code(137)
+    assert !unit_reply(out, "SIGKILL")
+    out.status = .Signal(9)
+    out.stdout = std.bytes.of_str("current\n")
+    assert !unit_reply(out, "SIGKILL")
+    assert !unit_reply(out, "current")
+    out.status = .Code(0)
+    assert unit_reply(out, "current")
+    assert !unit_reply(out, "unconfirmed")
+    out.truncated = true
+    assert !unit_reply(out, "current")
+    out.truncated = false
+    out.stderr = std.bytes.of_str("warning")
+    assert !unit_reply(out, "current")
+}
+
+test "unit recovery rejects stale files and false verification" {
+    let a = WorkerProfile { port: 18080, workers: 1 }
+    let b = WorkerProfile { port: 19090, workers: 4 }
+    let expected = WorkerState { phase: .Starting, target: a, previous: .Some(b), retired: .Some(b) }
+    let config = worker_config(a)
+    let desired = worker_declaration(a)
+    assert unit_disk(expected, .Some(expected), config, desired)
+    assert !unit_disk(expected, .Some(expected), worker_config(b), desired)
+    assert !unit_disk(expected, .Some(expected), config, worker_declaration(b))
+    assert !unit_disk(expected, .None, config, desired)
+    let saved = expected
+    saved.phase = .Verified
+    assert !unit_disk(expected, .Some(saved), config, desired)
+}

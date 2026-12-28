@@ -18,7 +18,7 @@ fn worker_call(args: Vec<str>) -> std.sys.BytesOutput
     worker_exec(".lab/worker", args, 7_000_000_000)?
 }
 
-priv fn worker_cut(req: WorkerRequest, point: str)
+fn worker_cut(req: WorkerRequest, point: str)
     needs { std.sys.Process } fails { std.os.Errno } {
     if req.cut == point || (req.cut == "" && req.fault == "interrupt" && point == "after-publish") {
         std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9)?
@@ -63,7 +63,7 @@ priv fn worker_write(req: WorkerRequest, path: str, text: str, label: str)
     require(worker_read(path)? == text, "worker write mismatch")?
 }
 
-priv fn worker_save(req: WorkerRequest, s: WorkerState, label: str)
+fn worker_save(req: WorkerRequest, s: WorkerState, label: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     worker_write(req, "${req.root}-control/state", std.json.encode(s), label)?
@@ -98,6 +98,18 @@ priv fn worker_matches(root: str, p: WorkerProfile, old: Option<WorkerProfile>, 
     true
 }
 
+service WorkerManager {
+    fn restart(req: WorkerRequest, restore: Option<WorkerProfile>) -> bool
+        fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed }
+}
+
+priv layer PipeManager: WorkerManager needs { std.sys.Process, std.sys.Fs } {
+    fn restart(req: WorkerRequest, restore: Option<WorkerProfile>) -> bool
+        fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        worker_restart(req, restore is .Some(_))?
+    }
+}
+
 priv fn worker_restart(req: WorkerRequest, restoring: bool) -> bool
     needs { std.sys.Process, std.sys.Fs }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
@@ -117,7 +129,7 @@ priv fn worker_restart(req: WorkerRequest, restoring: bool) -> bool
 }
 
 priv fn worker_restore(req: WorkerRequest, state: WorkerState) -> str
-    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, WorkerManager }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     let s = state
     let .Some(old) = s.previous else {
@@ -130,7 +142,7 @@ priv fn worker_restore(req: WorkerRequest, state: WorkerState) -> str
     s.phase = .Returning
     worker_save(req, s, "returning")?
     let other: Option<WorkerProfile> = if old.port == s.target.port { s.retired } else { .Some(s.target) }
-    let restored = worker_restart(req, true)? && worker_matches(req.root, old, other, false)?
+    let restored = WorkerManager.restart(req, .Some(old))? && worker_matches(req.root, old, other, false)?
     s.phase = .Review
     s.recovery = if restored { .RolledBack } else { .RestoreFailed }
     worker_save(req, s, "review")?
@@ -139,6 +151,12 @@ priv fn worker_restore(req: WorkerRequest, state: WorkerState) -> str
 
 fn reconcile_worker(req: WorkerRequest) -> str
     needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    provide { PipeManager } { reconcile_managed(req)? }
+}
+
+fn reconcile_managed(req: WorkerRequest) -> str
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, WorkerManager }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     let control = "${req.root}-control"
     let lock = lock_root(control)?
@@ -174,7 +192,7 @@ fn reconcile_worker(req: WorkerRequest) -> str
     worker_publish(req, req.want, "")?
     s.phase = .Starting
     worker_save(req, s, "starting")?
-    if !worker_restart(req, false)? { s.cause = .Activation }
+    if !WorkerManager.restart(req, .None)? { s.cause = .Activation }
     else if !worker_matches(req.root, s.target, s.retired, false)? { s.cause = .Verification }
     else {
         s.phase = .Verified

@@ -1,6 +1,8 @@
 namespace lab
 
-priv struct UnitLab { name: str, runtime: str, a: u64, b: u64 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct UnitLab { name: str, runtime: str, a: u64, b: u64 }
 
 priv fn unit_call(unit: UnitLab, program: str, args: Vec<str>) -> str
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected, std.Malformed } {
@@ -25,7 +27,7 @@ priv fn unit_id(text: str) -> str fails { Rejected } {
     lines[0].clone()
 }
 
-priv fn running_unit(unit: UnitLab) -> str needs { std.sys.Process, std.sys.Stdio }
+fn running_unit(unit: UnitLab) -> str needs { std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, Rejected, std.Malformed } {
     let ctl = "/usr/bin/systemctl"
     require(unit_call(unit, ctl, ["is-active", unit.name.clone()])? == "active\n", "unit inactive")?
@@ -81,7 +83,8 @@ priv fn exercise_unit(unit: UnitLab, lose_start: bool) needs { std.sys.Fs, std.o
     let started = unit_call(unit, "/usr/bin/systemd-run", ["--quiet", "--collect", "--service-type=exec",
         "--description=Setright lab ${unit.name}",
         "--unit=${unit.name}", "--working-directory=$cwd", "--property=RuntimeMaxSec=60s",
-        "--property=TimeoutStopSec=3s", "--property=Restart=no", "$cwd/.lab/transient-worker"])?
+        "--property=TimeoutStopSec=3s", "--property=Restart=no", "--property=StartLimitBurst=6",
+        "$cwd/.lab/transient-worker"])?
     if lose_start { fail Rejected { reason: "planted lost start reply" } }
     require(started == "" && unit_health(unit.a, unit.b, a, "refused\n", true)?, "initial health")?
     let id = running_unit(unit)?
@@ -97,21 +100,97 @@ priv fn exercise_unit(unit: UnitLab, lose_start: bool) needs { std.sys.Fs, std.o
     let next = running_unit(unit)?
     require(next != id, "restart did not replace invocation")?
     std.sys.Stdio.write_out("new invocation $next verified on second port\n")?
+    std.sys.Fs.create_dir_mode(".lab/unit-root/manager", 448)?
+    std.sys.Fs.create_dir_mode(".lab/unit-root/invocations", 448)?
+    std.sys.Fs.create_dir_mode(".lab/unit-root-control", 448)?
+    std.sys.write_text(".lab/unit-root/manager/unit.json", std.json.encode(unit))?
+    let req = WorkerRequest { root: ".lab/unit-root", want: second, cut: "", fault: "normal" }
+    worker_save(req, WorkerState { phase: .Verified, target: second, previous: .Some(first), retired: .Some(first) }, "initial")?
+    unit_recovery(unit)?
+}
+
+priv fn hosted_runtime() -> str needs { std.sys.Env, std.os.Libc } fails { Rejected } {
+    require(std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") && std.sys.Env.var("RUNNER_OS") == .Some("Linux") &&
+        std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted"), "requires disposable GitHub-hosted Linux")?
+    let .Some(uid) = std.os.current_euid() else { fail Rejected { reason: "unknown user" } }
+    require(uid != 0, "expected unprivileged runner")?
+    "/run/user/$uid"
+}
+
+priv fn readiness_port(want: WorkerProfile, restore: Option<WorkerProfile>) -> u64 {
+    if restore is .Some(previous) { return previous.port.to_u64() }
+    want.port.to_u64()
+}
+
+test "restoration follows the saved profile even when the retry requests it" {
+    let previous = WorkerProfile { port: 8100, workers: 1 }
+    let target = WorkerProfile { port: 8200, workers: 4 }
+    let state = WorkerState { phase: .Restoring, target, previous: .Some(previous) }
+    for want in [target, previous] {
+        assert worker_plan(.Some(state), want) == .Restore
+        assert readiness_port(want, state.previous) == 8100
+        assert readiness_port(want, .None) == want.port.to_u64()
+    }
+}
+
+priv layer UserManager(unit: UnitLab): WorkerManager needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    fn restart(req: WorkerRequest, restore: Option<WorkerProfile>) -> bool
+        fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        let port = readiness_port(req.want, restore)
+        require(port == unit.a || port == unit.b, "foreign worker port")?
+        check_unit_owner(unit)?
+        let prior = running_unit(unit)?
+        require(unit_call(unit, "/usr/bin/systemctl", ["restart", unit.name.clone()])? == "", "restart output")?
+        worker_cut(req, if restore is .Some(_) { "after-restore-restart" } else { "after-restart" })?
+        require(running_unit(unit)? != prior, "restart unconfirmed")?
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        loop {
+            let out = worker_call(["observe", "$port"])?
+            require(out.status == .Code(0) && out.stderr.len() == 0, "unconfirmed worker observation")?
+            if std.text.from_utf8(out.stdout)? != "refused\n" { return true }
+            if std.sys.Clock.now() >= deadline { return false }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+}
+
+priv fn validate_unit(unit: UnitLab, runtime: str) -> bool {
+    if unit.runtime != runtime || unit.a == unit.b || unit.a < 1024 || unit.a > 65535 ||
+        unit.b < 1024 || unit.b > 65535 || unit.name.len() != 49 ||
+        !unit.name.starts_with("setright-") || !unit.name.ends_with(".service") { return false }
+    for i in 9u64..41 {
+        let c = unit.name.byte(i)
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+pub fn unit_writer.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    provide { std.sys.Host, std.os.Libc } {
+        let runtime = hosted_runtime()?
+        let args = std.os.args()
+        require(args.len() == 2 && (args[0] == "a" || args[0] == "b") &&
+            (args[1] == "none" || args[1] == "after-publish" || args[1] == "after-verified" ||
+            args[1] == "after-restart"), "invalid unit trial")?
+        let raw = read_regular(".lab/unit-root/manager/unit.json", 512, .Record)?.to_str()?
+        require(std.sys.Env.var("SETRIGHT_UNIT") == .Some(raw.clone()), "foreign lab state")?
+        let decoded: Option<UnitLab> = try std.json.decode(raw)
+        let .Some(unit) = move decoded else { fail Rejected { reason: "invalid lab identity" } }
+        require(std.json.encode(unit) == raw && validate_unit(unit, runtime), "unexpected lab identity")?
+        let want = if args[0] == "a" { worker_profile("${unit.a}", "1")? } else { worker_profile("${unit.b}", "4")? }
+        let req = WorkerRequest { root: ".lab/unit-root", want, cut: args[1].clone(), fault: "normal" }
+        let result = provide { UserManager(unit) } { reconcile_managed(req)? }
+        std.sys.Stdio.write_out("$result\n")?
+    }
 }
 
 pub fn unit_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     provide { std.sys.Host, std.os.Libc } {
-        let runner = std.sys.Env.var("GITHUB_ACTIONS")
-        let os = std.sys.Env.var("RUNNER_OS")
-        let env = std.sys.Env.var("RUNNER_ENVIRONMENT")
-        require(runner == .Some("true") && os == .Some("Linux") && env == .Some("github-hosted"),
-            "requires disposable GitHub-hosted Linux")?
-        let .Some(uid) = std.os.current_euid() else { fail Rejected { reason: "unknown user" } }
-        require(uid != 0, "expected unprivileged runner")?
+        let runtime = hosted_runtime()?
         let token = std.sys.Random.bytes(16)?
         require(token.len() == 16, "missing unit identity")?
         let (a, b) = unit_ports()?
-        let unit = UnitLab { name: "setright-${std.enc.hex_str(token)}.service", runtime: "/run/user/$uid", a, b }
+        let unit = UnitLab { name: "setright-${std.enc.hex_str(token)}.service", runtime, a, b }
         std.sys.Fs.create_dir_mode(".lab/unit-root", 448)?
         unit_publish(worker_profile("$a", "1")?)?
         let lost = false
@@ -130,6 +209,14 @@ pub fn unit_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malf
             _ => ?
         }
     }
+}
+
+test "unit writer accepts only the disposable service name and matching runtime" {
+    let unit = UnitLab { name: "setright-0123456789abcdef0123456789abcdef.service", runtime: "/run/user/1", a: 8100, b: 8200 }
+    assert validate_unit(unit, "/run/user/1")
+    assert !validate_unit(unit, "/run/user/2")
+    unit.name = "setright-0123456789abcdef0123456789abcde*.service"
+    assert !validate_unit(unit, "/run/user/1")
 }
 
 test "transient unit identity rejects missing, combined and null invocations" {
