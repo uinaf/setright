@@ -182,12 +182,48 @@ priv fn fleet_audit(selector: str, names: Vec<str>, hosts: Vec<RemoteHostReply>,
     std.sys.Stdio.write_out("audit $selector: $result, observations and login counts verified\n")?
 }
 
+priv fn check_peers(digest: str, original: Role, good: str, saved: Vec<str>)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(snapshot("node1", original, good, digest)? == saved[0], "group move touched node1")?
+    expect(snapshot("node3", original, good, digest)? == saved[2], "group move touched node3")?
+}
+
+priv fn verify_group_move(digest: str, original: Role, good: str, saved: Vec<str>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let input = ssh_inventory()
+    let expected = [worker(Profile { port: 8080, workers: 3 })?, original.clone()]
+    let groups = ["db", "web"]
+    let live = good.clone()
+    let before = saved[1].clone()
+    for i in 0u64..groups.len() {
+        let group = groups[i]
+        input.hosts[1].group = group.clone()
+        let rendered = render_inventory(input)?
+        std.sys.write_text(".lab/fleet/inventory.json", rendered.selection)?
+        for host in rendered.hosts { std.sys.write_text(".lab/${host.name}/web/desired.json", host.role.config)? }
+        let moving = group == "db"
+        let names: Vec<str> = if moving { ["node2", "node3"] } else { ["node1", "node2"] }
+        let selected = Selection { selector: "group:$group", names: move names, changes: ["node2"] }
+        let revision = fleet_command(selected, .Preview, "", "", true)?
+        let _ = fleet_command(selected, .Publish, revision, "", true)?
+        let declared = snapshot("node2", expected[i], live, digest)?
+        unchanged_except_web_file(before, declared, "desired.json")?
+        check_peers(digest, original, good, saved)?
+        let key = fleet_command(selected, .Preview, "")?
+        let _ = fleet_command(selected, .Publish, key)?
+        live = if moving { "listen=127.0.0.1:8080\nworkers=3\n" } else { good.clone() }
+        before = snapshot("node2", expected[i], live, digest)?
+        unchanged_except_web_file(declared, before, "worker.conf")?
+        check_peers(digest, original, good, saved)?
+    }
+    std.sys.Stdio.write_out("SSH group move: node2 kept port 8080, workers 2 -> 3 -> 2; peers untouched\n")?
+}
+
 priv fn verify_fleet() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
     let path = ".lab/fleet/inventory.json"
     let inventory = "{\"hosts\":[{\"name\":\"node1\",\"group\":\"web\"},{\"name\":\"node2\",\"group\":\"web\"},{\"name\":\"node3\",\"group\":\"db\"}]}"
-    std.sys.Fs.create_dir_mode(".lab/fleet", 448)?
-    std.sys.write_text(path, inventory)?
+    let _ = prepare_ssh_workers(".lab", ssh_inventory())?
     let _ = directory(".lab/fleet")?
     let _ = read_file(path, inventory)?
     let digest = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(".lab/batch")?))
@@ -195,7 +231,6 @@ priv fn verify_fleet() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     let names: Vec<str> = ["node1", "node2", "node3"]
     let initial: Vec<str> = []
     for host in names {
-        prepare(".lab/$host", role)?
         let _ = run_remote(host, .Install, "")?
         initial.push(snapshot(host, role, "", digest)?)
     }
@@ -227,6 +262,7 @@ priv fn verify_fleet() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     let noop = fleet_command(current, .Verify, "")?
     let _ = fleet_command(current, .Repeat, noop)?
     expect(fleet_disk(role, digest, converged)? == saved, "redundant rewrite")?
+    verify_group_move(digest, role, good, saved)?
 
     for host in names {
         let _ = docker(host, ["sed", "-i", "s/8080/9090/", "setright/web/worker.conf"])?
