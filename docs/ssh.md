@@ -110,8 +110,9 @@ or `group:NAME`:
 Use `.lab/remote-rollout audit group:web` to check both kinds of drift in
 inventory order. Each selected host gets one login. The audit accepts neither
 `--limit` nor `--plan` and returns no approval. `completed` counts hosts
-with both observations confirmed, including hosts with drift. A refusal,
-lost confirmation or inventory change stops the audit. `stale_plan` means
+with both observations confirmed, including hosts with drift. If SSH cleanup
+fails after both checks, the host still counts and the audit stops for review.
+A refusal, lost confirmation or inventory change stops the audit. `stale_plan` means
 the inventory changed during the audit. Inspect the reported
 hosts before planning again. Stop on `review`.
 
