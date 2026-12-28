@@ -181,6 +181,47 @@ test "revision snapshots reject live, runner and data changes" {
     }
 }
 
+@derive(Copy, Eq, std.Json)
+enum AuditState { current, change_required }
+
+@derive(Copy, std.Json)
+struct Observations { declaration: AuditState, resources: AuditState }
+
+@derive(std.Json)
+struct AuditEnvelope {
+    version: u64 = 1, result: str, cause: str = "none", next: str,
+    fingerprint: Option<str> = .None, batch: Option<str> = .None,
+    @std.Json(omit_empty) audit: Option<Observations> = .None
+}
+
+priv fn expected_audit(states: Option<Observations>) -> AuditEnvelope {
+    let .Some(pair) = states else {
+        return AuditEnvelope { result: "refused", cause: "runner_mismatch", next: "review" }
+    }
+    if pair.declaration == .current && pair.resources == .current {
+        return AuditEnvelope { result: "current", next: "done", audit: states }
+    }
+    AuditEnvelope { result: "change_required", next: "plan", audit: states }
+}
+
+test "audit distinguishes declaration drift from resource drift and omits unverified observations" {
+    let drift = expected_audit(.Some(Observations { declaration: .change_required, resources: .current }))
+    assert std.json.encode(drift) == "{\"version\":1,\"result\":\"change_required\",\"cause\":\"none\",\"next\":\"plan\",\"fingerprint\":null,\"batch\":null,\"audit\":{\"declaration\":\"change_required\",\"resources\":\"current\"}}"
+    assert std.json.encode(expected_audit(.None)) == "{\"version\":1,\"result\":\"refused\",\"cause\":\"runner_mismatch\",\"next\":\"review\",\"fingerprint\":null,\"batch\":null}"
+}
+
+priv fn audit(host: str, role: Role, live: str, digest: str, before: str, states: Option<Observations>)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let (start, _) = ssh_counts(host)?
+    let raw = capture(".lab/remote", ["audit", host.clone()], "$host audit")?
+    let (end, _) = ssh_counts(host)?
+    expect(end == start + 1, "$host audit: expected one SSH login")?
+    expect(snapshot(host, role, live, digest)? == before, "$host audit changed disk")?
+    let expected = std.json.encode(expected_audit(states))
+    expect(raw == "$expected\n", "$host audit: expected $expected")?
+    std.sys.Stdio.write_out("$host audit: $expected verified\n")?
+}
+
 struct ConvergedHosts { one: str, two: str }
 
 priv fn revise_one(original: Role, edited: Role, a: str, b: str, digest: str, hosts: ConvergedHosts)
@@ -190,6 +231,8 @@ priv fn revise_one(original: Role, edited: Role, a: str, b: str, digest: str, ho
     let next = worker(Profile { port: 9090, workers: 4 })?
     let live = "listen=127.0.0.1:9090\nworkers=4\n"
     std.sys.write_text(path, edited.config)?
+    audit("one", original, a, digest, hosts.one, .Some(Observations {
+        declaration: .change_required, resources: .current }))?
     let old = remote("one", .RevisionPlan, "")?
     std.sys.write_text(path, next.config)?
     let _ = remote("one", .RevisionStale, old)?
@@ -200,6 +243,8 @@ priv fn revise_one(original: Role, edited: Role, a: str, b: str, digest: str, ho
     let _ = docker("one", ["/usr/bin/sed", "-i", "s/8080/9090/", "setright/web/desired.json"])?
     let drift = snapshot("one", edited, a, digest)?
     unchanged_except_web_file(hosts.one, drift, "desired.json")?
+    audit("one", edited, a, digest, drift, .Some(Observations {
+        declaration: .change_required, resources: .change_required }))?
     let _ = remote("one", .RevisionStale, key)?
     expect(snapshot("one", edited, a, digest)? == drift, "stale revision overwrote drift")?
     std.sys.write_text(".lab/two/web/desired.json", next.config)?
@@ -213,6 +258,8 @@ priv fn revise_one(original: Role, edited: Role, a: str, b: str, digest: str, ho
     let _ = remote("one", .RevisionLost, fresh)?
     let revised = snapshot("one", next, a, digest)?
     unchanged_except_web_file(drift, revised, "desired.json")?
+    audit("one", next, a, digest, revised, .Some(Observations {
+        declaration: .current, resources: .change_required }))?
     let current = remote("one", .RevisionCurrent, "")?
     expect(snapshot("one", next, a, digest)? == revised, "revision replan changed disk")?
     let _ = remote("one", .RevisionRepeat, current)?
@@ -221,6 +268,8 @@ priv fn revise_one(original: Role, edited: Role, a: str, b: str, digest: str, ho
     expect(resource != fresh && snapshot("one", next, a, digest)? == revised, "resource preview")?
     let published = publish_remote("one", next, live, digest, resource)?
     unchanged_except_web_file(revised, published, "worker.conf")?
+    audit("one", next, live, digest, published, .Some(Observations {
+        declaration: .current, resources: .current }))?
 
     std.sys.write_text(path, original.config)?
     let restore = remote("one", .RevisionPlan, "")?
@@ -283,6 +332,7 @@ priv fn verify_ssh() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
         let _ = docker("two", ["/usr/bin/truncate", "-s", "0", "setright/batch"])?
         let empty = std.enc.hex_str(std.crypto.sha256(""))
         let damaged = snapshot("two", edited, b, empty)?
+        audit("two", edited, b, empty, damaged, .None)?
         let _ = remote("two", .Corrupt, "")?
         let refused = capture(".lab/remote", ["revision-plan", "two"], "revision runner drift")?
         let _ = approval(refused, .Corrupt)?
