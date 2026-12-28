@@ -1,0 +1,104 @@
+namespace example
+
+priv fn textfile_matches(response: str, expected: Option<u64>) -> bool {
+    let parts = response.split("\r\n\r\n")
+    if parts.len() != 2 || !parts[1].ends_with("\n") { return false }
+    let headers = parts[0].split("\r\n")
+    if headers[0] != "HTTP/1.0 200 OK" { return false }
+    let length_seen = false
+    for header in headers {
+        if header.starts_with("Transfer-Encoding:") || header.starts_with("Content-Encoding:") {
+            return false
+        }
+        if header.starts_with("Content-Length:") {
+            if length_seen || header != "Content-Length: ${parts[1].len()}" { return false }
+            length_seen = true
+        }
+    }
+
+    let error_line = match expected {
+        .Some(_) => "node_textfile_scrape_error 0",
+        .None => "node_textfile_scrape_error 1"
+    }
+    let saw_error = false
+    let saw_jobs = false
+    for line in parts[1].split("\n") {
+        if line == "" || line.starts_with("#") { continue }
+        let name = line.trim().split(" ")[0].split("{")[0].split("\t")[0].clone()
+        if name == "node_textfile_scrape_error" {
+            if saw_error || line != error_line { return false }
+            saw_error = true
+        }
+        if name == "setright_jobs" {
+            let .Some(value) = expected else { return false }
+            if saw_jobs || line != "setright_jobs $value" { return false }
+            saw_jobs = true
+        }
+    }
+    saw_error && (saw_jobs || expected is .None)
+}
+
+fn textfile_scrape(port: u16, expected: Option<u64>) needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout))?
+    defer std.sys.Net.close_quiet(move socket)
+    let request = std.bytes.Bytes.with_capacity(128)
+    request.push_str("GET /metrics HTTP/1.0\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n")
+    std.sys.Net.set_nonblocking(socket, true)?
+    std.sys.Net.send(socket, request.view_of())?
+    let response = std.bytes.Bytes.with_capacity(16_385)
+    while std.sys.Clock.now() < deadline {
+        let count = std.sys.Net.recv_upto(socket, mut response, 16_385 - response.len()) catch {
+            e => {
+                if e.kind != .WouldBlock { fail e }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        if response.len() > 16_384 { fail Failed { reason: "textfile response too large" } }
+        if count == 0 {
+            expect(textfile_matches(response.to_str()?, expected), "unexpected textfile scrape")?
+            return
+        }
+    }
+    fail Failed { reason: "textfile scrape deadline exceeded" }
+}
+
+test "textfile scrape requires one exact sample and collector result" {
+    let head = "HTTP/1.0 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\r\n"
+    let ok = "node_textfile_scrape_error 0\n"
+    let jobs = "setright_jobs 12\n"
+    let other = "# HELP setright_jobs Jobs\n# TYPE setright_jobs gauge\nnode_textfile_mtime_seconds{file=\"jobs.prom\"} 1.8e+09\n"
+    assert textfile_matches("$head$other$jobs$ok", .Some(12))
+    for body in [
+        jobs.clone(), ok.clone(), "$ok$ok$jobs", "$ok$jobs$jobs", "$ok${jobs}setright_jobs 3\n",
+        "${ok}setright_jobs 120\n", "${ok}setright_jobs_total 12\n", "${ok}setright_jobs 12",
+        "${ok}setright_jobs{label=\"x\"} 12\n", "node_textfile_scrape_error 1\n$jobs"
+    ] {
+        assert !textfile_matches("$head$body", .Some(12))
+    }
+}
+
+test "malformed fixture requires a collector error and no jobs sample" {
+    let head = "HTTP/1.0 200 OK\r\n\r\n"
+    let failed = "node_textfile_scrape_error 1\n"
+    assert textfile_matches("$head$failed", .None)
+    assert !textfile_matches("$head$failed$failed", .None)
+    assert !textfile_matches("${head}node_textfile_scrape_error 0\n", .None)
+    assert !textfile_matches("${head}${failed}setright_jobs 0\n", .None)
+    assert !textfile_matches("${head}${failed}setright_jobs{x=\"y\"} 1\n", .None)
+}
+
+test "textfile scrape rejects failed, encoded and incomplete HTTP responses" {
+    let body = "node_textfile_scrape_error 0\nsetright_jobs 0\n"
+    let status = "HTTP/1.0 200 OK\r\n"
+    assert textfile_matches("${status}Content-Length: ${body.len()}\r\n\r\n$body", .Some(0))
+    for head in [
+        "HTTP/1.0 500 Internal Server Error\r\n", "${status}Content-Length: 500\r\n",
+        "${status}Transfer-Encoding: chunked\r\n", "${status}Content-Encoding: gzip\r\n"
+    ] {
+        assert !textfile_matches("$head\r\n$body", .Some(0))
+    }
+}

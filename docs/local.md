@@ -61,6 +61,14 @@ each sample against the expected host. After a group move and a lost apply
 reply, only `one` receives another request. Disabling both leaves the counts
 at two and one. This exercise uses no Prometheus or node_exporter installation.
 
+The [Linux textfile trial](../examples/src/textfile_lab.blood) runs a pinned
+copy of node_exporter from the disposable checkout. Only the textfile collector
+is enabled. The CLI publishes `jobs.prom` and the lab reads the sample from
+the loopback HTTP endpoint. After a discarded reply it checks disk and HTTP
+separately. A malformed file can pass file verification while the collector
+reports `node_textfile_scrape_error 1`. The trial repairs the file, checks
+the new sample and confirms the listener closed.
+
 ## Try a role on two local hosts
 
 The [role example](../examples/src/role.blood) uses two disposable directories as hosts.
