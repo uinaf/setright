@@ -8,7 +8,7 @@ struct DebArgs { action: DebAction, version: str, digest: str }
 struct DebRoot { cwd: str, root: str }
 
 @derive(Eq)
-enum DbState { Absent, Installed { version: str }, Drift, Unknown }
+enum DbState { Absent, Installed { version: str }, Unfinished, Drift, Unknown }
 
 @derive(Eq)
 enum PayloadState { Missing, Exact { version: str }, Changed }
@@ -42,10 +42,17 @@ fn parse_query_ok(text: str) -> DbState {
     if text != expected { return .Unknown }
     let parts = body.split("|")
     if parts.len() != 4 { return .Unknown }
-    if parts[0] != "install ok installed" { return .Drift }
     if parts[1] != "setright-demo" { return .Drift }
     if !valid_deb_version(parts[2]) { return .Drift }
     if parts[3] != "all" { return .Drift }
+    let status = parts[0].split(" ")
+    if status.len() != 3 { return .Unknown }
+    if status[1] == "reinstreq" { return .Unfinished }
+    match status[2] {
+        "unpacked" | "half-installed" | "half-configured" | "triggers-awaited" | "triggers-pending" => return .Unfinished
+        _ => {}
+    }
+    if parts[0] != "install ok installed" { return .Drift }
     .Installed { version: parts[2].clone() }
 }
 
@@ -65,7 +72,7 @@ fn clean_version(db: DbState, payload: PayloadState) -> Option<str> {
 }
 
 fn plan_apply(db: DbState, payload: PayloadState, want: str) -> DebPlan {
-    if db is .Unknown { return .Incomplete }
+    if db is .Unknown || db is .Unfinished { return .Incomplete }
     if db is .Drift { return .Drift }
     if db is .Absent {
         if payload is .Missing { return .Install }
@@ -81,7 +88,7 @@ fn plan_apply(db: DbState, payload: PayloadState, want: str) -> DebPlan {
 }
 
 fn plan_remove(db: DbState, payload: PayloadState) -> DebPlan {
-    if db is .Unknown { return .Incomplete }
+    if db is .Unknown || db is .Unfinished { return .Incomplete }
     if db is .Drift { return .Drift }
     if db is .Absent {
         if payload is .Missing { return .Current }
@@ -327,7 +334,7 @@ test "deb runner validates arguments and exact versions" {
 test "deb runner parses exact package query state" {
     assert parse_query_ok("install ok installed|setright-demo|1|all\n") == .Installed { version: "1" }
     assert parse_query_ok("install ok installed|setright-demo|2|all\n") == .Installed { version: "2" }
-    assert parse_query_ok("install ok half-installed|setright-demo|1|all\n") == .Drift
+    assert parse_query_ok("install ok unpacked|other|1|all\n") == .Drift
     assert parse_query_ok("deinstall ok config-files|setright-demo|1|all\n") == .Drift
     assert parse_query_ok("install ok installed|other|1|all\n") == .Drift
     assert parse_query_ok("install ok installed|setright-demo|3|all\n") == .Drift
@@ -335,6 +342,20 @@ test "deb runner parses exact package query state" {
     assert parse_query_ok("") == .Unknown
     assert parse_query_ok("garbage\n") == .Unknown
     assert parse_query_ok("install ok installed|setright-demo|1|all\n\n") == .Unknown
+}
+
+test "unfinished dpkg states block apply and purge even with matching bytes" {
+    assert parse_query_ok("purge reinstreq half-installed|setright-demo|2|all\n") == .Unfinished
+    assert parse_query_ok("install reinstreq installed|setright-demo|1|all\n") == .Unfinished
+    for state in ["unpacked", "half-installed", "half-configured", "triggers-awaited", "triggers-pending"] {
+        let db = parse_query_ok("install ok $state|setright-demo|1|all\n")
+        assert db == .Unfinished
+        for payload in [PayloadState.Exact { version: "1" }, PayloadState.Missing, PayloadState.Changed] {
+            assert plan_apply(db, payload, "1") == .Incomplete
+            assert plan_apply(db, payload, "2") == .Incomplete
+            assert plan_remove(db, payload) == .Incomplete
+        }
+    }
 }
 
 test "deb runner refuses drift and selects only verified transitions" {
