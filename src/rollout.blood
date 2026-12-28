@@ -105,22 +105,37 @@ priv fn rollout_stop(mut out: Rollout, cause: PlanCause, next: PlanNext) {
     out.next = next
 }
 
-priv fn publish_hosts(plan: RolloutPlan, slots: Vec<str>, mut out: Rollout, limit: Option<u64> = .None) needs { std.sys.Fs, std.os.Libc } {
+fn pause_wave(limit: Option<u64>, applied: u64, pending: bool) -> bool {
+    pending && limit is .Some(maximum) && applied >= maximum
+}
+
+fn inventory_matches(lock: std.os.Fd, plan: RolloutPlan) -> bool needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    check_root(plan.root, lock)?
+    digest(inventory_text(plan.root)?) == plan.inventory
+}
+
+priv fn confirm_inventory(lock: std.os.Fd, plan: RolloutPlan, mut out: Rollout) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let matches = inventory_matches(lock, plan) catch {
+        std.sys.IoError { .. } => { rollout_stop(mut out, .io_error, .review); return false }
+        std.os.Errno { .. } => { rollout_stop(mut out, .metadata_error, .review); return false }
+        Rejected { .. } => { rollout_stop(mut out, .unsafe_state, .review); return false }
+    }
+    if !matches { rollout_stop(mut out, .stale_plan, .plan) }
+    matches
+}
+
+priv fn publish_hosts(lock: std.os.Fd, plan: RolloutPlan, slots: Vec<str>, mut out: Rollout, limit: Option<u64> = .None) needs { std.sys.Fs, std.os.Libc } {
     out.fingerprint = .None
     out.result = .refused
     let changed = 0u64
     for i in 0u64..out.hosts.len() {
-        if limit == .Some(changed) && out.hosts[i].batch.result == .change_required {
+        if !confirm_inventory(lock, plan, mut out) { return }
+        if pause_wave(limit, changed, out.hosts[i].batch.result == .change_required) {
             out.result = .applied
             out.next = .plan
             return
         }
-        let raw = inventory_text(plan.root) catch {
-            std.sys.IoError { .. } => { rollout_stop(mut out, .io_error, .review); return }
-            std.os.Errno { .. } => { rollout_stop(mut out, .metadata_error, .review); return }
-            Rejected { .. } => { rollout_stop(mut out, .unsafe_state, .review); return }
-        }
-        if digest(raw) != plan.inventory { rollout_stop(mut out, .stale_plan, .plan); return }
         let batch = host_batch(plan.root, out.hosts[i].name, slots, .Some(plan.keys[i].clone()))
         out.hosts[i].attempted = true
         out.hosts[i].batch = move batch
@@ -167,8 +182,9 @@ priv fn rollout(root: str, selector: str, approval: Option<str>, limit: Option<u
     let key = rollout_key(plan, limit)
     if approval is .Some(expected) {
         if expected != key { rollout_stop(mut out, .stale_plan, .plan); return move out }
-        publish_hosts(plan, project.slots, mut out, limit)
+        publish_hosts(lock, plan, project.slots, mut out, limit)
     } else {
+        if !confirm_inventory(lock, plan, mut out) { return move out }
         out.result = if changed { .change_required } else { .current }
         out.next = if changed { .apply } else { .done }
         out.fingerprint = .Some(move key)
@@ -283,6 +299,38 @@ test "selection validates even excluded hosts and preserves inventory order" {
     }
 }
 
+priv layer DriftAtLimit(root: str): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, bits: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(path, bits)?
+        if path == "$root/east/blobs/objects" {
+            std.sys.write_text("$root/inventory.json", "{}")?
+        }
+    }
+    ..
+}
+
+test "inventory drift at the wave limit preserves progress and stops before the next host" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".lab/wave-drift-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.sys.Fs.remove_tree(root)?
+        for host in ["east", "west"] {
+            std.sys.Fs.create_dir_mode("$root/$host", 448)?
+            let slot = "$root/$host/blobs"
+            std.sys.Fs.create_dir_mode(slot, 448)?
+            std.sys.write_text("$slot/desired.json", "{\"kind\":\"directory\",\"name\":\"objects\"}")?
+        }
+        std.sys.write_text("$root/inventory.json", "{\"hosts\":[{\"name\":\"east\",\"group\":\"g\"},{\"name\":\"west\",\"group\":\"g\"}],\"slots\":[\"blobs\"]}")?
+        let plan = rollout(root, "all", .None, .Some(1))?
+        assert plan.fingerprint is .Some(_)
+        let wave = provide { DriftAtLimit(root) } { rollout(root, "all", plan.fingerprint, .Some(1))? }
+        assert wave.result == .incomplete && wave.cause == .stale_plan && wave.next == .plan
+        assert wave.fingerprint is .None && wave.completed == 1 && wave.hosts.len() == 2
+        assert wave.hosts[0].batch.result == .applied && !wave.hosts[1].attempted
+        assert std.sys.Fs.exists("$root/east/blobs/objects")? && !std.sys.Fs.exists("$root/west/blobs/objects")?
+    }
+}
+
 test "a wave verifies matching hosts after the limit and stops before the next change" {
     provide { std.sys.Host, std.os.Libc } {
         let root = ".lab/wave-gap-${std.sys.Process.pid()}"
@@ -319,7 +367,9 @@ test "a wave verifies matching hosts after the limit and stops before the next c
             binding.keys.push(fp.clone())
         }
         std.sys.Fs.rename("$root/b/web/cache", "$root/previous")?
-        publish_hosts(binding, slots, mut pending, .Some(1))
+        let lock = lock_root(root)?
+        defer std.sys.close_quiet(move lock)
+        publish_hosts(lock, binding, slots, mut pending, .Some(1))
         assert pending.result == .incomplete && pending.cause == .stale_plan && pending.completed == 1
         assert pending.hosts[1].attempted && !pending.hosts[2].attempted
         assert !std.sys.Fs.exists("$root/b/web/cache")? && !std.sys.Fs.exists("$root/c/data/cache")?
@@ -360,13 +410,21 @@ test "rollout rejects stale inventory and stops at a changed host after earlier 
         assert rollout(root, "group:g", .Some(key.clone()))?.cause == .stale_plan
         std.sys.write_text(path, "$raw\n")?
         assert rollout(root, "all", .Some(key.clone()))?.cause == .stale_plan
-        publish_hosts(plan, slots, mut out)
+        {
+            let lock = lock_root(root)?
+            defer std.sys.close_quiet(move lock)
+            publish_hosts(lock, plan, slots, mut out)
+        }
         assert out.cause == .stale_plan && out.completed == 0 && !out.hosts[0].attempted
         assert !std.sys.Fs.exists("$root/a/data/cache")?
         std.sys.write_text(path, raw)?
         let partial = rollout(root, "all", .None)?
         std.sys.Fs.create_dir_mode("$root/b/web/cache", 448)?
-        publish_hosts(plan, slots, mut partial)
+        {
+            let lock = lock_root(root)?
+            defer std.sys.close_quiet(move lock)
+            publish_hosts(lock, plan, slots, mut partial)
+        }
         assert partial.result == .incomplete && partial.completed == 1 && partial.cause == .stale_plan
         assert partial.hosts[0].batch.completed == 2 && partial.hosts[1].attempted && !partial.hosts[2].attempted
         assert !std.sys.Fs.exists("$root/b/data/cache")? && !std.sys.Fs.exists("$root/c/web/cache")?

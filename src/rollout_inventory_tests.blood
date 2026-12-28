@@ -1,0 +1,78 @@
+namespace lab
+
+priv layer InventoryDuringPreview(dir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let root = "$dir/project"
+        if path == "$root/east/data/desired.json" {
+            if std.sys.Fs.exists("$dir/drift")? {
+                std.sys.Fs.rename("$dir/drift", "$root/inventory.json")?
+            } else if std.sys.Fs.exists("$dir/spare")? {
+                // Keep the selected host and inventory intact under a new root.
+                std.sys.Fs.rename(root, "$dir/locked")?
+                std.sys.Fs.rename("$dir/spare", root)?
+                std.sys.Fs.rename("$dir/locked/east", "$root/east")?
+                std.sys.Fs.rename("$dir/locked/inventory.json", "$root/inventory.json")?
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn inventory_fixture(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "$dir/project"
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.Fs.create_dir_mode("$root/east", 448)?
+    std.sys.Fs.create_dir_mode("$root/east/data", 448)?
+    std.sys.write_text("$root/inventory.json", "{\"hosts\":[{\"name\":\"east\",\"group\":\"ops\"}],\"slots\":[\"data\"]}")?
+    std.sys.write_text("$root/east/data/desired.json", "{\"kind\":\"directory\",\"name\":\"cache\"}")?
+}
+
+priv fn unpublished_preview(reply: Rollout) -> bool {
+    if reply.result != .refused || reply.fingerprint is .Some(_) || reply.completed != 0 { return false }
+    if reply.hosts.len() != 1 || reply.hosts[0].attempted { return false }
+    let batch = reply.hosts[0].batch
+    batch.result == .change_required && batch.fingerprint is .None && batch.steps.len() == 1 &&
+        !batch.steps[0].attempted && batch.steps[0].published == .no
+}
+
+test "local preview with changed inventory bytes withholds approval" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = ".lab/inventory-preview-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.sys.Fs.remove_tree(dir)?
+        inventory_fixture(dir)?
+        let root = "$dir/project"
+        let raw = inventory_text(root)?
+        std.sys.write_text("$dir/drift", "$raw\n")?
+        let reply = provide { InventoryDuringPreview(dir) } {
+            rollout_command(["plan", root.clone(), "all"])
+        }
+        assert inventory_text(root)? == "$raw\n"
+        assert reply.cause == .stale_plan && reply.next == .plan
+        assert unpublished_preview(reply) && !std.sys.Fs.exists("$root/east/data/cache")?
+    }
+}
+
+test "local apply refuses a replacement project root with identical inventory before publication" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = ".lab/inventory-replacement-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.sys.Fs.remove_tree(dir)?
+        inventory_fixture(dir)?
+        let root = "$dir/project"
+        let raw = inventory_text(root)?
+        let original = std.sys.Fs.lstat(root)?.file_id()
+        let plan = rollout_command(["plan", root.clone(), "all", "--limit", "1"])
+        assert plan.result == .change_required
+        let .Some(key) = plan.fingerprint else { assert false; return }
+        std.sys.Fs.create_dir_mode("$dir/spare", 448)?
+        let reply = provide { InventoryDuringPreview(dir) } {
+            rollout_command(["apply", root.clone(), "all", "--limit", "1", "--plan", key.clone()])
+        }
+        assert std.sys.Fs.lstat("$dir/locked")?.file_id() == original
+        assert std.sys.Fs.lstat(root)?.file_id() != original && inventory_text(root)? == raw
+        assert reply.cause == .unsafe_state && reply.next == .review
+        assert unpublished_preview(reply) && !std.sys.Fs.exists("$root/east/data/cache")?
+    }
+}
