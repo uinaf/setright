@@ -83,6 +83,28 @@ Use a single controller and trusted, stable parent directories. Keep declaration
 free of secrets. This experiment runs locally, does not start the configured service
 and cannot roll back a whole host.
 
+## Order a worker and its monitoring file
+
+The [combined example](../examples/src/monitored.blood) declares discovery
+first. It depends on the worker configuration, which depends on the cache.
+`prepare_monitored` renders both roles before creating the host and returns
+`data`, `web`, `discovery` in that order. Pass those slots to both `batch plan`
+and `batch apply`. Changing their order invalidates approval.
+
+The [scheduler](../examples/src/order.blood) takes one to eight distinct slots.
+Each step picks the first declared slot whose prerequisites have all been
+scheduled. Duplicate, missing or cyclic dependencies fail before preparation.
+The batch checks all slots before applying any and stops on the first failure.
+It leaves earlier changes in place. These dependencies order file operations
+only. They don't start a worker or verify a scrape.
+
+With `.lab/batch` built, run the [combined check](../examples/src/dependency_lab.blood):
+
+```sh
+(cd examples && blood --db ../.lab/example-store build dependency_lab.main -o ../.lab/dependency-lab)
+.lab/dependency-lab
+```
+
 ## Change the worker declaration
 
 Keep the sandbox above. Edit [the profile](../examples/profile.json), then
