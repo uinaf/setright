@@ -1,0 +1,267 @@
+namespace example
+
+priv fn archive_observation(reply: RolloutReply) -> ProjectObservation {
+    if reply.result == "refused" && reply.cause == "stale_plan" && reply.next == "plan" {
+        return .RefusedStale
+    }
+    if reply.result == "change_required" && reply.cause == "none" && reply.next == "apply" {
+        let .Some(key) = reply.fingerprint else { return .Review }
+        return .ChangeRequired(key.clone())
+    }
+    if reply.result == "current" && reply.cause == "none" && reply.next == "done" { return .Current }
+    if reply.result == "applied" && reply.cause == "none" {
+        if reply.next == "plan" { return .AppliedPlan }
+        if reply.next == "done" { return .AppliedDone }
+    }
+    .Review
+}
+
+priv fn archive_decisions(root: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let slots: Vec<str> = ["catalog", "blobs", "pages"]
+    let reordered: Vec<str> = ["blobs", "catalog", "pages"]
+    std.sys.Fs.create_dir_mode(root, 448)?
+    let base = directory(root)?
+    prepare_project(root, slots)?
+    let path = "$root/inventory.json"
+    let inventory = project_inventory("[\"catalog\",\"blobs\",\"pages\"]")
+    let reordered_inventory = project_inventory("[\"blobs\",\"catalog\",\"pages\"]")
+    std.sys.write_text(path, inventory)?
+    check_owner(root, false)?
+    check_owner(path, false)?
+    let initial = project_disk(root, slots, [])?
+
+    let plan = project_call(root, "archive plan", true)?
+    expect(plan.version == 1 && plan.result == "change_required" && plan.cause == "none" &&
+        plan.next == "apply" && plan.completed == 0 && plan.fingerprint is .Some(_) &&
+        plan.hosts.len() == 2, "archive preview")?
+    project_check_batch(plan.hosts[0], "atlas", slots, false, "change_required", "no")?
+    project_check_batch(plan.hosts[1], "beacon", slots, false, "change_required", "no")?
+    let old = project_key(plan.fingerprint, "archive plan")?
+    expect(project_disk(root, slots, [])? == initial, "archive plan changed disk")?
+    expect(decide_project(archive_observation(plan), .None) == .Wait,
+        "archive preview applied without approval")?
+
+    std.sys.write_text(path, reordered_inventory)?
+    let drifted_inventory = read_file(path, reordered_inventory)?
+    let drifted = project_disk(root, slots, [])?
+    expect(drifted == initial, "archive inventory edit changed hosts")?
+    let stale = project_call(root, "archive stale", true, old)?
+    expect(stale.version == 1 && stale.result == "refused" && stale.cause == "stale_plan" &&
+        stale.next == "plan" && stale.completed == 0 && stale.fingerprint is .None &&
+        stale.hosts.len() == 2, "archive stale approval accepted")?
+    project_check_batch(stale.hosts[0], "atlas", reordered, false, "change_required", "no")?
+    project_check_batch(stale.hosts[1], "beacon", reordered, false, "change_required", "no")?
+    expect(project_disk(root, slots, [])? == drifted, "archive stale retry changed disk")?
+    let stale_observation = archive_observation(stale)
+    let stale_choice = decide_project(stale_observation, .Some(old.clone()))
+    let .Some(stale_action) = guard_project_action(stale_choice, .Inspect) else {
+        fail Failed { reason: "archive stale action rejected" }
+    }
+    expect(guard_project_action(stale_choice, .Apply) is .None &&
+        project_disk(root, slots, [])? == drifted, "archive accepted a stale apply")?
+    let fresh_plan = match stale_action {
+        .Inspect => project_call(root, "archive replan", true)?
+        _ => fail Failed { reason: "archive stale action" }
+    }
+    expect(fresh_plan.version == 1 && fresh_plan.result == "change_required" &&
+        fresh_plan.cause == "none" && fresh_plan.next == "apply" && fresh_plan.completed == 0 &&
+        fresh_plan.hosts.len() == 2, "archive replan")?
+    project_check_batch(fresh_plan.hosts[0], "atlas", reordered, false, "change_required", "no")?
+    project_check_batch(fresh_plan.hosts[1], "beacon", reordered, false, "change_required", "no")?
+    let first = project_key(fresh_plan.fingerprint, "archive replan")?
+    expect(first != old && project_disk(root, slots, [])? == drifted,
+        "archive replan changed disk")?
+    let fresh_observation = archive_observation(fresh_plan)
+    expect(decide_project(fresh_observation, .None) == .Wait,
+        "archive replan applied without approval")?
+    let lost_choice = decide_project(fresh_observation, .Some(first.clone()))
+    let .Some(lost_action) = guard_project_action(lost_choice, .Apply) else {
+        fail Failed { reason: "archive lost action rejected" }
+    }
+    match lost_action {
+        .Apply => project_apply_discard(root, "archive lost", true, first)?
+        _ => fail Failed { reason: "archive lost action" }
+    }
+    let partial = project_disk(root, slots, ["atlas"])?
+    expect(partial.second == drifted.second && partial.excluded == drifted.excluded,
+        "archive lost confirmation touched unapproved host")?
+    expect(directory(root)?.file_id() == base.file_id(), "archive root replaced")?
+
+    let lost_observation = ProjectObservation.Missing
+    let lost_retry = decide_project(lost_observation, .Some(first.clone()))
+    let .Some(lost_inspect) = guard_project_action(lost_retry, .Inspect) else {
+        fail Failed { reason: "archive lost decision rejected" }
+    }
+    expect(guard_project_action(lost_retry, .Stop) is .None &&
+        project_disk(root, slots, ["atlas"])? == partial, "archive accepted stop after loss")?
+    let inspection = match lost_inspect {
+        .Inspect => project_call(root, "archive inspect", true)?
+        _ => fail Failed { reason: "archive lost decision" }
+    }
+    expect(inspection.version == 1 && inspection.result == "change_required" &&
+        inspection.cause == "none" && inspection.next == "apply" && inspection.completed == 0 &&
+        inspection.hosts.len() == 2, "archive fresh inspection")?
+    project_check_batch(inspection.hosts[0], "atlas", reordered, false, "current", "no")?
+    project_check_batch(inspection.hosts[1], "beacon", reordered, false, "change_required", "no")?
+    let next = project_key(inspection.fingerprint, "archive inspect")?
+    expect(next != first && project_disk(root, slots, ["atlas"])? == partial,
+        "archive inspection changed disk")?
+    let inspect_observation = archive_observation(inspection)
+    expect(decide_project(inspect_observation, .None) == .Wait,
+        "archive inspection applied without approval")?
+    let complete_choice = decide_project(inspect_observation, .Some(next.clone()))
+    let .Some(complete_action) = guard_project_action(complete_choice, .Apply) else {
+        fail Failed { reason: "archive inspect action rejected" }
+    }
+    let complete = match complete_action {
+        .Apply => project_call(root, "archive complete", true, next)?
+        _ => fail Failed { reason: "archive inspect action" }
+    }
+    expect(complete.version == 1 && complete.result == "applied" && complete.cause == "none" &&
+        complete.next == "done" && complete.completed == 2 && complete.fingerprint is .None &&
+        complete.hosts.len() == 2, "archive fresh apply")?
+    project_check_batch(complete.hosts[0], "atlas", reordered, true, "current", "no")?
+    project_check_batch(complete.hosts[1], "beacon", reordered, true, "applied", "yes")?
+    let finished = project_disk(root, slots, ["atlas", "beacon"])?
+    expect(finished.first == partial.first && finished.excluded == drifted.excluded,
+        "archive completion rewrote completed or excluded host")?
+    let stop_action = decide_project(archive_observation(complete), .None)
+    match stop_action {
+        .Stop => {}
+        _ => fail Failed { reason: "archive completion did not stop" }
+    }
+    expect(directory(root)?.file_id() == base.file_id() &&
+        project_disk(root, slots, ["atlas", "beacon"])? == finished,
+        "archive stop changed disk")?
+
+    // Repeated no-op remains a separate check.
+    let repeat_plan = project_call(root, "archive repeat plan", true)?
+    expect(repeat_plan.version == 1 && repeat_plan.result == "current" &&
+        repeat_plan.cause == "none" && repeat_plan.next == "done" && repeat_plan.completed == 0 &&
+        repeat_plan.hosts.len() == 2, "archive repeat plan")?
+    project_check_batch(repeat_plan.hosts[0], "atlas", reordered, false, "current", "no")?
+    project_check_batch(repeat_plan.hosts[1], "beacon", reordered, false, "current", "no")?
+    let repeat_key = project_key(repeat_plan.fingerprint, "archive repeat plan")?
+    expect(decide_project(archive_observation(repeat_plan), .None) == .Stop,
+        "archive repeat plan did not stop")?
+    expect(repeat_key != next && project_disk(root, slots, ["atlas", "beacon"])? == finished,
+        "archive repeat plan changed disk")?
+    let repeat = project_call(root, "archive repeat apply", true, repeat_key)?
+    expect(repeat.version == 1 && repeat.result == "current" && repeat.cause == "none" &&
+        repeat.next == "done" && repeat.completed == 2 && repeat.fingerprint is .None &&
+        repeat.hosts.len() == 2, "archive repeat apply")?
+    project_check_batch(repeat.hosts[0], "atlas", reordered, true, "current", "no")?
+    project_check_batch(repeat.hosts[1], "beacon", reordered, true, "current", "no")?
+    expect(project_disk(root, slots, ["atlas", "beacon"])? == finished &&
+        directory(root)?.file_id() == base.file_id() &&
+        read_file(path, reordered_inventory)? == drifted_inventory &&
+        std.sys.Fs.list(root)?.len() == 4, "archive repeat changed disk")?
+}
+
+priv fn worker_decisions(root: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed, InvalidProfile } {
+    let roles = prepare_inventory(root, 8080)?
+    let small = roles.hosts[0].role
+    let initial_three = roles.hosts[2].role
+    let updated = render_inventory(inventory_spec(9090))?
+    let large = updated.hosts[2].role
+    let path = "$root/inventory.json"
+    let inventory = inventory_text()
+    let base = directory(root)?
+    check_owner(root, false)?
+    check_owner(path, false)?
+    let inventory_stat = read_file(path, inventory)?
+    let initial = inventory_disk(root, small, initial_three, [])?
+
+    let names: Vec<str> = ["one", "two", "three"]
+    let all = Selection { selector: "all", names: names.clone(), changes: names.clone() }
+    let old = rollout(root, all, .Preview, "")?
+    expect(inventory_disk(root, small, initial_three, [])? == initial, "worker plan changed disk")?
+    let plan_observation = ProjectObservation.ChangeRequired(old.clone())
+    expect(decide_project(plan_observation, .None) == .Wait,
+        "worker preview applied without approval")?
+
+    std.sys.write_text("$root/three/web/desired.json", large.config)?
+    let edited = inventory_disk(root, small, large, [])?
+    expect(edited.one == initial.one && edited.two == initial.two,
+        "worker edit changed untouched workers")?
+    let _ = rollout(root, all, .Stale, old)?
+    expect(inventory_disk(root, small, large, [])? == edited, "worker stale retry changed disk")?
+    let stale_observation = ProjectObservation.RefusedStale
+    let stale_choice = decide_project(stale_observation, .Some(old.clone()))
+    let .Some(stale_action) = guard_project_action(stale_choice, .Inspect) else {
+        fail Failed { reason: "worker stale action rejected" }
+    }
+    expect(guard_project_action(stale_choice, .Apply) is .None &&
+        inventory_disk(root, small, large, [])? == edited, "worker accepted a stale apply")?
+    let fresh = match stale_action {
+        .Inspect => rollout(root, all, .Preview, "")?
+        _ => fail Failed { reason: "worker stale action" }
+    }
+    expect(fresh != old && inventory_disk(root, small, large, [])? == edited,
+        "worker replan changed disk")?
+    let fresh_observation = ProjectObservation.ChangeRequired(fresh.clone())
+    expect(decide_project(fresh_observation, .None) == .Wait,
+        "worker replan applied without approval")?
+    let lost_choice = decide_project(fresh_observation, .Some(fresh.clone()))
+    let .Some(lost_action) = guard_project_action(lost_choice, .Apply) else {
+        fail Failed { reason: "worker lost action rejected" }
+    }
+    match lost_action {
+        .Apply => {
+            let _ = rollout(root, all, .Lost, fresh)?
+        }
+        _ => fail Failed { reason: "worker lost action" }
+    }
+    let finished = inventory_disk(root, small, large, names)?
+    expect(directory(root)?.file_id() == base.file_id(), "worker root replaced")?
+
+    let lost_observation = ProjectObservation.Missing
+    let lost_retry = decide_project(lost_observation, .Some(fresh.clone()))
+    let .Some(lost_inspect) = guard_project_action(lost_retry, .Inspect) else {
+        fail Failed { reason: "worker lost decision rejected" }
+    }
+    expect(guard_project_action(lost_retry, .Stop) is .None &&
+        inventory_disk(root, small, large, names)? == finished, "worker accepted stop after loss")?
+    let current = Selection { selector: "all", names: names.clone() }
+    let current_key = match lost_inspect {
+        .Inspect => rollout(root, current, .Verify, "")?
+        _ => fail Failed { reason: "worker lost decision" }
+    }
+    expect(inventory_disk(root, small, large, names)? == finished,
+        "worker inspection changed disk")?
+    let current_action = decide_project(.Current, .Some(fresh.clone()))
+    match current_action {
+        .Stop => {}
+        _ => fail Failed { reason: "worker inspection did not stop" }
+    }
+    expect(directory(root)?.file_id() == base.file_id() &&
+        inventory_disk(root, small, large, names)? == finished,
+        "worker stop changed disk")?
+
+    // Repeated no-op remains a separate check.
+    let _ = rollout(root, current, .Repeat, current_key)?
+    expect(inventory_disk(root, small, large, names)? == finished &&
+        directory(root)?.file_id() == base.file_id() &&
+        read_file(path, inventory)? == inventory_stat &&
+        std.sys.Fs.list(root)?.len() == 4, "worker repeat changed disk")?
+}
+
+priv fn run_project_decisions()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed, InvalidProfile } {
+    let base = ".lab/project-decisions-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    std.sys.Fs.create_dir_mode(base, 448)?
+    let identity = directory(base)?
+    std.sys.Stdio.eprintln("decisions evidence on failure: $base")
+    archive_decisions("$base/archive")?
+    worker_decisions("$base/workers")?
+    expect(directory(base)?.file_id() == identity.file_id() && std.sys.Fs.list(base)?.len() == 2,
+        "project decisions left unexpected roots")?
+    std.sys.Fs.remove_tree(base)?
+    expect(!std.sys.Fs.exists(base)?, "project decisions cleanup")?
+    std.sys.Stdio.write_out("project decisions: archive and worker inventories replayed stale approval, lost confirmation, fresh inspection and repeat; wrong actions refused\n")?
+}

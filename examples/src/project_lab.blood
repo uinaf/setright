@@ -31,8 +31,7 @@ fn project_inventory(slots: str) -> str {
     "{\"hosts\":[{\"name\":\"atlas\",\"group\":\"north\"},{\"name\":\"beacon\",\"group\":\"north\"},{\"name\":\"cipher\",\"group\":\"south\"}],\"slots\":${slots}}"
 }
 
-priv fn project_call(root: str, label: str, limited: bool, key: str = "") -> RolloutReply
-    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+fn project_args(root: str, limited: bool, key: str) -> Vec<str> {
     let args: Vec<str> = [if key == "" { "plan" } else { "apply" }, root.clone(), "group:north"]
     if limited {
         args.push("--limit")
@@ -42,8 +41,13 @@ priv fn project_call(root: str, label: str, limited: bool, key: str = "") -> Rol
         args.push("--plan")
         args.push(key.clone())
     }
+    move args
+}
+
+priv fn project_call(root: str, label: str, limited: bool, key: str = "") -> RolloutReply
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let cmd = std.sys.command(".lab/rollout")
-    cmd.args = move args
+    cmd.args = project_args(root, limited, key)
     cmd.env = .Some([])
     cmd.timeout_ns = 5000000000
     let out = std.sys.run_bytes(cmd, 8192)?
@@ -52,6 +56,18 @@ priv fn project_call(root: str, label: str, limited: bool, key: str = "") -> Rol
     let decoded: Option<RolloutReply> = try std.json.decode(std.text.from_utf8(out.stdout)?)
     let .Some(reply) = move decoded else { fail Failed { reason: "$label: invalid rollout reply" } }
     move reply
+}
+
+fn project_apply_discard(root: str, label: str, limited: bool, key: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let cmd = std.sys.command(".lab/rollout")
+    cmd.args = project_args(root, limited, key)
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0,
+        "$label: rollout transport ${out.status}")?
+    std.sys.Stdio.eprintln("$label: rollout output discarded")
 }
 
 fn project_key(fingerprint: Option<str>, label: str) -> str fails { Failed } {
@@ -189,6 +205,10 @@ fn exercise_project(root: str)
         wave.hosts.len() == 2, "wrong limited wave")?
     project_check_batch(wave.hosts[0], "atlas", slots, true, "applied", "yes")?
     project_check_batch(wave.hosts[1], "beacon", slots, false, "change_required", "no")?
+    let wave_observation = archive_observation(wave)
+    let wave_action = decide_project(wave_observation, .None)
+    expect(wave_observation == ProjectObservation.AppliedPlan && wave_action == .Inspect,
+        "limited wave did not request inspection")?
     let partial = project_disk(root, slots, ["atlas"])?
     expect(partial.second == initial.second && partial.excluded == initial.excluded,
         "limited wave touched unselected host")?
@@ -215,6 +235,10 @@ fn exercise_project(root: str)
         done.hosts.len() == 2, "wrong fresh completion")?
     project_check_batch(done.hosts[0], "atlas", slots, true, "current", "no")?
     project_check_batch(done.hosts[1], "beacon", slots, true, "applied", "yes")?
+    let done_observation = archive_observation(done)
+    let done_action = decide_project(done_observation, .None)
+    expect(done_observation == ProjectObservation.AppliedDone && done_action == .Stop,
+        "fresh completion did not stop")?
     let complete = project_disk(root, slots, ["atlas", "beacon"])?
     expect(complete.first == partial.first, "fresh completion rewrote atlas")?
     expect(complete.excluded == initial.excluded, "fresh completion touched excluded host")?
@@ -242,8 +266,11 @@ fn exercise_project(root: str)
         std.sys.Fs.list(root)?.len() == 4, "inventory or root changed")?
 }
 
-pub fn project_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+pub fn project_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed, InvalidProfile } {
     provide { std.sys.Host, std.os.Libc } {
+        project_decision_controls() catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
+        }
         let root = ".lab/project-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
         std.sys.Fs.create_dir_mode(root, 448)?
         std.sys.Stdio.eprintln("evidence on failure: $root")
@@ -252,6 +279,10 @@ pub fn project_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, 
             e => fail e
         }
         std.sys.Fs.remove_tree(root)?
+        run_project_decisions() catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
+            e => fail e
+        }
         std.sys.Stdio.write_out("project: 2 hosts x 3 literal slots applied in order; reordered and stale approvals refused; waves completed; repeat unchanged\n")?
     }
 }

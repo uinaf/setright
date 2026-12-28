@@ -52,3 +52,22 @@ inside a disposable container after approval. It checks the root, declaration
 and target separately. Setright runs as `tester` throughout. Both a fresh
 plan and the previously approved apply must report `wrong_owner` and stop for
 review. The container retains all three fixtures until teardown.
+
+## Replay local rollout decisions
+
+Run the [project example](src/project_lab.blood) from the checkout root:
+
+```sh
+blood --db .lab/store build rollout.main -o .lab/rollout
+(cd examples && blood --db ../.lab/example-store build project_lab.main -o ../.lab/project-lab)
+.lab/project-lab
+```
+
+Both callers try a stale approval after drift and verify that disk stays
+unchanged. After a lost reply, each caller inspects the same selection.
+The archive needs fresh approval for its second host. The worker inventory
+is already current and stops. A separate repeat checks for redundant writes.
+
+The [policy checks](src/project_decisions_policy.blood) reject retries with
+stale approval and stopping after a lost reply. The replay makes no model
+calls. On failure, inspect the printed `.lab/project-decisions-*` directory.
