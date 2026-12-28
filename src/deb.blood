@@ -1,0 +1,73 @@
+namespace lab
+
+@derive(std.Json)
+struct DebReply { version: u64 = 1, result: str, next: PlanNext = .review }
+
+priv fn deb_action(args: Vec<str>) -> Option<str> {
+    if args.len() < 2 || !batch_slot(args[1]) { return .None }
+    if args.len() == 2 && (args[0] == "setup" || args[0] == "remove") { return .Some(args[0].clone()) }
+    if args.len() != 4 || args[0] != "apply" || !valid_deb_version(args[2]) || !hex64(args[3]) {
+        return .None
+    }
+    .Some("apply ${args[2]} ${args[3]}")
+}
+
+priv fn deb_result(action: str, text: str) -> DebReply fails { Transport } {
+    if text == "incomplete\n" { return DebReply { result: "incomplete" } }
+    if action == "setup" {
+        if text != "installed\n" { fail Transport {} }
+        return DebReply { result: "installed", next: .done }
+    }
+    if action == "apply" && text == "digest_mismatch\n" { return DebReply { result: "digest_mismatch" } }
+    match text {
+        "current\n" => DebReply { result: "current", next: .done }
+        "applied\n" => DebReply { result: "applied", next: .done }
+        "drift\n" => DebReply { result: "drift" }
+        _ => fail Transport {}
+    }
+}
+
+priv fn deb_command(args: Vec<str>) -> DebReply needs { std.sys.Process, std.sys.Fs }
+    fails { Transport, std.sys.IoError, std.Malformed } {
+    let .Some(action) = deb_action(args) else { return DebReply { result: "invalid_input", next: .help } }
+    if args[0] == "apply" && digest(std.sys.Fs.read(".lab/v${args[2]}.deb")?.view_of()) != args[3] {
+        return DebReply { result: "digest_mismatch" }
+    }
+    let .Some(port) = ssh_port(args[1])? else { return DebReply { result: "invalid_input", next: .help } }
+    let runner = digest(std.sys.Fs.read(".lab/deb-runner")?.view_of())
+    let host = Endpoint { name: args[1].clone(), port, runner: runner.clone(), pins: "" }
+    if action == "setup" {
+        let first = digest(std.sys.Fs.read(".lab/v1.deb")?.view_of())
+        let second = digest(std.sys.Fs.read(".lab/v2.deb")?.view_of())
+        if ssh(host, "mkdir -m 700 deb")? != "" { fail Transport {} }
+        for file in ["deb-runner", "v1.deb", "v2.deb"] { upload(host, ".lab/$file", "deb/$file")? }
+        if ssh(host, "sha256sum deb/v1.deb deb/v2.deb")? != "$first  deb/v1.deb\n$second  deb/v2.deb\n" {
+            fail Transport {}
+        }
+        if ssh(host, "chmod 700 deb/deb-runner")? != "" { fail Transport {} }
+    }
+    if ssh(host, "sha256sum deb/deb-runner")? != "$runner  deb/deb-runner\n" { fail Transport {} }
+    deb_result(args[0], ssh(host, "exec deb/deb-runner $action")?)?
+}
+
+pub fn deb.main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let reply = deb_command(std.os.args()) catch {
+            Transport { .. } => DebReply { result: "incomplete" }
+            std.sys.IoError { .. } => DebReply { result: "io_error" }
+            std.Malformed { .. } => DebReply { result: "invalid_input", next: .help }
+        }
+        std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
+    }
+}
+
+test "deb accepts only fixed package versions and action-specific replies" {
+    let sha = digest("fixture")
+    assert deb_action(["apply", "one", "1", sha.clone()]) == .Some("apply 1 $sha")
+    assert deb_action(["apply", "one", "1;id", sha]) is .None
+    assert deb_action(["apply", "one", "2", "bad"]) is .None
+    assert deb_action(["remove", "../one"]) is .None
+    assert (try deb_result("setup", "current\n")) is .Err(_)
+    assert (try deb_result("remove", "installed\n")) is .Err(_)
+    assert (try deb_result("apply", "current\nextra\n")) is .Err(_)
+}
