@@ -12,11 +12,11 @@ struct RemoteRolloutReply {
 @derive(Copy, Eq, std.Show)
 enum FleetPhase { Preview, Stale, Publish, Stop, Cut, Lost, Verify, Repeat }
 
-priv fn judge_fleet(reply: RemoteRolloutReply, selection: Selection, phase: FleetPhase) -> str fails { Failed } {
+priv fn judge_fleet(reply: RemoteRolloutReply, selection: Selection, phase: FleetPhase, revision: bool = false) -> str fails { Failed } {
     let (result, cause, next) = match phase {
         .Preview => ("change_required", "none", "apply")
         .Stale => ("refused", "stale_plan", "plan")
-        .Publish => ("applied", "none", "done")
+        .Publish => ("applied", "none", if revision { "plan" } else { "done" })
         .Stop => ("applied", "none", "plan")
         .Cut => ("incomplete", "stale_plan", "plan")
         .Lost => ("incomplete", "transport", "review")
@@ -106,20 +106,35 @@ test "a limited second wave verifies the current prefix and stops before node3" 
     assert continued is .None
 }
 
-priv fn fleet_command(selection: Selection, phase: FleetPhase, key: str, limit: str = "") -> str
+test "the last declaration still requires a separate resource plan" {
+    let last = Selection { selector: "host:node3", names: ["node3"], changes: ["node3"] }
+    let reply = RemoteRolloutReply {
+        version: 1, result: "applied", cause: "none", next: "plan", fingerprint: .None, completed: 1,
+        hosts: [RemoteHostReply { name: "node3", attempted: true, result: "applied", cause: "none" }]
+    }
+    assert judge_fleet(reply, last, .Publish, true)? == ""
+    reply.next = "done"
+    let premature: Option<str> = try judge_fleet(reply, last, .Publish, true)
+    assert premature is .None
+}
+
+priv fn fleet_command(selection: Selection, phase: FleetPhase, key: str, limit: str = "", revision: bool = false) -> str
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
     let selector = selection.selector
     let cut = phase == .Cut || phase == .Lost
     let program = if cut { ".lab/remote-rollout-cut" } else { ".lab/remote-rollout" }
-    let args: Vec<str> = if cut { [if phase == .Cut { "drift" } else { "lost" }, key.clone()] }
-        else { [if key == "" { "plan" } else { "apply" }, selector.clone()] }
+    let prefix = if revision { "revision-" } else { "" }
+    let args: Vec<str> = if cut { [if phase == .Cut { "drift" } else { "${prefix}lost" }, key.clone()] }
+        else { [if key == "" { "${prefix}plan" } else { "${prefix}apply" }, selector.clone()] }
     if limit != "" { args.push("--limit"); args.push(limit.clone()) }
     if !cut && key != "" { args.push("--plan"); args.push(key.clone()) }
-    let text = capture(program, args, "$selector $phase")?
+    let text = capture(program, args, "${args[0]} $selector $phase")?
+    expect(!text.contains("listen=") && !text.contains("workers=") && !text.contains("127.0.0.1"),
+        "$selector $phase: exposed worker content")?
     let decoded: Option<RemoteRolloutReply> = try std.json.decode(text)
     let .Some(reply) = move decoded else { fail Failed { reason: "$selector $phase: invalid reply" } }
-    std.sys.Stdio.write_out("$selector $phase: ${reply.result} cause=${reply.cause} completed=${reply.completed}\n")?
-    judge_fleet(reply, selection, phase)?
+    std.sys.Stdio.write_out("${args[0]} $selector $phase: ${reply.result} cause=${reply.cause} completed=${reply.completed}\n")?
+    judge_fleet(reply, selection, phase, revision)?
 }
 
 priv fn fleet_disk(role: Role, digest: str, configs: (str, str, str)) -> Vec<str>
@@ -221,10 +236,11 @@ priv fn verify_fleet() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
         expect(done[0] == stopped[0] && done[1] == stopped[1], "$fault: rewrote completed hosts")?
         std.sys.Stdio.write_out("$fault: verified two publications, third untouched until fresh approval\n")?
     }
-    verify_waves(role, digest, all, good, stale, drift)?
+    let baseline = verify_waves(role, digest, all, good, stale, drift)?
+    verify_revision_waves(role, digest, all, good, stale, baseline)?
 }
 
-priv fn verify_waves(role: Role, digest: str, all: Selection, good: str, stale: str, drift: str)
+priv fn verify_waves(role: Role, digest: str, all: Selection, good: str, stale: str, drift: str) -> Vec<str>
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
     for host in all.names {
         let _ = docker(host, ["sed", "-i", "s/8080/9090/", "setright/web/worker.conf"])?
@@ -271,6 +287,62 @@ priv fn verify_waves(role: Role, digest: str, all: Selection, good: str, stale: 
     let _ = fleet_command(current, .Repeat, noop, "1")?
     expect(fleet_disk(role, digest, configs)? == saved, "current wave rewrote disk")?
     std.sys.Stdio.write_out("limit 1: verified approval binding, node3 drift, three ordered waves and current no-op\n")?
+    move saved
+}
+
+priv fn verify_revision_waves(original: Role, digest: str, all: Selection, live: str, next_live: str, baseline: Vec<str>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let edited = worker(Profile { port: 9090, workers: 2 })?
+    for host in all.names { std.sys.write_text(".lab/$host/web/desired.json", edited.config)? }
+    let old = fleet_command(all, .Preview, "", "1", true)?
+    let _ = fleet_command(all, .Stale, old, "2", true)?
+    let drift = worker(Profile { port: 7070, workers: 2 })?
+    std.sys.write_text(".lab/node3/web/desired.json", drift.config)?
+    let _ = fleet_command(all, .Stale, old, "1", true)?
+    let configs = (live.clone(), live.clone(), live.clone())
+    expect(fleet_disk(original, digest, configs)? == baseline, "limit or late revision drift changed disk")?
+    std.sys.write_text(".lab/node3/web/desired.json", edited.config)?
+
+    let saved = baseline.clone()
+    for i in 0u64..all.names.len() {
+        let pending = Selection { selector: "all", names: all.names.clone() }
+        for j in i..all.names.len() { pending.changes.push(all.names[j].clone()) }
+        let key = fleet_command(pending, .Preview, "", "1", true)?
+        let phase: FleetPhase = if i == 2 { .Publish } else { .Stop }
+        let _ = fleet_command(pending, phase, key, "1", true)?
+        for j in 0u64..all.names.len() {
+            let host = all.names[j]
+            let after = if j <= i { snapshot(host, edited, live, digest)? }
+                else { snapshot(host, original, live, digest)? }
+            if i == j {
+                unchanged_except_web_file(saved[j], after, "desired.json")?
+                saved[j] = move after
+            } else { expect(after == saved[j], "revision wave ${i + 1} touched $host")? }
+        }
+    }
+    let current = Selection { selector: "all", names: all.names.clone() }
+    let revision = fleet_command(current, .Verify, "", "", true)?
+    let resource = fleet_command(all, .Preview, "")?
+    let _ = fleet_command(all, .Stale, revision)?
+    let _ = fleet_command(current, .Stale, resource, "", true)?
+    let _ = fleet_command(current, .Repeat, revision, "", true)?
+    expect(fleet_disk(edited, digest, configs)? == saved, "foreign approval or current revision changed disk")?
+    let _ = fleet_command(all, .Publish, resource)?
+    let published = fleet_disk(edited, digest, (next_live.clone(), next_live.clone(), next_live.clone()))?
+    for i in 0u64..all.names.len() {
+        unchanged_except_web_file(saved[i], published[i], "worker.conf")?
+    }
+    std.sys.Stdio.write_out("three ordered revisions and separately approved worker files verified\n")?
+
+    for host in all.names { std.sys.write_text(".lab/$host/web/desired.json", original.config)? }
+    let restore = fleet_command(all, .Preview, "", "", true)?
+    let _ = fleet_command(all, .Lost, restore, "", true)?
+    for i in 0u64..2 {
+        let after = snapshot(all.names[i], original, next_live, digest)?
+        unchanged_except_web_file(published[i], after, "desired.json")?
+    }
+    expect(snapshot("node3", edited, next_live, digest)? == published[2], "lost revision reply touched node3")?
+    std.sys.Stdio.write_out("lost revision reply: one confirmed, two declarations changed, node3 untouched; review\n")?
 }
 
 pub fn remote_rollout_lab.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
