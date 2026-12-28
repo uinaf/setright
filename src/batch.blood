@@ -10,7 +10,7 @@ struct BatchStep {
 struct BatchReply {
     version: u64 = 1, result: Status = .refused, cause: PlanCause = .none,
     next: PlanNext = .review, fingerprint: Option<str> = .None,
-    completed: u64 = 0, steps: Vec<BatchStep> = []
+    completed: u64 = 0, steps: Vec<BatchStep> = [], help: str = ""
 }
 
 @derive(std.Json)
@@ -80,10 +80,15 @@ priv fn batch_run(req: BatchRequest) -> BatchReply needs { std.sys.Fs, std.os.Li
     let lock = lock_root(req.host) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock { return BatchReply { cause: .busy, next: .plan } }
+            if kind == .NotFound { return BatchReply { cause: .missing_root, next: .help } }
             return BatchReply { cause: .io_error }
         }
         std.os.Errno { .. } => return BatchReply { cause: .metadata_error }
-        Rejected { .. } => return BatchReply { cause: .unsafe_state }
+        Rejected { reason } => return BatchReply { cause: match reason {
+            "noncanonical root" => .noncanonical_root
+            "unexpected root owner" => .wrong_owner
+            _ => .unsafe_state
+        } }
     }
     defer std.sys.close_quiet(move lock)
     let out = BatchReply {}
@@ -115,12 +120,22 @@ priv fn batch_run(req: BatchRequest) -> BatchReply needs { std.sys.Fs, std.os.Li
     move out
 }
 
+priv fn batch_command(args: Vec<str>) -> BatchReply needs { std.sys.Fs, std.os.Libc } {
+    let usage = "batch plan HOST SLOT... | batch apply HOST --plan FINGERPRINT SLOT... . Use a private relative host and 1-8 distinct slots in plan order. Each slot needs desired.json. Plan again after lost output. Stop on review."
+    if args.len() == 1 && args[0] == "--help" {
+        return BatchReply { result: .help, next: .done, help: usage }
+    }
+    let .Some(req) = batch_request(args) else {
+        return BatchReply { cause: .invalid_input, next: .help, help: usage }
+    }
+    let reply = batch_run(req)
+    if reply.next == .help { reply.help = usage }
+    move reply
+}
+
 pub fn batch.main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
-        let reply = match batch_request(std.os.args()) {
-            .Some(req) => batch_run(req)
-            .None => BatchReply { cause: .invalid_input, next: .help }
-        }
+        let reply = batch_command(std.os.args())
         let text = std.json.encode(reply)
         if text.len() >= 8192 {
             let limit = BatchReply { result: .incomplete, cause: .output_limit }
@@ -147,6 +162,10 @@ test "batch rejects reordered and unsafe slots before any publication" {
         let root = ".lab/order-${std.sys.Process.pid()}"
         std.sys.Fs.create_dir_mode(root, 448)?
         defer std.sys.Fs.remove_tree(root)?
+        let help = batch_command(["--help"])
+        assert help.result == .help && help.help.len() > 0
+        let missing = batch_command(["plan", "$root/missing", "data"])
+        assert missing.cause == .missing_root && missing.next == .help && missing.help == help.help
         for slot in ["a", "b"] {
             std.sys.Fs.create_dir_mode("$root/$slot", 448)?
             std.sys.write_text("$root/$slot/desired.json", "{\"kind\":\"directory\",\"name\":\"data\"}")?
