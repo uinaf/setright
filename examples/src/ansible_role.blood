@@ -1,0 +1,55 @@
+namespace example
+
+priv fn recap_matches(log: str, changes: u64) -> bool {
+    let parts = std.text.split(log, "PLAY RECAP")
+    if parts.len() != 2 { return false }
+    let recap = parts[1]
+    recap.contains("ok=2 ") && recap.contains("failed=0 ") && recap.contains("unreachable=0 ") &&
+        recap.contains("changed=$changes ")
+}
+
+test "role recap counts changed tasks per phase" {
+    let report = "PLAY RECAP ***\ntarget : ok=2 changed=1 unreachable=0 failed=0 skipped=0\n"
+    assert recap_matches(report, 1)
+    assert !recap_matches(report, 2)
+    assert !recap_matches(report, 0)
+}
+
+fn ansible_role(base: str, port: u64, name: str, changes: u64)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let strategy = if name == "mitogen" { "mitogen_linear" } else { "linear" }
+    let socket = "/dev/shm/setright/ansible"
+    let options = "-F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$base/hosts -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o ForwardAgent=no"
+    if name == "ansible" { options.push(" -o ControlMaster=auto -o ControlPersist=30s -o ControlPath=$socket") }
+    else { options.push(" -o ControlMaster=no -o ControlPath=none") }
+    let pipeline = if name == "ansible" { "True" } else { "False" }
+    let config = "[defaults]\nstrategy=$strategy\nstrategy_plugins=$base/strategies\nhost_key_checking=True\n[ssh_connection]\npipelining=$pipeline\nssh_args=$options\n"
+    std.sys.write_text("$base/$name.cfg", config)?
+    let inventory = "target ansible_host=127.0.0.1 ansible_port=$port ansible_user=tester ansible_python_interpreter=/usr/bin/python3 ansible_ssh_private_key_file=$base/client\n"
+    std.sys.write_text("$base/target.ini", inventory)?
+    let directory = if name == "control" { "/home/tester/ansible" } else { "/home/tester/$name" }
+    let play = "- hosts: target\n  gather_facts: false\n  tasks:\n    - name: Ensure cache\n      ansible.builtin.file:\n        path: $directory/data/cache\n        state: directory\n        mode: '0700'\n    - name: Ensure configuration\n      ansible.builtin.copy:\n        src: payload/web/worker.conf\n        dest: $directory/web/worker.conf\n        mode: '0600'\n"
+    std.sys.write_text("$base/$name.yml", play)?
+    let cmd = std.sys.command("$base/tools/bin/ansible-playbook")
+    cmd.args = ["-vvv", "-i", "$base/target.ini", "$base/$name.yml"]
+    cmd.env = .Some(["HOME=$base/home", "PATH=$base/tools/bin:/usr/bin:/bin", "LANG=C.UTF-8",
+        "ANSIBLE_CONFIG=$base/$name.cfg", "ANSIBLE_NOCOLOR=1", "PYTHONNOUSERSITE=1"])
+    cmd.timeout_ns = 45000000000
+    let out = std.sys.run_bytes(cmd, 262144)?
+    let log = std.text.from_utf8(out.stdout)?
+    if out.status != .Code(0) || out.timed_out || out.truncated {
+        std.sys.Stdio.eprintln(std.text.from_utf8(out.stderr)?)
+        for line in std.text.split(log, "\n") {
+            if line.contains("FAILED") || line.contains("UNREACHABLE") || line.contains("ERROR") { std.sys.Stdio.eprintln(line) }
+        }
+        fail Failed { reason: "$name: play failed" }
+    }
+    expect(recap_matches(log, changes), "$name: expected $changes changed tasks")?
+    if name == "ansible" {
+        expect(!log.contains("AnsiballZ_") && log.contains("ControlMaster=auto") &&
+            log.contains("SSH: EXEC") && log.contains("/usr/bin/python3"), "missing pipelining evidence")?
+        std.sys.Stdio.write_out("ansible: pipelining enabled; ControlMaster=auto\n")?
+    } else if name == "control" {
+        expect(log.contains("AnsiballZ_"), "disabled pipelining did not transfer modules")?
+    }
+}

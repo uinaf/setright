@@ -219,6 +219,21 @@ assumes one writer, a trusted home and the two locally built archives.
 Never substitute third-party packages. This fixture does not resolve
 dependencies, manage system packages or recover interrupted transactions.
 
+## Compare SSH role behavior
+
+The [comparison](examples/src/parity.blood) runs on one disposable loopback
+target after runner installation. Setright plans and applies a role. Ansible
+uses pipelining and a persistent SSH connection. Mitogen runs both Ansible
+tasks in one session. pyinfra uses one `files.sync` operation.
+
+Docker checks bytes, owner, permissions and identity for creation, repeat
+and content repair. The judge rejects stale bytes before each repair.
+It counts SSH logins and sessions, then checks a separate Ansible run with
+reuse and pipelining disabled. Exclude permission drift from timings:
+Setright refuses a public file and the other tools repair it.
+These checks measure behavior only. Account for runner transfer, approval
+and connection lifetime separately when measuring cost.
+
 ## Agent commands
 
 Build with `blood --db .lab/store build agent.main -o .lab/setright`.

@@ -1,0 +1,142 @@
+namespace example
+
+priv fn role_tree(name: str, text: str, mode: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let file = "$name/web/worker.conf"
+    let cache = "$name/data/cache"
+    let records = docker("one", ["find", cache.clone(), file.clone(), "-printf", "%p %y %m %u %D:%i %T@ %C@\\n"])?
+    let lines = std.text.split(records, "\n")
+    expect(lines.len() == 3 && lines[0].starts_with("$cache d 700 tester ") &&
+        lines[1].starts_with("$file f $mode tester "), "$name: unexpected role metadata: $records")?
+    expect(docker("one", ["cat", file])? == text, "$name: wrong role bytes")?
+    move records
+}
+
+priv fn ssh_counts() -> (u64, u64)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command("/usr/bin/docker")
+    cmd.args = ["logs", "setright-one"]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 524288)?
+    expect(out.status == .Code(0) && !out.truncated && !out.timed_out, "missing sshd evidence")?
+    let log = std.text.from_utf8(out.stderr)?
+    let auth = 0u64
+    let sessions = 0u64
+    for line in std.text.split(log, "\n") {
+        if line.starts_with("Accepted publickey for tester ") { auth += 1 }
+        if line.starts_with("Starting session: ") { sessions += 1 }
+    }
+    (auth, sessions)
+}
+
+priv fn setright_role(changed: bool) needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let key = remote("one", if changed { .Preview } else { .Verify }, "")?
+    let _ = remote("one", if changed { .Publish } else { .Repeat }, key)?
+}
+
+priv fn parity_trial(base: str, port: u64, name: str, text: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let file = "$name/web/worker.conf"
+    if name == "setright" {
+        let _ = role_tree(name, text, "600")?
+        let _ = docker("one", ["unlink", file.clone()])?
+        let _ = docker("one", ["rmdir", "$name/data/cache"])?
+    } else {
+        let _ = docker("one", ["mkdir", "-m", "700", name.clone(), "$name/data", "$name/web"])?
+    }
+    let saved = ""
+    let cache_identity = ""
+    for phase in ["create", "repeat", "repair", "mode"] {
+        if phase == "repair" {
+            let _ = docker("one", ["sed", "-i", "s/8080/9090/", file.clone()])?
+            let _ = role_tree(name, "listen=127.0.0.1:9090\nworkers=2\n", "600")?
+            let rejected = false
+            let _ = role_tree(name, text, "600") catch {
+                Failed { reason } => {
+                    expect(reason == "$name: wrong role bytes", reason)?
+                    rejected = true
+                    ""
+                }
+                _ => ?
+            }
+            expect(rejected, "false success escaped disk check")?
+            std.sys.Stdio.write_out("$name: false success rejected before repair\n")?
+        }
+        if phase == "mode" {
+            let _ = docker("one", ["chmod", "644", file.clone()])?
+            saved = role_tree(name, text, "644")?
+            if name == "setright" {
+                let raw = capture(".lab/remote", ["plan", "one"], "unsafe mode")?
+                let reply: Option<RemoteReply> = try std.json.decode(raw)
+                let .Some(r) = move reply else { fail Failed { reason: "invalid mode reply" } }
+                expect(r.version == 1 && r.result == "refused" && r.cause == "wrong_mode" &&
+                    r.next == "review" && r.fingerprint is .None, "unexpected mode reply: $raw")?
+                expect(role_tree(name, text, "644")? == saved, "refusal mutated role")?
+                std.sys.Stdio.write_out("$name: mode refused, unchanged; exclude from timing\n")?
+                continue
+            }
+        }
+        let (a, s) = ssh_counts()?
+        let changed = phase != "repeat"
+        if name == "setright" { setright_role(changed)? }
+        else if name == "pyinfra" { pyinfra(base, port, changed)? }
+        else { ansible_role(base, port, name, if phase == "create" { 2u64 } else if changed { 1u64 } else { 0u64 })? }
+        let (b, t) = ssh_counts()?
+        expect(t > s && b >= a, "$name: missing session evidence")?
+        std.sys.Stdio.write_out("$name $phase: ${b - a} authentications, ${t - s} sessions\n")?
+        if name == "mitogen" {
+            expect(b - a == 1 && t - s == 1, "expected one Mitogen session for both tasks")?
+        } else if name != "setright" {
+            expect(t - s > b - a && b - a <= 1, "$name: connection reuse unproven")?
+        }
+        let now = role_tree(name, text, "600")?
+        let cache = std.text.split(now, "\n")[0].clone()
+        if phase == "create" { cache_identity = cache.clone() }
+        expect(cache == cache_identity, "$name: cache changed during $phase")?
+        if phase == "repeat" { expect(now == saved, "$name: repeat changed identity")? }
+        saved = now.clone()
+    }
+    if name == "ansible" {
+        let close = std.sys.command("/usr/bin/ssh")
+        close.args = ["-F", "/dev/null", "-S", "/dev/shm/setright/ansible", "-O", "exit", "-p", "$port", "tester@127.0.0.1"]
+        close.env = .Some([])
+        close.timeout_ns = 5000000000
+        let out = std.sys.run_bytes(close, 1024)?
+        expect(out.status == .Code(0) && !out.timed_out && !out.truncated, "control socket shutdown")?
+        let original = role_tree(name, text, "600")?
+        let (before, _) = ssh_counts()?
+        ansible_role(base, port, "control", 0)?
+        let (after, _) = ssh_counts()?
+        expect(after > before + 1 && role_tree(name, text, "600")? == original, "invalid SSH control")?
+        std.sys.Stdio.write_out("control: ${after - before} authentications and module uploads without reuse or pipelining\n")?
+    }
+}
+
+priv fn parity_run() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let base = std.sys.Fs.resolve(".lab")?
+    let port: Option<u64> = try std.json.decode(std.sys.Fs.read_text(".lab/one.port")?)
+    let .Some(n) = port else { fail Failed { reason: "invalid port" } }
+    expect(n >= 1024 && n <= 65535, "unexpected port")?
+    let text = "listen=127.0.0.1:8080\nworkers=2\n"
+    for dir in ["home", "payload", "payload/data", "payload/data/cache", "payload/web"] {
+        std.sys.Fs.create_dir_mode("$base/$dir", 448)?
+    }
+    std.sys.write_text("$base/payload/web/worker.conf", text)?
+    std.sys.write_text("$base/ssh_config", "")?
+    for name in ["setright", "ansible", "mitogen", "pyinfra"] {
+        parity_trial(base, n, name, text)?
+    }
+    std.sys.Stdio.write_out("matched creation, unchanged repeat and content repair; mode policy differs\n")?
+}
+
+pub fn parity.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host } {
+        parity_run() catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}
