@@ -254,8 +254,30 @@ outside the clock.
 The Actions log retains each sample and [totals](examples/src/sweep.blood)
 for the first 1, 5 and 20 hosts. These sums exclude work between samples.
 They cannot predict parallel rollout time or real network latency. Two
-sweeps cannot establish a performance verdict. The full timing gate still
-requires calibration, identical controls and planted slowdowns.
+sweeps cannot establish a performance verdict.
+
+Choose `smoke` to check [the paired fixtures](examples/src/series_fixture.blood)
+and evidence upload. Choose `full` for [alternating pairs](examples/src/ssh_series.blood).
+Each pair runs on one host. The series rotates through 20 hosts. Recovery
+starts with the cache intact and the configuration missing. It measures
+one convergence attempt from partial state. Startup runs `--version`
+without SSH. Mitogen shares the Ansible CLI and has no separate startup job.
+
+Ansible uses a warm connection. Each invocation's setup time and one login
+are separate from the role timer. The other tools authenticate inside it.
+Setright requires a plan and approved apply. Each rival runs one command.
+Download `series.jsonl` and `report.txt` within 14 days. Replay a full job
+with its `series.jsonl` under `.lab` in a disposable checkout:
+
+```sh
+blood --db .lab/store build ssh_judge.main -o .lab/ssh-judge
+.lab/ssh-judge repeat ansible "$(git rev-parse HEAD)"
+```
+
+Use the job's phase, rival and revision. The [judge](src/ssh_judge.blood)
+checks six series of 30 batches of eight pairs. Each tool has calibration
+and identical runs. Only Setright receives the 4 ms slowdown. If a control
+fails, the measurement remains inconclusive even when the job succeeds.
 
 ## Agent commands
 
