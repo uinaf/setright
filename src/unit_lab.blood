@@ -34,7 +34,7 @@ fn running_unit(unit: UnitLab) -> str needs { std.sys.Process, std.sys.Stdio }
     unit_id(unit_call(unit, ctl, ["show", "--property=InvocationID", "--value", unit.name.clone()])?)?
 }
 
-priv fn unit_absent(unit: UnitLab) -> bool needs { std.sys.Process, std.sys.Stdio }
+fn unit_absent(unit: UnitLab) -> bool needs { std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, Rejected, std.Malformed } {
     unit_call(unit, "/usr/bin/systemctl", ["list-units", "--no-legend", "--plain", "--all",
         "--no-pager", unit.name.clone()])? == ""
@@ -71,7 +71,7 @@ priv fn unit_publish(profile: WorkerProfile) needs { std.sys.Fs, std.os.Libc }
 }
 
 @derive(Copy)
-priv enum UnitTrial { LostStart, Recovery, Rollback }
+priv enum UnitTrial { LostStart, Recovery, Rollback, StartupExit }
 
 priv fn exercise_unit(unit: UnitLab, trial: UnitTrial) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
@@ -109,7 +109,12 @@ priv fn exercise_unit(unit: UnitLab, trial: UnitTrial) needs { std.sys.Fs, std.o
     std.sys.write_text(".lab/unit-root/manager/unit.json", std.json.encode(unit))?
     let req = WorkerRequest { root: ".lab/unit-root", want: second, cut: "", fault: "normal" }
     worker_save(req, WorkerState { phase: .Verified, target: second, previous: .Some(first), retired: .Some(first) }, "initial")?
-    if trial is .Rollback { unit_rollback(unit)? } else { unit_recovery(unit)? }
+    match trial {
+        .Rollback => unit_rollback(unit)?
+        .Recovery => unit_recovery(unit)?
+        .StartupExit => unit_startup_exit(unit)?
+        .LostStart => fail Rejected { reason: "missed start fault" }
+    }
 }
 
 priv fn hosted_runtime() -> str needs { std.sys.Env, std.os.Libc } fails { Rejected } {
@@ -136,7 +141,17 @@ test "restoration follows the saved profile even when the retry requests it" {
     }
 }
 
-priv layer UserManager(unit: UnitLab): WorkerManager needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv fn readiness_timeout(exit_released: bool) -> bool fails { Rejected } {
+    require(!exit_released, "startup exit unconfirmed")?
+    false
+}
+
+test "a released exit cannot authorize restoration at the readiness deadline" {
+    assert (try readiness_timeout(true)) is .Err(_)
+    assert (try readiness_timeout(false)) is .Ok(false)
+}
+
+priv layer UserManager(unit: UnitLab): WorkerManager needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     fn restart(req: WorkerRequest, restore: Option<WorkerProfile>) -> bool
         fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
         let port = readiness_port(req.want, restore)
@@ -145,13 +160,26 @@ priv layer UserManager(unit: UnitLab): WorkerManager needs { std.sys.Process, st
         let prior = running_unit(unit)?
         require(unit_call(unit, "/usr/bin/systemctl", ["restart", unit.name.clone()])? == "", "restart output")?
         worker_cut(req, if restore is .Some(_) { "after-restore-restart" } else { "after-restart" })?
-        require(running_unit(unit)? != prior, "restart unconfirmed")?
+        let next = running_unit(unit)?
+        require(next != prior, "restart unconfirmed")?
         let deadline = std.sys.Clock.now() + 5_000_000_000
+        let released = false
         loop {
             let out = worker_call(["observe", "$port"])?
             require(out.status == .Code(0) && out.stderr.len() == 0, "unconfirmed worker observation")?
-            if std.text.from_utf8(out.stdout)? != "refused\n" { return true }
-            if std.sys.Clock.now() >= deadline { return false }
+            let ready = std.text.from_utf8(out.stdout)? != "refused\n"
+            if !ready && !released && std.sys.Fs.exists("${req.root}/exit-before-listen")? {
+                let receipt = "${req.root}/invocations/$next"
+                while !std.sys.Fs.exists(receipt)? {
+                    require(std.sys.Clock.now() < deadline, "missing invocation receipt")?
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                std.sys.Fs.create_dir_mode("$receipt/refused", 448)?
+                released = true
+            }
+            require(running_unit(unit)? == next, "lost restarted invocation")?
+            if ready { return true }
+            if std.sys.Clock.now() >= deadline { return readiness_timeout(released)? }
             std.sys.Clock.sleep(std.time.millis(50))
         }
     }
@@ -191,8 +219,8 @@ pub fn unit_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malf
     provide { std.sys.Host, std.os.Libc } {
         let runtime = hosted_runtime()?
         let args = std.os.args()
-        require(args.len() == 0 || (args.len() == 1 && args[0] == "rollback"), "invalid trial")?
-        let trial: UnitTrial = if args.len() == 0 { .Recovery } else { .Rollback }
+        require(args.len() == 0 || (args.len() == 1 && (args[0] == "rollback" || args[0] == "startup-exit")), "invalid trial")?
+        let trial: UnitTrial = if args.len() == 0 { .Recovery } else if args[0] == "rollback" { .Rollback } else { .StartupExit }
         let token = std.sys.Random.bytes(16)?
         require(token.len() == 16, "missing unit identity")?
         let (a, b) = unit_ports()?
