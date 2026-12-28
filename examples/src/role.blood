@@ -1,12 +1,9 @@
 namespace example
 
-struct Role { cache: str, config: str }
+struct Role { cache: str = "{\"kind\":\"directory\",\"name\":\"cache\"}", config: str }
 
 fn worker(profile: Profile) -> Role fails { InvalidProfile } {
-    Role {
-        cache: "{\"kind\":\"directory\",\"name\":\"cache\"}",
-        config: render(std.json.encode(profile))?
-    }
+    Role { config: render(std.json.encode(profile))? }
 }
 
 fn prepare(host: str, role: Role) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -18,7 +15,13 @@ fn prepare(host: str, role: Role) needs { std.sys.Fs } fails { std.sys.IoError }
 }
 
 @derive(std.Json)
-struct BatchReply { version: u64, result: str, cause: str, next: str, fingerprint: Option<str> }
+struct SlotReply { slot: str, target: str, published: str, attempted: bool }
+
+@derive(std.Json)
+struct BatchReply {
+    version: u64, result: str, cause: str, next: str, fingerprint: Option<str>,
+    completed: u64, steps: Vec<SlotReply>
+}
 
 @derive(Copy, Eq, std.Show)
 enum Phase { Preview, Stale, Publish, Lost, Verify, Repeat }
@@ -49,6 +52,14 @@ fn batch(host: str, phase: Phase, key: str) -> str
     }
     expect(reply.version == 1 && reply.result == result && reply.cause == cause && reply.next == next,
         "unexpected batch reply")?
+    let applied = phase == .Publish || phase == .Repeat
+    expect(reply.steps.len() == 2 && reply.completed == (if applied { 2u64 } else { 0u64 }) &&
+        reply.steps[0].slot == "data" && reply.steps[0].target == "cache" &&
+        reply.steps[1].slot == "web" && reply.steps[1].target == "worker.conf", "wrong batch progress")?
+    for step in reply.steps {
+        expect(step.attempted == applied && step.published == (if phase == .Publish { "yes" } else { "no" }),
+            "wrong publication report")?
+    }
     if reply.fingerprint is .Some(hex) {
         expect(plan && hex.len() == 64, "unexpected fingerprint")?
         for i in 0u64..hex.len() {
@@ -123,6 +134,14 @@ fn exercise_role(base: str, small: Role, large: Role)
 
 pub fn role.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed, InvalidProfile } {
     provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "prepare" {
+            let config = read_profile("examples/profile.json")?
+            let host = ".lab/role-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+            prepare(host, Role { config })?
+            return std.sys.Stdio.write_out("$host\n")?
+        }
+        expect(args.is_empty(), "usage: .lab/role [prepare]")?
         let small = worker(Profile { port: 8080, workers: 2 })?
         let large = worker(Profile { port: 9090, workers: 4 })?
         let base = ".lab/role-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
@@ -130,5 +149,6 @@ pub fn role.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed,
         std.sys.Stdio.eprintln("evidence on failure: $base")
         exercise_role(base, small, large)?
         std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.write_out("2 hosts current; foreign and stale plans refused; lost reply recovered\n")?
     }
 }
