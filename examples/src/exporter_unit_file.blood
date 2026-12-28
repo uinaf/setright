@@ -1,0 +1,102 @@
+namespace example
+
+priv fn exporter_unit_text(cwd: str, root: str, name: str) -> str fails { Failed } {
+    expect(name.len() == 49 && name.starts_with("setright-") && name.ends_with(".service"),
+        "invalid exporter unit name")?
+    for i in 9u64..41u64 {
+        let c = name.byte(i)
+        expect((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8), "invalid exporter unit id")?
+    }
+    // Keep systemd specifiers, environment expansion and argument separators out of both paths.
+    let base = "$cwd/$root"
+    expect(cwd.starts_with("/") && !base.contains("//") && !base.ends_with("/") &&
+        !"$base/".contains("/./") && !"$base/".contains("/../"), "noncanonical exporter path")?
+    for i in 0u64..base.len() {
+        let c = base.byte(i)
+        expect((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+            (c >= 45u8 && c <= 57u8) || c == 95u8, "unsafe exporter path")?
+    }
+    let text = "[Unit]\nDescription=Setright lab $name\n\n[Service]\nType=exec\nRestart=no\n"
+    text.push("RuntimeMaxSec=60s\nTimeoutStopSec=3s\nStandardError=append:$base/listener.log\n")
+    text.push("ExecStart=$cwd/.lab/node_exporter --web.listen-address=127.0.0.1:0 --collector.disable-defaults")
+    text.push(" --collector.textfile --collector.textfile.directory=$base/metrics --web.disable-exporter-metrics --log.format=json\n")
+    move text
+}
+
+@derive(std.Json)
+priv struct UnitFileReply {
+    version: u64, target: str, observed: str, action: str, phase: str, result: str, cause: str,
+    next: str, published: str, fingerprint: Option<str>, attempts: u64
+}
+
+priv fn unit_file_reply(raw: str, name: str, repeat: bool, plan: bool) -> str fails { Failed } {
+    let decoded: Option<UnitFileReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Failed { reason: "invalid unit resource reply" } }
+    let (observed, action) = if repeat { ("file", "none") } else { ("missing", "create_file") }
+    let (phase, published) = if repeat || plan { ("approval", "no") } else { ("verify", "yes") }
+    let result = if repeat { "current" } else if plan { "change_required" } else { "applied" }
+    let next = if plan && !repeat { "apply" } else { "done" }
+    expect(raw == "${std.json.encode(reply)}\n" && reply.version == 2 && reply.target == name &&
+        reply.observed == observed && reply.action == action && reply.phase == phase &&
+        reply.result == result && reply.cause == "none" && reply.next == next &&
+        reply.published == published && reply.attempts == 0, "unexpected unit resource reply: $raw")?
+    if plan { return project_key(reply.fingerprint, "unit plan")? }
+    expect(reply.fingerprint is .None, "unexpected unit apply fingerprint")?
+    ""
+}
+
+fn publish_exporter_unit(root: str, name: str, repeat: bool) -> std.sys.Stat
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cwd = std.sys.Fs.resolve(".")?
+    let text = exporter_unit_text(cwd, root, name)?
+    let dir = "$root/unit"
+    let path = "$dir/$name"
+    let source = "$dir/desired.json"
+    let declaration = std.json.encode(File { kind: "file", name: name.clone(), text: text.clone() })
+    expect(std.sys.Fs.resolve(dir)? == "$cwd/$dir" && std.sys.Fs.resolve("$root/metrics")? == "$cwd/$root/metrics",
+        "unexpected exporter directories")?
+    let _ = directory(dir)?
+    if !repeat {
+        expect(std.sys.Fs.list(dir)?.len() == 0, "unit directory already in use")?
+        std.sys.write_text(source, declaration)?
+    }
+    let desired = read_file(source, declaration)?
+    let before: Option<std.sys.Stat> = if repeat { .Some(read_file(path, text)?) } else { .None }
+    let saved = directory(dir)?
+    let plan = capture(".lab/setright", ["resource", "plan", dir.clone()], "unit plan")?
+    let key = unit_file_reply(plan, name, repeat, true)?
+    expect(directory(dir)? == saved && read_file(source, declaration)? == desired, "unit plan changed disk")?
+    if before is .Some(old) { expect(read_file(path, text)? == old, "unit plan rewrote file")? }
+    let applied = capture(".lab/setright", ["resource", "apply", dir.clone(), "--plan", move key], "unit apply")?
+    let _ = unit_file_reply(applied, name, repeat, false)?
+    let stat = read_file(path, text)?
+    expect(read_file(source, declaration)? == desired && std.sys.Fs.list(dir)?.len() == 2,
+        "unit declaration changed or unexpected residue")?
+    if before is .Some(old) { expect(stat == old && directory(dir)? == saved, "unit changed on repeat")? }
+    move stat
+}
+
+test "exporter unit refuses directive injection, expansion and ambiguous paths" {
+    let name = "setright-0123456789abcdef0123456789abcdef.service"
+    for bad in ["x\nExecStart=/bin/false", "x y", "%n", "$$HOME", "x\\y", "x\"y", "x/../y", "x/./y", "x//y"] {
+        let checkout: Option<str> = try exporter_unit_text("/work/$bad", ".lab/run", name)
+        let trial: Option<str> = try exporter_unit_text("/work", ".lab/$bad", name)
+        assert checkout is .None && trial is .None
+    }
+    for bad in ["$name\nRestart=always", "setright-0123456789abcdef0123456789abcdeF.service", "other.service"] {
+        let unit: Option<str> = try exporter_unit_text("/work", ".lab/run", bad)
+        assert unit is .None
+    }
+    let relative: Option<str> = try exporter_unit_text("work", ".lab/run", name)
+    let absolute: Option<str> = try exporter_unit_text("/work", "/tmp/run", name)
+    assert relative is .None && absolute is .None
+}
+
+test "exporter service runs only the textfile collector on ephemeral loopback" {
+    let name = "setright-0123456789abcdef0123456789abcdef.service"
+    let text = exporter_unit_text("/home/runner/work", ".lab/run-1", name)?
+    let expected = "[Unit]\nDescription=Setright lab $name\n\n[Service]\nType=exec\nRestart=no\nRuntimeMaxSec=60s\nTimeoutStopSec=3s\n"
+    expected.push("StandardError=append:/home/runner/work/.lab/run-1/listener.log\n")
+    expected.push("ExecStart=/home/runner/work/.lab/node_exporter --web.listen-address=127.0.0.1:0 --collector.disable-defaults --collector.textfile --collector.textfile.directory=/home/runner/work/.lab/run-1/metrics --web.disable-exporter-metrics --log.format=json\n")
+    assert text == expected
+}
