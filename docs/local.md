@@ -131,20 +131,25 @@ With `.lab/batch` built, run the [combined check](../examples/src/dependency_lab
 
 ## Change the worker declaration
 
+Both revision commands require a slot after the host directory. The worker
+example uses `web`. Supply your own slot name for a different project.
+Discard earlier revision approvals and plan again. Approval binds the slot
+name and directory identity as well as the original and requested bytes.
+
 Keep the sandbox above. Edit [the profile](../examples/profile.json), then
 render and inspect the replacement:
 
 ```sh
 (cd examples && blood --db ../.lab/example-store run render.main) > .lab/next.json
 cat .lab/next.json
-.lab/batch revision-plan "$SANDBOX" < .lab/next.json
+.lab/batch revision-plan "$SANDBOX" web < .lab/next.json
 ```
 
 Review the result and set `REVISION` to its fingerprint. Supply the same bytes
 to replace only `web/desired.json`:
 
 ```sh
-.lab/batch revision-apply "$SANDBOX" --plan "$REVISION" < .lab/next.json
+.lab/batch revision-apply "$SANDBOX" web --plan "$REVISION" < .lab/next.json
 .lab/batch plan "$SANDBOX" data web
 ```
 

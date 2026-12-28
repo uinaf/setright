@@ -2,8 +2,8 @@ namespace lab
 
 @derive(std.Json)
 struct RevisionBinding {
-    schema: str = "setright.web.revision.v1", canonical: str, owner: u64,
-    host: PlanIdentity, web: PlanIdentity, source: PlanIdentity, before: str, after: str
+    schema: str = "setright.slot.revision.v2", canonical: str, owner: u64,
+    host: PlanIdentity, slot: str, directory: PlanIdentity, source: PlanIdentity, before: str, after: str
 }
 
 priv fn file_target(raw: str) -> str fails { Rejected } {
@@ -21,17 +21,17 @@ priv fn revision_root(dir: str) -> std.os.Fd
     lock_root(dir)?
 }
 
-priv fn revise(host: str, raw: str, approval: Option<str>, mut reply: PlanReply)
+priv fn revise(host: str, name: str, raw: str, approval: Option<str>, mut reply: PlanReply)
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     reply.phase = .declaration
     let invalid = PlanReply { phase: .declaration, target: "desired.json", cause: .invalid_declaration, next: .help }
     let target = file_target(raw) catch { Rejected { .. } => { reply = move invalid; return } }
     reply.phase = .root
-    let slot = "$host/web"
+    let slot = "$host/$name"
     let root = revision_root(host)?
     defer std.sys.close_quiet(move root)
-    let web = revision_root(slot)?
-    defer std.sys.close_quiet(move web)
+    let directory = revision_root(slot)?
+    defer std.sys.close_quiet(move directory)
     check_resource_root(slot)?
     reply.phase = .declaration
     let path = "$slot/desired.json"
@@ -49,7 +49,8 @@ priv fn revise(host: str, raw: str, approval: Option<str>, mut reply: PlanReply)
     let same = previous == raw
     if !same { reply.action = .replace_file }
     let binding = RevisionBinding { canonical: std.sys.Fs.resolve(host)?, owner: file_owner(root)?.to_u64(),
-        host: plan_identity(std.sys.Fs.stat_fd(root)?)?, web: plan_identity(std.sys.Fs.stat_fd(web)?)?,
+        host: plan_identity(std.sys.Fs.stat_fd(root)?)?, slot: name.clone(),
+        directory: plan_identity(std.sys.Fs.stat_fd(directory)?)?,
         source: identity, before: digest(previous), after: digest(raw) }
     let key = digest(std.json.encode(binding))
     if approval is .Some(expected) && expected != key {
@@ -58,7 +59,7 @@ priv fn revise(host: str, raw: str, approval: Option<str>, mut reply: PlanReply)
         return
     }
     check_root(host, root)?
-    check_root(slot, web)?
+    check_root(slot, directory)?
     check_resource_root(slot)?
     if observe_resource(path)? != seen {
         reply.cause = .stale_plan
@@ -71,7 +72,7 @@ priv fn revise(host: str, raw: str, approval: Option<str>, mut reply: PlanReply)
     publish_resource(path, .WriteFile(raw.clone()), mut reply)?
     reply.phase = .verify
     check_root(host, root)?
-    check_root(slot, web)?
+    check_root(slot, directory)?
     check_resource_root(slot)?
     let actual = observe_resource(path)?
     require(actual.identity != seen.identity && actual.state == .File(raw.clone()), "declaration verification failed")?
@@ -79,9 +80,9 @@ priv fn revise(host: str, raw: str, approval: Option<str>, mut reply: PlanReply)
     reply.next = .plan
 }
 
-fn revision_run(host: str, raw: str, approval: Option<str>) -> PlanReply needs { std.sys.Fs, std.os.Libc } {
+priv fn revision_run(host: str, name: str, raw: str, approval: Option<str>) -> PlanReply needs { std.sys.Fs, std.os.Libc } {
     let reply = PlanReply { target: "desired.json" }
-    revise(host, raw, approval, mut reply) catch {
+    revise(host, name, raw, approval, mut reply) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock && reply.phase == .root { reply.cause = .busy; reply.next = .plan }
             else { reply.cause = .io_error }
@@ -103,9 +104,9 @@ fn revision_run(host: str, raw: str, approval: Option<str>) -> PlanReply needs {
 }
 
 fn revision_command(args: Vec<str>) -> PlanReply needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
-    let plan = args.len() == 2 && args[0] == "revision-plan"
-    let apply = args.len() == 4 && args[0] == "revision-apply" && args[2] == "--plan" && hex64(args[3])
-    if (!plan && !apply) || args[1].is_empty() || args[1].starts_with("-") || args[1].len() > 990 {
+    let plan = args.len() == 3 && args[0] == "revision-plan"
+    let apply = args.len() == 5 && args[0] == "revision-apply" && args[3] == "--plan" && hex64(args[4])
+    if (!plan && !apply) || args[1].is_empty() || args[1].starts_with("-") || args[1].len() > 990 || !batch_slot(args[2]) {
         return PlanReply { cause: .invalid_input, next: .help }
     }
     let invalid = PlanReply { phase: .declaration, target: "desired.json", cause: .invalid_declaration, next: .help }
@@ -118,7 +119,7 @@ fn revision_command(args: Vec<str>) -> PlanReply needs { std.sys.Fs, std.os.Libc
     }
     if bytes.len() > 65536 { return move invalid }
     let raw = bytes.to_str() catch { std.Malformed { .. } => return move invalid }
-    revision_run(args[1], raw, if apply { .Some(args[3].clone()) } else { .None })
+    revision_run(args[1], args[2], raw, if apply { .Some(args[4].clone()) } else { .None })
 }
 
 priv layer DenyReadback(path: str): std.sys.Fs needs { std.sys.Fs } {
@@ -139,26 +140,26 @@ test "a busy host, busy slot or interrupted publication blocks revision approval
         std.sys.Fs.create_dir_mode(host, 448)?
         defer std.sys.Fs.remove_tree(host)?
         let slot = "$host/web"
-        let missing = revision_run(host, revised_config(), .None)
+        let missing = revision_run(host, "web", revised_config(), .None)
         assert missing.cause == .missing_root && missing.next == .help
         std.sys.write_text(slot, "occupied")?
-        assert revision_run(host, revised_config(), .None).cause == .kind_mismatch
+        assert revision_run(host, "web", revised_config(), .None).cause == .kind_mismatch
         std.sys.Fs.remove(slot)?
         std.sys.Fs.create_dir_mode(slot, 448)?
         let path = "$slot/desired.json"
         std.sys.write_text(path, "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"old\"}")?
         let before = std.sys.Fs.lstat(path)?
-        let plan = revision_run(host, revised_config(), .None)
+        let plan = revision_run(host, "web", revised_config(), .None)
         assert plan.fingerprint is .Some(_)
         for dir in [host.clone(), slot.clone()] {
             let held = lock_root(dir)?
             defer std.sys.close_quiet(move held)
-            let busy = revision_run(host, revised_config(), plan.fingerprint)
+            let busy = revision_run(host, "web", revised_config(), plan.fingerprint)
             assert busy.cause == .busy && busy.next == .plan && busy.published == .no
         }
         let tmp = "$slot/.desired.json.blood-tmp-1-1"
         std.sys.write_text(tmp, "partial")?
-        let stopped = revision_run(host, revised_config(), plan.fingerprint)
+        let stopped = revision_run(host, "web", revised_config(), plan.fingerprint)
         assert stopped.cause == .unsafe_state && stopped.next == .review && stopped.published == .no
         assert std.sys.Fs.read_text(tmp)? == "partial" && std.sys.Fs.lstat(path)? == before
     }
@@ -172,9 +173,9 @@ test "a revision preserves publication evidence on failed readback" {
         std.sys.Fs.create_dir_mode("$host/web", 448)?
         let path = "$host/web/desired.json"
         std.sys.write_text(path, "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"old\"}")?
-        let plan = revision_run(host, revised_config(), .None)
+        let plan = revision_run(host, "web", revised_config(), .None)
         assert plan.result == .change_required && plan.fingerprint is .Some(_)
-        let reply = provide { DenyReadback(path) } { revision_run(host, revised_config(), plan.fingerprint) }
+        let reply = provide { DenyReadback(path) } { revision_run(host, "web", revised_config(), plan.fingerprint) }
         assert reply.phase == .verify && reply.result == .incomplete && reply.cause == .io_error
         assert reply.published == .yes && reply.next == .review && reply.fingerprint is .None
         assert std.sys.Fs.read_text(path)? == revised_config() && !std.sys.Fs.exists("$host/web/config")?
