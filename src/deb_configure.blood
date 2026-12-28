@@ -8,18 +8,48 @@ priv fn configure_record(record: str, pkg: DebPackage, payload: PayloadState) ->
         payload == .Exact { version: pkg.version.clone() }
 }
 
-priv fn configure_file(path: str) -> str needs { std.sys.Fs, std.os.Libc }
+priv fn lists_payload(text: str, relative: str) -> bool {
+    if !text.ends_with("\n") { return false }
+    let wanted = "/$relative"
+    let found = false
+    let lines = text.split("\n")
+    for i in 0u64..(lines.len() - 1) {
+        let path = lines[i]
+        if path == wanted {
+            if found { return false }
+            found = true
+        } else if path != "/." && (path == "" || !wanted.starts_with("$path/")) { return false }
+    }
+    found
+}
+
+test "private dpkg list must include the exact payload once" {
+    let path = "usr/share/demo/data"
+    let dirs = "/.\n/usr\n/usr/share\n/usr/share/demo\n"
+    assert lists_payload("$dirs/$path\n", path)
+    for bad in [dirs.clone(), "/$path.old\n", "/$path", "/$path\n/$path\n", "/$path\n/other\n", "\n/$path\n"] {
+        assert !lists_payload(bad, path)
+    }
+}
+
+priv fn configure_file(path: str, listed_payload: Option<str> = .None) -> str needs { std.sys.Fs, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Rejected } {
     let stat = std.sys.Fs.lstat(path)?
     require(stat.kind == .File && (stat.mode & 18u16) == 0, "unsafe package record")?
-    let hash = input_digest(path, 65536)?
+    let bytes = read_input(path, 65536)?
+    let hash = digest(bytes.view_of())
+    if listed_payload is .Some(relative) {
+        let text: Option<str> = try std.text.from_utf8(bytes)
+        let .Some(list) = move text else { fail Rejected { reason: "invalid package file list" } }
+        require(lists_payload(list, relative), "unexpected package file list")?
+    }
     require(std.sys.Fs.lstat(path)? == stat, "package record changed")?
     "${std.json.encode(plan_identity(stat)?)}:${stat.modified.ns}:${stat.changed.ns}:$hash"
 }
 
 // This private root contains one package. Refuse scripts, triggers and other
 // package records before asking dpkg to finish configuration.
-priv fn configure_info(db: str, name: str) -> Vec<str>
+priv fn configure_info(db: str, pkg: DebPackage) -> Vec<str>
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     require(std.sys.Fs.list("$db/updates")?.is_empty(), "pending updates")?
     require(std.sys.Fs.lstat("$db/triggers")?.kind == .Dir, "invalid trigger directory")?
@@ -28,13 +58,15 @@ priv fn configure_info(db: str, name: str) -> Vec<str>
         require((entry.name == "Lock" || entry.name == "Unincorp") && stat.kind == .File &&
             stat.nlink == 1 && stat.len == 0, "unexpected trigger state")?
     }
+    let name = pkg.name
     let records: Vec<str> = []
     let listed = false
     for entry in std.sys.Fs.list("$db/info")? {
         let file = entry.name
         if file == "$name.list" { listed = true }
         else { require(file == "format" || file == "$name.md5sums", "unexpected package control file")? }
-        let state = configure_file("$db/info/$file")?
+        let expected: Option<str> = if file == "$name.list" { .Some(pkg.path.clone()) } else { .None }
+        let state = configure_file("$db/info/$file", expected)?
         records.push("$file:$state")
     }
     require(listed, "missing package file list")?
@@ -52,7 +84,7 @@ fn configure_deb(paths: DebRoot, project: DebManifest, manifest: str, request: C
     if pkg.version != request.version { return "incomplete" }
     if input_digest("${paths.cwd}/deb/${pkg.archive}")? != request.archive { return "digest_mismatch" }
     if !archive_matches(paths.cwd, pkg) { return "incomplete" }
-    let info = configure_info(db, pkg.name)?
+    let info = configure_info(db, pkg)?
     let status = configure_file("$db/status")?
     let .Some(record) = dpkg_records(root) else { return "incomplete" }
     if !configure_record(record, pkg, payload_state(root, project, index)?) { return "incomplete" }
@@ -64,7 +96,7 @@ fn configure_deb(paths: DebRoot, project: DebManifest, manifest: str, request: C
     let .Some(approved) = request.key else { return "change_required $key" }
     if key != approved { return "stale_plan" }
     if !dpkg_change(root, .Configure, pkg.name) { return "incomplete" }
-    let _ = configure_info(db, pkg.name)?
+    let _ = configure_info(db, pkg)?
     if clean_version(dpkg_query(root, project), payload_state(root, project, index)?) != .Some(pkg.version.clone()) ||
         configure_file("$root/${pkg.path}")? != payload { return "incomplete" }
     "applied"
