@@ -7,7 +7,8 @@ struct FleetHost { name: str, attempted: bool = false, result: str, cause: str }
 struct FleetReply {
     version: u64 = 1, result: str = "refused", cause: str = "none", next: PlanNext = .review,
     fingerprint: Option<str> = .None, completed: u64 = 0, hosts: Vec<FleetHost> = [],
-    stopped_batch: Option<BatchReply> = .None
+    stopped_batch: Option<BatchReply> = .None,
+    @std.Json(omit_empty) stopped_revision: Option<PlanReply> = .None
 }
 
 fn fleet_stop(mut out: FleetReply, cause: str, next: PlanNext, uncertain: bool) {
@@ -46,16 +47,38 @@ fn fleet_preview(mut out: FleetReply, name: str, reply: RemoteReply) -> Option<s
     .None
 }
 
-fn fleet_progress(mut out: FleetReply, i: u64, reply: RemoteReply) -> bool {
+fn fleet_progress(mut out: FleetReply, i: u64, reply: RemoteReply, revision: bool = false) -> bool {
     out.hosts[i].attempted = true
     out.hosts[i].result = reply.result.clone()
     out.hosts[i].cause = reply.cause.clone()
-    if reply.version == 1 && reply.cause == "none" && reply.next == .done && reply.fingerprint is .None &&
-        (reply.result == "applied" || reply.result == "current") {
+    let accepted = if revision {
+        match reply.revision.clone() {
+            .Some(evidence) => {
+                let clean = evidence.version == 2 && evidence.cause == .none && evidence.next == reply.next &&
+                    evidence.fingerprint is .None && evidence.target == "desired.json" && evidence.observed == "file"
+                if reply.result == "applied" && reply.next == .plan {
+                    clean && evidence.result == .applied && evidence.phase == .verify &&
+                        evidence.published == .yes && evidence.action == .replace_file
+                } else if reply.result == "current" && reply.next == .done {
+                    clean && evidence.result == .current && evidence.published == .no &&
+                        evidence.phase == .approval && evidence.action == .none
+                } else { false }
+            }
+            .None => false
+        }
+    } else {
+        reply.next == .done && (reply.result == "applied" || reply.result == "current")
+    }
+    if reply.version == 1 && reply.cause == "none" && reply.fingerprint is .None && accepted {
         out.completed += 1
         return true
     }
     out.stopped_batch = reply.batch.clone()
+    if reply.revision is .Some(evidence) {
+        let saved = evidence.clone()
+        saved.fingerprint = .None
+        out.stopped_revision = .Some(move saved)
+    }
     let error = reply.version == 1 && (reply.result == "refused" || reply.result == "incomplete") &&
         reply.cause != "none" && reply.next != .apply && reply.next != .done &&
         reply.fingerprint is .None
@@ -227,6 +250,107 @@ test "fleet progress stops on refusal and preserves incomplete uncertainty" {
     assert uncertain.stopped_batch is .Some(batch) && batch.completed == 2
     assert uncertain.completed == 0 && uncertain.hosts[0].result == "incomplete"
     assert uncertain.hosts[0].cause == "transport"
+}
+
+test "fleet progress requires verified revision evidence for applied and current" {
+    let host = FleetHost { name: "one", result: "change_required", cause: "none" }
+    let out = FleetReply { hosts: [host.clone()] }
+    assert fleet_progress(mut out, 0, RemoteReply {
+        result: "applied", next: .plan,
+        revision: .Some(PlanReply {
+            target: "desired.json", observed: "file", action: .replace_file, phase: .verify,
+            result: .applied, published: .yes, next: .plan
+        })
+    }, true)
+    assert out.completed == 1 && out.stopped_revision is .None
+    assert out.hosts[0].attempted && out.hosts[0].result == "applied" && out.hosts[0].cause == "none"
+    let done = FleetReply { hosts: [host.clone()] }
+    assert fleet_progress(mut done, 0, RemoteReply {
+        result: "current", next: .done,
+        revision: .Some(PlanReply {
+            target: "desired.json", observed: "file", phase: .approval, result: .current, next: .done
+        })
+    }, true)
+    assert done.completed == 1 && done.stopped_revision is .None
+    let applied = PlanReply { target: "desired.json", observed: "file", action: .replace_file,
+        phase: .verify, result: .applied, published: .yes, next: .plan }
+    let current = PlanReply { target: "desired.json", observed: "file", phase: .approval,
+        result: .current, next: .done }
+    for fault in ["phase", "unknown", "nested_key", "outer_key", "target", "observed", "action",
+        "next", "missing", "current_next", "current_publication", "current_result"] {
+        let same = fault.starts_with("current")
+        let evidence = if same { current.clone() } else { applied.clone() }
+        let reply = RemoteReply { result: if same { "current" } else { "applied" }, next: evidence.next }
+        match fault {
+            "phase" => { evidence.phase = .publish }
+            "unknown" => { evidence.published = .unknown }
+            "nested_key" => { evidence.fingerprint = .Some(digest("plan")) }
+            "outer_key" => { reply.fingerprint = .Some(digest("plan")) }
+            "target" => { evidence.target = "other" }
+            "observed" => { evidence.observed = "" }
+            "action" => { evidence.action = .none }
+            "next" => { reply.next = .done }
+            "current_next" => { reply.next = .plan }
+            "current_publication" => { evidence.published = .yes }
+            "current_result" => { evidence.result = .applied }
+            _ => { assert fault == "missing" }
+        }
+        if fault != "missing" { reply.revision = .Some(move evidence) }
+        let out = FleetReply { hosts: [host.clone()] }
+        assert !fleet_progress(mut out, 0, reply, true)
+        assert out.completed == 0 && out.result == "incomplete" && out.next == .review
+        assert out.cause == "invalid_reply"
+        if fault == "missing" { assert out.stopped_revision is .None }
+        else { assert out.stopped_revision is .Some(saved) && saved.fingerprint is .None }
+    }
+}
+
+test "fleet progress preserves stopped revision evidence and omits it otherwise" {
+    let host = FleetHost { name: "one", result: "change_required", cause: "none" }
+    let ordinary = FleetReply { hosts: [host.clone()] }
+    assert fleet_progress(mut ordinary, 0, RemoteReply { result: "applied", next: .done })
+    assert ordinary.stopped_revision is .None
+    assert !std.json.encode(ordinary.clone()).contains("stopped_revision")
+    let revision = FleetReply { hosts: [host.clone()] }
+    assert fleet_progress(mut revision, 0, RemoteReply {
+        result: "applied", next: .plan,
+        revision: .Some(PlanReply { target: "desired.json", observed: "file", action: .replace_file,
+            phase: .verify, result: .applied, published: .yes, next: .plan })
+    }, true)
+    assert revision.stopped_revision is .None
+    assert !std.json.encode(revision.clone()).contains("stopped_revision")
+    let refused = FleetReply { hosts: [host.clone()] }
+    assert !fleet_progress(mut refused, 0, RemoteReply {
+        result: "refused", cause: "stale_plan", next: .plan,
+        revision: .Some(PlanReply {
+            phase: .approval, result: .refused, cause: .stale_plan, next: .plan
+        })
+    }, true)
+    assert refused.result == "refused" && refused.cause == "stale_plan" && refused.next == .plan
+    let .Some(evidence) = refused.stopped_revision.clone() else { assert false; return }
+    assert evidence.result == .refused && evidence.cause == .stale_plan
+    assert evidence.fingerprint is .None
+    let text = std.json.encode(refused.clone())
+    assert text.contains("stopped_revision") && text.contains("\"stale_plan\"")
+    let decoded: Option<FleetReply> = try std.json.decode(text)
+    let .Some(copy) = decoded else { assert false; return }
+    let .Some(decoded_evidence) = copy.stopped_revision else { assert false; return }
+    assert decoded_evidence.result == .refused
+    let uncertain = FleetReply { completed: 1, hosts: [host.clone(), host.clone()] }
+    assert !fleet_progress(mut uncertain, 1, RemoteReply {
+        result: "incomplete", cause: "io_error", next: .review,
+        revision: .Some(PlanReply {
+            phase: .verify, result: .incomplete, cause: .io_error, published: .yes
+        })
+    }, true)
+    assert uncertain.result == "incomplete" && uncertain.cause == "io_error" && uncertain.next == .review
+    assert uncertain.completed == 1 && uncertain.fingerprint is .None
+    assert uncertain.stopped_revision is .Some(evidence) && evidence.published == .yes
+    let plain = FleetReply { hosts: [host] }
+    assert !fleet_progress(mut plain, 0, RemoteReply {
+        result: "incomplete", cause: "transport", next: .review
+    }, true)
+    assert plain.stopped_revision is .None && !std.json.encode(plain.clone()).contains("stopped_revision")
 }
 
 test "fleet reply JSON keeps default fields and host progress" {
