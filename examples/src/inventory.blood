@@ -96,14 +96,55 @@ fn inventory_disk(root: str, small: Role, last: Role, installed: Vec<str>) -> In
     }
 }
 
-fn exercise_inventory(root: str, small: Role, large: Role)
+struct WorkerRoles { one: Role, two: Role, three: Role }
+
+priv fn inventory_defaults() -> Profile { Profile { port: 8080, workers: 2 } }
+
+priv fn blue_worker(settings: Settings) -> Profile fails { InvalidProfile } {
+    compose(inventory_defaults(), Settings { workers: .Some(4) }, settings)?
+}
+
+priv fn inventory_roles(port: u64) -> WorkerRoles fails { InvalidProfile } {
+    let one = blue_worker(Settings { workers: .Some(2) })?
+    let two = inventory_defaults()
+    let three = blue_worker(Settings { port: .Some(port) })?
+    WorkerRoles { one: worker(one)?, two: worker(two)?, three: worker(three)? }
+}
+
+priv fn prepare_inventory(root: str, port: u64) -> WorkerRoles
+    needs { std.sys.Fs } fails { std.sys.IoError, InvalidProfile } {
+    let roles = inventory_roles(port)?
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.write_text("$root/inventory.json", inventory_text())?
+    prepare("$root/one", roles.one)?
+    prepare("$root/two", roles.two)?
+    prepare("$root/three", roles.three)?
+    move roles
+}
+
+test "invalid last host leaves no inventory or earlier host" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".invalid-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        assert !std.sys.Fs.exists(root)?
+        let rejected = try {
+            let _ = prepare_inventory(root, 65536)?
+            false
+        } catch {
+            InvalidProfile {} => true
+            _ => ?
+        }
+        assert rejected && !std.sys.Fs.exists(root)?
+    }
+}
+
+fn exercise_inventory(root: str, small: Role, initial_three: Role, large: Role)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     let path = "$root/inventory.json"
-    let initial = inventory_disk(root, small, small, [])?
+    let initial = inventory_disk(root, small, initial_three, [])?
     std.sys.write_text(path, "{\"hosts\":[{\"name\":\"one\",\"group\":\"blue\"},{\"name\":\"one\",\"group\":\"green\"}]}")?
     let _ = rollout(root, Selection { selector: "all", names: [] }, .Invalid, "")?
-    expect(inventory_disk(root, small, small, [])? == initial, "invalid inventory changed hosts")?
+    expect(inventory_disk(root, small, initial_three, [])? == initial, "invalid inventory changed hosts")?
     std.sys.write_text(path, inventory_text())?
     let inventory = read_file(path, inventory_text())?
     let base = directory(root)?
@@ -113,7 +154,7 @@ fn exercise_inventory(root: str, small: Role, large: Role)
     let names: Vec<str> = ["one", "two", "three"]
     let fresh = Selection { selector: "all", names: names.clone(), changes: names.clone() }
     let old = rollout(root, fresh, .Preview, "")?
-    expect(inventory_disk(root, small, small, [])? == initial, "plan changed hosts")?
+    expect(inventory_disk(root, small, initial_three, [])? == initial, "plan changed hosts")?
     std.sys.write_text("$root/three/web/desired.json", large.config)?
     let edited = inventory_disk(root, small, large, [])?
     let _ = rollout(root, fresh, .Stale, old)?
@@ -152,15 +193,15 @@ pub fn inventory.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Fa
     provide { std.sys.Host, std.os.Libc } {
         let args = std.os.args()
         expect(args.is_empty() || args == ["prepare"], "usage: .lab/inventory [prepare]")?
-        let small = worker(Profile { port: 8080, workers: 2 })?
         let root = ".lab/inventory-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
-        std.sys.Fs.create_dir_mode(root, 448)?
-        if args.is_empty() { std.sys.Stdio.eprintln("evidence on failure: $root") }
-        std.sys.write_text("$root/inventory.json", inventory_text())?
-        for name in ["one", "two", "three"] { prepare("$root/$name", small)? }
-        if args == ["prepare"] { return std.sys.Stdio.write_out("$root\n")? }
-        let large = worker(Profile { port: 9090, workers: 4 })?
-        exercise_inventory(root, small, large)?
+        if args == ["prepare"] {
+            let _ = prepare_inventory(root, 9090)?
+            return std.sys.Stdio.write_out("$root\n")?
+        }
+        let updated = worker(blue_worker(Settings { port: .Some(9090) })?)?
+        std.sys.Stdio.eprintln("evidence on failure: $root")
+        let roles = prepare_inventory(root, 8080)?
+        exercise_inventory(root, roles.one, roles.three, updated)?
         std.sys.Fs.remove_tree(root)?
         std.sys.Stdio.write_out("3 hosts current; invalid inventory and stale plan refused; lost reply recovered\n")?
     }

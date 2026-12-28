@@ -58,6 +58,15 @@ and cannot roll back a whole host.
 
 The [inventory example](../examples/src/inventory.blood) prepares three private host
 directories. The [controller](../src/rollout.blood) runs the local role in process.
+The example resolves each field in [Blood](../examples/src/render.blood) before
+writing any declarations. Host settings override group settings. Unset fields
+inherit the group value or the default. Invalid values stop preparation even
+when an override would hide them.
+
+The defaults are port `8080` and two workers. Group `blue` sets four workers.
+Host `one` overrides that count with two. Host `three` overrides the port with
+`9090` and inherits four workers. Host `two` uses the defaults in group `green`.
+
 Try the checks, then keep a fresh sandbox for your own changes:
 
 ```sh
