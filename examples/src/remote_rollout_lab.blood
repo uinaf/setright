@@ -10,7 +10,7 @@ struct RemoteRolloutReply {
 }
 
 @derive(Copy, Eq, std.Show)
-enum FleetPhase { Preview, Stale, Publish, Cut, Verify, Repeat }
+enum FleetPhase { Preview, Stale, Publish, Cut, Lost, Verify, Repeat }
 
 priv fn judge_fleet(reply: RemoteRolloutReply, selection: Selection, phase: FleetPhase) -> str fails { Failed } {
     let (result, cause, next) = match phase {
@@ -18,20 +18,23 @@ priv fn judge_fleet(reply: RemoteRolloutReply, selection: Selection, phase: Flee
         .Stale => ("refused", "stale_plan", "plan")
         .Publish => ("applied", "none", "done")
         .Cut => ("incomplete", "stale_plan", "plan")
+        .Lost => ("incomplete", "transport", "review")
         .Verify | .Repeat => ("current", "none", "done")
     }
     let applied = phase == .Publish || phase == .Repeat
-    let count = if applied { selection.names.len() } else if phase == .Cut { 1u64 } else { 0u64 }
+    let interrupted = phase == .Cut || phase == .Lost
+    let count = if applied { selection.names.len() } else if interrupted { 1u64 } else { 0u64 }
     expect(reply.version == 1 && reply.result == result && reply.cause == cause && reply.next == next &&
         reply.completed == count && reply.hosts.len() == selection.names.len(), "$phase: wrong rollout progress")?
     for i in 0u64..reply.hosts.len() {
         let host = reply.hosts[i]
-        let attempted = applied || (phase == .Cut && i <= 1)
-        let failed = phase == .Cut && i == 1
-        let expected = if failed { "refused" } else if !selection.changes.contains(host.name) { "current" }
+        let attempted = applied || (interrupted && i <= 1)
+        let failed = interrupted && i == 1
+        let expected = if failed && phase == .Lost { "incomplete" } else if failed { "refused" }
+            else if !selection.changes.contains(host.name) { "current" }
             else if attempted { "applied" } else { "change_required" }
         expect(host.name == selection.names[i] && host.attempted == attempted && host.result == expected &&
-            host.cause == (if failed { "stale_plan" } else { "none" }), "$phase: wrong host report at $i")?
+            host.cause == (if failed { cause } else { "none" }), "$phase: wrong host report at $i")?
     }
     let plan = phase == .Preview || phase == .Verify
     if reply.fingerprint is .Some(hex) {
@@ -65,13 +68,24 @@ test "late drift must report only the first host complete and leave the third un
     reply.hosts[2].attempted = true
     let continued: Option<str> = try judge_fleet(reply, all, .Cut)
     assert continued is .None
+    reply.hosts[2].attempted = false
+    reply.cause = "transport"
+    reply.next = "review"
+    reply.hosts[1].result = "incomplete"
+    reply.hosts[1].cause = "transport"
+    assert judge_fleet(reply, all, .Lost)? == ""
+    reply.next = "plan"
+    let retry: Option<str> = try judge_fleet(reply, all, .Lost)
+    assert retry is .None
 }
 
 priv fn fleet_command(selection: Selection, phase: FleetPhase, key: str) -> str
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
     let selector = selection.selector
-    let program = if phase == .Cut { ".lab/remote-rollout-cut" } else { ".lab/remote-rollout" }
-    let args: Vec<str> = if key == "" { ["plan", selector.clone()] }
+    let cut = phase == .Cut || phase == .Lost
+    let program = if cut { ".lab/remote-rollout-cut" } else { ".lab/remote-rollout" }
+    let args: Vec<str> = if cut { [if phase == .Cut { "drift" } else { "lost" }, key.clone()] }
+        else if key == "" { ["plan", selector.clone()] }
         else { ["apply", selector.clone(), "--plan", key.clone()] }
     let text = capture(program, args, "$selector $phase")?
     let decoded: Option<RemoteRolloutReply> = try std.json.decode(text)
@@ -138,7 +152,7 @@ priv fn verify_fleet() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     let repair = fleet_command(all, .Preview, "")?
     expect(fleet_disk(role, digest, planted)? == before, "repair plan changed disk")?
     let _ = fleet_command(all, .Cut, repair)?
-    let interrupted = (move good, move drift, move stale)
+    let interrupted = (good.clone(), move drift, stale.clone())
     let partial = fleet_disk(role, digest, interrupted)?
     expect(partial[2] == before[2], "late failure changed node3")?
     let pending = Selection { selector: "all", names: names.clone(), changes: ["node2", "node3"] }
@@ -151,6 +165,34 @@ priv fn verify_fleet() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     let final_disk = fleet_disk(role, digest, converged)?
     expect(final_disk[0] == partial[0], "recovery rewrote node1")?
     std.sys.Stdio.write_out("three hosts current; verified isolation, no-op identity and late drift recovery\n")?
+    for fault in ["kill", "lost"] {
+        for host in names {
+            let _ = docker(host, ["sed", "-i", "s/8080/9090/", "setright/web/worker.conf"])?
+        }
+        let prior = fleet_disk(role, digest, planted)?
+        let key = fleet_command(all, .Preview, "")?
+        if fault == "kill" {
+            let cmd = std.sys.command(".lab/remote-rollout-cut")
+            cmd.args = ["kill", key.clone()]
+            cmd.env = .Some([])
+            cmd.timeout_ns = 30000000000
+            let out = std.sys.run_bytes(cmd, 8192)?
+            expect(out.status == .Signal(9) && !out.timed_out && !out.truncated &&
+                out.stdout.len() == 0 && out.stderr.len() == 0, "expected SIGKILL without output")?
+        } else {
+            let _ = fleet_command(all, .Lost, key)?
+        }
+        let split = (good.clone(), good.clone(), stale.clone())
+        let stopped = fleet_disk(role, digest, split)?
+        expect(stopped[2] == prior[2], "$fault: touched third host")?
+        let _ = fleet_command(remaining, .Stale, key)?
+        let fresh_key = fleet_command(remaining, .Preview, "")?
+        expect(fresh_key != key && fleet_disk(role, digest, split)? == stopped, "$fault: unsafe replan")?
+        let _ = fleet_command(remaining, .Publish, fresh_key)?
+        let done = fleet_disk(role, digest, converged)?
+        expect(done[0] == stopped[0] && done[1] == stopped[1], "$fault: rewrote completed hosts")?
+        std.sys.Stdio.write_out("$fault: verified two publications, third untouched until fresh approval\n")?
+    }
 }
 
 pub fn remote_rollout_lab.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
