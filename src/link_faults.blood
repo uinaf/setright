@@ -1,0 +1,90 @@
+namespace lab
+
+@derive(Copy, Eq)
+enum LinkFault { BetweenStagingAndRename, AfterRename }
+
+priv layer LinkFaultFs(root: str, fault: LinkFault, drift: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == root {
+            let staged = std.sys.Fs.exists("$root/pending")?
+            let inject = if fault is .BetweenStagingAndRename { staged }
+                else { !staged && std.sys.Fs.read_link("$root/current")? == "green" }
+            if inject {
+                if !drift { fail std.sys.io(.Other { code: 5 }, "injected link fault") }
+                std.sys.Fs.set_times("$root/blue", .Omit, .At(std.time.Timestamp { ns: 946684800000000000 }))?
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn link_fault_case(name: str, fault: LinkFault, drift: bool)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let base = ".lab/link-fault-$name-${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(base, 448)?
+    defer std.sys.Fs.remove_tree(base)?
+    let root = "$base/root"
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.write_text("$root/blue", "blue\n")?
+    std.sys.write_text("$root/green", "green\n")?
+    std.sys.Fs.symlink("blue", "$root/current")?
+    let spec = "{\"kind\":\"symlink\",\"name\":\"current\",\"target\":\"green\"}"
+    std.sys.write_text("$root/desired.json", spec)?
+    let root_before = std.sys.Fs.lstat(root)?
+    let blue = std.sys.Fs.lstat("$root/blue")?
+    let green = std.sys.Fs.lstat("$root/green")?
+    let old_link = std.sys.Fs.lstat("$root/current")?
+    let plan = run_resource(root, .Plan)
+    require(plan.result == .change_required && plan.action == .replace_symlink &&
+        plan.target == "current" && plan.observed == "symlink" && plan.published == .no,
+        "link fault plan")?
+    let .Some(key) = move plan.fingerprint else { fail Rejected { reason: "missing link fault fingerprint" } }
+    let reply = provide { LinkFaultFs(root, fault, drift) } {
+        run_resource(root, .Approved(key))
+    }
+    assert reply.target == "current" && reply.action == .replace_symlink
+    assert reply.cause == (if drift { .unsafe_state } else { .io_error }) && reply.result == .incomplete && reply.next == .review
+    let root_after = std.sys.Fs.lstat(root)?
+    assert root_after.file_id() == root_before.file_id() && root_after.mode == root_before.mode
+    let actual = std.sys.Fs.lstat("$root/blue")?
+    assert actual.file_id() == blue.file_id() && std.sys.Fs.lstat("$root/green")? == green
+    assert if drift { actual.modified.ns == 946684800000000000 } else { actual == blue }
+    assert std.sys.Fs.read_text("$root/blue")? == "blue\n" &&
+        std.sys.Fs.read_text("$root/green")? == "green\n" &&
+        std.sys.Fs.read_text("$root/desired.json")? == spec
+    if fault is .BetweenStagingAndRename {
+        assert reply.phase == .publish && reply.published == .no
+        let pending = std.sys.Fs.lstat("$root/pending")?
+        assert pending.kind == .Symlink && pending.nlink == 1
+        assert std.sys.Fs.read_link("$root/pending")? == "green"
+        assert std.sys.Fs.lstat("$root/current")? == old_link
+        assert std.sys.Fs.read_link("$root/current")? == "blue"
+        assert std.sys.Fs.list(root)?.len() == 5
+        let refused = run_resource(root, .Check)
+        assert refused.result == .refused && refused.cause == .unsafe_state && refused.next == .review
+        assert refused.published == .no
+        assert std.sys.Fs.lstat("$root/pending")? == pending &&
+            std.sys.Fs.lstat("$root/blue")? == actual && std.sys.Fs.lstat("$root/green")? == green
+    } else {
+        assert reply.phase == .verify && reply.published == .yes
+        assert !std.sys.Fs.exists("$root/pending")?
+        let current = std.sys.Fs.lstat("$root/current")?
+        assert current.kind == .Symlink && current.nlink == 1 && current.file_id() != old_link.file_id()
+        assert std.sys.Fs.read_link("$root/current")? == "green"
+        assert std.sys.Fs.list(root)?.len() == 4
+    }
+}
+
+test "a failure between staging and rename preserves pending evidence" {
+    provide { std.sys.Host, std.os.Libc } {
+        for drift in [false, true] { link_fault_case("staging", .BetweenStagingAndRename, drift)? }
+    }
+}
+
+test "a failure after rename reports publication and preserves siblings" {
+    provide { std.sys.Host, std.os.Libc } {
+        for drift in [false, true] { link_fault_case("rename", .AfterRename, drift)? }
+    }
+}

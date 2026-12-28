@@ -28,10 +28,16 @@ fixtures, including lost output after commit, run:
 
 ```sh
 git rev-parse HEAD > .lab/revision
+blood --db .lab/store build batch.main -o .lab/batch
+blood --db .lab/store run link_cli_lab.main
 blood --db .lab/store build resource_crash.main -o .lab/resource-crashes
 blood --db .lab/store run resource_plan_lab.main
 blood --db .lab/store run -- cli
 ```
+
+The link judge checks creation, switching, repeated apply and stale approval through
+both binaries. On failure, preserve the printed `.lab/link-cli-*` directory.
+Use `tar -cf` without `-h` to keep the links themselves.
 
 ## Agent journeys
 
