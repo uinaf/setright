@@ -27,18 +27,25 @@ priv fn deb_result(action: str, text: str) -> DebReply fails { Transport } {
     }
 }
 
-priv fn deb_command(args: Vec<str>) -> DebReply needs { std.sys.Process, std.sys.Fs }
-    fails { Transport, std.sys.IoError, std.Malformed } {
+priv fn deb_digest(path: str) -> str needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let bytes = read_archive(path)?
+    digest(bytes.view_of())
+}
+
+priv fn deb_command(args: Vec<str>) -> DebReply needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { Transport, std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     let .Some(action) = deb_action(args) else { return DebReply { result: "invalid_input", next: .help } }
-    if args[0] == "apply" && digest(std.sys.Fs.read(".lab/v${args[2]}.deb")?.view_of()) != args[3] {
+    if args[0] == "apply" && deb_digest(".lab/v${args[2]}.deb")? != args[3] {
         return DebReply { result: "digest_mismatch" }
     }
+    let runner = deb_digest(".lab/deb-runner")?
+    let archives: Option<(str, str)> = if action == "setup" {
+        .Some((deb_digest(".lab/v1.deb")?, deb_digest(".lab/v2.deb")?))
+    } else { .None }
     let .Some(port) = ssh_port(args[1])? else { return DebReply { result: "invalid_input", next: .help } }
-    let runner = digest(std.sys.Fs.read(".lab/deb-runner")?.view_of())
     let host = Endpoint { name: args[1].clone(), port, runner: runner.clone(), pins: "" }
-    if action == "setup" {
-        let first = digest(std.sys.Fs.read(".lab/v1.deb")?.view_of())
-        let second = digest(std.sys.Fs.read(".lab/v2.deb")?.view_of())
+    if archives is .Some((first, second)) {
         if ssh(host, "mkdir -m 700 deb")? != "" { fail Transport {} }
         for file in ["deb-runner", "v1.deb", "v2.deb"] { upload(host, ".lab/$file", "deb/$file")? }
         if ssh(host, "sha256sum deb/v1.deb deb/v2.deb")? != "$first  deb/v1.deb\n$second  deb/v2.deb\n" {
@@ -51,10 +58,12 @@ priv fn deb_command(args: Vec<str>) -> DebReply needs { std.sys.Process, std.sys
 }
 
 pub fn deb.main() fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let reply = deb_command(std.os.args()) catch {
             Transport { .. } => DebReply { result: "incomplete" }
             std.sys.IoError { .. } => DebReply { result: "io_error" }
+            std.os.Errno { .. } => DebReply { result: "metadata_error" }
+            Rejected { .. } => DebReply { result: "unsafe_state" }
             std.Malformed { .. } => DebReply { result: "invalid_input", next: .help }
         }
         std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?

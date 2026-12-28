@@ -1,0 +1,97 @@
+namespace example
+
+@derive(Copy, Eq, std.Show)
+priv enum DebInput { Valid, Exact, Empty, Oversize, Missing, Link, Dangling, Hardlink, Fifo, Directory }
+
+priv fn plant_deb_input(dir: str, name: str, scenario: DebInput)
+    needs { std.sys.Fs, std.os.Libc, ProfilePipe } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let path = "$dir/$name"
+    let content = if name == "v2.deb" { "b" } else { "a" }
+    match scenario {
+        .Valid => std.sys.write_text(path, content)?
+        .Exact => std.sys.write_text(path, std.text.repeat("a", 16777216))?
+        .Empty => std.sys.write_text(path, "")?
+        .Oversize => std.sys.write_text(path, std.text.repeat("a", 16777217))?
+        .Missing => {}
+        .Link | .Dangling => {
+            if scenario == .Link { std.sys.write_text("$dir/target", content)? }
+            std.sys.Fs.symlink("target", path)?
+        }
+        .Hardlink => {
+            std.sys.write_text("$dir/target", content)?
+            let parent = std.os.DirFd.open_dir_nofollow(dir)?
+            defer std.os.DirFd.close_quiet(move parent)
+            parent.link_at_bytes("target", parent, name, 0)?
+        }
+        .Fifo => provide { std.mem.Arena } {
+            let _ = ProfilePipe.create(std.ffi.CStr.from_str(path)?, 384)?
+        }
+        .Directory => std.sys.Fs.create_dir_mode(path, 448)?
+    }
+}
+
+priv fn deb_input_reply(result: str) -> str {
+    let next = if result == "invalid_input" { "help" } else { "review" }
+    "${std.json.encode(DebReply { version: 1, result: result.clone(), next })}\n"
+}
+
+priv fn check_deb_input(binary: str, root: str, args: Vec<str>, result: str, link: bool)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let cmd = std.sys.command(binary)
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 256)?
+    let matches = out.stdout == std.bytes.of_str(deb_input_reply(result)) ||
+        (link && out.stdout == std.bytes.of_str(deb_input_reply("unsafe_state")))
+    if !matches || out.status != .Code(0) || out.timed_out || out.truncated || out.stderr.len() != 0 {
+        std.sys.Stdio.eprintln("$root ${args[0]}: expected $result; status=${out.status} timeout=${out.timed_out} truncated=${out.truncated} stdout_bytes=${out.stdout.len()} stderr_bytes=${out.stderr.len()}")
+        fail Failed { reason: "deb input contract" }
+    }
+}
+
+pub fn deb_input_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc, ProfilePipe } {
+        let binary = std.sys.Fs.resolve(".lab/deb")?
+        let base = ".lab/deb-input-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        std.sys.Stdio.eprintln("evidence on failure: $base")
+        let first = std.enc.hex_str(std.crypto.sha256("a"))
+        let second = std.enc.hex_str(std.crypto.sha256("b"))
+        for name in ["deb-runner", "v1.deb", "v2.deb"] {
+            for scenario in [DebInput.Valid, .Exact, .Empty, .Oversize, .Missing, .Link, .Dangling, .Hardlink, .Fifo, .Directory] {
+                if scenario == .Valid && name != "deb-runner" { continue }
+                if scenario == .Exact && name != "v1.deb" { continue }
+                let trial = "$base/$name-$scenario"
+                std.sys.Fs.create_dir_mode(trial, 448)?
+                let root = std.sys.Fs.resolve(trial)?
+                let dir = "$root/.lab"
+                std.sys.Fs.create_dir_mode(dir, 448)?
+                // Port zero stops valid local inputs before transport.
+                std.sys.write_text("$dir/one.port", "0")?
+                for file in ["deb-runner", "v1.deb", "v2.deb"] {
+                    plant_deb_input(dir, file, if file == name { scenario } else { .Valid })?
+                }
+                let link = scenario == .Link || scenario == .Dangling
+                let result = match scenario {
+                    .Valid | .Exact => "invalid_input"
+                    .Missing | .Link | .Dangling => "io_error"
+                    _ => "unsafe_state"
+                }
+                check_deb_input(binary, root, ["setup", "one"], result, link)?
+                if scenario == .Exact { continue }
+                if name == "deb-runner" {
+                    check_deb_input(binary, root, ["remove", "one"], result, link)?
+                    if scenario == .Missing {
+                        check_deb_input(binary, root, ["apply", "one", "1", second.clone()], "digest_mismatch", false)?
+                    }
+                }
+                let (version, sha) = if name == "v2.deb" { ("2", second.clone()) } else { ("1", first.clone()) }
+                check_deb_input(binary, root, ["apply", "one", version, sha], result, link)?
+            }
+        }
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.eprintln("deb: local archives, runner, 16 MiB boundary and digest precedence verified offline")
+    }
+}
