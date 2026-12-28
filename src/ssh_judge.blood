@@ -1,0 +1,168 @@
+namespace lab
+
+@derive(std.Json)
+struct SshPair {
+    revision: str, phase: str, rival: str, series: str, index: u64, host: u64, baseline_first: bool
+    baseline: str, candidate: str, baseline_ns: u64, candidate_ns: u64, delay_ns: u64
+    baseline_auth: u64, candidate_auth: u64, baseline_sessions: u64, candidate_sessions: u64
+    baseline_setup_ns: u64, candidate_setup_ns: u64
+}
+
+@derive(std.Json)
+struct SshSummary {
+    series: str, baseline: str, candidate: str
+    raw_baseline_ns: Stats, raw_candidate_ns: Stats, batch_baseline_ns: Stats, batch_candidate_ns: Stats
+    batch_losses: u64, gap_median_ns: u64, delta_median_ns: i64
+}
+
+@derive(std.Json)
+struct SshReport {
+    phase: str, rival: str, revision: str, setright_margin_ns: u64, rival_margin_ns: u64
+    series: Vec<SshSummary>, failed_controls: Vec<str>, verdict: str
+    scope: str
+}
+
+priv fn ssh_counts(phase: str, tool: str, auth: u64, sessions: u64) -> bool {
+    if phase == "startup" { return auth == 0 && sessions == 0 }
+    match tool {
+        "setright" => auth == 2 && sessions == 8
+        "pyinfra" => auth == 1 && sessions > 1
+        "mitogen" => auth == 1 && sessions == 1
+        "ansible" => auth == 0 && sessions > 1
+        _ => false
+    }
+}
+
+priv fn ssh_evidence(lines: Vec<str>, phase: str, rival: str, revision: str) -> SshReport fails { Rejected } {
+    require(phase == "startup" || phase == "create" || phase == "repeat" || phase == "repair" ||
+        phase == "recovery", "unknown SSH phase")?
+    require(rival == "ansible" || rival == "mitogen" || rival == "pyinfra", "unknown SSH rival")?
+    require(phase != "startup" || rival != "mitogen", "Mitogen shares the Ansible CLI")?
+    require(revision.len() == 40, "expected 40 hex digits")?
+    for i in 0u64..revision.len() {
+        let c = revision.byte(i)
+        require((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8), "invalid revision")?
+    }
+    require(lines.len() == 1441 && lines[1440] == "", "expected 1440 newline-terminated pairs")?
+    let report = SshReport {
+        phase: phase.clone(), rival: rival.clone(), revision: revision.clone(),
+        setright_margin_ns: 0, rival_margin_ns: 0, series: [], failed_controls: [], verdict: "inconclusive",
+        scope: if phase == "startup" { "CLI --version only" } else if rival == "ansible" {
+            "Warm Ansible: one login per invocation measured separately in setup_ns. Setright includes both logins."
+        } else { "One host per invocation including SSH authentication" }
+    }
+    for name in ["setright_calibration", "setright_identical", "slow", "rival_calibration", "rival_identical", "measurement"] {
+        let baseline = if name.starts_with("setright_") || name == "slow" { "setright" } else { rival }
+        let candidate = if name == "measurement" { "setright" } else { baseline }
+        let samples: Vec<Pair> = []
+        for i in 0u64..240 {
+            let decoded: Option<SshPair> = try std.json.decode(lines[report.series.len() * 240 + i])
+            let .Some(p) = decoded else { fail Rejected { reason: "$name[$i]: malformed JSON pair" } }
+            let host = if phase == "startup" { 0u64 } else { 1 + i % 20 }
+            require(p.phase == phase && p.rival == rival && p.revision == revision && p.series == name &&
+                p.index == i && p.host == host && p.baseline_first == cost_first(i) &&
+                p.baseline == baseline && p.candidate == candidate, "$name[$i]: unexpected pair")?
+            require(ssh_counts(phase, baseline, p.baseline_auth, p.baseline_sessions) &&
+                ssh_counts(phase, candidate, p.candidate_auth, p.candidate_sessions), "$name[$i]: SSH counts")?
+            require((p.baseline_setup_ns > 0) == (phase != "startup" && baseline == "ansible") &&
+                (p.candidate_setup_ns > 0) == (phase != "startup" && candidate == "ansible"),
+                "$name[$i]: unexpected setup timing")?
+            let delay_ok = if name == "slow" { p.delay_ns >= 4_000_000 && p.delay_ns <= p.candidate_ns }
+                else { p.delay_ns == 0 }
+            require(delay_ok, "$name[$i]: invalid delay")?
+            samples.push(Pair { baseline: p.baseline_ns, candidate: p.candidate_ns })
+        }
+        let s = cost_batch(move samples)?
+        let (a, b) = raw_stats(s)
+        report.series.push(SshSummary {
+            series: name.clone(), baseline: baseline.clone(), candidate: candidate.clone(),
+            raw_baseline_ns: a, raw_candidate_ns: b, batch_baseline_ns: s.baseline, batch_candidate_ns: s.candidate,
+            batch_losses: s.losses, gap_median_ns: s.gap_median, delta_median_ns: s.delta_median
+        })
+        if name == "measurement" {
+            if report.failed_controls.is_empty() {
+                report.verdict = match cost_verdict(s, report.rival_margin_ns, report.setright_margin_ns) {
+                    "corrected slower" => "$rival slower"
+                    other => other.clone()
+                }
+            }
+            continue
+        }
+        if name == "setright_calibration" { report.setright_margin_ns = s.gap_median }
+        if name == "rival_calibration" { report.rival_margin_ns = s.gap_median }
+        let margin = if baseline == "setright" { report.setright_margin_ns } else { report.rival_margin_ns }
+        let label = if name.ends_with("_calibration") { "calibration" }
+            else if name == "slow" { "slow" } else { "identical" }
+        cost_control(s, label, margin) catch {
+            Rejected { reason } => report.failed_controls.push("$name: $reason")
+        }
+    }
+    move report
+}
+pub fn ssh_judge.main() fails { std.sys.IoError, std.Malformed, Rejected } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        require(args.len() == 3, "ssh_judge PHASE RIVAL REVISION")?
+        let path = ".lab/series.jsonl"
+        let st = std.sys.Fs.lstat(path)?
+        require(st.kind == .File && st.len <= 1_048_576, "expected regular series file up to 1 MiB")?
+        let lines = std.text.split(std.sys.Fs.read_text(path)?, "\n")
+        let report = ssh_evidence(lines, args[0], args[1], args[2])?
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    }
+}
+
+priv fn ssh_fixture(revision: str, miss: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    for name in ["setright_calibration", "setright_identical", "slow", "rival_calibration", "rival_identical", "measurement"] {
+        let left = lines.len() >= 720
+        let right = left && name != "measurement"
+        for i in 0u64..240 {
+            let delay = if name == "slow" { 4_000_000u64 } else { 0u64 }
+            let p = SshPair {
+                revision: revision.clone(), phase: "repeat", rival: "ansible", series: name.clone(), index: i,
+                host: i % 20 + 1, baseline_first: i % 2 == (i / 8) % 2,
+                baseline: if left { "ansible" } else { "setright" },
+                candidate: if right { "ansible" } else { "setright" },
+                baseline_ns: if left { 20_000_000 } else { 10_000_000 },
+                candidate_ns: if right { 20_000_000 } else if miss { 10_000_000 } else { 10_000_000 + delay },
+                delay_ns: delay, baseline_auth: if left { 0 } else { 2 }, candidate_auth: if right { 0 } else { 2 },
+                baseline_sessions: if left { 3 } else { 8 }, candidate_sessions: if right { 3 } else { 8 },
+                baseline_setup_ns: if left { 1000 } else { 0 }, candidate_setup_ns: if right { 1000 } else { 0 }
+            }
+            lines.push(std.json.encode(p))
+        }
+    }
+    lines.push("")
+    move lines
+}
+
+test "SSH judge withholds an apparent win on missed slowdown and rejects malformed evidence" {
+    let rev = "0123456789abcdef0123456789abcdef01234567"
+    let good = ssh_evidence(ssh_fixture(rev, false), "repeat", "ansible", rev)?
+    assert good.verdict == "ansible slower" && good.failed_controls.is_empty()
+    assert good.series.len() == 6 && good.series[2].batch_losses == 30
+    let lines = ssh_fixture(rev, true)
+    let missed = ssh_evidence(lines, "repeat", "ansible", rev)?
+    assert missed.verdict == "inconclusive" && missed.failed_controls == ["slow: missed 4 ms slowdown"]
+    for i in 960u64..975 {
+        let noisy_pair: SshPair = std.json.decode(lines[i])?
+        noisy_pair.baseline_ns = 100_000_000
+        lines[i] = std.json.encode(noisy_pair)
+    }
+    let noisy_run = ssh_evidence(lines, "repeat", "ansible", rev)?
+    assert noisy_run.verdict == "inconclusive" && noisy_run.failed_controls ==
+        ["slow: missed 4 ms slowdown", "rival_identical: identical inconclusive"]
+    let row: SshPair = std.json.decode(lines[480])?
+    row.delay_ns = 3_999_999
+    lines[480] = std.json.encode(row)
+    let .Err(delay) = try ssh_evidence(lines, "repeat", "ansible", rev) else { assert false; return }
+    assert delay.reason == "slow[0]: invalid delay"
+    lines[0] = lines[1].clone()
+    let .Err(order) = try ssh_evidence(lines, "repeat", "ansible", rev) else { assert false; return }
+    assert order.reason == "setright_calibration[0]: unexpected pair"
+    assert ssh_counts("startup", "mitogen", 0, 0) && !ssh_counts("startup", "mitogen", 1, 1)
+    assert ssh_counts("repair", "mitogen", 1, 1) && !ssh_counts("repair", "mitogen", 1, 2)
+    assert ssh_counts("create", "pyinfra", 1, 2) && !ssh_counts("create", "pyinfra", 1, 1)
+    assert !ssh_counts("recovery", "ansible", 1, 2) && !ssh_counts("repeat", "setright", 2, 7)
+}

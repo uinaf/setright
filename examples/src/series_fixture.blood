@@ -1,0 +1,120 @@
+namespace example
+
+priv fn series_fixture_host(host: str) -> bool {
+    if !host.starts_with("node") { return false }
+    for n in 1u64..21 {
+        if host == "node$n" { return true }
+    }
+    false
+}
+
+priv fn series_fixture_arm(arm: str) -> bool {
+    arm == "setright" || arm == "ansible" || arm == "mitogen" || arm == "pyinfra"
+}
+
+priv fn series_fixture_phase(phase: str) -> bool {
+    phase == "create" || phase == "repeat" || phase == "repair" || phase == "recovery"
+}
+
+priv fn series_fixture_check(host: str, arm: str, phase: str) fails { Failed } {
+    expect(series_fixture_host(host), "invalid host: $host")?
+    expect(series_fixture_arm(arm), "invalid arm: $arm")?
+    expect(series_fixture_phase(phase), "invalid phase: $phase")?
+}
+
+priv fn series_fixture_stale(text: str) -> str fails { Failed } {
+    let parts = std.text.split(text, "8080")
+    expect(parts.len() == 2, "unexpected role payload")?
+    let stale = "${parts[0]}9090${parts[1]}"
+    stale
+}
+
+test "series fixture limits hosts arms and phases" {
+    assert series_fixture_host("node1") && series_fixture_host("node20")
+    assert !series_fixture_host("node0") && !series_fixture_host("node21") && !series_fixture_host("one")
+    assert series_fixture_arm("setright") && series_fixture_arm("ansible") &&
+        series_fixture_arm("mitogen") && series_fixture_arm("pyinfra")
+    assert !series_fixture_arm("control")
+    assert series_fixture_phase("create") && series_fixture_phase("repeat") &&
+        series_fixture_phase("repair") && series_fixture_phase("recovery")
+    assert !series_fixture_phase("install") && !series_fixture_phase("startup")
+    assert series_fixture_stale("listen=127.0.0.1:8080\nworkers=2\n")? ==
+        "listen=127.0.0.1:9090\nworkers=2\n"
+    let absent: Option<str> = try series_fixture_stale("listen=127.0.0.1:9090\nworkers=2\n")
+    assert absent is .None
+}
+
+fn series_setup(base: str, host: str, port: u64, rival: str, text: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    expect(series_fixture_host(host), "$host: invalid host")?
+    expect(rival == "ansible" || rival == "mitogen" || rival == "pyinfra", "$rival: invalid rival")?
+    expect(port >= 1024 && port <= 65535, "$host: invalid port")?
+    let role = worker(Profile { port: 8080, workers: 2 })?
+    prepare(".lab/$host", role)?
+    let _ = run_remote(host, .Install, "")?
+    let digest = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(".lab/batch")?))
+    let _ = snapshot(host, role, "", digest)?
+    let _ = docker(host, ["mkdir", "-m", "700", rival.clone(), "$rival/data", "$rival/web"])?
+    setright_role(host, true)?
+    if rival == "pyinfra" { pyinfra(base, port, true)? }
+    else { ansible_role(base, port, rival, 2u64)? }
+    let _ = observed_tree(host, "setright", text, false)?
+    let _ = observed_tree(host, rival, text, false)?
+    if rival == "ansible" { close_master(port)? }
+}
+
+fn series_before(host: str, arm: str, study: Study) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let phase = study.phase
+    let text = study.text
+    series_fixture_check(host, arm, phase)?
+    let cache = "$arm/data/cache"
+    let file = "$arm/web/worker.conf"
+    if phase == "create" {
+        let _ = docker(host, ["rm", "-d", cache.clone(), file.clone()])?
+        let tree = docker(host, ["find", "$arm/data", "$arm/web", "-printf", "%p %y\\n"])?
+        for line in std.text.split(tree, "\n") {
+            expect(!line.starts_with("$cache ") && !line.starts_with("$file "),
+                "$host $arm: create target not removed")?
+        }
+        return move tree
+    }
+    if phase == "repeat" {
+        return observed_tree(host, arm, text, false)?
+    }
+    if phase == "repair" {
+        let stale = series_fixture_stale(text)?
+        let _ = docker(host, ["sed", "-i", "s/8080/9090/", file.clone()])?
+        return observed_tree(host, arm, stale, false)?
+    }
+    let _ = docker(host, ["unlink", file.clone()])?
+    let records = docker(host, ["find", cache.clone(), "$arm/web", "-printf", "%p %y %m %u %D:%i %T@ %C@\\n"])?
+    let cache_line = ""
+    for line in std.text.split(records, "\n") {
+        expect(!line.starts_with("$file "), "$host $arm: recovery kept configuration")?
+        expect(!line.starts_with("$cache/"), "$host $arm: recovery changed cache contents")?
+        if line.starts_with("$cache ") {
+            expect(line.starts_with("$cache d 700 tester "),
+                "$host $arm: unexpected cache metadata: $records")?
+            expect(cache_line == "", "$host $arm: duplicate cache record")?
+            cache_line = line.clone()
+        }
+    }
+    expect(cache_line != "", "$host $arm: recovery lost cache")?
+    move cache_line
+}
+
+fn series_after(host: str, arm: str, study: Study, before: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let phase = study.phase
+    let text = study.text
+    series_fixture_check(host, arm, phase)?
+    let now = observed_tree(host, arm, text, false)?
+    if phase == "repeat" {
+        expect(now == before, "$host $arm: repeat changed identity")?
+    } else if phase != "create" {
+        expect(std.text.split(now, "\n")[0] == std.text.split(before, "\n")[0],
+            "$host $arm: $phase changed cache identity")?
+    }
+}
