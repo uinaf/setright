@@ -247,6 +247,9 @@ Removal purges the add-on first. Each step checks the entire private package
 list and both payloads. A verified demo alone lets either command finish
 its remaining step. Keep unfinished installations for review. Setup marks
 the root for one command family. Use a fresh fixture for older unmarked roots.
+SSH stops waiting after 15 seconds. A runner may still hold the lock and
+change packages after `incomplete`. Confirm it has stopped and inspect the
+private database and payloads before retrying.
 
 ## Compare SSH role behavior
 
