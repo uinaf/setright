@@ -3,7 +3,8 @@ namespace lab
 @derive(std.Json)
 struct FleetHost {
     name: str, attempted: bool = false, result: str, cause: str,
-    @std.Json(omit_empty) audit: Option<DriftReport> = .None
+    @std.Json(omit_empty) audit: Option<DriftReport> = .None,
+    @std.Json(omit_empty) facts: Option<Platform> = .None
 }
 
 @derive(std.Json)
@@ -22,14 +23,122 @@ fn fleet_stop(mut out: FleetReply, cause: str, next: PlanNext, uncertain: bool) 
     out.next = next
 }
 
+priv fn observation_reply(reply: RemoteReply) -> bool {
+    reply.version == 1 && reply.fingerprint is .None && reply.batch is .None &&
+        reply.revision is .None && reply.help is .None
+}
+
+priv fn observation_cleanup_failed(reply: RemoteReply) -> bool {
+    reply.result == "incomplete" && reply.next == .review &&
+        (reply.cause == "transport" || reply.cause == "cleanup")
+}
+
+fn fleet_facts(mut out: FleetReply, name: str, reply: RemoteReply) -> bool {
+    let clean = observation_reply(reply) && reply.audit is .None
+    if clean && reply.facts is .Some(facts) && recognized_platform(facts) {
+        let cleanup_failed = observation_cleanup_failed(reply)
+        if cleanup_failed || (reply.result == "observed" && reply.cause == "none" && reply.next == .done) {
+            out.hosts.push(FleetHost { name: name.clone(), attempted: true, result: reply.result.clone(),
+                cause: reply.cause.clone(), facts: reply.facts })
+            out.completed += 1
+            if cleanup_failed {
+                fleet_stop(mut out, reply.cause, .review, true)
+                return false
+            }
+            if !runner_supported(facts) {
+                out.result = "refused"
+                out.cause = "unsupported_platform"
+                out.next = .help
+            }
+            return true
+        }
+    }
+    let stopped = clean && reply.facts is .None && match reply.cause {
+        "invalid_input" => reply.result == "refused" && reply.next == .help
+        "invalid_facts" | "unsafe_state" => reply.result == "refused" && reply.next == .review
+        "transport" | "host_key" | "cleanup" => reply.result == "incomplete" && reply.next == .review
+        "io_error" | "metadata_error" => (reply.result == "refused" || reply.result == "incomplete") && reply.next == .review
+        _ => false
+    }
+    let cause = if stopped { reply.cause.clone() } else { "invalid_reply" }
+    out.hosts.push(FleetHost { name: name.clone(), attempted: true,
+        result: if stopped { reply.result.clone() } else { "incomplete" }, cause: cause.clone() })
+    fleet_stop(mut out, cause, if stopped { reply.next } else { .review }, !stopped || reply.result == "incomplete")
+    false
+}
+
+test "fleet facts keeps observing after an incompatible host" {
+    for raw in ["Linux aarch64\n", "Darwin arm64\n", "Darwin x86_64\n"] {
+        let out = FleetReply { result: "observed", next: .done }
+        let supported = platform_reply("Linux x86_64\n", false)
+        let other = platform_reply(raw, false)
+        assert fleet_facts(mut out, "one", supported)
+        assert out.result == "observed" && out.next == .done && out.cause == "none"
+        assert fleet_facts(mut out, "two", other)
+        assert fleet_facts(mut out, "three", supported)
+        assert out.result == "refused" && out.cause == "unsupported_platform" && out.next == .help
+        assert out.completed == 3 && out.hosts.len() == 3 && out.fingerprint is .None
+        assert out.hosts[0].facts == supported.facts && out.hosts[2].facts == supported.facts
+        assert out.hosts[1].name == "two" && out.hosts[1].attempted && out.hosts[1].facts == other.facts
+        assert out.hosts[1].result == "observed" && out.hosts[1].cause == "none"
+    }
+}
+
+test "fleet facts counts confirmed facts when cleanup fails and stops on missing evidence" {
+    for cause in ["transport", "cleanup"] {
+        let out = FleetReply { result: "observed", next: .done }
+        let facts = platform_reply("Darwin arm64\n", false).facts
+        let reply = RemoteReply { result: "incomplete", cause: cause.clone(), facts: facts }
+        assert !fleet_facts(mut out, "one", reply)
+        assert out.completed == 1 && out.hosts[0].facts == facts
+        assert out.result == "incomplete" && out.cause == cause && out.next == .review
+        let missing = FleetReply { result: "observed", next: .done }
+        assert !fleet_facts(mut missing, "one", RemoteReply { result: "incomplete", cause: cause.clone() })
+        assert missing.completed == 0 && missing.result == "incomplete" && missing.cause == cause
+        assert !std.json.encode(missing).contains("\"facts\"")
+    }
+}
+
+test "fleet facts preserves the verified prefix on refusal" {
+    let out = FleetReply { result: "observed", next: .done }
+    let first = platform_reply("Linux aarch64\n", false)
+    assert fleet_facts(mut out, "one", first)
+    assert !fleet_facts(mut out, "two", platform_reply("unknown\n", false))
+    assert out.completed == 1 && out.hosts[0].facts == first.facts && out.hosts[1].facts is .None
+    assert out.result == "incomplete" && out.next == .review && out.cause == "invalid_facts"
+    assert out.hosts[1].result == "refused" && out.hosts[1].attempted
+}
+
+test "fleet facts rejects malformed observations and strips approvals" {
+    let facts = platform_reply("Linux x86_64\n", false).facts
+    for reply in [
+        RemoteReply { cause: "foreign" },
+        RemoteReply { cause: "unsupported_platform", next: .help },
+        RemoteReply { result: "incomplete", cause: "invalid_input" },
+        RemoteReply { result: "observed", next: .done },
+        RemoteReply { result: "observed", next: .done, facts: .Some(Platform { system: .Linux, architecture: .arm64 }) },
+        RemoteReply { result: "observed", next: .done, facts: facts, version: 2 },
+        RemoteReply { result: "observed", next: .done, facts: facts, fingerprint: .Some("foreign") },
+        RemoteReply { result: "observed", next: .done, facts: facts, audit: .Some(DriftReport { declaration: .current }) },
+        RemoteReply { result: "observed", next: .done, facts: facts, cause: "transport" },
+        RemoteReply { result: "observed", next: .apply, facts: facts },
+        RemoteReply { result: "incomplete", cause: "cleanup", next: .plan, facts: facts },
+        RemoteReply { cause: "invalid_facts", facts: facts }
+    ] {
+        let out = FleetReply { result: "observed", next: .done }
+        assert !fleet_facts(mut out, "one", reply)
+        assert out.result == "incomplete" && out.cause == "invalid_reply" && out.next == .review
+        assert out.completed == 0 && out.hosts[0].facts is .None && out.hosts[0].audit is .None
+        assert !std.json.encode(out).contains("foreign")
+    }
+}
+
 fn fleet_observe(mut out: FleetReply, name: str, reply: RemoteReply) -> bool {
-    let clean = reply.version == 1 && reply.fingerprint is .None && reply.batch is .None &&
-        reply.revision is .None && reply.facts is .None && reply.help is .None
+    let clean = observation_reply(reply) && reply.facts is .None
     if clean && reply.audit is .Some(report) &&
         report.declaration != .unknown && report.resources != .unknown {
         let drift = report.declaration == .change_required || report.resources == .change_required
-        let cleanup_failed = reply.result == "incomplete" && reply.next == .review &&
-            (reply.cause == "transport" || reply.cause == "cleanup")
+        let cleanup_failed = observation_cleanup_failed(reply)
         let consistent = (drift && reply.result == "change_required" && reply.next == .plan) ||
             (!drift && reply.result == "current" && reply.next == .done)
         if cleanup_failed || (reply.cause == "none" && consistent) {

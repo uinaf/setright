@@ -95,6 +95,20 @@ still needs a separately approved resource apply. A revision fingerprint cannot
 approve that operation. On lost output, inspect the target and repeat the
 revision plan. On `review`, preserve the evidence and stop.
 
+## Check selected platforms
+
+Before installing runners, use `.lab/remote-rollout facts group:web`. It needs
+the inventory, ports and pinned SSH keys. It can run without `.lab/batch`.
+`observed` with `next: done` means all selected hosts reported Linux x86_64.
+This checks the kernel and architecture only. Installation checks again.
+
+If a host reports another recognized platform, the command finishes the
+selection and returns `refused` with `unsupported_platform`. Inspect each
+host's `facts`. On an uncertain reply or inventory change, it stops early.
+`completed` counts confirmed observations, including a successful probe
+followed by a connection cleanup failure. On `review`, stop. Facts accept
+neither `--limit` nor `--plan` and never grant approval.
+
 ## Approve an ordered SSH rollout
 
 The [rollout fixture](../examples/src/remote_rollout_lab.blood) renders group
