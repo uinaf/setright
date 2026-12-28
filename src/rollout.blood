@@ -22,6 +22,9 @@ struct RolloutPlan {
     schema: str = "setright.rollout.v1", root: str, selector: str, inventory: str, keys: Vec<str> = []
 }
 
+@derive(std.Json)
+struct WaveApproval { plan: RolloutPlan, limit: u64 }
+
 fn select_hosts(raw: str, selector: str) -> Option<Vec<str>> {
     let decoded: Option<Inventory> = try std.json.decode(raw)
     let .Some(inv) = move decoded else { return .None }
@@ -58,11 +61,16 @@ priv fn rollout_stop(mut out: Rollout, cause: PlanCause, next: PlanNext) {
     out.next = next
 }
 
-priv fn publish_hosts(plan: RolloutPlan, mut out: Rollout) needs { std.sys.Fs, std.os.Libc } {
+priv fn publish_hosts(plan: RolloutPlan, mut out: Rollout, limit: Option<u64> = .None) needs { std.sys.Fs, std.os.Libc } {
     out.fingerprint = .None
     out.result = .refused
-    let changed = false
+    let changed = 0u64
     for i in 0u64..out.hosts.len() {
+        if limit == .Some(changed) && out.hosts[i].batch.result == .change_required {
+            out.result = .applied
+            out.next = .plan
+            return
+        }
         let raw = inventory_text(plan.root) catch {
             std.sys.IoError { .. } => { rollout_stop(mut out, .io_error, .review); return }
             std.os.Errno { .. } => { rollout_stop(mut out, .metadata_error, .review); return }
@@ -78,14 +86,14 @@ priv fn publish_hosts(plan: RolloutPlan, mut out: Rollout) needs { std.sys.Fs, s
             rollout_stop(mut out, r.cause, r.next)
             return
         }
-        if r.result == .applied { changed = true }
+        if r.result == .applied { changed += 1 }
         out.completed += 1
     }
-    out.result = if changed { .applied } else { .current }
+    out.result = if changed > 0 { .applied } else { .current }
     out.next = .done
 }
 
-priv fn rollout(root: str, selector: str, approval: Option<str>) -> Rollout
+priv fn rollout(root: str, selector: str, approval: Option<str>, limit: Option<u64> = .None) -> Rollout
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let lock = lock_root(root)?
     defer std.sys.close_quiet(move lock)
@@ -110,10 +118,11 @@ priv fn rollout(root: str, selector: str, approval: Option<str>) -> Rollout
         let .Some(fp) = move key else { return move out }
         plan.keys.push(move fp)
     }
-    let key = digest(std.json.encode(plan))
+    let key = if limit is .Some(n) { digest(std.json.encode(WaveApproval { plan: plan.clone(), limit: n })) }
+        else { digest(std.json.encode(plan)) }
     if approval is .Some(expected) {
         if expected != key { rollout_stop(mut out, .stale_plan, .plan); return move out }
-        publish_hosts(plan, mut out)
+        publish_hosts(plan, mut out, limit)
     } else {
         out.result = if changed { .change_required } else { .current }
         out.next = if changed { .apply } else { .done }
@@ -124,12 +133,21 @@ priv fn rollout(root: str, selector: str, approval: Option<str>) -> Rollout
 
 fn rollout_command(args: Vec<str>) -> Rollout needs { std.sys.Fs, std.os.Libc } {
     if args.len() == 1 && args[0] == "--help" { return Rollout { result: .help, next: .done } }
-    let plan = args.len() == 3 && args[0] == "plan"
-    let apply = args.len() == 5 && args[0] == "apply" && args[3] == "--plan" && hex64(args[4])
-    if (!plan && !apply) || args[1].is_empty() || args[1].starts_with("-") || args[1].len() > 950 {
-        return Rollout { cause: .invalid_input, next: .help }
+    let invalid = Rollout { cause: .invalid_input, next: .help }
+    if args.len() < 3 || args[1].is_empty() || args[1].starts_with("-") || args[1].len() > 950 {
+        return move invalid
     }
-    rollout(args[1], args[2], if apply { .Some(args[4].clone()) } else { .None }) catch {
+    let limit: Option<u64> = .None
+    if args.len() >= 5 && args[3] == "--limit" {
+        let text = args[4]
+        if text.len() != 1 || text.byte(0) < 49 || text.byte(0) > 54 { return move invalid }
+        limit = .Some(text.byte(0).to_u64() - 48)
+    }
+    let end = if limit is .Some(_) { 5u64 } else { 3u64 }
+    let plan = args.len() == end && args[0] == "plan"
+    let apply = args.len() == end + 2 && args[0] == "apply" && args[end] == "--plan" && hex64(args[end + 1])
+    if !plan && !apply { return move invalid }
+    rollout(args[1], args[2], if apply { .Some(args[end + 1].clone()) } else { .None }, limit) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock { return Rollout { cause: .busy, next: .plan } }
             if kind == .NotFound { return Rollout { cause: .missing_root, next: .help } }
@@ -144,7 +162,7 @@ pub fn rollout.main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
         let out = rollout_command(std.os.args())
         if out.result == .help || out.next == .help {
-            out.help = "rollout plan ROOT SELECTOR | rollout apply ROOT SELECTOR --plan HEX. Use all, host:NAME or group:NAME from ROOT/inventory.json. Replan after lost output. Stop on review."
+            out.help = "rollout plan ROOT SELECTOR [--limit N] | rollout apply ROOT SELECTOR [--limit N] --plan HEX. Use all, host:NAME or group:NAME from ROOT/inventory.json. N limits changed hosts to 1-6. Replan after lost output or next=plan. Stop on review."
         }
         let text = std.json.encode(out)
         if text.len() >= 8192 {
@@ -152,6 +170,20 @@ pub fn rollout.main() fails { std.sys.IoError } {
             return std.sys.Stdio.write_out("${std.json.encode(limit)}\n")?
         }
         std.sys.Stdio.write_out("$text\n")?
+    }
+}
+
+test "a wave limit is a single digit in the inventory range" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".lab/absent-wave-${std.sys.Process.pid()}"
+        let key = digest("example")
+        for text in ["", "0", "01", "7", "-1", " 1", "1 ", "+1", "1.0", "all", "10"] {
+            assert rollout_command(["plan", root.clone(), "all", "--limit", text.clone()]).cause == .invalid_input
+            assert rollout_command(["apply", root.clone(), "all", "--limit", text.clone(), "--plan", key.clone()]).cause == .invalid_input
+        }
+        for text in ["1", "2", "3", "4", "5", "6"] {
+            assert rollout_command(["plan", root.clone(), "all", "--limit", text.clone()]).cause == .missing_root
+        }
     }
 }
 
@@ -169,6 +201,36 @@ test "selection validates even excluded hosts and preserves inventory order" {
     }
     for bad in ["", "z", "*", "host:", "group:missing", "host:../z"] {
         assert select_hosts(good, bad) is .None
+    }
+}
+
+test "a wave verifies matching hosts after the limit and stops before the next change" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".lab/wave-gap-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.sys.Fs.remove_tree(root)?
+        let hosts: Vec<LocalHost> = []
+        for name in ["a", "b", "c"] {
+            hosts.push(LocalHost { name: name.clone(), group: "g" })
+            std.sys.Fs.create_dir_mode("$root/$name", 448)?
+            for slot in ["data", "web"] {
+                let dir = "$root/$name/$slot"
+                std.sys.Fs.create_dir_mode(dir, 448)?
+                std.sys.write_text("$dir/desired.json", "{\"kind\":\"directory\",\"name\":\"cache\"}")?
+                if name == "b" { std.sys.Fs.create_dir_mode("$dir/cache", 448)? }
+            }
+        }
+        std.sys.write_text("$root/inventory.json", std.json.encode(Inventory { hosts: move hosts }))?
+        let before = std.sys.Fs.lstat("$root/b/web/cache")?
+        let plan = rollout(root, "all", .None, .Some(1))?
+        assert plan.result == .change_required && plan.fingerprint is .Some(_)
+        let wave = rollout(root, "all", plan.fingerprint, .Some(1))?
+        assert wave.completed == 2 && wave.result == .applied && wave.next == .plan
+        assert wave.hosts[0].attempted && wave.hosts[0].batch.result == .applied
+        assert wave.hosts[1].attempted && wave.hosts[1].batch.result == .current
+        assert !wave.hosts[2].attempted && wave.hosts[2].batch.result == .change_required
+        assert std.sys.Fs.lstat("$root/b/web/cache")? == before
+        assert !std.sys.Fs.exists("$root/c/data/cache")?
     }
 }
 
