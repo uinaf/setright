@@ -58,14 +58,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          foreign=$(docker run --rm -i --network none --security-opt no-new-privileges \
-            setright-prerequisites sh -ec 'cat > devbox-lab; chmod 500 devbox-lab; exec ./devbox-lab plan' < .lab/devbox-lab)
-          [[ "$foreign" =~ ^[0-9a-f]{64}$ ]]
-          box=$(docker run -d --network none --security-opt no-new-privileges setright-prerequisites sleep 600)
+          fresh() {
+            docker run -d --hostname devbox --network none --security-opt no-new-privileges \
+              setright-prerequisites sleep 600
+          }
+          peer_box=
+          box=$(fresh)
           cleanup() {
             status=$?
             trap - EXIT
             set +e
+            if [[ -n "$peer_box" ]]; then
+              docker stop -t 2 "$peer_box" && docker rm "$peer_box" || status=1
+            fi
             if (( status != 0 )); then
               docker exec "$box" sh -ec 'cd /
                 set -- var/lib/dpkg/status var/lib/dpkg/updates var/log/apt
@@ -96,20 +101,25 @@ jobs:
             exit "$status"
           }
           trap cleanup EXIT
-          docker cp .lab/devbox-lab "$box:/trial/devbox-lab"
-          docker exec "$box" chmod 500 /trial/devbox-lab
+          peer_box=$(fresh)
+          for target in "$box" "$peer_box"; do
+            docker cp .lab/devbox-lab "$target:/trial/devbox-lab"
+            docker exec "$target" chmod 500 /trial/devbox-lab
+          done
           operator() {
-            docker exec "$box" /trial/devbox-lab "$@"
+            docker exec -e "SETRIGHT_CONTAINER_ID=$1" "$1" /trial/devbox-lab "${@:2}"
           }
-          key=$(operator plan)
+          foreign=$(operator "$peer_box" plan)
+          [[ "$foreign" =~ ^[0-9a-f]{64}$ ]]
+          key=$(operator "$box" plan)
           [[ "$key" =~ ^[0-9a-f]{64}$ && "$key" != "$foreign" ]]
           printf 'Target plan: %s\nForeign plan: %s\n' "$key" "$foreign" | tee "$RUNNER_TEMP/devbox-plan.log"
-          if operator install "$foreign" 2>"$RUNNER_TEMP/devbox-stale.log"; then exit 1; fi
+          if operator "$box" install "$foreign" 2>"$RUNNER_TEMP/devbox-stale.log"; then exit 1; fi
           grep -Fx 'stale prerequisite approval' "$RUNNER_TEMP/devbox-stale.log"
-          [[ "$(operator plan)" == "$key" ]]
-          echo 'Foreign approval refused; target plan unchanged'
-          operator install "$key" 2>&1 | tee "$RUNNER_TEMP/devbox-install.log"
-          operator verify 2>&1 | tee "$RUNNER_TEMP/devbox-verify.log"
+          [[ "$(operator "$box" plan)" == "$key" ]]
+          echo 'Same-hostname foreign approval refused; target plan unchanged'
+          operator "$box" install "$key" 2>&1 | tee "$RUNNER_TEMP/devbox-install.log"
+          operator "$box" verify 2>&1 | tee "$RUNNER_TEMP/devbox-verify.log"
           for file in compiler.tar.gz batch account-lab; do
             docker cp ".lab/$file" "$box:/trial/$file"
           done

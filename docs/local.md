@@ -221,10 +221,11 @@ The target starts from the earlier `staged` image with the packages still
 in the APT cache. It has no network or host mounts.
 
 The [operator fixture](../examples/src/devbox_lab.blood) runs inside that
-disposable target. `plan` checks for a fresh workspace and binds the
-container, package database, simulated transaction and cached archives
-to a fingerprint. The workflow first presents a different container's
-fingerprint and requires refusal and an unchanged plan. It then supplies
+disposable target. The trusted workflow passes the full Docker ID returned
+by `docker run` to each invocation on that container. `plan` binds that ID,
+the package database, simulated transaction and cached archives to a
+fingerprint. The workflow first presents the fingerprint of another container
+with the same hostname and requires refusal and an unchanged plan. It then supplies
 the target's own fingerprint to `install`. A separate `verify` checks
 the installed packages, header and both tool banners before user setup.
 
