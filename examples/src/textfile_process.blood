@@ -1,0 +1,91 @@
+namespace example
+
+fn start_textfile(root: str) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(".lab/node_exporter")
+    cmd.args = [
+        "--web.listen-address=127.0.0.1:0",
+        "--collector.disable-defaults",
+        "--collector.textfile",
+        "--collector.textfile.directory=$root",
+        "--web.disable-exporter-metrics",
+        "--log.format=json"
+    ]
+    cmd.env = .Some([])
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true
+    })?
+}
+
+@derive(std.Json)
+priv struct ListenerLog { msg: str, address: str }
+
+priv fn listening_port(line: str) -> Option<u16> {
+    let decoded: Option<ListenerLog> = try std.json.decode(line)
+    let .Some(record) = move decoded else { return .None }
+    let parts = record.address.split(":")
+    if record.msg != "Listening on" || parts.len() != 2 { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(port) = parsed else { return .None }
+    if port < 1024 || port > 65535 || record.address != "127.0.0.1:$port" { return .None }
+    .Some(port.to_u16())
+}
+
+fn textfile_port(mut child: std.sys.IoChild) -> u16
+    needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed, Failed } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    let stderr = std.bytes.Bytes.with_capacity(4096)
+    let next = 0u64
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail Failed { reason: "node_exporter port deadline" } }
+        let count = child.read_stderr_within(mut stderr, deadline - now)?
+        if stderr.len() > 16384 {
+            fail Failed { reason: "node_exporter stderr exceeded limit" }
+        }
+        if count == 0 {
+            fail Failed { reason: "node_exporter exited before listening" }
+        }
+        let text = stderr.to_str()?
+        let lines = std.text.split(text, "\n")
+        while next + 1 < lines.len() {
+            if listening_port(lines[next]) is .Some(port) { return port }
+            next += 1
+        }
+    }
+    fail Failed { reason: "missing listener" }
+}
+
+test "textfile port parses node_exporter loopback listening lines" {
+    let logfmt_json = "{\"ts\":\"2026-12-28T12:00:00Z\",\"caller\":\"node_exporter.go:123\",\"msg\":\"Listening on\",\"address\":\"127.0.0.1:39411\"}"
+    let slog_json = "{\"time\":\"2026-12-28T12:00:00Z\",\"level\":\"INFO\",\"msg\":\"Listening on\",\"address\":\"127.0.0.1:1024\"}"
+    let reordered = "{\"address\":\"127.0.0.1:65535\",\"extra\":true,\"msg\":\"Listening on\"}"
+    assert listening_port(logfmt_json) is .Some(logfmt) && logfmt == 39411
+    assert listening_port(slog_json) is .Some(slog) && slog == 1024
+    assert listening_port(reordered) is .Some(bound) && bound == 65535
+}
+
+test "textfile port rejects unrelated, remote, malformed and multi-document lines" {
+    for bad in [
+        "",
+        "not json",
+        "[]",
+        "{\"msg\":\"Starting node_exporter\",\"address\":\"127.0.0.1:39411\"}",
+        "{\"msg\":\"Listening on\"}",
+        "{\"msg\":\"Listening on\",\"address\":\"[::1]:39411\"}",
+        "{\"msg\":\"Listening on\",\"address\":\"localhost:39411\"}",
+        "{\"msg\":\"Listening on\",\"address\":\"127.0.0.1:0\"}",
+        "{\"msg\":\"Listening on\",\"address\":\"127.0.0.1:1\"}",
+        "{\"msg\":\"Listening on\",\"address\":\"127.0.0.1:65536\"}",
+        "{\"msg\":\"Listening on\",\"address\":\"127.0.0.1:\"}",
+        "{\"msg\":\"Listening on\",\"address\":\"127.0.0.1:012\"}",
+        "{\"msg\":\"Listening on\",\"address\":\"127.0.0.1:12a\"}",
+        "{\"msg\":\"Listening on\",\"address\":\"127.0.0.1:+12\"}",
+        "{\"msg\":\"Listening on\",\"address\":\"127.0.0.1:39411x\"}",
+        "{\"msg\":\"Listening on\",\"address\":39411}",
+        "{\"msg\":\"Listening on\",\"address\":\"127.0.0.1:39411\"}{\"msg\":\"Listening on\",\"address\":\"127.0.0.1:39412\"}",
+        "{\"msg\":\"Listening on\",\"address\":\"127.0.0.1:39411\"} trailing"
+    ] {
+        assert listening_port(bad) is .None
+    }
+}
