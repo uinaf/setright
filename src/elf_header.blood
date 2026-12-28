@@ -1,0 +1,141 @@
+namespace lab
+
+priv fn elf_le16(image: [u8], at: u64) -> u64 {
+    image[at].to_u64() + image[at + 1].to_u64() * 256
+}
+
+priv fn elf_le32(image: [u8], at: u64) -> u64 {
+    elf_le16(image, at) + elf_le16(image, at + 2) * 65536
+}
+
+priv fn elf_le64(image: [u8], at: u64) -> u64 {
+    elf_le32(image, at) + elf_le32(image, at + 4) * 4294967296
+}
+
+// Trusted Linux x86_64 ELF64 little-endian executables and PIEs.
+fn x86_64_elf(image: [u8]) -> bool {
+    let len = image.len()
+    if len < 64 { return false }
+    if image[0] != 127 || image[1] != 69 || image[2] != 76 || image[3] != 70 { return false }
+    if image[4] != 2 || image[5] != 1 || image[6] != 1 { return false }
+    if image[7] != 0 && image[7] != 3 { return false }
+    if image[8] != 0 { return false }
+    for i in 9u64..16 {
+        if image[i] != 0 { return false }
+    }
+    let etype = elf_le16(image, 16)
+    if etype != 2 && etype != 3 { return false }
+    if elf_le16(image, 18) != 62 || elf_le32(image, 20) != 1 || elf_le32(image, 48) != 0 { return false }
+    let entry = elf_le64(image, 24)
+    if entry == 0 { return false }
+    let phoff = elf_le64(image, 32)
+    let phentsize = elf_le16(image, 54)
+    let phnum = elf_le16(image, 56)
+    if elf_le16(image, 52) != 64 || phentsize != 56 || phnum == 0 || phnum > 1024 { return false }
+    if phoff < 64 || phoff % 8 != 0 || phoff > len { return false }
+    if phnum > (len - phoff) / 56 { return false }
+    let mapped = false
+    for i in 0u64..phnum {
+        let at = phoff + i * 56
+        if elf_le32(image, at) != 1 { continue }
+        let flags = elf_le32(image, at + 4)
+        let offset = elf_le64(image, at + 8)
+        let vaddr = elf_le64(image, at + 16)
+        let filesz = elf_le64(image, at + 32)
+        let memsz = elf_le64(image, at + 40)
+        let align = elf_le64(image, at + 48)
+        if filesz > memsz || offset > len || filesz > len - offset { return false }
+        if vaddr > 18446744073709551615u64 - memsz { return false }
+        // Linux maps file-backed segments at page granularity even for small p_align.
+        if vaddr % 4096 != offset % 4096 { return false }
+        if align > 1 && ((align & (align - 1)) != 0 || vaddr % align != offset % align) { return false }
+        if (flags & 1) != 0 && entry >= vaddr && entry - vaddr < filesz { mapped = true }
+    }
+    mapped
+}
+
+priv fn elf_put(mut image: Vec<u8>, at: u64, value: u64, width: u64) {
+    let divisor = 1u64
+    for i in 0u64..width {
+        image[at + i] = ((value / divisor) % 256).to_u8()
+        if i + 1 < width { divisor = divisor * 256 }
+    }
+}
+
+priv fn elf_sample() -> Vec<u8> {
+    let image: Vec<u8> = []
+    for _ in 0u64..136 { image.push(0u8) }
+    image[0] = 127
+    image[1] = 69
+    image[2] = 76
+    image[3] = 70
+    elf_put(mut image, 4, 2, 1)
+    elf_put(mut image, 5, 1, 1)
+    elf_put(mut image, 6, 1, 1)
+    elf_put(mut image, 16, 3, 2)
+    elf_put(mut image, 18, 62, 2)
+    elf_put(mut image, 20, 1, 4)
+    elf_put(mut image, 24, 4194424, 8)
+    elf_put(mut image, 32, 64, 8)
+    elf_put(mut image, 52, 64, 2)
+    elf_put(mut image, 54, 56, 2)
+    elf_put(mut image, 56, 1, 2)
+    elf_put(mut image, 64, 1, 4)
+    elf_put(mut image, 68, 5, 4)
+    elf_put(mut image, 72, 120, 8)
+    elf_put(mut image, 80, 4194424, 8)
+    elf_put(mut image, 96, 16, 8)
+    elf_put(mut image, 104, 16, 8)
+    elf_put(mut image, 112, 8, 8)
+    move image
+}
+
+test "x86_64_elf accepts Linux PIE and fixed x86_64 executables" {
+    let pie = elf_sample()
+    assert x86_64_elf(pie.view_of())
+    let fixed = elf_sample()
+    elf_put(mut fixed, 16, 2, 2)
+    assert x86_64_elf(fixed.view_of())
+    let gnu = elf_sample()
+    elf_put(mut gnu, 7, 3, 1)
+    assert x86_64_elf(gnu.view_of())
+    let edge = elf_sample()
+    elf_put(mut edge, 24, 4194439, 8)
+    assert x86_64_elf(edge.view_of())
+}
+
+test "x86_64_elf rejects malformed headers, foreign files and unsafe program tables" {
+    let base = elf_sample()
+    let short: Vec<u8> = []
+    for i in 0u64..63 { short.push(base[i]) }
+    assert !x86_64_elf(short.view_of())
+
+    let magic = elf_sample()
+    magic[0] = 0
+    assert !x86_64_elf(magic.view_of())
+    for case in [
+        [4u64, 1u64, 1u64], [5, 2, 1], [6, 0, 1], [7, 9, 1], [8, 1, 1], [9, 1, 1],
+        [16, 1, 2], [18, 183, 2], [20, 2, 4], [24, 0, 8], [52, 52, 2], [54, 32, 2],
+        [48, 1, 4], [56, 0, 2], [56, 2000, 2], [56, 65535, 2], [32, 32, 8], [32, 68, 8],
+        [32, 128, 8], [64, 4, 4], [68, 4, 4], [72, 130, 8], [72, 18446744073709551608, 8],
+        [80, 18446744073709551608, 8], [96, 17, 8], [96, 32, 8], [104, 8, 8],
+        [24, 4194440, 8], [24, 4194456, 8], [112, 3, 8], [112, 8388608, 8],
+        [72, 112, 8]
+    ] {
+        let image = elf_sample()
+        elf_put(mut image, case[0], case[1], case[2])
+        assert !x86_64_elf(image.view_of())
+    }
+
+    let bss = elf_sample()
+    elf_put(mut bss, 96, 8, 8)
+    elf_put(mut bss, 24, 4194436, 8)
+    assert !x86_64_elf(bss.view_of())
+
+    let later = elf_sample()
+    for _ in 0..56 { later.push(0u8) }
+    elf_put(mut later, 56, 2, 2)
+    elf_put(mut later, 120, 1, 4)
+    elf_put(mut later, 128, 500, 8)
+    assert !x86_64_elf(later.view_of())
+}

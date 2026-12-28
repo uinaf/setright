@@ -25,6 +25,8 @@ Keep the revision, commands, failures and evidence paths together. Report skippe
 ## Agent commands
 
 Build with `blood --db .lab/store build agent.main -o .lab/setright`.
+On Linux x86_64, run `blood --db .lab/store run -- linux-switch` to exercise
+activation, rollback and interruption with disposable ELF fixtures.
 Run `.lab/setright --help` for the command contract. To exercise that binary on disposable
 fixtures, including lost output after commit, run:
 

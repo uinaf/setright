@@ -123,8 +123,10 @@ The name alone cannot establish ownership. Never delete files by pattern.
 Never use an installed program as a fixture. Executable commands refuse any root
 containing `desired.json`, even a dangling link. Preserve mixed roots for review.
 Use a separate private `0700` directory
-relative to the checkout. Stage trusted `0700` Mach-O executables no larger than
-64 MiB. Each must include arm64 code. Name each release `v` followed by 1–31 digits.
+relative to the checkout. Stage trusted `0700` executables no larger than
+64 MiB. Use arm64 Mach-O on Apple silicon Macs and x86_64 ELF on Linux x86_64.
+Verify the source and digest yourself before staging. The header check only
+tests compatibility. Name each release `v` followed by 1–31 digits.
 Setright hashes the bytes and
 runs `--version` with an empty environment, a three-second timeout and a 1024-byte limit per output stream.
 The header check does not authenticate the program. The probe must tolerate repeated execution.
