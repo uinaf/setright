@@ -89,6 +89,59 @@ priv fn recover_rollout(fault: str, limit: str = "")
     std.sys.Stdio.write_out("$trial: host one and second cache preserved; third untouched until fresh approval\n")?
 }
 
+priv fn archive_cut_disk(root: str, slots: Vec<str>) -> ProjectDisk
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    ProjectDisk {
+        first: project_host_disk(root, "atlas", slots, true)?,
+        second: project_host_disk(root, "beacon", slots, false, true)?,
+        excluded: project_host_disk(root, "cipher", slots, false)?
+    }
+}
+
+priv fn recover_archive()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let root = ".lab/inventory-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.Stdio.eprintln("archive evidence on failure: $root")
+    let slots: Vec<str> = ["catalog", "blobs", "pages"]
+    prepare_project(root, slots)?
+    let inventory = project_inventory("[\"catalog\",\"blobs\",\"pages\"]")
+    std.sys.write_text("$root/inventory.json", inventory)?
+    let before = project_disk(root, slots, [])?
+    let key = project_key(project_call(root, "archive preview", false)?.fingerprint, "archive preview")?
+    let cmd = std.sys.command(".lab/rollout-cut")
+    cmd.args = ["kill", root.clone(), key.clone(), "group:north", "beacon", "blobs", "objects"]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(out.status == .Signal(9) && !out.timed_out && !out.truncated &&
+        out.stdout.len() == 0 && out.stderr.len() == 0, "missed archive publication cut")?
+    let cut = archive_cut_disk(root, slots)?
+    expect(cut.excluded == before.excluded, "archive cut touched excluded host")?
+    let stale = project_call(root, "archive retry", false, key)?
+    expect(stale.result == "refused" && stale.cause == "stale_plan" && stale.completed == 0 &&
+        stale.next == "plan" && stale.fingerprint is .None && archive_cut_disk(root, slots)? == cut,
+        "stale archive retry changed disk")?
+    let fresh = project_call(root, "archive replan", false)?
+    let next = project_key(fresh.fingerprint, "archive replan")?
+    expect(next != key && fresh.result == "change_required" && archive_cut_disk(root, slots)? == cut,
+        "archive replan lost progress")?
+    let done = project_call(root, "archive completion", false, next)?
+    expect(done.result == "applied" && done.next == "done" && done.completed == 2 && done.hosts.len() == 2 &&
+        done.hosts[1].batch.steps.len() == 3, "archive completion")?
+    project_check_batch(done.hosts[0], "atlas", slots, true, "current", "no")?
+    let steps = done.hosts[1].batch.steps
+    expect(steps[0].published == "no" && steps[1].published == "no" && steps[2].published == "yes" &&
+        steps[2].slot == "pages", "wrong resumed archive publication")?
+    let final = project_disk(root, slots, ["atlas", "beacon"])?
+    expect(final.first == cut.first && final.excluded == cut.excluded, "archive completion changed peers")?
+    // Host, catalog and blobs precede the pages directory in the disk witness.
+    for i in 0u64..7 { expect(final.second[i] == cut.second[i], "rewrote archive prefix")? }
+    std.sys.Fs.remove_tree(root)?
+    std.sys.Stdio.write_out("archive: killed after beacon objects; stale approval refused; only pages published on resume\n")?
+}
+
 pub fn recovery.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed, InvalidProfile } {
     provide { std.sys.Host, std.os.Libc } {
         let args = std.os.args()
@@ -100,6 +153,7 @@ pub fn recovery.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Fai
                 recover_rollout("drift")?
                 recover_rollout("kill", "2")?
                 recover_rollout("drift", "2")?
+                recover_archive()?
             }
         } catch {
             Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }

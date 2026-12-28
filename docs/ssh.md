@@ -57,6 +57,10 @@ the checkout. Never reuse a socket from an earlier invocation.
 Choose one to eight distinct slots. The runner reserves `batch`. Supply the
 ordered list to install, plan and apply. The [archive example](../examples/src/ssh_archive.blood)
 uses `catalog blobs pages` with the same binaries.
+Its interruption trial kills the controller after the remote runner confirms
+publication but before the caller receives a reply. The lab audits the result
+and checks that a fresh plan leaves disk unchanged. This cut happens after the
+SSH session closes. It does not simulate a network partition.
 
 Install creates `setright` in the `tester` account's home, copies `.lab/batch`
 and each slot's declaration, then compares SHA-256 digests. Use a fresh target for
