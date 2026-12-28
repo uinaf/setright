@@ -117,6 +117,15 @@ host's `facts`. On an uncertain reply or inventory change, it stops early.
 followed by a connection cleanup failure. On `review`, stop. Facts accept
 neither `--limit` nor `--plan` and never grant approval.
 
+[`eligible_workers`](../examples/src/condition.blood) takes a typed worker
+inventory, an exact selector and the original `remote-rollout facts` output
+(up to 4096 bytes, including the final newline). It validates every worker,
+then returns roles only if every selected name appears in order with a
+successful Linux x86_64 observation. One incompatible or missing host stops
+the entire selection. This condition grants no approval. It cannot establish
+that a saved report is fresh, came from the intended machines or proves ABI
+compatibility.
+
 ## Approve an ordered SSH rollout
 
 The [rollout fixture](../examples/src/remote_rollout_lab.blood) renders group

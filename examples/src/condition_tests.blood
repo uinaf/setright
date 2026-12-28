@@ -1,0 +1,107 @@
+namespace example
+
+priv fn condition_input() -> WorkerInventory {
+    WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [WorkerGroup { name: "web", settings: Settings { workers: .Some(4) } },
+            WorkerGroup { name: "db" }],
+        hosts: [WorkerHost { name: "z", group: "web" }, WorkerHost { name: "b", group: "db" },
+            WorkerHost { name: "a", group: "web", settings: Settings { port: .Some(9090) } }]
+    }
+}
+
+priv fn condition_host(name: str, system: str = "Linux", arch: str = "x86_64") -> str {
+    "{\"name\":\"$name\",\"attempted\":true,\"result\":\"observed\",\"cause\":\"none\",\"facts\":{\"system\":\"$system\",\"architecture\":\"$arch\"}}"
+}
+
+priv fn condition_reply(count: u64, hosts: str) -> str {
+    "{\"version\":1,\"result\":\"observed\",\"cause\":\"none\",\"next\":\"done\",\"fingerprint\":null,\"completed\":$count,\"hosts\":[$hosts],\"stopped_batch\":null}\n"
+}
+
+priv fn condition_refused(selector: str, raw: str) -> bool {
+    let result: Option<Vec<RenderedHost>> = try eligible_workers(condition_input(), selector, raw)
+    result is .None
+}
+
+test "worker facts select exact roles in inventory order" {
+    let z = condition_host("z")
+    let b = condition_host("b")
+    let a = condition_host("a")
+    let all = eligible_workers(condition_input(), "all", condition_reply(3, "$z,$b,$a"))?
+    let web = eligible_workers(condition_input(), "group:web", condition_reply(2, "$z,$a"))?
+    let db = eligible_workers(condition_input(), "host:b", condition_reply(1, b))?
+    assert all.len() == 3 && all[0].name == "z" && all[1].name == "b" && all[2].name == "a"
+    assert web.len() == 2 && web[0].name == "z" && web[1].name == "a"
+    assert db.len() == 1 && db[0].name == "b"
+    assert web[0].port == 8080 && web[0].role.config ==
+        "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:8080\\nworkers=4\\n\"}"
+    assert web[1].port == 9090 && web[1].role.config ==
+        "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:9090\\nworkers=4\\n\"}"
+    assert db[0].port == 8080 && db[0].role.config ==
+        "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:8080\\nworkers=2\\n\"}"
+    for host in all { assert host.role.cache == "{\"kind\":\"directory\",\"name\":\"cache\"}" }
+}
+
+test "worker facts reject partial, extra, reordered, duplicate and mixed selections" {
+    let z = condition_host("z")
+    let b = condition_host("b")
+    let a = condition_host("a")
+    for raw in [condition_reply(1, z), condition_reply(3, "$z,$b,$a"),
+        condition_reply(2, "$a,$z"), condition_reply(2, "$z,$z"), condition_reply(2, "$z,$b"),
+        condition_reply(1, "$z,$a"), condition_reply(3, "$z,$a")] {
+        assert condition_refused("group:web", raw)
+    }
+    for last in [condition_host("a", "Linux", "aarch64"), condition_host("a", "Darwin"),
+        condition_host("a", "Linux", ""), condition_host("a", "linux")] {
+        assert condition_refused("group:web", condition_reply(2, "$z,$last"))
+    }
+    for selector in ["", "web", "group:", "host:", "group:missing", "host:missing", "host:b "] {
+        assert condition_refused(selector, condition_reply(1, b))
+        assert condition_refused(selector, condition_reply(0, ""))
+    }
+    assert condition_refused("host:b", condition_reply(1, a))
+}
+
+test "worker facts require canonical successful controller and host fields" {
+    let b = condition_host("b")
+    let tail = "\"completed\":1,\"hosts\":[$b],\"stopped_batch\":null"
+    let status = "\"result\":\"observed\",\"cause\":\"none\",\"next\":\"done\""
+    let json = "{\"version\":1,$status,\"fingerprint\":null,$tail}"
+    let raw = "$json\n"
+    assert raw == condition_reply(1, b)
+    for bad in ["", "{", json, "$json\r\n", "$raw\n", " $raw", "$raw$raw",
+        "${std.text.repeat(" ", 4097u64 - raw.len())}$raw",
+        "{\"version\":2,$status,\"fingerprint\":null,$tail}\n",
+        "{\"version\":1,\"result\":\"incomplete\",\"cause\":\"none\",\"next\":\"done\",\"fingerprint\":null,$tail}\n",
+        "{\"version\":1,\"result\":\"observed\",\"cause\":\"transport\",\"next\":\"done\",\"fingerprint\":null,$tail}\n",
+        "{\"version\":1,\"result\":\"observed\",\"cause\":\"none\",\"next\":\"review\",\"fingerprint\":null,$tail}\n",
+        "{\"version\":1,$status,\"fingerprint\":\"${"a".repeat(64)}\",$tail}\n",
+        "{\"version\":1,$status,\"fingerprint\":null,\"completed\":1,\"hosts\":[$b],\"stopped_batch\":{}}\n",
+        "{\"version\":1,$status,\"fingerprint\":null,\"extra\":true,$tail}\n",
+        "{\"version\":1,$status,\"fingerprint\":null,\"completed\":1,$tail}\n",
+        "{$status,\"version\":1,\"fingerprint\":null,$tail}\n"] {
+        assert condition_refused("host:b", bad)
+    }
+    let facts = "\"facts\":{\"system\":\"Linux\",\"architecture\":\"x86_64\"}"
+    let host = "\"name\":\"b\",\"attempted\":true,\"result\":\"observed\",\"cause\":\"none\""
+    for bad in ["{\"name\":\"b\",\"attempted\":false,\"result\":\"observed\",\"cause\":\"none\",$facts}",
+        "{\"name\":\"b\",\"attempted\":true,\"result\":\"refused\",\"cause\":\"none\",$facts}",
+        "{\"name\":\"b\",\"attempted\":true,\"result\":\"observed\",\"cause\":\"transport\",$facts}",
+        "{$host}", "{$host,\"facts\":null}", "{$host,\"facts\":{\"system\":\"Linux\"}}",
+        "{$host,\"audit\":{},$facts}", "{$host,$facts,\"extra\":0}",
+        "{$host,\"facts\":{\"system\":\"Linux\",\"architecture\":\"x86_64\",\"extra\":0}}"] {
+        assert condition_refused("host:b", condition_reply(1, bad))
+    }
+}
+
+test "worker facts cannot hide invalid excluded hosts or groups" {
+    let raw = condition_reply(1, condition_host("b"))
+    let input = condition_input()
+    input.hosts[2].settings = Settings { workers: .Some(65) }
+    let bad_host: Option<Vec<RenderedHost>> = try eligible_workers(input, "host:b", raw)
+    assert bad_host is .None
+    let other = condition_input()
+    other.groups[0].settings = Settings { port: .Some(0) }
+    let bad_group: Option<Vec<RenderedHost>> = try eligible_workers(other, "group:db", raw)
+    assert bad_group is .None
+}
