@@ -1,0 +1,113 @@
+# Local rollout experiments
+
+Use the [macOS setup](../README.md#try-a-file-and-a-directory). Run commands from
+the checkout root. Each simulated host is a private directory.
+
+The [renderer](../examples/src/render.blood) reads a [profile](../examples/profile.json)
+with two integers: `port` (1–65535) and `workers` (1–64). Preview the file declaration
+with `(cd examples && blood --db ../.lab/example-store run render.main)`.
+The quickstart expects port 9090 and four workers. Use the sandbox below to try other values.
+
+## Try a role on two local hosts
+
+The [role example](../examples/src/role.blood) uses two disposable directories as hosts.
+Each host has its own cache and worker configuration. One [runner](../src/batch.blood)
+process handles both resources per invocation. From a clean disposable checkout:
+
+```sh
+mkdir -p .lab
+blood --db .lab/store build batch.main -o .lab/batch
+(cd examples && blood --db ../.lab/example-store build role.main -o ../.lab/role)
+.lab/role
+```
+
+To keep a sandbox, edit [the profile](../examples/profile.json) and run:
+
+```sh
+SANDBOX=$(.lab/role prepare)
+.lab/batch plan "$SANDBOX" data web
+```
+
+The example prints a fresh host path on each `prepare`. Inspect the plan, set
+`FINGERPRINT` to its `fingerprint` and run:
+
+```sh
+.lab/batch apply "$SANDBOX" --plan "$FINGERPRINT" data web
+cat "$SANDBOX/web/worker.conf"
+.lab/batch plan "$SANDBOX" data web
+```
+
+To supply other resources, prepare a private `0700` directory relative to the
+checkout. Give each resource a separate `0700` child directory called a slot. Put
+one `0600` `desired.json` in each slot using the [file or directory format](cli.md#files-and-directories).
+Use one to eight distinct slot names matching `[a-z][a-z0-9_-]{0,31}`.
+
+Use the same host and slot order for plan and apply.
+The runner checks every slot before changing any target. It then checks each slot
+again under its resource lock. A stale plan at preflight changes nothing. Later
+failure can leave earlier slots applied. `completed` counts verified slots during
+apply, including unchanged ones. Steps with `attempted: false` show only preflight
+observations. Read `result` and `next` even on exit 0. After lost output, plan again.
+On `review`, preserve the host and stop.
+
+Use a single controller and trusted, stable parent directories. Keep declarations
+free of secrets. This experiment runs locally, does not start the configured service
+and cannot roll back a whole host.
+
+## Select hosts from a local inventory
+
+The [inventory example](../examples/src/inventory.blood) prepares three private host
+directories. The [controller](../src/rollout.blood) runs the local role in process.
+Try the checks, then keep a fresh sandbox for your own changes:
+
+```sh
+mkdir -p .lab
+blood --db .lab/store build rollout.main -o .lab/rollout
+(cd examples && blood --db ../.lab/example-store build inventory.main -o ../.lab/inventory)
+.lab/inventory
+ROOT=$(.lab/inventory prepare)
+cat "$ROOT/inventory.json"
+.lab/rollout plan "$ROOT" group:blue
+```
+
+Review the selected hosts, their `data` and `web` declarations and the planned
+actions. Set `FINGERPRINT` to the top-level plan fingerprint. Then run:
+
+```sh
+.lab/rollout apply "$ROOT" group:blue --plan "$FINGERPRINT"
+.lab/rollout plan "$ROOT" all
+.lab/rollout plan "$ROOT" host:two
+```
+
+`one` and `three` should be current. `two` should still need changes.
+Edit a host's `web/desired.json` to try an update. A plan covers the exact
+inventory bytes, selector and ordered plans for the selected hosts.
+Use one to six hosts in `{"hosts":[{"name":"one","group":"blue"}]}`.
+Names and groups follow the [slot rules](#try-a-role-on-two-local-hosts).
+Host names must be unique. Each host needs the two slots `data` and `web`.
+`missing_declaration` at the inventory root means `inventory.json` is missing.
+Keep `inventory.json` private (`0600`, at most
+4,096 bytes) inside a `0700` root. Use one controller and stable parents.
+
+Read `result` and `next` even on exit 0. The controller checks all selected
+hosts before applying in order. A later refusal leaves completed work in place.
+`completed` counts verified hosts. For an attempted host, inspect `batch.steps`
+for partial writes. Unattempted hosts show only preflight data. Plan again after
+lost output. Stop and preserve the sandbox on `review`. This experiment manages
+files and directories only. It uses no network and starts no services.
+
+### Interrupt a rollout
+
+After building `.lab/rollout`, run the [recovery check](../examples/src/recovery.blood):
+
+```sh
+blood --db .lab/store build rollout_cut.main -o .lab/rollout-cut
+(cd examples && blood --db ../.lab/example-store build recovery.main -o ../.lab/rollout-recovery)
+.lab/rollout-recovery
+```
+
+The [fixture](../src/rollout_cut.blood) kills its own controller after creating
+the second host's cache. A separate run changes the configuration at the same
+point. Both runs must reject the old approval and leave the third host alone
+until a fresh plan is approved. This tests process death on a local filesystem.
+It gives no power-loss guarantee.
