@@ -213,7 +213,7 @@ The processes share a user ID. This tests the data passed between them;
 it provides no isolation from another process with that user's permissions.
 Never stage real credentials here.
 
-## Request an operator-owned file
+## Test an operator-owned file in a disposable container
 
 The [helper trial](../src/helper_lab.blood) uses a disposable Linux container
 with networking disabled, a read-only image and a private `/trial` tmpfs.
@@ -222,8 +222,8 @@ Only the trusted lab driver has Docker access. It reads a public request as
 container's root user. The helper has no Linux capabilities and runs only
 for the duration of a plan or an approved apply. Never install it on a host.
 
-The [display project](../.github/helper/theme.json) requests `theme`.
-The [archive project](../.github/helper/retention.json) requests `retention`.
+The [display fixture](../.github/helper/theme.json) requests `theme`.
+The [archive fixture](../.github/helper/retention.json) requests `retention`.
 Neither supplies paths, contents or commands. The operator owns `grants.json`
 and a private directory per slot. Each grant fixes the slot, filename and
 SHA-256 of the allowed file contents. The helper accepts only a regular

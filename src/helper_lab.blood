@@ -15,7 +15,8 @@ fn helper_exec(args: Vec<str>, access: FixtureAccess = .Operator) -> str
             std.text.from_utf8(out.stderr)?.contains("Permission denied"), "expected private file refusal")?
         return ""
     }
-    require(out.status == .Code(0) && out.stderr.is_empty(), "helper fixture command failed: ${args[0]}")?
+    require(out.status == .Code(0) && out.stderr.is_empty(),
+        "helper fixture command failed: ${args[0]} status=${out.status} stderr_bytes=${out.stderr.len()}")?
     std.text.from_utf8(out.stdout)?
 }
 
@@ -64,9 +65,16 @@ priv fn helper_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
         HelperGrant { destination: "retention", slot: "archive", name: "days", sha256: digest("14\n") }
     ]
     std.sys.write_text("$root/grants.json", "{\"grants\":${std.json.encode(grants)}}")?
+    std.sys.write_text("$root/limited.json", "{\"grants\":[${std.json.encode(grants[0])}]}")?
+    grants[0].destination = "retention"
+    grants[1].destination = "theme"
+    std.sys.write_text("$root/swapped.json", "{\"grants\":${std.json.encode(grants)}}")?
     std.sys.write_text("$root/display", r#"{"kind":"file","name":"palette.conf","text":"ink"}"#)?
     std.sys.write_text("$root/archive", r#"{"kind":"file","name":"days","text":"14\n"}"#)?
     std.sys.write_text("$root/changed", r#"{"kind":"file","name":"palette.conf","text":"old"}"#)?
+    std.sys.write_text("$root/renamed", r#"{"kind":"file","name":"other","text":"ink"}"#)?
+    std.sys.write_text("$root/mode", r#"{"kind":"file","name":"palette.conf","mode":"0600","text":"ink"}"#)?
+    std.sys.write_text("$root/directory", r#"{"kind":"directory","name":"palette.conf"}"#)?
     std.sys.write_text("$root/old", "old")?
 }
 
@@ -85,17 +93,35 @@ priv fn exercise_helper() needs { std.sys.Process, std.sys.Stdio }
     let b = helper_snapshot("archive", "days", .None)?
     let first = helper_key(theme, .create_file)?
     let second = helper_key(retention, .create_file)?
+    let _ = helper_exec(["/usr/bin/test", "!", "-x", "/operator-helper"], .Project)?
+    let _ = helper_exec(["/usr/bin/test", "!", "-w", "/trial"], .Project)?
     helper_refused(["apply", theme.clone()], .invalid_input)?
     for bad in [r#"{"destination":"unknown"}"#, r#"{"destination":"../display"}"#,
         r#"{"destination":"theme","path":"other"}"#] {
         helper_refused(["apply", bad.clone(), "--plan", first.clone()], .invalid_input)?
     }
     helper_refused(["apply", retention.clone(), "--plan", first.clone()], .stale_plan)?
+    // Only the peer's grant disappears. The selected file plan remains identical.
+    let _ = helper_exec(["install", "-m", "600", "/fixtures/limited.json", "grants.json"])?
+    helper_refused(["apply", theme.clone(), "--plan", first.clone()], .stale_plan)?
+    helper_refused(["plan", retention.clone()], .invalid_input)?
+    let _ = helper_exec(["install", "-m", "600", "/fixtures/old", "grants.json"])?
+    helper_refused(["plan", theme.clone()], .unsafe_state)?
+    let _ = helper_exec(["install", "-m", "600", "/fixtures/swapped.json", "grants.json"])?
+    let remapped = helper_reply(["plan", theme.clone()])?
+    require(remapped.target == "days" && remapped.result == .change_required &&
+        remapped.published == .no && remapped.fingerprint is .Some(_), "operator remap ignored")?
+    helper_refused(["apply", retention.clone(), "--plan", first.clone()], .stale_plan)?
+    let _ = helper_exec(["install", "-m", "600", "/fixtures/grants.json", "grants.json"])?
+    require(helper_key(theme, .create_file)? == first, "original grant was not restored")?
     require(helper_snapshot("display", "palette.conf", .None)? == a &&
         helper_snapshot("archive", "days", .None)? == b, "refusal changed a slot")?
-    let _ = helper_exec(["install", "-m", "600", "/fixtures/changed", "display/desired.json"])?
-    helper_refused(["apply", theme.clone(), "--plan", first.clone()], .unsafe_state)?
-    let _ = helper_snapshot("display", "palette.conf", .None)?
+    for bad in ["changed", "renamed", "mode", "directory"] {
+        let _ = helper_exec(["install", "-m", "600", "/fixtures/$bad", "display/desired.json"])?
+        let saved = helper_snapshot("display", "palette.conf", .None)?
+        helper_refused(["apply", theme.clone(), "--plan", first.clone()], .unsafe_state)?
+        require(helper_snapshot("display", "palette.conf", .None)? == saved, "changed $bad declaration")?
+    }
     let _ = helper_exec(["install", "-m", "600", "/fixtures/display", "display/desired.json"])?
     let _ = helper_exec(["install", "-m", "600", "/fixtures/old", "display/palette.conf"])?
     let drift = helper_snapshot("display", "palette.conf", .Some("old"))?
@@ -117,7 +143,7 @@ priv fn exercise_helper() needs { std.sys.Process, std.sys.Stdio }
     require(helper_snapshot("display", "palette.conf", .Some("ink"))? == ready &&
         helper_snapshot("archive", "days", .Some("14\n"))? == peer, "repeat changed disk")?
     let _ = helper_exec(["cat", "/trial/display/palette.conf"], .Denied)?
-    std.sys.Stdio.write_out("operator helper: two requests; missing, cross-slot, unsafe and stale approvals refused; replacement, creation and unchanged repeats verified\n")?
+    std.sys.Stdio.write_out("operator helper: remap verified; missing, cross-slot, unsafe, grant-only and target drift refused; replacement, creation and unchanged repeats verified\n")?
 }
 
 pub fn helper_lab.main() fails { std.sys.IoError, std.Malformed, Rejected } {
