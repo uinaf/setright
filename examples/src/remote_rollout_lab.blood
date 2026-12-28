@@ -1,7 +1,10 @@
 namespace example
 
 @derive(std.Json)
-struct RemoteHostReply { name: str, attempted: bool, result: str, cause: str }
+struct RemoteHostReply {
+    name: str, attempted: bool, result: str, cause: str,
+    @std.Json(omit_empty) audit: Option<Observations> = .None
+}
 
 @derive(std.Json)
 struct RemoteRolloutReply {
@@ -36,7 +39,7 @@ priv fn judge_fleet(reply: RemoteRolloutReply, selection: Selection, phase: Flee
         let expected = if failed && phase == .Lost { "incomplete" } else if failed { "refused" }
             else if !selection.changes.contains(host.name) { "current" }
             else if attempted { "applied" } else { "change_required" }
-        expect(host.name == selection.names[i] && host.attempted == attempted && host.result == expected &&
+        expect(host.audit is .None && host.name == selection.names[i] && host.attempted == attempted && host.result == expected &&
             host.cause == (if failed { cause } else { "none" }), "$phase: wrong host report at $i")?
     }
     let plan = phase == .Preview || phase == .Verify
@@ -143,6 +146,42 @@ priv fn fleet_disk(role: Role, digest: str, configs: (str, str, str)) -> Vec<str
     [snapshot("node1", role, one, digest)?, snapshot("node2", role, two, digest)?, snapshot("node3", role, three, digest)?]
 }
 
+priv fn audited(name: str, declaration: AuditState, resources: AuditState) -> RemoteHostReply {
+    let current = declaration == .current && resources == .current
+    RemoteHostReply { name: name.clone(), attempted: true, result: if current { "current" } else { "change_required" },
+        cause: "none", audit: .Some(Observations { declaration, resources }) }
+}
+
+priv fn audit_json(hosts: Vec<RemoteHostReply>, result: str, next: str) -> str {
+    std.json.encode(RemoteRolloutReply { version: 1, result: result.clone(), cause: "none", next: next.clone(),
+        fingerprint: .None, completed: hosts.len(), hosts: hosts.clone() })
+}
+
+test "a confirmed resource mismatch counts without issuing an approval" {
+    let expected = audit_json([audited("node1", .current, .change_required)], "change_required", "plan")
+    assert expected == "{\"version\":1,\"result\":\"change_required\",\"cause\":\"none\",\"next\":\"plan\",\"fingerprint\":null,\"completed\":1,\"hosts\":[{\"name\":\"node1\",\"attempted\":true,\"result\":\"change_required\",\"cause\":\"none\",\"audit\":{\"declaration\":\"current\",\"resources\":\"change_required\"}}],\"stopped_batch\":null}"
+}
+
+priv fn fleet_audit(selector: str, names: Vec<str>, hosts: Vec<RemoteHostReply>, result: str, next: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let before: Vec<u64> = []
+    for name in names {
+        let (logins, _) = ssh_counts(name)?
+        before.push(logins)
+    }
+    let raw = capture(".lab/remote-rollout", ["audit", selector.clone()], "audit $selector")?
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let (after, _) = ssh_counts(name)?
+        let expected = before[i]
+        for host in hosts { if host.name == name { expected += 1 } }
+        expect(after == expected, "audit $selector: unexpected SSH login count for $name")?
+    }
+    let expected = audit_json(hosts, result, next)
+    expect(raw == "$expected\n", "audit $selector: expected $expected")?
+    std.sys.Stdio.write_out("audit $selector: $result, observations and login counts verified\n")?
+}
+
 priv fn verify_fleet() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
     let path = ".lab/fleet/inventory.json"
@@ -174,6 +213,10 @@ priv fn verify_fleet() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     let good = "listen=127.0.0.1:8080\nworkers=2\n"
     let pair = fleet_disk(role, digest, (good.clone(), good.clone(), ""))?
     expect(pair[2] == initial[2], "web changed node3")?
+    fleet_audit(web.selector, names, [
+        audited("node1", .current, .current), audited("node2", .current, .current)
+    ], "current", "done")?
+    expect(fleet_disk(role, digest, (good.clone(), good.clone(), ""))? == pair, "web audit changed disk")?
     let remaining = Selection { selector: "all", names: names.clone(), changes: ["node3"] }
     let last = fleet_command(remaining, .Preview, "")?
     let _ = fleet_command(remaining, .Publish, last)?
@@ -340,8 +383,20 @@ priv fn verify_revision_waves(original: Role, digest: str, all: Selection, live:
     for i in 0u64..2 {
         let after = snapshot(all.names[i], original, next_live, digest)?
         unchanged_except_web_file(published[i], after, "desired.json")?
+        published[i] = move after
     }
     expect(snapshot("node3", edited, next_live, digest)? == published[2], "lost revision reply touched node3")?
+    fleet_audit(all.selector, all.names, [
+        audited("node1", .current, .change_required),
+        audited("node2", .current, .change_required),
+        audited("node3", .change_required, .current)
+    ], "change_required", "plan")?
+    for i in 0u64..all.names.len() {
+        let host = all.names[i]
+        let after = if i == 2 { snapshot(host, edited, next_live, digest)? }
+            else { snapshot(host, original, next_live, digest)? }
+        expect(after == published[i], "audit after lost revision changed $host")?
+    }
     std.sys.Stdio.write_out("lost revision reply: one confirmed, two declarations changed, node3 untouched; review\n")?
 }
 
