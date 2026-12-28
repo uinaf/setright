@@ -1,0 +1,83 @@
+namespace example
+
+// Blood looks for ld.lld beside the resolved driver.
+fn stage_llvm_probes(bin: str, trusted: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(bin, 448)?
+    std.sys.Fs.symlink(trusted, "$bin/operator")?
+    for tool in ["clang", "ld.lld"] {
+        std.sys.Fs.create_dir_mode("$bin/$tool-work", 448)?
+        let path = "$bin/$tool"
+        let _ = std.sys.Fs.copy_file(std.sys.Process.self_path()?, path)?
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 448)?
+    }
+}
+
+priv fn build_output(args: Vec<str>) -> Option<str> {
+    for arg in args {
+        if arg == "-###" || arg == "--version" || arg == "-dumpmachine" ||
+            arg == "/dev/null" || arg.starts_with("-print-") { return .None }
+    }
+    for i in 1u64..args.len() {
+        if args[i - 1] == "-o" && args[i] != "-" {
+            return .Some(args[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn argument(text: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    move bytes
+}
+
+fn forward_llvm_probe(exe: str, args: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failed } {
+    let tool = if exe.ends_with("/clang") { "clang" }
+        else if exe.ends_with("/ld.lld") { "ld.lld" }
+        else { return false }
+    let bin = std.path.parent_in(.Posix, exe) catch {
+        _ => fail Failed { reason: "missing LLVM probe directory" }
+    }
+    let trusted = std.sys.Fs.read_link("$bin/operator")?
+    expect(trusted.starts_with("/"), "relative LLVM directory")?
+    let argv: Vec<std.bytes.Bytes> = [argument("$trusted/$tool")]
+    for arg in args { argv.push(argument(arg)) }
+    let status = std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false
+    })?
+    let .Code(code) = status else { fail Failed { reason: "$tool terminated by signal" } }
+    if code != 0 { std.sys.Process.exit(code); return true }
+    if build_output(args) is .Some(output) {
+        let file = std.sys.Fs.lstat(output)?
+        if file.kind == .File && file.len > 0 {
+            std.sys.write_text("$bin/$tool-work/${std.sys.Process.pid()}", "$tool\n")?
+        }
+    }
+    true
+}
+
+fn verify_llvm_work(bin: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    for tool in ["clang", "ld.lld"] {
+        let receipts = std.sys.Fs.list("$bin/$tool-work")?
+        expect(!receipts.is_empty(), "$bin: no $tool build output")?
+        for entry in receipts {
+            let _ = read_file("$bin/$tool-work/${entry.name}", "$tool\n")?
+        }
+    }
+    std.sys.Stdio.write_out("$bin: clang and ld.lld produced build output\n")?
+}
+
+test "LLVM discovery and dry runs do not count as build work" {
+    assert build_output(["--version"]) is .None
+    assert build_output(["-dumpmachine"]) is .None
+    assert build_output(["-print-prog-name=ld.lld"]) is .None
+    assert build_output(["-###", "-v", "-o", "probe", "module.o"]) is .None
+    assert build_output(["-o", "/dev/null", "probe.o"]) is .None
+    assert build_output(["-c", "module.ll", "-o", "module.o"]) == .Some("module.o")
+    assert build_output(["-o", "hello", "module.o"]) == .Some("hello")
+}

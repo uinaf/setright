@@ -171,12 +171,36 @@ Installing system tools and configuring a login account remain separate work.
 The [toolchain trial](../examples/src/toolchain_lab.blood) uses the same
 disposable checkout and `.lab/batch`. Keep the pinned Blood 0.0.24 archive
 at `.lab/compiler.tar.gz`. Only use the official macOS arm64 or Linux
-x86_64 archive. Run:
+x86_64 archive. Build the trial:
 
 ```sh
 (cd examples && blood --db ../.lab/example-store build toolchain_lab.main -o ../.lab/toolchain-lab)
-.lab/toolchain-lab
 ```
+
+On macOS, run `.lab/toolchain-lab`. On Debian, the operator supplies a
+trusted absolute LLVM binary directory and the expected Clang and LLD
+major versions. For the [offline Debian trial](../.github/workflows/workspace.yml):
+
+```sh
+.lab/toolchain-lab /usr/lib/llvm-16/bin 16 16
+```
+
+The lab runs `clang --version` and `ld.lld --version` from that directory
+before creating either project. It checks the first line of each Debian
+banner. It also tries a missing tool and a wrong major for each prerequisite
+and checks that the project directory stays empty. Keep the tools and
+directory stable throughout the run. The operator is responsible for the
+origin of those binaries.
+
+Each Debian build (north, south and the cold north rebuild) gets a fresh
+directory of [Blood forwarders](../examples/src/toolchain_probe.blood) ahead
+of `/usr/bin:/bin` on `PATH`. The build sets `BLOOD_CC` to the absolute
+Clang forwarder so a newer system Clang cannot take precedence.
+The forwarders pass the original arguments to the
+operator's `clang` and `ld.lld`. Each build must leave a separate receipt
+for each tool after a successful call with a nonempty regular output file.
+Version queries and dry runs don't count. The staged workspace trial keeps
+its original search path.
 
 Each project gets `tools/blood-0.0.24`, a workspace and a private build
 home. The lab checks the archive digest before extraction and binds approval
