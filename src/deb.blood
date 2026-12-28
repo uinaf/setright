@@ -39,32 +39,42 @@ priv fn deb_command(args: Vec<str>) -> DebReply needs { std.sys.Process, std.sys
         return DebReply {
             result: if explicit { "help" } else { "invalid_input" },
             next: if explicit { .done } else { .help },
-            help: .Some("Disposable loopback fixture only. Use trusted script-free archives and separate private roots. deb setup NAME | deb apply NAME VERSION SHA256 | deb remove NAME | deb pair-setup NAME | deb pair-apply NAME DEMO_SHA ADDON_SHA | deb pair-remove NAME. VERSION 1 or 2. Use 64 lowercase hex digits per digest. On incomplete, stop for review. Confirm the runner has exited and inspect dpkg state before retrying.")
+            help: .Some("Disposable loopback fixture only. Use trusted script-free archives and separate private roots. deb setup NAME | deb apply NAME VERSION SHA256 | deb remove NAME | deb pair-setup NAME | deb pair-apply NAME BASE_SHA DEPENDENT_SHA | deb pair-remove NAME. Keep .lab/NAME.packages.json unchanged. Select VERSION or digest order from its two entries. Use 64 lowercase hex digits per digest. On incomplete, stop for review. Confirm the runner has exited and inspect dpkg state before retrying.")
         }
     }
-    if args[0] == "apply" && input_digest(".lab/v${args[2]}.deb")? != args[3] {
-        return DebReply { result: "digest_mismatch" }
+    let file = "${args[1]}.packages.json"
+    let raw = std.text.from_utf8(std.bytes.Bytes.into_vec(read_regular(".lab/$file", 16384, .Record)?))?
+    let .Some(project) = deb_manifest(raw, args[0].starts_with("pair-")) else {
+        return DebReply { result: "invalid_input", next: .help }
+    }
+    let base = project.packages[0].archive.clone()
+    let extra = project.packages[1].archive.clone()
+    if args[0] == "apply" {
+        let .Some(archive) = version_archive(project, args[2]) else {
+            return DebReply { result: "invalid_input", next: .help }
+        }
+        if input_digest(".lab/$archive")? != args[3] { return DebReply { result: "digest_mismatch" } }
     }
     if args[0] == "pair-apply" &&
-        (input_digest(".lab/v1.deb")? != args[2] || input_digest(".lab/addon.deb")? != args[3]) {
+        (input_digest(".lab/$base")? != args[2] || input_digest(".lab/$extra")? != args[3]) {
         return DebReply { result: "digest_mismatch" }
     }
     let runner = input_digest(".lab/deb-runner")?
-    let extra = if action == "pair-setup" { "addon.deb" } else { "v2.deb" }
     let archives: Option<(str, str)> = if action == "setup" || action == "pair-setup" {
-        .Some((input_digest(".lab/v1.deb")?, input_digest(".lab/$extra")?))
+        .Some((input_digest(".lab/$base")?, input_digest(".lab/$extra")?))
     } else { .None }
     let .Some(host) = operator_endpoint(args[1], runner)? else { return DebReply { result: "invalid_input", next: .help } }
     if archives is .Some((first, second)) {
         if ssh(host, "mkdir -m 700 deb")? != "" { fail Transport {} }
-        for file in ["deb-runner", "v1.deb", extra.clone()] { upload(host, ".lab/$file", "deb/$file")? }
-        if ssh(host, "sha256sum deb/v1.deb deb/$extra")? != "$first  deb/v1.deb\n$second  deb/$extra\n" {
+        upload(host, ".lab/$file", "deb/packages.json")?
+        for name in ["deb-runner", base.clone(), extra.clone()] { upload(host, ".lab/$name", "deb/$name")? }
+        if ssh(host, "sha256sum deb/$base deb/$extra")? != "$first  deb/$base\n$second  deb/$extra\n" {
             fail Transport {}
         }
         if ssh(host, "chmod 700 deb/deb-runner")? != "" { fail Transport {} }
     }
     if ssh(host, "sha256sum deb/deb-runner")? != "$runner  deb/deb-runner\n" { fail Transport {} }
-    deb_result(args[0], ssh(host, "exec deb/deb-runner $action")?)?
+    deb_result(args[0], ssh(host, "exec deb/deb-runner ${digest(raw)} $action")?)?
 }
 
 pub fn deb.main() fails { std.sys.IoError } {
@@ -80,7 +90,7 @@ pub fn deb.main() fails { std.sys.IoError } {
     }
 }
 
-test "deb accepts only fixed package versions and action-specific replies" {
+test "deb accepts only decimal package versions and action-specific replies" {
     let sha = digest("fixture")
     assert deb_action(["pair-apply", "node3", sha.clone(), sha.clone()]) == .Some("pair-apply $sha $sha")
     assert deb_action(["pair-apply", "node3", "1", sha.clone()]) is .None

@@ -279,6 +279,30 @@ current selection returns `current` and `next: done`.
 
 ## Converge a Debian fixture over SSH
 
+Before setup, write `.lab/NAME.packages.json` as a private `0600` file.
+Setup binds the exact manifest bytes to a fresh root. Keep the file unchanged
+through purge. Use a new disposable target to change the manifest or upgrade
+from the old runner. The same binaries run the [map project](../examples/src/deb_project_lab.blood)
+and the examples below.
+
+```json
+{"packages":[
+  {"name":"atlas-base","version":"7.3","architecture":"all","archive":"atlas-base.deb",
+   "path":"usr/share/atlas-base/region","text":"north\n","depends":""},
+  {"name":"tide-map","version":"4","architecture":"all","archive":"tide-map.deb",
+   "path":"usr/share/tide-map/title","text":"deep bay\n","depends":"atlas-base (= 7.3)"}
+]}
+```
+
+The [manifest](../src/deb_manifest.blood) allows exactly two entries in 16 KiB.
+For `pair-setup`, list the dependency first and use separate payload paths.
+For `setup`, give two versions of one package with the same path, different
+contents and empty dependencies. Use decimal version components, `all` or
+`amd64`, distinct `.deb` basenames in `.lab` and literal payloads of 1–4096
+bytes under `usr/share/`. Supply trusted SHA-256 digests separately. Apply
+checks archive metadata before installation and payload bytes afterwards.
+Purge needs the manifest but can run without the archives.
+
 The [package lab](../examples/src/deb_lab.blood) builds two trusted, script-free
 `setright-demo` archives. The [controller](../src/deb.blood) copies them to each
 fresh disposable target. Run `.lab/deb setup one` once inside the fixture,

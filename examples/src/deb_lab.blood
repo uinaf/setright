@@ -19,10 +19,20 @@ fn deb_archive(version: str) -> str needs { std.sys.Fs, std.sys.Process }
     std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(archive)?))
 }
 
+fn example_packages(pair: bool) -> str {
+    let first = r#"{"name":"setright-demo","version":"1","architecture":"all","archive":"v1.deb","path":"usr/share/setright-demo/version","text":"1\n","depends":""}"#
+    let second = if pair {
+        r#"{"name":"setright-addon","version":"1","architecture":"all","archive":"addon.deb","path":"usr/share/setright-addon/version","text":"1\n","depends":"setright-demo (= 1)"}"#
+    } else {
+        r#"{"name":"setright-demo","version":"2","architecture":"all","archive":"v2.deb","path":"usr/share/setright-demo/version","text":"2\n","depends":""}"#
+    }
+    "{\"packages\":[$first,$second]}\n"
+}
+
 fn deb_reply(text: str, result: str, label: str) fails { Failed } {
     let decoded: Option<DebReply> = try std.json.decode(text)
     let .Some(reply) = move decoded else { fail Failed { reason: "$label: invalid package reply" } }
-    let next = if result == "digest_mismatch" || result == "drift" || result == "incomplete" {
+    let next = if result == "invalid_input" { "help" } else if result == "digest_mismatch" || result == "drift" || result == "incomplete" {
         "review"
     } else {
         "done"
@@ -93,7 +103,8 @@ fn unchanged_system_deb(system: str, peer: str) needs { std.sys.Process }
 
 fn direct_deb_runner(host: str, args: Vec<str>, expected: str) needs { std.sys.Process }
     fails { std.sys.IoError, std.Malformed, Failed } {
-    let argv: Vec<str> = ["/home/tester/deb/deb-runner"]
+    let raw = docker(host, ["cat", "deb/packages.json"])?
+    let argv: Vec<str> = ["/home/tester/deb/deb-runner", std.enc.hex_str(std.crypto.sha256(raw))]
     for arg in args { argv.push(arg.clone()) }
     let text = docker(host, argv)?
     expect(text == expected, "$host runner: expected $expected; got $text")?
@@ -106,10 +117,24 @@ fn deb_trial() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     let system = docker("one", ["sha256sum", "/var/lib/dpkg/status"])?
     let peer = docker("two", ["sha256sum", "/var/lib/dpkg/status"])?
     expect(first != second, "identical package digests")?
+    for name in ["one", "two"] { std.sys.write_text(".lab/$name.packages.json", example_packages(false))? }
+    std.sys.write_text(".lab/node3.packages.json", example_packages(true))?
     deb_command(["setup", "one"], "installed")?
     let initial = deb_snapshot("one", .Absent)?
     deb_command(["setup", "two"], "installed")?
     let empty = deb_snapshot("two", .Absent)?
+    unchanged_deb("one", .Absent, initial)?
+
+    deb_command(["apply", "one", "3", first.clone()], "invalid_input")?
+    std.sys.write_text(".lab/one.packages.json", "{}")?
+    deb_command(["apply", "one", "1", first.clone()], "invalid_input")?
+    std.sys.write_text(".lab/one.packages.json", "${example_packages(false)}\n")?
+    deb_command(["apply", "one", "1", first.clone()], "incomplete")?
+    std.sys.write_text(".lab/one.packages.json", example_packages(false))?
+    let _ = docker("one", ["cp", "-p", "deb/packages.json", "deb/original.json"])?
+    let _ = docker("one", ["truncate", "-s", "-1", "deb/packages.json"])?
+    direct_deb_runner("one", ["apply", "1", first.clone()], "incomplete\n")?
+    let _ = docker("one", ["mv", "deb/original.json", "deb/packages.json"])?
     unchanged_deb("one", .Absent, initial)?
 
     deb_command(["apply", "one", "1", first.clone()], "applied")?
@@ -177,6 +202,7 @@ fn deb_trial() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     unchanged_system_deb(system, peer)?
     std.sys.Stdio.write_out("dpkg state, payload, repeat identity, isolation, drift and unpacked preservation verified\n")?
     deb_pair_trial(first)?
+    deb_project_trial()?
     unchanged_deb("one", .Unpacked, unpacked)?
     unchanged_deb("two", .Altered, altered)?
     unchanged_system_deb(system, peer)?

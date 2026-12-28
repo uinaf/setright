@@ -1,0 +1,196 @@
+namespace lab
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct DebManifest { packages: Vec<DebPackage> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct DebPackage {
+    name: str, version: str, architecture: str, archive: str,
+    path: str, text: str, depends: str
+}
+
+priv fn deb_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+priv fn deb_lower(c: u8) -> bool { c >= 97 && c <= 122 }
+
+fn valid_deb_version(text: str) -> bool {
+    if text.is_empty() || text.len() > 32 { return false }
+    let parts = text.split(".")
+    for part in parts {
+        if part.is_empty() || (part.len() > 1 && part.starts_with("0")) { return false }
+        for i in 0u64..part.len() {
+            if !deb_digit(part.byte(i)) { return false }
+        }
+    }
+    true
+}
+
+priv fn deb_package_name(name: str) -> bool {
+    if name.len() < 2 || name.len() > 128 || name.starts_with("-") { return false }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if !deb_lower(c) && !deb_digit(c) && c != 45 { return false }
+    }
+    true
+}
+
+priv fn deb_component(part: str) -> bool {
+    if part.is_empty() || part.len() > 255 || part.contains("..") { return false }
+    for i in 0u64..part.len() {
+        let c = part.byte(i)
+        if deb_lower(c) || deb_digit(c) || (c >= 65 && c <= 90) { continue }
+        if i == 0 || (c != 45 && c != 46 && c != 95) { return false }
+    }
+    true
+}
+
+priv fn valid_deb_package(pkg: DebPackage) -> bool {
+    if !deb_package_name(pkg.name) || !valid_deb_version(pkg.version) { return false }
+    if pkg.architecture != "all" && pkg.architecture != "amd64" { return false }
+    if !deb_component(pkg.archive) || !deb_lower(pkg.archive.byte(0)) || !pkg.archive.ends_with(".deb") {
+        return false
+    }
+    if !pkg.path.starts_with("usr/share/") || pkg.path.len() > 1024 { return false }
+    let parts = pkg.path.split("/")
+    for part in parts {
+        if !deb_component(part) { return false }
+    }
+    pkg.text.len() >= 1 && pkg.text.len() <= 4096
+}
+
+priv fn deb_relationship(a: DebPackage, b: DebPackage, pair: bool) -> bool {
+    if a.archive == b.archive || !a.depends.is_empty() { return false }
+    if pair {
+        return a.name != b.name && b.depends == "${a.name} (= ${a.version})" &&
+            a.path != b.path && !a.path.starts_with("${b.path}/") && !b.path.starts_with("${a.path}/")
+    }
+    b.depends.is_empty() && a.name == b.name && a.architecture == b.architecture &&
+        a.path == b.path && a.version != b.version && a.text != b.text
+}
+
+fn deb_manifest(raw: str, pair: bool) -> Option<DebManifest> {
+    if raw.len() > 16384 { return .None }
+    let decoded: Option<DebManifest> = try std.json.decode(raw)
+    let .Some(manifest) = move decoded else { return .None }
+    if manifest.packages.len() != 2 { return .None }
+    for pkg in manifest.packages {
+        if !valid_deb_package(pkg) { return .None }
+    }
+    if !deb_relationship(manifest.packages[0], manifest.packages[1], pair) { return .None }
+    .Some(move manifest)
+}
+
+test "deb versions have canonical decimal components" {
+    for good in ["0", "1", "2", "7.3", "10.0.20", "9".repeat(32)] {
+        assert valid_deb_version(good)
+    }
+    for bad in ["", "01", "1.00", "1.03", ".1", "1.", "1..2", "v1", "1-2", " 1", "1\n", "9".repeat(33)] {
+        assert !valid_deb_version(bad)
+    }
+}
+
+test "deb manifest rejects missing, extra and shadowed fields and bounds raw bytes" {
+    let fields = "\"name\":\"map-data\",\"architecture\":\"all\",\"path\":\"usr/share/maps/key.txt\""
+    let a = "{$fields,\"version\":\"7.3\",\"archive\":\"north.deb\",\"text\":\"red\",\"depends\":\"\"}"
+    let b = "{$fields,\"version\":\"8\",\"archive\":\"south.deb\",\"text\":\"blue\""
+    let complete = "$b,\"depends\":\"\"}"
+    let packages = "[$a,$complete]"
+    let raw = "{\"packages\":$packages}"
+    let exact = "$raw${std.text.repeat(" ", 16384u64 - raw.len())}"
+    assert deb_manifest(exact, false) is .Some(_)
+    assert deb_manifest("$exact ", false) is .None
+    assert deb_manifest(raw, true) is .None
+    for bad in ["{", "{}", "$raw{}", "{\"packages\":[$a]}", "{\"packages\":[$a,$complete,$a]}",
+        "{\"packages\":$packages,\"extra\":0}", "{\"packages\":[],\"packages\":$packages}"] {
+        assert deb_manifest(bad, false) is .None
+    }
+    for suffix in ["", ",\"depends\":null", ",\"depends\":\"\",\"extra\":0",
+        ",\"depends\":\"bad\",\"depends\":\"\"", ",\"depends\":\"\",\"name\":\"map-data\""] {
+        assert deb_manifest("{\"packages\":[$a,$b$suffix}]}", false) is .None
+    }
+}
+
+test "deb single release keeps package identity and changes archive, version and bytes" {
+    let a = DebPackage { name: "3d-map", version: "1", architecture: "amd64", archive: "map_1.deb",
+        path: "usr/share/map/data", text: "old\n", depends: "" }
+    let b = a.clone()
+    b.version = "2"
+    b.archive = "map_2.deb"
+    b.text = "é".repeat(2048)
+    let first = std.json.encode(a)
+    let second = std.json.encode(b)
+    assert deb_manifest("{\"packages\":[$first,$second]}", false) is .Some(_)
+    for field in ["name", "architecture", "archive", "version", "path", "text", "depends", "empty", "large"] {
+        let changed = b.clone()
+        match field {
+            "name" => changed.name = "map"
+            "architecture" => changed.architecture = "all"
+            "archive" => changed.archive = a.archive.clone()
+            "version" => changed.version = a.version.clone()
+            "path" => changed.path = "usr/share/other"
+            "text" => changed.text = a.text.clone()
+            "depends" => changed.depends = "map (= 1)"
+            "empty" => changed.text = ""
+            _ => changed.text.push("x")
+        }
+        let bad = std.json.encode(changed)
+        assert deb_manifest("{\"packages\":[$first,$bad]}", false) is .None
+    }
+}
+
+test "deb pair preserves dependency order and rejects conflicting files" {
+    let a = DebPackage { name: "zulu", version: "7.3", architecture: "all", archive: "data.deb",
+        path: "usr/share/chart/key", text: "legend", depends: "" }
+    let b = DebPackage { name: "alpha", version: "2", architecture: "amd64", archive: "plot.deb",
+        path: "usr/share/chart/key.txt", text: "legend", depends: "zulu (= 7.3)" }
+    let first = std.json.encode(a)
+    let second = std.json.encode(b)
+    let raw = "{\"packages\":[$first,$second]}"
+    let .Some(m) = deb_manifest(raw, true) else { assert false; return }
+    assert m.packages[0].name == "zulu" && m.packages[1].name == "alpha"
+    assert deb_manifest(raw, false) is .None
+    assert deb_manifest("{\"packages\":[$second,$first]}", true) is .None
+    b.version = "7.3"
+    assert deb_relationship(a, b, true)
+    b.archive = "data.deb"
+    assert !deb_relationship(a, b, true)
+    b.archive = "plot.deb"
+    a.depends = "alpha (= 7.3)"
+    assert !deb_relationship(a, b, true)
+    a.depends = ""
+    for dep in ["", "zulu", "alpha (= 7.3)", "zulu (= 7)", "zulu (>= 7.3)", "zulu (= 7.3) "] {
+        b.depends = dep.clone()
+        assert !deb_relationship(a, b, true)
+    }
+    b.depends = "zulu (= 7.3)"
+    for path in ["usr/share/chart", "usr/share/chart/key", "usr/share/chart/key/child"] {
+        b.path = path.clone()
+        assert !deb_relationship(a, b, true)
+    }
+    b.path = "usr/share/other"
+    b.name = "zulu"
+    assert !deb_relationship(a, b, true)
+}
+
+test "deb package validates names, architecture, staged basenames and payload components" {
+    let pkg = DebPackage { name: "ab", version: "1", architecture: "all", archive: "a.deb",
+        path: "usr/share/docs/README.txt", text: "x", depends: "" }
+    assert valid_deb_package(pkg)
+    for bad in ["", "a", "-ab", "Ab", "a_b", "a/b", "a b", "a:amd64", "a".repeat(129)] {
+        assert !deb_package_name(bad)
+    }
+    for bad in ["", ".deb", "a", "a.deb.old", "-x.deb", "1.deb", "A.deb", "x/y.deb", "x;id.deb", "x y.deb"] {
+        pkg.archive = bad.clone()
+        assert !valid_deb_package(pkg)
+    }
+    pkg.archive = "a.deb"
+    for bad in ["", "usr/share", "/usr/share/a", "usr/shared/a", "usr/share/", "usr/share/a/",
+        "usr/share//a", "usr/share/./a", "usr/share/a/../b", "usr/share/a b", "usr/share/a\\b"] {
+        pkg.path = bad.clone()
+        assert !valid_deb_package(pkg)
+    }
+    pkg.path = "usr/share/docs"
+    pkg.architecture = "arm64"
+    assert !valid_deb_package(pkg)
+}

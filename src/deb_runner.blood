@@ -3,7 +3,7 @@ namespace lab
 @derive(Eq)
 enum DebAction {
     Setup, Apply { version: str, digest: str }, Remove,
-    PairSetup, PairApply { demo: str, addon: str }, PairRemove
+    PairSetup, PairApply { base: str, dependent: str }, PairRemove
 }
 
 struct DebRoot { cwd: str, root: str }
@@ -17,8 +17,11 @@ enum PayloadState { Missing, Exact { version: str }, Changed }
 @derive(Copy, Eq)
 enum DebPlan { Install, Remove, Current, Drift, Incomplete }
 
-fn valid_deb_version(text: str) -> bool {
-    text == "1" || text == "2"
+fn version_archive(project: DebManifest, version: str) -> Option<str> {
+    for pkg in project.packages {
+        if pkg.version == version { return .Some(pkg.archive.clone()) }
+    }
+    .None
 }
 
 fn parse_deb_args(args: Vec<str>) -> Option<DebAction> {
@@ -35,12 +38,12 @@ fn parse_deb_args(args: Vec<str>) -> Option<DebAction> {
         return .Some(.Apply { version: args[1].clone(), digest: args[2].clone() })
     }
     if args.len() == 3 && args[0] == "pair-apply" && hex64(args[1]) && hex64(args[2]) {
-        return .Some(.PairApply { demo: args[1].clone(), addon: args[2].clone() })
+        return .Some(.PairApply { base: args[1].clone(), dependent: args[2].clone() })
     }
     .None
 }
 
-fn parse_query_ok(text: str) -> DbState {
+fn package_query(text: str, project: DebManifest) -> DbState {
     if !text.ends_with("\n") { return .Unknown }
     let body = text.trim()
     if body.contains("\n") || body.contains("\r") { return .Unknown }
@@ -48,8 +51,8 @@ fn parse_query_ok(text: str) -> DbState {
     expected.push("\n")
     if text != expected { return .Unknown }
     let parts = body.split("|")
-    if parts.len() != 4 { return .Unknown }
-    if parts[1] != "setright-demo" { return .Drift }
+    if parts.len() != 5 { return .Unknown }
+    if parts[1] != project.packages[0].name { return .Drift }
     let status = parts[0].split(" ")
     if status.len() != 3 { return .Unknown }
     if status[1] == "reinstreq" { return .Unfinished }
@@ -58,8 +61,8 @@ fn parse_query_ok(text: str) -> DbState {
         _ => {}
     }
     if parts[0] != "install ok installed" { return .Drift }
-    if !valid_deb_version(parts[2]) { return .Drift }
-    if parts[3] != "all" { return .Drift }
+    if version_archive(project, parts[2]) is .None { return .Drift }
+    if parts[3] != project.packages[0].architecture || parts[4] != "" { return .Drift }
     .Installed { version: parts[2].clone() }
 }
 
@@ -114,21 +117,24 @@ fn deb_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std
     .Some(move stat)
 }
 
-fn payload_state(root: str, package: str = "setright-demo") -> PayloadState
+fn payload_state(root: str, project: DebManifest, index: u64) -> PayloadState
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
     let dir = root.clone()
-    for part in ["usr", "share", package.clone()] {
-        dir.push("/$part")
+    let relative = project.packages[index].path.clone()
+    let parts = relative.split("/")
+    let last = parts.len() - 1
+    for i in 0u64..last {
+        dir.push("/${parts[i]}")
         let .Some(entry) = deb_entry(dir)? else { return .Missing }
         if entry.kind != .Dir { return .Changed }
     }
-    let path = "$dir/version"
+    let path = "$root/$relative"
     let .Some(entry) = deb_entry(path)? else { return .Missing }
     if entry.kind != .File || entry.nlink != 1 { return .Changed }
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close(move fd)?
     let before = std.sys.Fs.stat_fd(fd)?
-    if before.kind != .File || before.nlink != 1 || before.len > 16 { return .Changed }
+    if before.kind != .File || before.nlink != 1 || before.len > 4096 { return .Changed }
     if std.os.current_euid() != .Some(file_owner(fd)?) { return .Changed }
     let bytes = std.bytes.Bytes.with_capacity(before.len)
     let n = if before.len == 0 { 0u64 } else { std.sys.Fs.read_at(fd, 0, before.len, mut bytes)? }
@@ -136,20 +142,20 @@ fn payload_state(root: str, package: str = "setright-demo") -> PayloadState
     let text = std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
         std.Malformed { .. } => return .Changed
     }
-    if text == "1\n" { return .Exact { version: "1" } }
-    if text == "2\n" { return .Exact { version: "2" } }
+    for pkg in project.packages {
+        if pkg.path == relative && pkg.text == text { return .Exact { version: pkg.version.clone() } }
+    }
     .Changed
 }
 
-fn dpkg_query(root: str) -> DbState needs { std.sys.Process } {
-    let .Some(text) = dpkg_records(root, false) else { return .Unknown }
+fn dpkg_query(root: str, project: DebManifest) -> DbState needs { std.sys.Process } {
+    let .Some(text) = dpkg_records(root) else { return .Unknown }
     if text == "" { return .Absent }
-    parse_query_ok(text)
+    package_query(text, project)
 }
 
-fn dpkg_records(root: str, dependencies: bool) -> Option<str> needs { std.sys.Process } {
-    let format = r#"--showformat=${Status}|${Package}|${Version}|${Architecture}"#
-    if dependencies { format.push(r#"|${Depends}"#) }
+fn dpkg_records(root: str) -> Option<str> needs { std.sys.Process } {
+    let format = r#"--showformat=${Status}|${Package}|${Version}|${Architecture}|${Depends}"#
     format.push("\\n")
     let cmd = std.sys.command("/usr/bin/dpkg-query")
     let args: Vec<str> = ["--admindir=$root/var/lib/dpkg", format.clone()]
@@ -165,7 +171,19 @@ fn dpkg_records(root: str, dependencies: bool) -> Option<str> needs { std.sys.Pr
     try std.text.from_utf8(out.stdout)
 }
 
-fn dpkg_mutate(root: str, remove: bool, archive: str, package: str = "setright-demo") -> bool needs { std.sys.Process } {
+priv fn archive_matches(cwd: str, pkg: DebPackage) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/dpkg-deb")
+    cmd.args = ["--show", r#"--showformat=${Package}|${Version}|${Architecture}|${Depends}"#, "$cwd/deb/${pkg.archive}"]
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = 5_000_000_000
+    let out = std.sys.run_bytes(cmd, 4096) catch {
+        std.sys.IoError { .. } => return false
+    }
+    !out.timed_out && !out.truncated && out.spawn is .None && out.status == .Code(0) &&
+        out.stderr.len() == 0 && out.stdout == std.bytes.of_str("${pkg.name}|${pkg.version}|${pkg.architecture}|${pkg.depends}")
+}
+
+fn dpkg_mutate(root: str, remove: bool, archive: str, package: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/dpkg")
     let args: Vec<str> = [
         "--root=$root", "--admindir=$root/var/lib/dpkg", "--log=$root/var/log/dpkg.log",
@@ -189,10 +207,15 @@ fn dpkg_mutate(root: str, remove: bool, archive: str, package: str = "setright-d
     out.status == .Code(0)
 }
 
-priv fn setup_deb(cwd: str, pair: bool) -> str
+priv fn setup_deb(cwd: str, project: DebManifest) -> str
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
-    let _ = read_input("$cwd/deb/v1.deb")?
-    let _ = read_input(if pair { "$cwd/deb/addon.deb" } else { "$cwd/deb/v2.deb" })?
+    for pkg in project.packages { let _ = read_input("$cwd/deb/${pkg.archive}")? }
+    for entry in std.sys.Fs.list("deb")? {
+        let name = entry.name.clone()
+        if name.ends_with(".deb") && name != project.packages[0].archive && name != project.packages[1].archive {
+            fail Rejected { reason: "unexpected archive" }
+        }
+    }
     let .None = deb_entry("deb/root")? else { fail Rejected { reason: "unexpected root" } }
     for rel in ["root", "root/var", "root/var/lib", "root/var/lib/dpkg",
         "root/var/lib/dpkg/info", "root/var/lib/dpkg/updates", "root/var/lib/dpkg/triggers",
@@ -211,22 +234,26 @@ priv fn setup_deb(cwd: str, pair: bool) -> str
     "installed"
 }
 
-priv fn apply_deb(paths: DebRoot, version: str, expected: str) -> str
+priv fn apply_deb(paths: DebRoot, project: DebManifest, version: str, expected: str) -> str
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Rejected } {
-    let archive = "${paths.cwd}/deb/v$version.deb"
+    let .Some(file) = version_archive(project, version) else { return "incomplete" }
+    let archive = "${paths.cwd}/deb/$file"
     let bytes = read_input(archive)?
     if digest(bytes.view_of()) != expected { return "digest_mismatch" }
-    let db = dpkg_query(paths.root)
-    let payload = payload_state(paths.root)?
+    for pkg in project.packages {
+        if pkg.version == version && !archive_matches(paths.cwd, pkg) { return "incomplete" }
+    }
+    let db = dpkg_query(paths.root, project)
+    let payload = payload_state(paths.root, project, 0)?
     match plan_apply(db, payload, version) {
         .Current => "current"
         .Drift => "drift"
         .Incomplete => "incomplete"
         .Install => {
-            if !dpkg_mutate(paths.root, false, archive) { return "incomplete" }
-            let after = dpkg_query(paths.root)
-            let after_payload = payload_state(paths.root)?
+            if !dpkg_mutate(paths.root, false, archive, project.packages[0].name) { return "incomplete" }
+            let after = dpkg_query(paths.root, project)
+            let after_payload = payload_state(paths.root, project, 0)?
             match after {
                 .Installed { version: got } => {
                     if got != version { return "incomplete" }
@@ -245,19 +272,19 @@ priv fn apply_deb(paths: DebRoot, version: str, expected: str) -> str
     }
 }
 
-priv fn remove_deb(root: str) -> str
+priv fn remove_deb(root: str, project: DebManifest) -> str
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno } {
-    let db = dpkg_query(root)
-    let payload = payload_state(root)?
+    let db = dpkg_query(root, project)
+    let payload = payload_state(root, project, 0)?
     match plan_remove(db, payload) {
         .Current => "current"
         .Drift => "drift"
         .Incomplete => "incomplete"
         .Remove => {
-            if !dpkg_mutate(root, true, "") { return "incomplete" }
-            let after = dpkg_query(root)
-            let after_payload = payload_state(root)?
+            if !dpkg_mutate(root, true, "", project.packages[0].name) { return "incomplete" }
+            let after = dpkg_query(root, project)
+            let after_payload = payload_state(root, project, 0)?
             match after {
                 .Absent => {}
                 _ => return "incomplete"
@@ -275,7 +302,10 @@ priv fn remove_deb(root: str) -> str
 priv fn run_deb(args: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Rejected } {
-    let .Some(req) = parse_deb_args(args) else { return "incomplete" }
+    if args.len() < 2 || args.len() > 4 || !hex64(args[0]) { return "incomplete" }
+    let request: Vec<str> = []
+    for i in 1u64..args.len() { request.push(args[i].clone()) }
+    let .Some(req) = parse_deb_args(request) else { return "incomplete" }
     let lock = lock_root("deb")?
     defer std.sys.close_quiet(move lock)
     let cwd = std.sys.Fs.resolve(".")?
@@ -286,15 +316,22 @@ priv fn run_deb(args: Vec<str>) -> str
     let mode = if pair { "deb/pair" } else { "deb/single" }
     let other = if pair { "deb/single" } else { "deb/pair" }
     if deb_entry(other)? is .Some(_) { return "incomplete" }
+    let bytes = std.bytes.Bytes.into_vec(read_regular("deb/packages.json", 16384, .Record)?)
+    if digest(bytes.view_of()) != args[0] { return "incomplete" }
+    let raw: Option<str> = try std.text.from_utf8(bytes)
+    let .Some(text) = move raw else { return "incomplete" }
+    let .Some(project) = deb_manifest(text, pair) else { return "incomplete" }
+    let binding = "$mode/${args[0]}"
     if req is .Setup || req is .PairSetup {
-        let foreign = if pair { "v2.deb" } else { "addon.deb" }
-        if deb_entry("deb/$foreign")? is .Some(_) { return "incomplete" }
-        let result = setup_deb(cwd, pair)?
+        let result = setup_deb(cwd, project)?
         std.sys.Fs.create_dir_mode(mode, 448)?
+        std.sys.Fs.create_dir_mode(binding, 448)?
         return result
     }
     let marker = open_root(mode)?
     defer std.sys.close_quiet(move marker)
+    let bound = open_root(binding)?
+    defer std.sys.close_quiet(move bound)
     let root_fd = open_root("deb/root")?
     defer std.sys.close_quiet(move root_fd)
     let root = std.sys.Fs.resolve("deb/root")?
@@ -308,15 +345,19 @@ priv fn run_deb(args: Vec<str>) -> str
     }
     match req {
         .Setup | .PairSetup => "incomplete"
-        .Apply { version, digest } => apply_deb(DebRoot { cwd: cwd.clone(), root: root.clone() }, version, digest)?
-        .Remove => remove_deb(root)?
-        .PairApply { demo, addon } => {
-            if input_digest("$cwd/deb/v1.deb")? != demo || input_digest("$cwd/deb/addon.deb")? != addon {
+        .Apply { version, digest } => apply_deb(DebRoot { cwd: cwd.clone(), root: root.clone() }, project, version, digest)?
+        .Remove => remove_deb(root, project)?
+        .PairApply { base, dependent } => {
+            if input_digest("$cwd/deb/${project.packages[0].archive}")? != base ||
+                input_digest("$cwd/deb/${project.packages[1].archive}")? != dependent {
                 return "digest_mismatch"
             }
-            converge_pair(root, cwd, false)?
+            for pkg in project.packages {
+                if !archive_matches(cwd, pkg) { return "incomplete" }
+            }
+            converge_pair(root, cwd, project, false)?
         }
-        .PairRemove => converge_pair(root, cwd, true)?
+        .PairRemove => converge_pair(root, cwd, project, true)?
     }
 }
 
@@ -331,8 +372,17 @@ pub fn deb_runner.main() fails { std.sys.IoError } {
     }
 }
 
+priv fn single_fixture() -> DebManifest {
+    let packages: Vec<DebPackage> = []
+    for version in ["1", "2"] {
+        packages.push(DebPackage { name: "setright-demo", version: version.clone(), archive: "v$version.deb",
+            architecture: "all", path: "usr/share/setright-demo/version", text: "$version\n", depends: "" })
+    }
+    DebManifest { packages: move packages }
+}
+
 test "deb runner validates arguments and exact versions" {
-    for version in ["", "0", "3", "01", " 1", "1\n"] {
+    for version in ["", "3.", "01", " 1", "1\n"] {
         assert !valid_deb_version(version)
     }
     assert valid_deb_version("1") && valid_deb_version("2")
@@ -344,12 +394,19 @@ test "deb runner validates arguments and exact versions" {
     assert apply is .Some(_)
     assert parse_deb_args([]) is .None
     assert parse_deb_args(["setup", "extra"]) is .None
-    assert parse_deb_args(["apply", "3", digest("archive")]) is .None
+    assert parse_deb_args(["apply", "3", digest("archive")]) is .Some(_)
+    assert version_archive(single_fixture(), "3") is .None
+    assert version_archive(single_fixture(), "0") is .None
     assert parse_deb_args(["apply", "1", "abc"]) is .None
     assert parse_deb_args(["apply", "1", digest("archive"), "extra"]) is .None
 }
 
+priv fn parse_query_ok(row: str) -> DbState {
+    package_query(row.replace("\n", "|\n"), single_fixture())
+}
+
 test "deb runner parses exact package query state" {
+    assert package_query("install ok installed|setright-demo|1|all|other\n", single_fixture()) == .Drift
     assert parse_query_ok("install ok installed|setright-demo|1|all\n") == .Installed { version: "1" }
     assert parse_query_ok("install ok installed|setright-demo|2|all\n") == .Installed { version: "2" }
     assert parse_query_ok("install ok unpacked|other|1|all\n") == .Drift
