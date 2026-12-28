@@ -1,0 +1,228 @@
+namespace lab
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct LocalHost { name: str, group: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Inventory { hosts: Vec<LocalHost> }
+
+@derive(std.Json)
+struct HostProgress { name: str, attempted: bool = false, batch: BatchReply }
+
+@derive(std.Json)
+struct Rollout {
+    version: u64 = 1, result: Status = .refused, cause: PlanCause = .none, next: PlanNext = .review,
+    fingerprint: Option<str> = .None, completed: u64 = 0, hosts: Vec<HostProgress> = [], help: str = ""
+}
+
+@derive(std.Json)
+struct RolloutPlan {
+    schema: str = "setright.rollout.v1", root: str, selector: str, inventory: str, keys: Vec<str> = []
+}
+
+priv fn select_hosts(raw: str, selector: str) -> Option<Vec<str>> {
+    let decoded: Option<Inventory> = try std.json.decode(raw)
+    let .Some(inv) = move decoded else { return .None }
+    if inv.hosts.len() > 6 { return .None }
+    let seen: Vec<str> = []
+    let selected: Vec<str> = []
+    for h in inv.hosts {
+        if !batch_slot(h.name) || !batch_slot(h.group) || seen.contains(h.name) { return .None }
+        seen.push(h.name.clone())
+        if selector == "all" || selector == "host:${h.name}" || selector == "group:${h.group}" {
+            selected.push(h.name.clone())
+        }
+    }
+    if selected.is_empty() { return .None }
+    .Some(move selected)
+}
+
+priv fn inventory_text(root: str) -> str needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let bytes = read_regular("$root/inventory.json", 4096, .Record)?
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
+        std.Malformed { .. } => fail Rejected { reason: "invalid inventory encoding" }
+    }
+}
+
+priv fn host_batch(root: str, name: str, approval: Option<str>) -> BatchReply
+    needs { std.sys.Fs, std.os.Libc } {
+    batch_run(BatchRequest { host: "$root/$name", slots: ["data", "web"], approval: approval.clone() })
+}
+
+priv fn rollout_stop(mut out: Rollout, cause: PlanCause, next: PlanNext) {
+    if out.completed > 0 { out.result = .incomplete }
+    out.cause = cause
+    out.next = next
+}
+
+priv fn publish_hosts(plan: RolloutPlan, mut out: Rollout) needs { std.sys.Fs, std.os.Libc } {
+    out.fingerprint = .None
+    out.result = .refused
+    let changed = false
+    for i in 0u64..out.hosts.len() {
+        let raw = inventory_text(plan.root) catch {
+            std.sys.IoError { .. } => { rollout_stop(mut out, .io_error, .review); return }
+            std.os.Errno { .. } => { rollout_stop(mut out, .metadata_error, .review); return }
+            Rejected { .. } => { rollout_stop(mut out, .unsafe_state, .review); return }
+        }
+        if digest(raw) != plan.inventory { rollout_stop(mut out, .stale_plan, .plan); return }
+        let batch = host_batch(plan.root, out.hosts[i].name, .Some(plan.keys[i].clone()))
+        out.hosts[i].attempted = true
+        out.hosts[i].batch = move batch
+        let r = out.hosts[i].batch
+        if r.result != .applied && r.result != .current {
+            if r.result == .incomplete { out.result = .incomplete }
+            rollout_stop(mut out, r.cause, r.next)
+            return
+        }
+        if r.result == .applied { changed = true }
+        out.completed += 1
+    }
+    out.result = if changed { .applied } else { .current }
+    out.next = .done
+}
+
+priv fn rollout(root: str, selector: str, approval: Option<str>) -> Rollout
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let lock = lock_root(root)?
+    defer std.sys.close_quiet(move lock)
+    let raw = inventory_text(root) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return Rollout { cause: .missing_declaration, next: .help } }
+            return Rollout { cause: .io_error }
+        }
+        e => fail e
+    }
+    let .Some(names) = select_hosts(raw, selector) else { return Rollout { cause: .invalid_input, next: .help } }
+    let plan = RolloutPlan { root: root.clone(), selector: selector.clone(), inventory: digest(raw) }
+    let out = Rollout {}
+    let changed = false
+    for name in names {
+        let batch = host_batch(root, name, .None)
+        let key = batch.fingerprint.clone()
+        batch.fingerprint = .None
+        if batch.result == .change_required { changed = true }
+        if key is .None { rollout_stop(mut out, batch.cause, batch.next) }
+        out.hosts.push(HostProgress { name: name.clone(), batch: move batch })
+        let .Some(fp) = move key else { return move out }
+        plan.keys.push(move fp)
+    }
+    let key = digest(std.json.encode(plan))
+    if approval is .Some(expected) {
+        if expected != key { rollout_stop(mut out, .stale_plan, .plan); return move out }
+        publish_hosts(plan, mut out)
+    } else {
+        out.result = if changed { .change_required } else { .current }
+        out.next = if changed { .apply } else { .done }
+        out.fingerprint = .Some(move key)
+    }
+    move out
+}
+
+priv fn rollout_command(args: Vec<str>) -> Rollout needs { std.sys.Fs, std.os.Libc } {
+    if args.len() == 1 && args[0] == "--help" { return Rollout { result: .help, next: .done } }
+    let plan = args.len() == 3 && args[0] == "plan"
+    let apply = args.len() == 5 && args[0] == "apply" && args[3] == "--plan" && hex64(args[4])
+    if (!plan && !apply) || args[1].is_empty() || args[1].starts_with("-") || args[1].len() > 950 {
+        return Rollout { cause: .invalid_input, next: .help }
+    }
+    rollout(args[1], args[2], if apply { .Some(args[4].clone()) } else { .None }) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock { return Rollout { cause: .busy, next: .plan } }
+            if kind == .NotFound { return Rollout { cause: .missing_root, next: .help } }
+            Rollout { cause: .io_error }
+        }
+        std.os.Errno { .. } => Rollout { cause: .metadata_error }
+        Rejected { reason } => Rollout { cause: local_rejection(args[1], reason) }
+    }
+}
+
+pub fn rollout.main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let out = rollout_command(std.os.args())
+        if out.result == .help || out.next == .help {
+            out.help = "rollout plan ROOT SELECTOR | rollout apply ROOT SELECTOR --plan HEX. Use all, host:NAME or group:NAME from ROOT/inventory.json. Replan after lost output. Stop on review."
+        }
+        let text = std.json.encode(out)
+        if text.len() >= 8192 {
+            let limit = Rollout { result: .incomplete, cause: .output_limit }
+            return std.sys.Stdio.write_out("${std.json.encode(limit)}\n")?
+        }
+        std.sys.Stdio.write_out("$text\n")?
+    }
+}
+
+test "selection validates even excluded hosts and preserves inventory order" {
+    let a = "{\"name\":\"z\",\"group\":\"g\"}"
+    let b = "{\"name\":\"a\",\"group\":\"g\"}"
+    let good = "{\"hosts\":[$a,$b]}"
+    let .Some(names) = select_hosts(good, "group:g") else { assert false; return }
+    assert names.len() == 2 && names[0] == "z" && names[1] == "a"
+    for bad in ["{}", "{\"hosts\":[]}", "{\"hosts\":[$a,$a]}", "{\"hosts\":[$a],\"x\":1}",
+        "{\"hosts\":[$a,{\"name\":\"../b\",\"group\":\"g\"}]}",
+        "{\"hosts\":[$a,{\"name\":\"a\",\"group\":\"g\",\"extra\":0}]}",
+        "{\"hosts\":[$a],\"hosts\":[$b]}"] {
+        assert select_hosts(bad, "host:z") is .None
+    }
+    for bad in ["", "z", "*", "host:", "group:missing", "host:../z"] {
+        assert select_hosts(good, bad) is .None
+    }
+}
+
+test "rollout rejects stale inventory and stops at a changed host after earlier progress" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".lab/rollout-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.sys.Fs.remove_tree(root)?
+        let raw = "{\"hosts\":[{\"name\":\"a\",\"group\":\"g\"},{\"name\":\"b\",\"group\":\"g\"},{\"name\":\"c\",\"group\":\"g\"}]}"
+        let path = "$root/inventory.json"
+        assert rollout_command(["plan", "$root/missing", "all"]).cause == .missing_root
+        assert rollout_command(["plan", root.clone(), "all"]).cause == .missing_declaration
+        std.sys.Fs.create_dir_mode("$root/restricted", 320)?
+        assert rollout_command(["plan", "$root/restricted", "all"]).cause == .wrong_mode
+        std.sys.write_text("$root/file", "keep")?
+        assert rollout_command(["plan", "$root/file", "all"]).cause == .kind_mismatch
+        assert rollout_command(["plan", "./$root", "all"]).cause == .noncanonical_root
+        assert rollout_command(["apply", root.clone(), "all"]).cause == .invalid_input
+        assert rollout_command(["apply", root.clone(), "all", "--plan", "bad"]).cause == .invalid_input
+        std.sys.write_text(path, raw)?
+        let plan = RolloutPlan { root: root.clone(), selector: "all", inventory: digest(raw) }
+        for name in ["a", "b", "c"] {
+            std.sys.Fs.create_dir_mode("$root/$name", 448)?
+            for slot in ["data", "web"] {
+                let dir = "$root/$name/$slot"
+                std.sys.Fs.create_dir_mode(dir, 448)?
+                std.sys.write_text("$dir/desired.json", "{\"kind\":\"directory\",\"name\":\"cache\"}")?
+            }
+            let .Some(fp) = host_batch(root, name, .None).fingerprint else { assert false; return }
+            plan.keys.push(fp.clone())
+        }
+        let out = rollout(root, "all", .None)?
+        let .Some(key) = out.fingerprint.clone() else { assert false; return }
+        assert rollout(root, "group:g", .Some(key.clone()))?.cause == .stale_plan
+        std.sys.write_text(path, "$raw\n")?
+        assert rollout(root, "all", .Some(key.clone()))?.cause == .stale_plan
+        publish_hosts(plan, mut out)
+        assert out.cause == .stale_plan && out.completed == 0 && !out.hosts[0].attempted
+        assert !std.sys.Fs.exists("$root/a/data/cache")?
+        std.sys.write_text(path, raw)?
+        let partial = rollout(root, "all", .None)?
+        std.sys.Fs.create_dir_mode("$root/b/web/cache", 448)?
+        publish_hosts(plan, mut partial)
+        assert partial.result == .incomplete && partial.completed == 1 && partial.cause == .stale_plan
+        assert partial.hosts[0].batch.completed == 2 && partial.hosts[1].attempted && !partial.hosts[2].attempted
+        assert !std.sys.Fs.exists("$root/b/data/cache")? && !std.sys.Fs.exists("$root/c/web/cache")?
+        let first = std.sys.Fs.lstat("$root/a/data/cache")?
+        assert rollout(root, "all", .Some(key.clone()))?.cause == .stale_plan
+        let fresh = rollout(root, "all", .None)?
+        let done = rollout(root, "all", fresh.fingerprint)?
+        assert done.completed == 3 && done.result == .applied && done.hosts[0].batch.result == .current
+        assert std.sys.Fs.lstat("$root/a/data/cache")? == first && std.sys.Fs.exists("$root/c/web/cache")?
+        let held = lock_root(root)?
+        defer std.sys.close_quiet(move held)
+        assert rollout_command(["plan", root.clone(), "all"]).cause == .busy
+    }
+}
