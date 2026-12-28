@@ -1,7 +1,10 @@
 namespace lab
 
 @derive(std.Json)
-struct FleetHost { name: str, attempted: bool = false, result: str, cause: str }
+struct FleetHost {
+    name: str, attempted: bool = false, result: str, cause: str,
+    @std.Json(omit_empty) audit: Option<DriftReport> = .None
+}
 
 @derive(std.Json)
 struct FleetReply {
@@ -17,6 +20,92 @@ fn fleet_stop(mut out: FleetReply, cause: str, next: PlanNext, uncertain: bool) 
     out.result = if uncertain || out.completed > 0 { "incomplete" } else { "refused" }
     out.cause = cause.clone()
     out.next = next
+}
+
+fn fleet_observe(mut out: FleetReply, name: str, reply: RemoteReply) -> bool {
+    let clean = reply.version == 1 && reply.fingerprint is .None && reply.batch is .None &&
+        reply.revision is .None && reply.facts is .None && reply.help is .None
+    if clean && reply.audit is .Some(report) &&
+        report.declaration != .unknown && report.resources != .unknown {
+        let drift = report.declaration == .change_required || report.resources == .change_required
+        let cleanup_failed = reply.result == "incomplete" && reply.next == .review &&
+            (reply.cause == "transport" || reply.cause == "cleanup")
+        let consistent = (drift && reply.result == "change_required" && reply.next == .plan) ||
+            (!drift && reply.result == "current" && reply.next == .done)
+        if cleanup_failed || (reply.cause == "none" && consistent) {
+            out.hosts.push(FleetHost { name: name.clone(), attempted: true, result: reply.result.clone(),
+                cause: reply.cause.clone(), audit: reply.audit })
+            out.completed += 1
+            if cleanup_failed {
+                fleet_stop(mut out, reply.cause, .review, true)
+                return false
+            }
+            if drift { out.result = "change_required"; out.next = .plan }
+            return true
+        }
+    }
+    let partial = reply.audit is .None || (reply.audit is .Some(saved) &&
+        saved.declaration != .unknown && saved.resources == .unknown)
+    let stopped = clean && partial && reply.cause != "none" && (reply.result == "refused" || reply.result == "incomplete") &&
+        reply.next != .done && reply.next != .apply
+    let cause = if stopped { reply.cause.clone() } else { "invalid_reply" }
+    out.hosts.push(FleetHost { name: name.clone(), attempted: true,
+        result: if stopped { reply.result.clone() } else { "incomplete" }, cause: cause.clone(),
+        audit: if stopped { reply.audit } else { .None } })
+    fleet_stop(mut out, cause, if stopped { reply.next } else { .review }, !stopped || reply.result == "incomplete")
+    false
+}
+
+test "fleet audit counts both confirmed checks even when connection cleanup fails" {
+    for cause in ["transport", "cleanup"] {
+        for state in [Drift.current, .change_required] {
+            let out = FleetReply { result: "current", next: .done }
+            let report = DriftReport { declaration: state, resources: .current }
+            let reply = RemoteReply { result: "incomplete", cause: cause.clone(), audit: .Some(report) }
+            assert !fleet_observe(mut out, "one", reply)
+            assert out.completed == 1 && out.hosts.len() == 1
+            assert out.result == "incomplete" && out.cause == cause && out.next == .review
+            assert out.fingerprint is .None && out.hosts[0].audit is .Some(saved) && saved.declaration == state
+            let partial = FleetReply {}
+            let lost = RemoteReply { result: "incomplete", cause: cause.clone(),
+                audit: .Some(DriftReport { declaration: state }) }
+            assert !fleet_observe(mut partial, "one", lost)
+            assert partial.completed == 0 && partial.next == .review
+        }
+    }
+}
+
+test "a current host cannot clear earlier drift and a refusal preserves both" {
+    let out = FleetReply { result: "current", next: .done }
+    let drift = DriftReport { declaration: .current, resources: .change_required }
+    let current = DriftReport { declaration: .current, resources: .current }
+    assert fleet_observe(mut out, "one", RemoteReply { result: "change_required", next: .plan, audit: .Some(drift) })
+    assert fleet_observe(mut out, "two", RemoteReply { result: "current", next: .done, audit: .Some(current) })
+    assert out.completed == 2 && out.result == "change_required" && out.next == .plan
+    assert !fleet_observe(mut out, "three", RemoteReply { cause: "runner_mismatch" })
+    assert out.completed == 2 && out.hosts.len() == 3 && out.cause == "runner_mismatch"
+    assert out.hosts[0].audit is .Some(first) && first.declaration == .current && first.resources == .change_required
+    assert out.hosts[1].audit is .Some(second) && second.declaration == .current && second.resources == .current
+    assert out.hosts[2].audit is .None
+    assert out.result == "incomplete" && out.next == .review && out.fingerprint is .None
+}
+
+test "fleet audit rejects contradictory observations and strips unexpected approvals" {
+    let drift = DriftReport { declaration: .change_required, resources: .current }
+    let cases = [
+        RemoteReply { result: "current", next: .done, audit: .Some(drift) },
+        RemoteReply { result: "refused", cause: "runner_mismatch", audit: .Some(drift) },
+        RemoteReply { result: "incomplete", cause: "cleanup", next: .plan, audit: .Some(drift) },
+        RemoteReply { result: "change_required", next: .plan, audit: .Some(drift), fingerprint: .Some(digest("foreign")) },
+        RemoteReply { result: "current", next: .done, audit: .Some(DriftReport { declaration: .current }) },
+        RemoteReply { result: "current", next: .done }
+    ]
+    for reply in cases {
+        let out = FleetReply {}
+        assert !fleet_observe(mut out, "one", reply)
+        assert out.cause == "invalid_reply" && out.completed == 0 && out.next == .review
+        assert out.hosts[0].audit is .None && !std.json.encode(out).contains(digest("foreign"))
+    }
 }
 
 fn fleet_preview(mut out: FleetReply, name: str, reply: RemoteReply) -> Option<str> {
