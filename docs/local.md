@@ -131,7 +131,8 @@ equal to `applied` count against the limit.
 `applied` with `next: plan` means another host still needs a change. Inspect
 the result, plan again and approve the new fingerprint before continuing.
 Changing or omitting the limit invalidates approval. A failure still stops
-the rollout immediately. This limit applies only to local rollouts.
+the rollout immediately. [SSH rollouts](ssh.md#approve-an-ordered-ssh-rollout)
+accept the same limit.
 
 To run the [three-host check](../examples/src/waves.blood) after building
 `.lab/rollout`:
