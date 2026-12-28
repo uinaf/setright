@@ -117,16 +117,33 @@ priv fn hosted_runtime() -> str needs { std.sys.Env, std.os.Libc } fails { Rejec
     "/run/user/$uid"
 }
 
+priv fn readiness_port(want: WorkerProfile, restore: Option<WorkerProfile>) -> u64 {
+    if restore is .Some(previous) { return previous.port.to_u64() }
+    want.port.to_u64()
+}
+
+test "restoration follows the saved profile even when the retry requests it" {
+    let previous = WorkerProfile { port: 8100, workers: 1 }
+    let target = WorkerProfile { port: 8200, workers: 4 }
+    let state = WorkerState { phase: .Restoring, target, previous: .Some(previous) }
+    for want in [target, previous] {
+        assert worker_plan(.Some(state), want) == .Restore
+        assert readiness_port(want, state.previous) == 8100
+        assert readiness_port(want, .None) == want.port.to_u64()
+    }
+}
+
 priv layer UserManager(unit: UnitLab): WorkerManager needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    fn restart(req: WorkerRequest, restoring: bool) -> bool
+    fn restart(req: WorkerRequest, restore: Option<WorkerProfile>) -> bool
         fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        let port = readiness_port(req.want, restore)
+        require(port == unit.a || port == unit.b, "foreign worker port")?
         check_unit_owner(unit)?
         let prior = running_unit(unit)?
         require(unit_call(unit, "/usr/bin/systemctl", ["restart", unit.name.clone()])? == "", "restart output")?
-        worker_cut(req, if restoring { "after-restore-restart" } else { "after-restart" })?
+        worker_cut(req, if restore is .Some(_) { "after-restore-restart" } else { "after-restart" })?
         require(running_unit(unit)? != prior, "restart unconfirmed")?
         let deadline = std.sys.Clock.now() + 5_000_000_000
-        let port = if !restoring { req.want.port.to_u64() } else if req.want.port.to_u64() == unit.a { unit.b } else { unit.a }
         loop {
             let out = worker_call(["observe", "$port"])?
             require(out.status == .Code(0) && out.stderr.len() == 0, "unconfirmed worker observation")?
