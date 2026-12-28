@@ -105,6 +105,95 @@ priv fn cut_service(host: Endpoint, cuts: ServiceDigests, point: str)
     std.sys.Stdio.write_out("${host.name}: SIGKILL $point\n")?
 }
 
+priv fn initial_service(host: Endpoint) needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected, std.Malformed } {
+    let old = "listen=127.0.0.1:18080\nworkers=1\n"
+    let off = "refused\n"
+    let a = WorkerProfile { port: 18080, workers: 1 }
+    check_trial(host, a, "review", "", (off.clone(), off.clone()))?
+    service_cli(host, "old", "applied", .done)?
+    let first = (old.clone(), off.clone())
+    check_trial(host, a, "current", "r", first)?
+    service_cli(host, "old", "current", .done)?
+    service_disk(host, old, "r", .Verified)?
+    ports_match(host, old, off)?
+}
+
+@derive(std.Json)
+struct BudgetWitness { name: str, result: str }
+
+@derive(std.Json)
+struct BudgetExpected {
+    version: u64 = 1, result: str, next: PlanNext = .review,
+    completed: u64, drifted: u64, hosts: Vec<BudgetWitness>,
+    @std.Json(omit_empty) cause: Option<str> = .None
+}
+
+priv fn budget_trial(one: Endpoint, two: Endpoint, selector: str, profile: WorkerProfile, limit: u64, want: BudgetExpected)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected, std.Malformed } {
+    let old = "listen=127.0.0.1:18080\nworkers=1\n"
+    let first = check_evidence(one, "r", old, "refused\n")?
+    let second = check_evidence(two, "r", old, "refused\n")?
+    let args: Vec<str> = ["check", selector.clone(), "${profile.port}", "${profile.workers}", "--max-drift", "$limit"]
+    let out = worker_exec(".lab/service-fleet", args, 90000000000)?
+    require(check_evidence(one, "r", old, "refused\n")? == first, "fleet check changed one")?
+    require(check_evidence(two, "r", old, "refused\n")? == second, "fleet check changed two")?
+    require(out.status == .Code(0) && out.stderr.len() == 0, "service-fleet command failed")?
+    let actual = std.text.from_utf8(out.stdout)?
+    let expected = std.json.encode(want)
+    require(actual == "$expected\n", "fleet $selector budget $limit expected $expected got $actual")?
+    std.sys.Stdio.write_out("fleet $selector budget $limit: $actual")?
+}
+
+priv fn move_service_state(host: Endpoint, source: str, target: str)
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected, std.Malformed } {
+    require(independent(host, ["mv", source.clone(), target.clone()])? == "", "move verified state to $target")?
+}
+
+priv fn budget_cases(one: Endpoint, two: Endpoint)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, Rejected, std.Malformed } {
+    std.sys.Fs.create_dir_mode(".lab/services", 448)?
+    let path = ".lab/services/inventory.json"
+    let inventory = Inventory { hosts: [
+        LocalHost { name: "two", group: "canary" }, LocalHost { name: "one", group: "stable" }
+    ] }
+    std.sys.write_text(path, std.json.encode(inventory))?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, 384)?
+    let a = WorkerProfile { port: 18080, workers: 1 }
+    let b = WorkerProfile { port: 19090, workers: 4 }
+    let drift = BudgetWitness { name: "two", result: "change_required" }
+    let both: Vec<BudgetWitness> = [drift.clone(), BudgetWitness { name: "one", result: "change_required" }]
+    budget_trial(one, two, "all", a, 0, BudgetExpected {
+        result: "current", next: .done, completed: 2, drifted: 0, hosts: [
+            BudgetWitness { name: "two", result: "current" }, BudgetWitness { name: "one", result: "current" }
+        ] })?
+    budget_trial(one, two, "all", b, 2, BudgetExpected {
+        result: "change_required", completed: 2, drifted: 2, hosts: both.clone() })?
+    budget_trial(one, two, "all", b, 1, BudgetExpected {
+        result: "budget_exceeded", completed: 2, drifted: 2, hosts: move both })?
+
+    // Any attempt to resolve the excluded or unvisited host now fails.
+    std.sys.Fs.rename(".lab/one.port", ".lab/services/one.port")?
+    defer std.sys.Fs.rename(".lab/services/one.port", ".lab/one.port")?
+    budget_trial(one, two, "group:canary", b, 1, BudgetExpected {
+        result: "change_required", completed: 1, drifted: 1, hosts: [drift.clone()] })?
+    budget_trial(one, two, "host:two", a, 0, BudgetExpected {
+        result: "current", next: .done, completed: 1, drifted: 0, hosts: [BudgetWitness { name: "two", result: "current" }] })?
+    budget_trial(one, two, "all", b, 0, BudgetExpected {
+        result: "budget_exceeded", completed: 1, drifted: 1, hosts: [drift.clone()] })?
+    budget_trial(one, two, "all", b, 2, BudgetExpected {
+        result: "incomplete", cause: .Some("io_error"), completed: 1, drifted: 1, hosts: [
+            drift.clone(), BudgetWitness { name: "one", result: "incomplete" }
+        ] })?
+    move_service_state(two, "service-control/state", "saved-state")?
+    defer move_service_state(two, "saved-state", "service-control/state")?
+    budget_trial(one, two, "all", a, 2, BudgetExpected {
+        result: "review", completed: 0, drifted: 0, hosts: [BudgetWitness { name: "two", result: "review" }] })?
+}
+
 priv fn service_cases(host: Endpoint, cuts: ServiceDigests) needs { std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, Rejected, std.Malformed, Transport } {
     let old = "listen=127.0.0.1:18080\nworkers=1\n"
@@ -112,14 +201,8 @@ priv fn service_cases(host: Endpoint, cuts: ServiceDigests) needs { std.sys.Proc
     let off = "refused\n"
     let a = WorkerProfile { port: 18080, workers: 1 }
     let b = WorkerProfile { port: 19090, workers: 4 }
-    check_trial(host, a, "review", "", (off.clone(), off.clone()))?
-    service_cli(host, "old", "applied", .done)?
     let first = (old.clone(), off.clone())
     let second = (off.clone(), new.clone())
-    check_trial(host, a, "current", "r", first)?
-    service_cli(host, "old", "current", .done)?
-    service_disk(host, old, "r", .Verified)?
-    ports_match(host, old, off)?
     if host.name == "one" {
         check_trial(host, b, "change_required", "r", first)?
         require(independent(host, ["mv", "service/desired.json", "saved.json"])? == "", "hide declaration")?
@@ -176,7 +259,7 @@ priv fn service_cases(host: Endpoint, cuts: ServiceDigests) needs { std.sys.Proc
     }
 }
 
-priv fn service_trial(host: Endpoint, programs: ServiceDigests, cuts: ServiceDigests) -> std.sys.IoChild
+priv fn start_service(host: Endpoint, programs: ServiceDigests) -> std.sys.IoChild
     needs { std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, Rejected, std.Malformed, Transport } {
     service_cli(host, "install", "installed", .done)?
@@ -196,34 +279,50 @@ priv fn service_trial(host: Endpoint, programs: ServiceDigests, cuts: ServiceDig
     errdefer manager.abort()
     let ready = std.bytes.Bytes.with_capacity(1)
     require(manager.read_stdout_within(mut ready, 15000000000)? == 1 && ready.to_str()? == "R", "SSH supervisor readiness")?
-    service_cases(host, cuts)?
-    manager.close_stdin()
-    require(manager.wait_within(5000000000)? == .Some(.Code(0)), "SSH supervisor exit")?
     move manager
 }
 
-priv fn service_check(name: str) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Stdio }
+priv fn finish_service(host: Endpoint, mut manager: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected, std.Malformed } {
+    manager.close_stdin()
+    require(manager.wait_within(5000000000)? == .Some(.Code(0)), "SSH supervisor exit")?
+    ports_match(host, "refused\n", "refused\n")?
+    std.sys.Stdio.write_out("${host.name}: supervisor exited; both ports refused\n")?
+}
+
+priv fn service_checks() -> (std.sys.IoChild, std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Stdio }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, Transport } {
     let programs = service_digests(["worker", "service-agent"])?
     let cuts = service_digests(["worker", "worker-writer", "service-cut"])?
-    let host = service_host(name)?
-    let manager = service_trial(host, programs, cuts)?
-    require(manager.wait()? == .Code(0), "manager exit")?
-    ports_match(host, "refused\n", "refused\n")?
-    std.sys.Stdio.write_out("$name: supervisor exited; both ports refused\n")?
+    let one = service_host("one")?
+    let two = service_host("two")?
+    let first = start_service(one, programs)?
+    errdefer first.abort()
+    let second = start_service(two, programs)?
+    errdefer second.abort()
+    initial_service(one)?
+    initial_service(two)?
+    budget_cases(one, two)?
+    service_cases(one, cuts)?
+    finish_service(one, mut first)?
+    service_cases(two, cuts)?
+    finish_service(two, mut second)?
+    (move first, move second)
 }
 
 pub fn service_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, Transport } {
     provide { std.sys.Host, std.os.Libc } {
-        for name in ["one", "two"] {
-            service_check(name) catch {
-                Rejected { reason } => {
-                    std.sys.Stdio.eprintln("$name: $reason")
-                    fail Rejected { reason }
-                }
-                _ => ?
+        let (left, right) = service_checks() catch {
+            Rejected { reason } => {
+                std.sys.Stdio.eprintln("service: $reason")
+                fail Rejected { reason }
             }
+            _ => ?
         }
+        let first_exit = left.wait() catch { e => { right.abort(); fail e } }
+        let second_exit = right.wait()?
+        require(first_exit == .Code(0) && second_exit == .Code(0), "manager exit")?
         let first = service_host("one")?
         service_disk(first, "listen=127.0.0.1:19090\nworkers=4\n", "rrrr", .Review)?
         ports_match(first, "refused\n", "refused\n")?

@@ -217,6 +217,24 @@ when the port responds. A verified rollback also blocks further changes.
 Inspect the evidence before discarding the fixture. This experiment assumes
 one writer and a trusted target. It does not manage systemd or launchd.
 
+## Check a group of supervised workers
+
+Use a private `0700` directory `.lab/services` with a `0600` `inventory.json`
+in the [rollout format](#approve-an-ordered-ssh-rollout). For example:
+
+```sh
+.lab/service-fleet check group:canary 18080 1 --max-drift 1
+```
+
+This checks each selected worker in inventory order without applying changes.
+Set `--max-drift` to a number from zero through the selected host count.
+The first mismatch above that number stops the check with `budget_exceeded`.
+`completed` includes that host and every earlier confirmed observation.
+`drifted` counts confirmed mismatches. A missing record, failed observation
+or inventory change stops the check regardless of budget. Inspect `hosts`
+for the ordered evidence. Even one mismatch requires review. Only a fully
+current selection returns `current` and `next: done`.
+
 ## Converge a Debian fixture over SSH
 
 The [package lab](../examples/src/deb_lab.blood) builds two trusted, script-free
