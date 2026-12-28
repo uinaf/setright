@@ -3,7 +3,8 @@ namespace lab
 @derive(Eq, std.Json)
 @std.Json(tag: "kind", deny_unknown_fields)
 enum Resource {
-    file { name: str, text: str }, directory { name: str }, symlink { name: str, target: str }
+    file { name: str, text: str, @std.Json(omit_empty) mode: std.FieldPatch<str> = .Unchanged },
+    directory { name: str }, symlink { name: str, target: str }
 }
 
 @derive(Eq, std.Json)
@@ -14,6 +15,21 @@ enum Publication { CreateDirectory, WriteFile { text: str }, WriteSymlink { targ
 
 @derive(Eq)
 enum Change { Publish { change: Publication }, Current, Conflict }
+
+@derive(Copy, Eq)
+enum FileMode { Strict, ReadOnly, ReadWrite }
+
+fn file_bits(mode: FileMode) -> u32 {
+    if mode == .ReadOnly { 256 } else { 384 }
+}
+
+fn plan_observed(want: Resource, have: Observation, mode: FileMode) -> Change {
+    if want is .file { text, .. } && have.state is .File(_) {
+        let .Some(identity) = have.identity else { return .Conflict }
+        if identity.mode != file_bits(mode).to_u64() { return .Publish(.WriteFile(text.clone())) }
+    }
+    plan_resource(want, have.state)
+}
 
 fn plan_resource(want: Resource, have: Existing) -> Change {
     match have {
@@ -53,11 +69,20 @@ fn check_resource_name(name: str) fails { Rejected } {
     }
 }
 
-fn declaration(text: str) -> Resource fails { Rejected } {
-    let decoded: Option<Resource> = try std.json.decode(text)
+fn resource_intent(raw: str) -> (Resource, FileMode) fails { Rejected } {
+    let decoded: Option<Resource> = try std.json.decode(raw)
     let .Some(want) = move decoded else { fail Rejected { reason: "invalid declaration" } }
+    let access: FileMode = .Strict
     match want {
-        .file { name, .. } => check_resource_name(name)?,
+        .file { name, mode, .. } => {
+            check_resource_name(name)?
+            access = match mode {
+                .Unchanged => .Strict
+                .Set("0400") => .ReadOnly
+                .Set("0600") => .ReadWrite
+                _ => fail Rejected { reason: "invalid file mode" }
+            }
+        },
         .directory { name } => check_resource_name(name)?,
         .symlink { name, target } => {
             check_resource_name(name)?
@@ -65,7 +90,31 @@ fn declaration(text: str) -> Resource fails { Rejected } {
             require(name != target, "self link")?
         }
     }
+    (move want, access)
+}
+
+priv fn declaration(text: str) -> Resource fails { Rejected } {
+    let (want, _) = resource_intent(text)?
     move want
+}
+
+test "private modes require an exact file declaration" {
+    let start = "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"\",\"mode\":"
+    for value in ["null", "400", "true", "\"\"", "\"400\"", "\"0644\"", "\"0700\"", "\"0600\",\"mode\":\"0600\""] {
+        let bad: Option<Resource> = try declaration("$start$value}")
+        assert bad is .None
+    }
+    for raw in ["{\"kind\":\"directory\",\"name\":\"config\",\"mode\":\"0400\"}",
+        "{\"kind\":\"symlink\",\"name\":\"a\",\"target\":\"b\",\"mode\":\"0600\"}"] {
+        let bad: Option<Resource> = try declaration(raw)
+        assert bad is .None
+    }
+    let (_, read_only) = resource_intent("$start\"0400\"}")?
+    let (_, read_write) = resource_intent("$start\"0600\"}")?
+    assert read_only == .ReadOnly && read_write == .ReadWrite
+    let legacy = "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"one\"}"
+    let (plain, strict) = resource_intent(legacy)?
+    assert strict == .Strict && std.json.encode(plain) == legacy
 }
 
 test "plans compare complete contents and never replace a different kind" {
