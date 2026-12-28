@@ -91,17 +91,41 @@ fn raw_stats(s: Series) -> (Stats, Stats) {
     (stats(move a), stats(move b))
 }
 
-fn judge(s: Series, margin: u64) -> Verdict {
-    if margin > s.baseline.median / 3 || noisy(s.baseline) || noisy(s.candidate) { return .Noisy }
+@derive(Eq)
+enum TimingDecision { Pass, Slow, Inconclusive(str) }
+
+fn timing_decision(s: Series, margin: u64) -> TimingDecision {
+    if margin > s.baseline.median / 3 { return .Inconclusive("margin exceeds one third of baseline median") }
+    if noisy(s.baseline) { return .Inconclusive("baseline batch p95 exceeds three times median") }
+    if noisy(s.candidate) { return .Inconclusive("candidate batch p95 exceeds three times median") }
     if !s.samples.is_empty() {
         let (a, b) = raw_stats(s)
-        if noisy(a) || noisy(b) { return .Noisy }
+        if noisy(a) { return .Inconclusive("baseline raw p95 exceeds three times median") }
+        if noisy(b) { return .Inconclusive("candidate raw p95 exceeds three times median") }
     }
     if s.delta_median > margin.to_i64() {
         if s.losses >= 24 { return .Slow }
-        return .Noisy
+        return .Inconclusive("paired delta exceeds margin with fewer than 24 losses")
     }
     .Pass
+}
+
+fn judge(s: Series, margin: u64) -> Verdict {
+    match timing_decision(s, margin) {
+        .Pass => .Pass
+        .Slow => .Slow
+        .Inconclusive(_) => .Noisy
+    }
+}
+
+priv fn native_verdict(s: Series, margin: u64, label: str) -> Verdict fails { Rejected } {
+    match timing_decision(s, margin) {
+        .Pass => .Pass
+        .Slow => .Slow
+        .Inconclusive(reason) => fail Rejected {
+            reason: "$label: $reason; margin_ns=$margin paired_delta_ns=${s.delta_median} losses=${s.losses}/30"
+        }
+    }
 }
 
 fn measure(c: Case, root: str, label: str, fault: str) -> Series
@@ -166,15 +190,14 @@ fn controls(root: str, replay: str) needs { std.sys.Process, std.sys.Fs, std.sys
         let calibration = measure(c, root, "noise", "clean")?
         let margin = calibration.gap_median
         std.sys.write_text("$root/${c.name}-margin-ns", "$margin")?
-        require(judge(calibration, margin) == .Pass, "${c.name}: inconclusive calibration")?
+        require(native_verdict(calibration, margin, "${c.name}: inconclusive calibration")? == .Pass,
+            "${c.name}: inconclusive calibration")?
         let control = measure(c, root, "identical", "clean")?
-        let identical = judge(control, margin)
-        require(identical != .Noisy, "${c.name}: identical inconclusive")?
+        let identical = native_verdict(control, margin, "${c.name}: identical inconclusive")?
         require(identical == .Pass, "${c.name}: identical regression")?
         if c.name == "current" {
             let planted = measure(c, root, "slow", "slow")?
-            let verdict = judge(planted, margin)
-            require(verdict != .Noisy, "time: inconclusive")?
+            let verdict = native_verdict(planted, margin, "time: inconclusive")?
             if replay == "slow" {
                 require(verdict == .Pass, "time: slowdown")?
                 return
