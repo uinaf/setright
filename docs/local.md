@@ -164,7 +164,7 @@ the expected output. The [Debian 12 image](../.github/workspace/Dockerfile)
 provides Clang and LLD 16. CI runs the same trial as an unprivileged user
 with networking disabled and only `.lab` writable in the checkout.
 This covers project setup with a staged compiler.
-Installing system tools and configuring a login account remain separate work.
+The separate account trial below starts without those tools installed.
 
 ### Provision a compiler per project
 
@@ -210,6 +210,29 @@ and refuses the old approval. Fresh approval repairs that executable.
 Changes to supporting files require review. Keep the archive stable and
 use one writer. This trial leaves the system compiler and login account
 alone.
+
+### Approve the Debian prerequisites
+
+The [workspace workflow](../.github/workflows/workspace.yml) downloads
+`clang-16`, `lld-16`, `libc6-dev` and their dependencies from Debian's
+configured repositories. Only image preparation needs the network. The
+builder image installs the cached packages to compile the lab binaries.
+The target starts from the earlier `staged` image with the packages still
+in the APT cache. It has no network or host mounts.
+
+The [operator fixture](../examples/src/devbox_lab.blood) runs inside that
+disposable target. `plan` checks for a fresh workspace and binds the
+container, package database, simulated transaction and cached archives
+to a fingerprint. The workflow first presents a different container's
+fingerprint and requires refusal and an unchanged plan. It then supplies
+the target's own fingerprint to `install`. A separate `verify` checks
+the installed packages, header and both tool banners before user setup.
+
+This trial trusts the distribution packages and their maintainer scripts.
+The workflow supplies approval for one fixed transaction with one writer.
+It does not grant the project users permission to install packages.
+On interruption, inspect the saved package logs and database evidence.
+Discard the container instead of retrying an uncertain installation.
 
 ### Two Linux accounts
 

@@ -24,7 +24,8 @@ jobs:
           persist-credentials: false
       - name: Prepare the Debian 12 compiler and linker
         run: |
-          docker build -t setright-workspace .github/workspace
+          docker build --target staged -t setright-prerequisites .github/workspace
+          docker build --target builder -t setright-workspace .github/workspace
           mkdir -p .lab/compiler
           curl -fsSL --proto '=https' --retry 2 -o .lab/compiler.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
           echo 'e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  .lab/compiler.tar.gz' | sha256sum -c -
@@ -49,18 +50,29 @@ jobs:
           (cd examples && blood --db ../.lab/example-store build toolchain_lab.main -o ../.lab/toolchain-lab)
           .lab/toolchain-lab /usr/lib/llvm-16/bin 16 16
           (cd examples && blood --db ../.lab/example-store build account_lab.main -o ../.lab/account-lab)
+          (cd examples && blood --db ../.lab/example-store build devbox_lab.main -o ../.lab/devbox-lab)
           BUILD
           if compgen -G '.lab/workspace-[0-9]*'; then exit 1; fi
           if compgen -G '.lab/toolchain-[0-9]*'; then exit 1; fi
-      - name: Build and repair as two private Debian users
+      - name: Approve offline prerequisites and build as two private Debian users
         shell: bash
         run: |
-          set -eu
-          box=$(docker run -d --network none --security-opt no-new-privileges setright-workspace sleep 600)
+          set -euo pipefail
+          foreign=$(docker run --rm -i --network none --security-opt no-new-privileges \
+            setright-prerequisites sh -ec 'cat > devbox-lab; chmod 500 devbox-lab; exec ./devbox-lab plan' < .lab/devbox-lab)
+          [[ "$foreign" =~ ^[0-9a-f]{64}$ ]]
+          box=$(docker run -d --network none --security-opt no-new-privileges setright-prerequisites sleep 600)
           cleanup() {
             status=$?
             trap - EXIT
             set +e
+            if (( status != 0 )); then
+              docker exec "$box" sh -ec 'cd /
+                set -- var/lib/dpkg/status var/lib/dpkg/updates var/log/apt
+                if test -f var/log/dpkg.log; then set -- "$@" var/log/dpkg.log; fi
+                exec tar -cf - "$@"' > "$RUNNER_TEMP/devbox-dpkg.tar" &&
+                tar -tf "$RUNNER_TEMP/devbox-dpkg.tar" >/dev/null || status=1
+            fi
             for user in north south; do
               if docker exec "$box" id "$user" >/dev/null 2>&1; then
                 archive="$RUNNER_TEMP/account-$user.tar"
@@ -84,6 +96,20 @@ jobs:
             exit "$status"
           }
           trap cleanup EXIT
+          docker cp .lab/devbox-lab "$box:/trial/devbox-lab"
+          docker exec "$box" chmod 500 /trial/devbox-lab
+          operator() {
+            docker exec "$box" /trial/devbox-lab "$@"
+          }
+          key=$(operator plan)
+          [[ "$key" =~ ^[0-9a-f]{64}$ && "$key" != "$foreign" ]]
+          printf 'Target plan: %s\nForeign plan: %s\n' "$key" "$foreign" | tee "$RUNNER_TEMP/devbox-plan.log"
+          if operator install "$foreign" 2>"$RUNNER_TEMP/devbox-stale.log"; then exit 1; fi
+          grep -Fx 'stale prerequisite approval' "$RUNNER_TEMP/devbox-stale.log"
+          [[ "$(operator plan)" == "$key" ]]
+          echo 'Foreign approval refused; target plan unchanged'
+          operator install "$key" 2>&1 | tee "$RUNNER_TEMP/devbox-install.log"
+          operator verify 2>&1 | tee "$RUNNER_TEMP/devbox-verify.log"
           for file in compiler.tar.gz batch account-lab; do
             docker cp ".lab/$file" "$box:/trial/$file"
           done
@@ -140,5 +166,7 @@ jobs:
             ${{ runner.temp }}/account-*.tar
             ${{ runner.temp }}/account-*.json
             ${{ runner.temp }}/account-*.log
+            ${{ runner.temp }}/devbox-*.log
+            ${{ runner.temp }}/devbox-dpkg.tar
           if-no-files-found: ignore
           retention-days: 1
