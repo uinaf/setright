@@ -1,0 +1,93 @@
+namespace example
+
+// Read-only Debian 12 amd64 checks for the compiler, linker and libc headers.
+// The caller changes packages between the pre-install and post-install calls.
+
+priv fn devbox_dpkg_query() -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let format = "--showformat=$${Package}|$${Status}|$${Architecture}\\n"
+    let cmd = std.sys.command("/usr/bin/dpkg-query")
+    cmd.args = ["-W", format, "clang-16", "lld-16", "libc6-dev"]
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "LANG=C"])
+    cmd.timeout_ns = 5_000_000_000
+    let out = std.sys.run_bytes(cmd, 512)?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated &&
+        out.spawn is .None && out.stderr.len() == 0,
+        "dpkg-query: ${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr_bytes=${out.stderr.len()}")?
+    std.text.from_utf8(out.stdout)?
+}
+
+priv fn devbox_packages(text: str) -> bool {
+    if !text.ends_with("\n") || text.contains("\r") { return false }
+    let lines = text.lines()
+    if lines.len() != 3 { return false }
+    lines.contains("clang-16|install ok installed|amd64") &&
+        lines.contains("lld-16|install ok installed|amd64") &&
+        lines.contains("libc6-dev|install ok installed|amd64")
+}
+
+test "dpkg records accept the three installed amd64 packages in any order" {
+    let clang = "clang-16|install ok installed|amd64\n"
+    let lld = "lld-16|install ok installed|amd64\n"
+    let libc = "libc6-dev|install ok installed|amd64\n"
+    assert devbox_packages("$clang$lld$libc")
+    assert devbox_packages("$clang$libc$lld")
+    assert devbox_packages("$lld$clang$libc")
+    assert devbox_packages("$lld$libc$clang")
+    assert devbox_packages("$libc$clang$lld")
+    assert devbox_packages("$libc$lld$clang")
+}
+
+test "dpkg records reject missing, extra, duplicate and non-installed packages" {
+    let clang = "clang-16|install ok installed|amd64\n"
+    let lld = "lld-16|install ok installed|amd64\n"
+    let libc = "libc6-dev|install ok installed|amd64\n"
+    for bad in [
+        "",
+        "$clang",
+        "$clang$lld",
+        "$clang$lld$libc$clang",
+        "$clang$clang$libc",
+        "$clang$lld$libc\n",
+        "$clang$lld${libc}extra-1|install ok installed|amd64\n",
+        "clang-16|install ok unpacked|amd64\n$lld$libc",
+        "clang-16|install ok half-installed|amd64\n$lld$libc",
+        "clang-16|deinstall ok config-files|amd64\n$lld$libc",
+        "clang-16|install ok installed|i386\n$lld$libc",
+        "clang-16|install ok installed|arm64\n$lld$libc",
+        "clang-16|install ok installed|all\n$lld$libc",
+        "clang-16|install ok installed\n$lld$libc",
+        "clang-16|install ok installed|amd64|extra\n$lld$libc",
+        "clang-16|install ok installed|amd64 \n$lld$libc",
+        " clang-16|install ok installed|amd64\n$lld$libc",
+        "clang-16,install ok installed,amd64\n$lld$libc",
+        "clang-16|install ok installed|amd64\r\n$lld$libc",
+        "clang-17|install ok installed|amd64\n$lld$libc",
+        "clang-16|install ok installed|amd64\nlld-16|install ok installed|amd64\nlibc6-dev|install ok installed|amd64"
+    ] {
+        assert !devbox_packages(bad)
+    }
+}
+
+fn devbox_tools(installed: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    if !installed {
+        for path in ["/usr/lib/llvm-16/bin/clang", "/usr/lib/llvm-16/bin/ld.lld",
+            "/usr/include/stdio.h"] {
+            expect(link_missing(path)?, "package payload present before installation: $path")?
+        }
+        std.sys.Stdio.eprintln("Debian tools: clang, ld.lld and stdio.h absent before installation")
+        return
+    }
+    let records = devbox_dpkg_query()?
+    expect(devbox_packages(records), "unexpected Debian package status")?
+    let header = std.sys.Fs.lstat("/usr/include/stdio.h")?
+    expect(header.kind == .File && header.len > 0, "missing stdio.h header")?
+    for (tool, major) in [("clang", "16"), ("ld.lld", "16")] {
+        let program = "/usr/lib/llvm-16/bin/$tool"
+        expect(!link_missing(program)?, "missing $tool")?
+        let banner = capture(program, ["--version"], program)?
+        expect(llvm_banner(banner, tool, major), "expected Debian $tool major $major")?
+    }
+    std.sys.Stdio.write_out("Debian tools: clang-16, lld-16 and libc6-dev installed for amd64; stdio.h and tool versions verified\n")?
+}

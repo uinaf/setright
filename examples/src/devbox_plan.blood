@@ -1,0 +1,112 @@
+namespace example
+
+// Bookworm's apt cache escapes the epoch separator in archive names.
+priv fn devbox_archive(name: str, version: str, arch: str) -> str {
+    let parts = version.split(":")
+    let encoded = if parts.len() == 2 { "${parts[0]}%3a${parts[1]}" } else { version.clone() }
+    "${name}_${encoded}_${arch}.deb"
+}
+
+priv fn devbox_simulation(text: str, archives: Vec<str>) -> bool {
+    let fresh: Vec<str> = []
+    let upgrades: Vec<str> = []
+    let summary = ""
+    for line in text.split("\n") {
+        if line.starts_with("Remv") || line.starts_with("Purg") { return false }
+        if line.contains(" to remove") {
+            if summary != "" { return false }
+            summary = line.clone()
+        }
+        if !line.starts_with("Inst ") { continue }
+        let fields = line.split(" ")
+        if fields.len() < 4 || fields[1] == "" { return false }
+        let name = fields[1].clone()
+        if fresh.contains(name) || upgrades.contains(name) { return false }
+        // Inst NAME [OLD] (VERSION ORIGIN [ARCH]) ... is an upgrade.
+        if fields[2].starts_with("(") { fresh.push(name.clone()) }
+        else if fields[2].starts_with("[") && fields[2].ends_with("]") &&
+            fields[3].starts_with("(") { upgrades.push(name.clone()) }
+        else { return false }
+        let record = line.split("(")
+        if record.len() < 2 { return false }
+        let version = record[1].split(" ")[0].clone()
+        let arch = if line.contains(" [amd64])") { "amd64" }
+            else if line.contains(" [all])") { "all" }
+            else { return false }
+        if arch != "amd64" && (name == "clang-16" || name == "lld-16" || name == "libc6-dev") { return false }
+        if version == "" || !archives.contains(devbox_archive(name, version, arch)) { return false }
+    }
+    fresh.contains("clang-16") && fresh.contains("lld-16") && fresh.contains("libc6-dev") &&
+        summary.starts_with("${upgrades.len()} upgraded, ${fresh.len()} newly installed, 0 to remove and ") &&
+        summary.ends_with(" not upgraded.")
+}
+
+priv fn devbox_archives(root: str) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    expect(std.sys.Fs.lstat(root)?.kind == .Dir, "expected apt cache directory")?
+    let entries = std.sys.Fs.list(root)?
+    expect(entries.len() <= 256, "unexpected apt cache size")?
+    let names: Vec<str> = []
+    for entry in entries {
+        let stat = std.sys.Fs.lstat("$root/${entry.name}")?
+        if entry.name == "lock" && stat.kind == .File { continue }
+        if entry.name == "partial" && stat.kind == .Dir { continue }
+        expect(entry.name.ends_with(".deb") && stat.kind == .File && stat.len > 0,
+            "unexpected apt cache entry: ${entry.name}")?
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    move names
+}
+
+fn devbox_argv() -> Vec<str> {
+    ["/usr/bin/apt-get", "--no-download", "--no-install-recommends",
+        "--no-remove", "-y", "install", "clang-16", "lld-16", "libc6-dev"]
+}
+
+fn devbox_environment() -> Vec<str> {
+    ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive"]
+}
+
+fn devbox_plan(target: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let release = std.sys.Fs.read_regular_bounded_nofollow("/etc/debian_version", 128)?
+    expect(release.to_str()?.starts_with("12."), "expected Debian 12")?
+    let status = tool_hash("/var/lib/dpkg/status", 16777216)?
+    let root = "/var/cache/apt/archives"
+    let names = devbox_archives(root)?
+    let digests: Vec<str> = []
+    for name in names { digests.push(tool_hash("$root/$name", 134217728)?) }
+    let argv = devbox_argv()
+    let cmd = std.sys.command(argv[0])
+    cmd.args = ["--simulate"]
+    for i in 1u64..argv.len() { cmd.args.push(argv[i].clone()) }
+    cmd.env = .Some(devbox_environment())
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.run_bytes(cmd, 262144)?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.is_empty(),
+        "apt simulation failed: ${out.status} timeout=${out.timed_out} truncated=${out.truncated}")?
+    let simulation = std.text.from_utf8(out.stdout)?
+    std.sys.Stdio.eprintln("container=$target argv=${std.json.encode(argv)} status=$status\n$simulation")
+    expect(devbox_simulation(simulation, names), "expected staged, fresh Debian compiler prerequisites without removals")?
+    let fields: Vec<str> = ["setright-devbox-debian12-amd64-v2", target.clone(), std.json.encode(argv),
+        status.clone(), std.json.encode(names), std.json.encode(digests), simulation.clone()]
+    std.enc.hex_str(std.crypto.sha256(std.json.encode(fields)))
+}
+
+test "offline compiler plan requires three fresh installs and staged versions" {
+    let cache: Vec<str> = ["clang-16_1%3a16_amd64.deb", "lld-16_16_amd64.deb", "libc6-dev_2_amd64.deb"]
+    let summary = "0 upgraded, 3 newly installed, 0 to remove and 0 not upgraded.\n"
+    let tools = "Inst clang-16 (1:16 Debian:12 [amd64])\nInst lld-16 (16 Debian:12 [amd64])\n"
+    let headers = "Inst libc6-dev (2 Debian:12 [amd64])\n"
+    let plan = "$summary$tools$headers"
+    assert devbox_simulation(plan, cache)
+    assert !devbox_simulation("$summary$tools", cache)
+    assert !devbox_simulation("$plan$headers", cache)
+    assert !devbox_simulation("${plan}Remv libc6 [2]\n", cache)
+    assert !devbox_simulation("0 upgraded, 3 newly installed, 1 to remove and 0 not upgraded.\n$tools$headers", cache)
+    assert !devbox_simulation("1 upgraded, 2 newly installed, 0 to remove and 0 not upgraded.\n${tools}Inst libc6-dev [1] (2 Debian:12 [amd64])\n", cache)
+    assert !devbox_simulation("$summary${tools}Inst libc6-dev (3 Debian:12 [amd64])\n", cache)
+    assert !devbox_simulation("$summary${tools}Inst libc6-dev (2 Debian:12 [arm64])\n", cache)
+    assert !devbox_simulation("$summary${tools}Inst libc6-dev\n", cache)
+}
