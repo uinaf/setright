@@ -49,6 +49,52 @@ separately. Expect nonzero exits with `wrong bytes` and `redundant rewrite`, res
 on `web/receipts`. This counts calls to the staged probe, not arbitrary system calls.
 See the [contributor lab](#lab) for the full suite.
 
+## Try a role on two local hosts
+
+The [role example](examples/src/role.blood) uses two disposable directories as hosts.
+Each host has its own cache and worker configuration. One [runner](src/batch.blood)
+process handles both resources per invocation. From a clean disposable checkout:
+
+```sh
+mkdir -p .lab
+blood --db .lab/store build batch.main -o .lab/batch
+(cd examples && blood --db ../.lab/example-store build role.main -o ../.lab/role)
+.lab/role
+```
+
+To keep a sandbox, edit [the profile](examples/profile.json) and run:
+
+```sh
+HOST=$(.lab/role prepare)
+.lab/batch plan "$HOST" data web
+```
+
+The example prints a fresh host path on each `prepare`. Inspect the plan, set
+`FINGERPRINT` to its `fingerprint` and run:
+
+```sh
+.lab/batch apply "$HOST" --plan "$FINGERPRINT" data web
+cat "$HOST/web/worker.conf"
+.lab/batch plan "$HOST" data web
+```
+
+To supply other resources, prepare a private `0700` directory `HOST` relative to the
+checkout. Give each resource a separate `0700` child directory called a slot. Put
+one `0600` `desired.json` in each slot using the [file or directory format](#try-a-file-and-a-directory).
+Use one to eight distinct slot names matching `[a-z][a-z0-9_-]{0,31}`.
+
+Use the same host and slot order for plan and apply.
+The runner checks every slot before changing any target. It then checks each slot
+again under its resource lock. A stale plan at preflight changes nothing. Later
+failure can leave earlier slots applied. `completed` counts verified slots during
+apply, including unchanged ones. Steps with `attempted: false` show only preflight
+observations. Read `result` and `next` even on exit 0. After lost output, plan again.
+On `review`, preserve the host and stop.
+
+Use a single controller and trusted, stable parent directories. Keep declarations
+free of secrets. This experiment runs locally, does not start the configured service
+and cannot roll back a whole host. The stable CLI remains separate.
+
 ## Agent commands
 
 Build with `blood --db .lab/store build agent.main -o .lab/setright`.

@@ -1,0 +1,230 @@
+namespace lab
+
+@derive(std.Json)
+struct BatchStep {
+    slot: str, target: str, action: PlanAction, phase: PlanPhase,
+    result: Status, cause: PlanCause, published: Published, attempted: bool = false
+}
+
+@derive(std.Json)
+struct BatchReply {
+    version: u64 = 1, result: Status = .refused, cause: PlanCause = .none,
+    next: PlanNext = .review, fingerprint: Option<str> = .None,
+    completed: u64 = 0, steps: Vec<BatchStep> = [], help: str = ""
+}
+
+@derive(std.Json)
+struct BatchBinding {
+    schema: str = "setright.batch.v1", slots: Vec<str>, fingerprints: Vec<str> = []
+}
+
+struct BatchRequest { host: str, slots: Vec<str>, approval: Option<str> }
+
+priv fn batch_slot(name: str) -> bool {
+    if name.len() == 0 || name.len() > 32 { return false }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if c >= 97 && c <= 122 { continue }
+        if i == 0 || !(c == 45 || c == 95 || (c >= 48 && c <= 57)) { return false }
+    }
+    true
+}
+
+priv fn batch_request(args: Vec<str>) -> Option<BatchRequest> {
+    if args.len() < 3 || args[1].len() == 0 || args[1].len() > 990 || args[1].starts_with("-") { return .None }
+    let apply = args[0] == "apply"
+    if !apply && args[0] != "plan" { return .None }
+    if apply && (args.len() < 5 || args[2] != "--plan" || !hex64(args[3])) { return .None }
+    let start = if apply { 4u64 } else { 2u64 }
+    if args.len() > start + 8 { return .None }
+    let slots: Vec<str> = []
+    for i in start..args.len() {
+        if !batch_slot(args[i]) || slots.contains(args[i]) { return .None }
+        slots.push(args[i].clone())
+    }
+    .Some(BatchRequest { host: args[1].clone(), slots: move slots,
+        approval: if apply { .Some(args[3].clone()) } else { .None } })
+}
+
+priv fn batch_step(slot: str, r: PlanReply) -> BatchStep {
+    BatchStep { slot: slot.clone(), target: r.target.clone(), action: r.action,
+        phase: r.phase, result: r.result, cause: r.cause, published: r.published }
+}
+
+priv fn batch_stop(mut out: BatchReply, r: PlanReply) {
+    out.result = if out.completed > 0 || r.result == .incomplete { .incomplete } else { .refused }
+    out.cause = r.cause
+    out.next = r.next
+}
+
+priv fn batch_apply(host: str, plan: BatchBinding, mut out: BatchReply)
+    needs { std.sys.Fs, std.os.Libc } {
+    let changed = false
+    for i in 0u64..plan.slots.len() {
+        let slot = plan.slots[i]
+        let r = run_resource("$host/$slot", .Approved(plan.fingerprints[i].clone()))
+        out.steps[i] = batch_step(slot, r)
+        out.steps[i].attempted = true
+        if r.cause != .none || (r.result != .current && r.result != .applied) {
+            batch_stop(mut out, r)
+            return
+        }
+        if r.result == .applied { changed = true }
+        out.completed += 1
+    }
+    out.result = if changed { .applied } else { .current }
+    out.next = .done
+}
+
+priv fn batch_run(req: BatchRequest) -> BatchReply needs { std.sys.Fs, std.os.Libc } {
+    let lock = lock_root(req.host) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock { return BatchReply { cause: .busy, next: .plan } }
+            if kind == .NotFound { return BatchReply { cause: .missing_root, next: .help } }
+            return BatchReply { cause: .io_error }
+        }
+        std.os.Errno { .. } => return BatchReply { cause: .metadata_error }
+        Rejected { reason } => return BatchReply { cause: match reason {
+            "noncanonical root" => .noncanonical_root
+            "unexpected root owner" => .wrong_owner
+            "root must be a private directory" => {
+                let st = std.sys.Fs.lstat(req.host) catch {
+                    std.sys.IoError { .. } => return BatchReply { cause: .metadata_error }
+                }
+                if st.kind == .Dir { .wrong_mode } else { .kind_mismatch }
+            }
+            _ => .unsafe_state
+        } }
+    }
+    defer std.sys.close_quiet(move lock)
+    let out = BatchReply {}
+    let plan = BatchBinding { slots: req.slots.clone() }
+    let changed = false
+    for slot in req.slots {
+        let r = run_resource("${req.host}/$slot", .Plan)
+        out.steps.push(batch_step(slot, r))
+        let .Some(fp) = r.fingerprint else {
+            batch_stop(mut out, r)
+            return move out
+        }
+        plan.fingerprints.push(fp.clone())
+        if r.result == .change_required { changed = true }
+    }
+    let key = digest(std.json.encode(plan))
+    if req.approval is .Some(expected) {
+        if expected != key {
+            out.cause = .stale_plan
+            out.next = .plan
+            return move out
+        }
+        batch_apply(req.host, plan, mut out)
+    } else {
+        out.result = if changed { .change_required } else { .current }
+        out.next = if changed { .apply } else { .done }
+        out.fingerprint = .Some(move key)
+    }
+    move out
+}
+
+priv fn batch_command(args: Vec<str>) -> BatchReply needs { std.sys.Fs, std.os.Libc } {
+    let usage = "batch plan HOST SLOT... | batch apply HOST --plan FINGERPRINT SLOT... . Use a private relative host and 1-8 distinct slots in plan order. Each slot needs desired.json. Plan again after lost output. Stop on review."
+    if args.len() == 1 && args[0] == "--help" {
+        return BatchReply { result: .help, next: .done, help: usage }
+    }
+    let .Some(req) = batch_request(args) else {
+        return BatchReply { cause: .invalid_input, next: .help, help: usage }
+    }
+    let reply = batch_run(req)
+    if reply.next == .help { reply.help = usage }
+    move reply
+}
+
+pub fn batch.main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let reply = batch_command(std.os.args())
+        let text = std.json.encode(reply)
+        if text.len() >= 8192 {
+            let limit = BatchReply { result: .incomplete, cause: .output_limit }
+            return std.sys.Stdio.write_out("${std.json.encode(limit)}\n")?
+        }
+        std.sys.Stdio.write_out("$text\n")?
+    }
+}
+
+test "batch requires distinct direct slots and an explicit apply approval" {
+    for name in ["", ".", "..", "a/b", "A", "--plan", "2", "a b", "a\n", "abcdefghijklmnopqrstuvwxyz1234567"] {
+        assert batch_request(["plan", "host", name.clone()]) is .None
+    }
+    assert batch_request(["plan", "host"]) is .None
+    assert batch_request(["plan", "host", "a", "a"]) is .None
+    assert batch_request(["plan", "host", "a", "b", "c", "d", "e", "f", "g", "h", "i"]) is .None
+    assert batch_request(["apply", "host", "a"]) is .None
+    assert batch_request(["apply", "host", "--plan", "bad", "a"]) is .None
+    assert batch_request(["apply", "host", "--plan", digest("key"), "config_1", "data-2"]) is .Some(_)
+}
+
+test "batch rejects reordered and unsafe slots before any publication" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".lab/order-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.sys.Fs.remove_tree(root)?
+        let help = batch_command(["--help"])
+        assert help.result == .help && help.help.len() > 0
+        let missing = batch_command(["plan", "$root/missing", "data"])
+        assert missing.cause == .missing_root && missing.next == .help && missing.help == help.help
+        std.sys.Fs.create_dir_mode("$root/private", 320)?
+        let mode = batch_command(["plan", "$root/private", "data"])
+        assert mode.cause == .wrong_mode && mode.next == .review && mode.steps.is_empty()
+        std.sys.write_text("$root/file", "keep")?
+        assert batch_command(["plan", "$root/file", "data"]).cause == .kind_mismatch
+        for slot in ["a", "b"] {
+            std.sys.Fs.create_dir_mode("$root/$slot", 448)?
+            std.sys.write_text("$root/$slot/desired.json", "{\"kind\":\"directory\",\"name\":\"data\"}")?
+        }
+        let req = BatchRequest { host: root.clone(), slots: ["a", "b"], approval: .None }
+        let plan = batch_run(req)
+        assert plan.result == .change_required && plan.fingerprint is .Some(_)
+        req.approval = plan.fingerprint.clone()
+        req.slots = ["b", "a"]
+        let stale = batch_run(req)
+        assert stale.cause == .stale_plan && stale.completed == 0 && stale.fingerprint is .None
+        req.slots = ["a", "b"]
+        std.sys.write_text("$root/b/cleanup-review", "hold")?
+        let stopped = batch_run(req)
+        assert stopped.cause == .cleanup_failed && stopped.next == .review && stopped.completed == 0
+        assert !std.sys.Fs.exists("$root/a/data")? && !std.sys.Fs.exists("$root/b/data")?
+        let held = lock_root(root)?
+        defer std.sys.close_quiet(move held)
+        assert batch_run(req).cause == .busy
+    }
+}
+
+test "late drift reports the verified prefix and skips the remaining slots" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".lab/partial-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.sys.Fs.remove_tree(root)?
+        let plan = BatchBinding { slots: ["a", "b", "c"] }
+        let out = BatchReply {}
+        for slot in plan.slots {
+            std.sys.Fs.create_dir_mode("$root/$slot", 448)?
+            std.sys.write_text("$root/$slot/desired.json", "{\"kind\":\"directory\",\"name\":\"data\"}")?
+            let r = run_resource("$root/$slot", .Plan)
+            let .Some(key) = r.fingerprint else { assert false; return }
+            plan.fingerprints.push(key.clone())
+            out.steps.push(batch_step(slot, r))
+        }
+        std.sys.Fs.create_dir_mode("$root/b/data", 448)?
+        batch_apply(root, plan, mut out)
+        assert out.result == .incomplete && out.completed == 1 && out.cause == .stale_plan && out.next == .plan
+        assert out.steps[0].published == .yes && out.steps[1].attempted && !out.steps[2].attempted
+        let first = std.sys.Fs.lstat("$root/a/data")?
+        assert first.kind == .Dir && !std.sys.Fs.exists("$root/c/data")?
+        let req = BatchRequest { host: root.clone(), slots: plan.slots.clone(), approval: .None }
+        let fresh = batch_run(req)
+        req.approval = fresh.fingerprint.clone()
+        let done = batch_run(req)
+        assert done.result == .applied && done.completed == 3 && done.steps[0].published == .no
+        assert std.sys.Fs.lstat("$root/a/data")? == first && std.sys.Fs.lstat("$root/c/data")?.kind == .Dir
+    }
+}
