@@ -44,7 +44,8 @@ This lab measures neither network latency nor fleet throughput.
 
 ## Check drift without requesting approval
 
-Run `.lab/remote audit one` inside the fixture. Read both fields in `audit`:
+Run `.lab/remote audit one` inside the fixture. If `audit` is absent, neither
+check was confirmed. Otherwise read both fields:
 
 | Field | What `change_required` means | Next command |
 | --- | --- | --- |
@@ -53,7 +54,9 @@ Run `.lab/remote audit one` inside the fixture. Read both fields in `audit`:
 
 If both differ, review the declaration first. Audit again after updating it.
 The checks run in order over one connection and assume a single writer.
-They issue no approval. `current` covers the files and directories only.
+They issue no approval. The controller compares its `web` declaration only.
+The resource check uses the installed `web` and `data` declarations.
+`current` says nothing about a running service.
 On `review`, stop even if one check succeeded. `unknown` means the controller
 could not confirm that observation.
 
