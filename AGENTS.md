@@ -12,4 +12,5 @@ Run `blood --db .lab/store test` for timing policy and `blood --db .lab/store ru
 for native process, work and timing changes. For CLI changes, run the [agent checks](CONTRIBUTING.md#agent-commands).
 Check Markdown links and the 256 × 256 icon when changing docs or artwork.
 Report the revision, exact checks, planted failures, skipped evidence and cleanup.
-Require green checks and council review before merging.
+Before merging, wait for CI and all other required checks to pass and for required reviewers to approve.
+Reserve council review for explicit requests, significant design decisions and agreed milestones.
