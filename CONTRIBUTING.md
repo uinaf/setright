@@ -31,6 +31,7 @@ git rev-parse HEAD > .lab/revision
 blood --db .lab/store build batch.main -o .lab/batch
 blood --db .lab/store run link_cli_lab.main
 blood --db .lab/store run mode_lab.main
+blood --db .lab/store run revision_lab.main
 blood --db .lab/store build resource_crash.main -o .lab/resource-crashes
 blood --db .lab/store run resource_plan_lab.main
 blood --db .lab/store run -- cli
@@ -38,7 +39,8 @@ blood --db .lab/store run -- cli
 
 The link judge checks creation, switching, repeated apply and stale approval through
 both binaries. The mode judge checks private file permissions. On failure,
-preserve the printed `.lab/link-cli-*` or `.lab/mode-*` directory.
+preserve the printed `.lab/link-cli-*`, `.lab/mode-*` or `.lab/revision-lab-*`
+directory. The revision judge updates the declaration before a separate batch apply.
 Use `tar -cf` without `-h` to keep the links themselves.
 
 ## Agent journeys

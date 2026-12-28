@@ -7,6 +7,7 @@ struct RevisionBinding {
 }
 
 priv fn file_target(raw: str) -> str fails { Rejected } {
+    require(raw.len() <= 65536, "large declaration")?
     let (want, _) = resource_intent(raw)?
     let .file { name, .. } = move want else { fail Rejected { reason: "expected file" } }
     move name
@@ -98,8 +99,12 @@ fn revision_command(args: Vec<str>) -> PlanReply needs { std.sys.Fs, std.os.Libc
         return PlanReply { cause: .invalid_input, next: .help }
     }
     let invalid = PlanReply { phase: .declaration, target: "desired.json", cause: .invalid_declaration, next: .help }
-    let bytes = std.sys.Stdio.read_all_bytes(65537) catch {
-        std.sys.IoError { .. } => return PlanReply { phase: .declaration, cause: .io_error }
+    let bytes = std.bytes.Bytes.with_capacity(65537)
+    while bytes.len() <= 65536 {
+        let n = std.sys.Stdio.read_in(mut bytes) catch {
+            std.sys.IoError { .. } => return PlanReply { phase: .declaration, cause: .io_error }
+        }
+        if n == 0 { break }
     }
     if bytes.len() > 65536 { return move invalid }
     let raw = bytes.to_str() catch { std.Malformed { .. } => return move invalid }
@@ -117,6 +122,32 @@ priv layer DenyReadback(path: str): std.sys.Fs needs { std.sys.Fs } {
 }
 
 priv fn revised_config() -> str { "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"new\"}" }
+
+test "a busy host, busy slot or interrupted publication blocks revision approval" {
+    provide { std.sys.Host, std.os.Libc } {
+        let host = ".lab/blocked-revision-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(host, 448)?
+        defer std.sys.Fs.remove_tree(host)?
+        let slot = "$host/web"
+        std.sys.Fs.create_dir_mode(slot, 448)?
+        let path = "$slot/desired.json"
+        std.sys.write_text(path, "{\"kind\":\"file\",\"name\":\"config\",\"text\":\"old\"}")?
+        let before = std.sys.Fs.lstat(path)?
+        let plan = revision_run(host, revised_config(), .None)
+        assert plan.fingerprint is .Some(_)
+        for dir in [host.clone(), slot.clone()] {
+            let held = lock_root(dir)?
+            defer std.sys.close_quiet(move held)
+            let busy = revision_run(host, revised_config(), plan.fingerprint)
+            assert busy.cause == .busy && busy.next == .plan && busy.published == .no
+        }
+        let tmp = "$slot/.desired.json.blood-tmp-1-1"
+        std.sys.write_text(tmp, "partial")?
+        let stopped = revision_run(host, revised_config(), plan.fingerprint)
+        assert stopped.cause == .unsafe_state && stopped.next == .review && stopped.published == .no
+        assert std.sys.Fs.read_text(tmp)? == "partial" && std.sys.Fs.lstat(path)? == before
+    }
+}
 
 test "a revision preserves publication evidence on failed readback" {
     provide { std.sys.Host, std.os.Libc } {

@@ -11,16 +11,18 @@ priv fn revision_pipe(host: str, raw: str, key: str, lost: bool) -> str
         stdin: .Pipe, stdout: if lost { .Null } else { .Capture }, stderr: .MergeStdout,
         own_group: true, reset_sigpipe: true
     })?
-    child.write_all(raw) catch { e => { child.abort(); fail e } }
+    defer child.abort()
+    child.write_all(raw)?
     child.close_stdin()
     let output = std.bytes.Bytes.with_capacity(8192)
     if !lost {
         while output.len() <= 8192 {
-            let n = child.read_stdout_within(mut output, 12000000000) catch { e => { child.abort(); fail e } }
+            let n = child.read_stdout_within(mut output, 12000000000)?
             if n == 0 { break }
         }
     }
-    require(child.wait()? == .Code(0) && output.len() <= 8192, "revision transport")?
+    let status = child.wait_within(12000000000)?
+    require(status == .Some(.Code(0)) && output.len() <= 8192, "revision transport")?
     output.to_str()?
 }
 
@@ -33,6 +35,7 @@ priv fn revision_case(host: str, raw: str, trial: RevisionTrial, expected: str) 
     let key = match trial { .Plan => "", .Apply(k) => k.clone(), .Lost(k) => k.clone() }
     let text = revision_pipe(host, raw, key, trial is .Lost(_))?
     if trial is .Lost(_) { return "" }
+    require(!text.contains("private-") && !text.contains("worker.conf"), "revision leaked input")?
     let r = decode_approval(text)?
     let applied = expected == "applied"
     if !applied { require(before == judge_disk(host)?, "$expected changed disk")? }
@@ -91,6 +94,10 @@ priv fn revision_drift(host: str, raw: str)
     let spec = "$web/desired.json"
     let old = std.sys.Fs.read_text(spec)?
     let key = revision_case(host, raw, .Plan, "change_required")?
+    let exact = "$raw${std.text.repeat(" ", 65536u64 - raw.len())}"
+    let boundary = revision_case(host, exact, .Plan, "change_required")?
+    require(boundary != key, "ignored trailing whitespace")?
+    revision_case(host, "$exact ", .Apply(boundary), "invalid_declaration")?
     revision_case(host, "$raw\n", .Apply(key.clone()), "stale_plan")?
     for bad in ["{", "{\"kind\":\"directory\",\"name\":\"worker.conf\"}",
         "{\"kind\":\"file\",\"name\":\"other\",\"text\":\"private-other\"}"] {
