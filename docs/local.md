@@ -33,7 +33,8 @@ Pass `MonitorDefaults { port: 9100, enabled: true }` and set `monitor` on
 groups or hosts. A host can override the exporter port and still inherit
 its group's enabled flag. Worker ports stay independent. Each loopback
 exporter needs a distinct port, even when disabled. Ordinary worker
-rendering ignores monitoring settings.
+rendering ignores monitoring settings. `prepare_discovery` writes only
+the discovery declaration and returns the worker roles in memory.
 
 Run the [file check](../examples/src/monitoring_lab.blood) in a disposable checkout:
 
