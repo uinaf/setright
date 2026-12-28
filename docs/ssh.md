@@ -28,6 +28,9 @@ runner. [The platform check](../src/platform.blood) recognizes Linux on
 `x86_64` or `aarch64` and Darwin on `x86_64` or `arm64`. Install repeats the
 check before creating any directories. Only Linux `x86_64` passes for the
 lab runner. A match does not establish runtime library compatibility.
+Other recognized pairs return `unsupported_platform` during install.
+Unrecognized output, including other real platforms, returns `invalid_facts`
+with `next: review`.
 
 Each invocation owns one SSH connection and a fresh private control socket.
 Plan and apply authenticate separately. A missing socket stops the command.
