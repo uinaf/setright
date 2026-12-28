@@ -234,6 +234,24 @@ Setright refuses a public file and the other tools repair it.
 These checks measure behavior only. Account for runner transfer, approval
 and connection lifetime separately when measuring cost.
 
+### Inspect serial SSH costs
+
+The manual [SSH cost workflow](.github/workflows/ssh-cost.yml) runs two
+[diagnostic sweeps](examples/src/ssh_cost.blood) on 20 loopback containers.
+It reverses tool order on the second sweep. Each tool runs on one host at a
+time, with separate invocations for creation, repeat and repair. Ansible
+keeps its SSH connection across these three phases. Setright runs plan and
+approved apply for each phase. Its initial runner transfer is a separate
+sample. The clock includes controller startup, input preparation inside
+each adapter, verbose output and reply checks. Docker inspections run
+outside the clock.
+
+The Actions log retains each sample and [totals](examples/src/sweep.blood)
+for the first 1, 5 and 20 hosts. These sums exclude work between samples.
+They cannot predict parallel rollout time or real network latency. Two
+sweeps cannot establish a performance verdict. The full timing gate still
+requires calibration, identical controls and planted slowdowns.
+
 ## Agent commands
 
 Build with `blood --db .lab/store build agent.main -o .lab/setright`.

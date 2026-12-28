@@ -1,0 +1,81 @@
+name: SSH cost
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ssh-cost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Record runner and build native controller, runner and judge
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          uname -srmo
+          cat /etc/os-release
+          lscpu
+          free -h
+          docker version
+          mkdir -p .lab/compiler
+          curl -fsSL --proto '=https' --retry 2 -o .lab/compiler.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
+          echo 'e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  .lab/compiler.tar.gz' | sha256sum -c -
+          tar xzf .lab/compiler.tar.gz -C .lab/compiler
+          export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
+          blood --version
+          clang --version
+          ld.lld --version
+          blood --db .lab/store build batch.main -o .lab/batch
+          blood --db .lab/store build remote.main -o .lab/remote
+          (cd examples && blood --db ../.lab/example-store build ssh_cost.main -o ../.lab/ssh-cost)
+          python3.12 -m venv .lab/tools
+          .lab/tools/bin/pip install --disable-pip-version-check ansible-core==2.21.7 mitogen==0.3.55 pyinfra==3.12.0
+          ln -s tools/lib/python3.12/site-packages/ansible_mitogen/plugins/strategy .lab/strategies
+          test -f .lab/strategies/mitogen_linear.py
+          .lab/tools/bin/python --version
+          .lab/tools/bin/pip freeze
+          ssh -V
+          docker build -t setright-ssh .github/ssh
+          docker image inspect setright-ssh --format '{{.Id}}'
+      - name: Start 20 disposable SSH servers with independent host keys
+        shell: bash
+        run: |
+          mkdir -m 700 /dev/shm/setright
+          ssh-keygen -q -t ed25519 -N '' -f /dev/shm/setright/client
+          chmod 644 /dev/shm/setright/client.pub
+          sudo chown root:root /dev/shm/setright/client.pub
+          ln -s /dev/shm/setright/client .lab/client
+          docker network create setright-lab
+          for host in node{1..20}; do
+            ssh-keygen -q -t ed25519 -N '' -f "/dev/shm/setright/$host"
+            sudo chown root:root "/dev/shm/setright/$host"
+            docker run -d --name "setright-$host" --network setright-lab -p 127.0.0.1::22 \
+              -v "/dev/shm/setright/$host:/host_key:ro" -v /dev/shm/setright/client.pub:/client.pub:ro setright-ssh
+            docker port "setright-$host" 22/tcp | cut -d: -f2 > ".lab/$host.port"
+            echo "$host $(cat "/dev/shm/setright/$host.pub")" >> .lab/known_hosts
+            echo "[127.0.0.1]:$(cat ".lab/$host.port") $(cat "/dev/shm/setright/$host.pub")" >> .lab/hosts
+          done
+      - name: Run two mirrored serial sweeps across 1, 5 and 20 targets
+        timeout-minutes: 34
+        run: .lab/ssh-cost
+      - name: Destroy and verify SSH fixtures
+        if: always()
+        shell: bash
+        run: |
+          status=0
+          for host in node{1..20}; do
+            docker rm -f "setright-$host" || status=1
+          done
+          docker network rm -f setright-lab || status=1
+          rm -f .lab/client .lab/known_hosts .lab/hosts || status=1
+          rm -rf /dev/shm/setright || status=1
+          for path in .lab/client .lab/known_hosts .lab/hosts /dev/shm/setright; do
+            [[ ! -e "$path" && ! -L "$path" ]] || status=1
+          done
+          containers=$(docker ps -aq --filter name=setright-) || status=1
+          networks=$(docker network ls -q --filter name=setright-lab) || status=1
+          test -z "$containers$networks" || status=1
+          exit "$status"
