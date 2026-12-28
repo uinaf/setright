@@ -160,7 +160,10 @@ and Linux x86_64. With that compiler and `.lab/batch` in place, run:
 The trial runs the compiled program, repeats the batch with populated
 directories, then builds a program that prints the wrong answer. Repairing
 the source leaves the existing executable alone. A separate rebuild restores
-the expected output. This covers project setup with a staged compiler.
+the expected output. The [Debian 12 image](../.github/workspace/Dockerfile)
+provides Clang and LLD 16. CI runs the same trial as an unprivileged user
+with networking disabled and only `.lab` writable in the checkout.
+This covers project setup with a staged compiler.
 Installing system tools and configuring a login account remain separate work.
 
 ## Request a target-local input
