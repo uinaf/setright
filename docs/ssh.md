@@ -440,7 +440,8 @@ inspection, then replaces the file with identical bytes and permissions
 to check that a changed identity is detected. This simulates lost output
 after command completion. It does not interrupt SSH.
 
-The judge rejects stale bytes before each repair.
+The judge rejects stale bytes before each repair. A separate pyinfra dry run
+must flag the stale file on the expected host and leave it untouched.
 It counts SSH logins and sessions, then checks a separate Ansible run with
 reuse and pipelining disabled. Exclude permission drift from cost comparisons:
 Setright refuses a public file and the other tools repair it.
