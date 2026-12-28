@@ -10,7 +10,8 @@ struct RemoteReply {
     version: u64 = 1, result: str = "refused", cause: str = "none", next: PlanNext = .review,
     fingerprint: Option<str> = .None, batch: Option<BatchReply> = .None,
     @std.Json(omit_empty) revision: Option<PlanReply> = .None,
-    @std.Json(omit_empty) audit: Option<DriftReport> = .None
+    @std.Json(omit_empty) audit: Option<DriftReport> = .None,
+    @std.Json(omit_empty) facts: Option<Platform> = .None
 }
 
 struct Endpoint { name: str, port: u64, runner: str, pins: str, socket: str = "" }
@@ -265,8 +266,16 @@ test "audit preserves declaration evidence after a lost or malformed resource pl
     assert malformed.fingerprint is .None
 }
 
+priv service PlatformProbe {
+    fn read(host: Endpoint) -> str fails { Transport }
+}
+
+priv layer RemotePlatform: PlatformProbe needs { std.sys.Process } {
+    fn read(host: Endpoint) -> str fails { Transport } { ssh(host, "uname -sm")? }
+}
+
 priv fn owned_role(host: Endpoint, args: Vec<str>) -> RemoteReply
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, PlatformProbe }
     fails { Transport, Rejected, std.sys.IoError, std.os.Errno } {
     let cmd = std.sys.command("/usr/bin/ssh")
     cmd.args = remote_args(host)
@@ -282,7 +291,11 @@ priv fn owned_role(host: Endpoint, args: Vec<str>) -> RemoteReply
         Transport { host_key } => fail Transport { host_key }
         _ => fail Transport {}
     }
-    let reply = if args[0] == "install" { install_runner(host)? }
+    let reply = if args[0] == "install" || args[0] == "facts" {
+            let install = args[0] == "install"
+            let checked = platform_reply(PlatformProbe.read(host)?, install)
+            if install && checked.result == "observed" { install_runner(host)? } else { move checked }
+        }
         else if args[0] == "audit" { audit_role(host)? }
         else if args[0] == "revision-plan" || args[0] == "revision-apply" {
             remote_revision(host, if args[0] == "revision-apply" { .Some(args[3].clone()) } else { .None })?
@@ -303,13 +316,13 @@ priv fn stop_master(mut master: std.sys.IoChild) -> bool needs { std.sys.Process
 priv fn after_shutdown(reply: RemoteReply, clean: bool) -> RemoteReply {
     if clean { return reply.clone() }
     RemoteReply { result: "incomplete", cause: "transport", batch: reply.batch.clone(),
-        revision: reply.revision.clone(), audit: reply.audit }
+        revision: reply.revision.clone(), audit: reply.audit, facts: reply.facts }
 }
 
 priv fn finish_role(dir: str, reply: RemoteReply) -> RemoteReply needs { std.sys.Fs, std.os.Libc } {
     let socket = "$dir/control"
     let failed = RemoteReply { result: "incomplete", cause: "cleanup", batch: reply.batch.clone(),
-        revision: reply.revision.clone(), audit: reply.audit }
+        revision: reply.revision.clone(), audit: reply.audit, facts: reply.facts }
     let exists = std.sys.Fs.exists(socket) catch { std.sys.IoError { .. } => return move failed }
     if exists {
         std.sys.Fs.remove(socket) catch { std.sys.IoError { .. } => return move failed }
@@ -318,22 +331,22 @@ priv fn finish_role(dir: str, reply: RemoteReply) -> RemoteReply needs { std.sys
     reply.clone()
 }
 
-priv fn remote_command(args: Vec<str>) -> RemoteReply needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random }
+priv fn remote_command(args: Vec<str>) -> RemoteReply needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random, PlatformProbe }
     fails { Transport, std.sys.IoError, std.os.Errno, std.Malformed } {
     let simple = args.len() == 2 && (args[0] == "install" || args[0] == "plan" ||
-        args[0] == "revision-plan" || args[0] == "audit")
+        args[0] == "revision-plan" || args[0] == "audit" || args[0] == "facts")
     let apply = args.len() == 4 && (args[0] == "apply" || args[0] == "revision-apply") && args[2] == "--plan" && hex64(args[3])
     if (!simple && !apply) || !batch_slot(args[1]) { return RemoteReply { cause: "invalid_input", next: .help } }
     let .Some(n) = ssh_port(args[1])? else { return RemoteReply { cause: "invalid_input", next: .help } }
     let pins = std.sys.Fs.read(".lab/known_hosts")?
-    let runner = std.sys.Fs.read(".lab/batch")?
+    let runner = if args[0] == "facts" { "" } else { digest(std.sys.Fs.read(".lab/batch")?.view_of()) }
     let token = std.sys.Random.bytes(16)?
     if token.len() != 16 { fail Transport {} }
     let dir = ".lab/mux-${std.enc.hex_str(token)}"
     std.sys.Fs.create_dir_mode(dir, 448)?
     let socket = "$dir/control"
     let host = Endpoint { name: args[1].clone(), port: n, pins: digest(pins.view_of()),
-        runner: digest(runner.view_of()), socket: socket.clone() }
+        runner: move runner, socket: socket.clone() }
     let reply = owned_role(host, args) catch {
         Transport { host_key } => RemoteReply { result: "incomplete", cause: if host_key { "host_key" } else { "transport" } }
         Rejected { .. } => RemoteReply { cause: "unsafe_state" }
@@ -356,6 +369,9 @@ test "master shutdown failure retains publication but cannot issue approval" {
     assert uncertain.result == "incomplete" && uncertain.next == .review
     assert uncertain.revision is .Some(evidence) && evidence.published == .yes
     assert after_shutdown(plan, true).fingerprint is .Some(_)
+    let observed = platform_reply("Linux x86_64\n", false)
+    let shutdown = after_shutdown(observed, false)
+    assert shutdown.next == .review && shutdown.result == "incomplete" && shutdown.facts == observed.facts
 }
 
 test "socket cleanup failure after publication requires review and retains batch evidence" {
@@ -373,16 +389,33 @@ test "socket cleanup failure after publication requires review and retains batch
         let audit = finish_role(dir, RemoteReply { result: "change_required", next: .plan, audit: .Some(report) })
         assert audit.result == "incomplete" && audit.cause == "cleanup" && audit.next == .review
         assert audit.audit is .Some(saved) && saved.declaration == .current && saved.resources == .change_required
+        let observed = platform_reply("Linux aarch64\n", false)
+        let cleanup = finish_role(dir, observed)
+        assert cleanup.next == .review && cleanup.result == "incomplete" && cleanup.facts == observed.facts
         assert std.sys.Fs.read_text("$dir/evidence")? == "published"
     }
 }
 
 fn remote_reply(args: Vec<str>) -> RemoteReply needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random } {
-    remote_command(args) catch {
+    provide { RemotePlatform } { remote_command(args)? } catch {
         Transport { host_key } => RemoteReply { result: "incomplete", cause: if host_key { "host_key" } else { "transport" } }
         std.sys.IoError { .. } => RemoteReply { cause: "io_error" }
         std.os.Errno { .. } => RemoteReply { cause: "metadata_error" }
         std.Malformed { .. } => RemoteReply { cause: "invalid_input", next: .help }
+    }
+}
+
+priv layer FixturePlatform(raw: str): PlatformProbe {
+    fn read(host: Endpoint) -> str fails { Transport } { raw.clone() }
+}
+
+pub fn platform_cut.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Transport, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        require(args.len() == 1 && (args[0] == "unsupported" || args[0] == "malformed"), "expected platform fault")?
+        let raw = if args[0] == "unsupported" { "Linux aarch64\n" } else { "Linux x86_64\nextra\n" }
+        let reply = provide { FixturePlatform(raw) } { remote_command(["install", "one"])? }
+        std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
     }
 }
 
@@ -403,10 +436,11 @@ pub fn remote.main() fails { std.sys.IoError } {
 }
 
 test "remote rejects shell fragments and malformed approvals before local or remote IO" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, RemotePlatform } {
         for name in ["", "-o", "a/b", "host:port", "a;b", "two\n", "a b"] {
             assert remote_command(["install", name.clone()])?.cause == "invalid_input"
             assert remote_command(["audit", name.clone()])?.cause == "invalid_input"
+            assert remote_command(["facts", name.clone()])?.cause == "invalid_input"
         }
         assert remote_command(["audit", "one", "--plan", digest("plan")])?.cause == "invalid_input"
         assert remote_command(["apply", "one"])?.cause == "invalid_input"
