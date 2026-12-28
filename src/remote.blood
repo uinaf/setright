@@ -1,0 +1,224 @@
+namespace lab
+
+@derive(std.Json)
+struct RemoteBinding {
+    schema: str = "setright.ssh.v1", host: str, port: u64, pins: str, runner: str, batch: str
+}
+
+@derive(std.Json)
+struct RemoteReply {
+    version: u64 = 1, result: str = "refused", cause: str = "none", next: PlanNext = .review,
+    fingerprint: Option<str> = .None, batch: Option<BatchReply> = .None
+}
+
+struct Endpoint { name: str, port: u64, runner: str, pins: str }
+@derive(Copy)
+struct Transport { host_key: bool = false }
+
+priv fn remote_args(host: Endpoint) -> Vec<str> {
+    ["-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ConnectionAttempts=3",
+        "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "UserKnownHostsFile=.lab/known_hosts", "-o", "HostKeyAlias=${host.name}",
+        "-o", "IdentitiesOnly=yes", "-o", "IdentityFile=.lab/client", "-o", "Port=${host.port}",
+        "-o", "ForwardAgent=no", "-o", "LogLevel=ERROR"]
+}
+
+priv fn transport(program: str, args: Vec<str>) -> str
+    needs { std.sys.Process } fails { Transport } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    cmd.timeout_ns = 15000000000
+    let out = std.sys.run_bytes(cmd, 8192) catch { std.sys.IoError { .. } => fail Transport {} }
+    if out.timed_out || out.truncated { fail Transport {} }
+    if out.status == .Code(255) && program == "/usr/bin/ssh" {
+        let message: Option<str> = try std.text.from_utf8(out.stderr)
+        if message is .Some(text) && text.contains("Host key verification failed.") {
+            fail Transport { host_key: true }
+        }
+        fail Transport {}
+    }
+    if out.status != .Code(0) || out.stderr.len() != 0 { fail Transport {} }
+    std.text.from_utf8(out.stdout) catch { std.Malformed { .. } => fail Transport {} }
+}
+
+priv fn ssh(host: Endpoint, command: str) -> str needs { std.sys.Process } fails { Transport } {
+    let args = remote_args(host)
+    args.push("tester@127.0.0.1")
+    args.push(command.clone())
+    transport("/usr/bin/ssh", args)?
+}
+
+priv fn upload(host: Endpoint, source: str, target: str) needs { std.sys.Process } fails { Transport } {
+    let args = remote_args(host)
+    args.push("-q")
+    args.push("-p")
+    args.push(source.clone())
+    args.push("tester@127.0.0.1:setright/$target")
+    if transport("/usr/bin/scp", args)? != "" { fail Transport {} }
+}
+
+priv fn install_runner(host: Endpoint) -> RemoteReply
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { Transport, Rejected, std.sys.IoError, std.os.Errno } {
+    let root = ".lab/${host.name}"
+    let lock = lock_root(root)?
+    defer std.sys.close_quiet(move lock)
+    let sums: Vec<str> = []
+    for slot in ["data", "web"] {
+        let dir = "$root/$slot"
+        let fd = open_root(dir)?
+        defer std.sys.close_quiet(move fd)
+        let raw = read_regular("$dir/desired.json", 65536, .Record)?
+        sums.push(digest(raw.view_of()))
+        let _ = declaration(std.text.from_utf8(std.bytes.Bytes.into_vec(move raw)) catch {
+            std.Malformed { .. } => fail Rejected { reason: "invalid declaration" }
+        })?
+    }
+    if ssh(host, "mkdir -m 700 setright")? != "" { fail Transport {} }
+    if ssh(host, "mkdir -m 700 setright/data setright/web")? != "" { fail Transport {} }
+    upload(host, ".lab/batch", "batch")?
+    upload(host, "$root/data/desired.json", "data/desired.json")?
+    upload(host, "$root/web/desired.json", "web/desired.json")?
+    let actual = ssh(host, "sha256sum setright/batch setright/data/desired.json setright/web/desired.json")?
+    if actual != "${host.runner}  setright/batch\n${sums[0]}  setright/data/desired.json\n${sums[1]}  setright/web/desired.json\n" {
+        return RemoteReply { result: "incomplete", cause: "copy_mismatch" }
+    }
+    if ssh(host, "chmod 700 setright/batch")? != "" { fail Transport {} }
+    RemoteReply { result: "installed", next: .plan }
+}
+
+priv fn remote_batch(host: Endpoint, key: Option<str>) -> BatchReply
+    needs { std.sys.Process } fails { Transport } {
+    let command = if key is .Some(k) {
+        if !hex64(k) { fail Transport {} }
+        "setright/batch apply setright --plan $k data web"
+    } else { "setright/batch plan setright data web" }
+    decode_batch(ssh(host, command)?, key is .Some(_))?
+}
+
+priv fn decode_batch(raw: str, apply: bool) -> BatchReply fails { Transport } {
+    let decoded: Option<BatchReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Transport {} }
+    if reply.version != 1 || reply.steps.len() > 2 || reply.completed > 2 { fail Transport {} }
+    if reply.cause == .none {
+        if reply.steps.len() != 2 || reply.steps[0].slot != "data" || reply.steps[1].slot != "web" {
+            fail Transport {}
+        }
+        if apply {
+            if reply.completed != 2 || reply.fingerprint is .Some(_) || reply.next != .done ||
+                (reply.result != .applied && reply.result != .current) { fail Transport {} }
+            let changed = false
+            for step in reply.steps {
+                if !step.attempted || step.cause != .none { fail Transport {} }
+                if step.result == .applied && step.published == .yes { changed = true }
+                else if step.result != .current || step.published != .no { fail Transport {} }
+            }
+            if changed != (reply.result == .applied) { fail Transport {} }
+        } else {
+            let .Some(fp) = reply.fingerprint else { fail Transport {} }
+            if !hex64(fp) || reply.completed != 0 ||
+                (reply.result != .change_required && reply.result != .current) { fail Transport {} }
+            let changed = false
+            for step in reply.steps {
+                if step.attempted || step.published != .no || step.cause != .none { fail Transport {} }
+                if step.result == .change_required { changed = true }
+                else if step.result != .current { fail Transport {} }
+            }
+            if changed != (reply.result == .change_required) ||
+                reply.next != (if changed { .apply } else { .done }) { fail Transport {} }
+        }
+    } else if (reply.result != .refused && reply.result != .incomplete) ||
+        reply.fingerprint is .Some(_) || reply.next == .done || reply.next == .apply { fail Transport {} }
+    move reply
+}
+
+priv fn remote_result(batch: BatchReply) -> RemoteReply fails { Transport } {
+    let result: Option<str> = try std.json.decode(std.json.encode(batch.result))
+    let cause: Option<str> = try std.json.decode(std.json.encode(batch.cause))
+    let .Some(status) = move result else { fail Transport {} }
+    let .Some(reason) = move cause else { fail Transport {} }
+    RemoteReply { result: move status, cause: move reason, next: batch.next, batch: .Some(batch.clone()) }
+}
+
+priv fn remote_run(host: Endpoint, approval: Option<str>) -> RemoteReply needs { std.sys.Process } fails { Transport } {
+    if ssh(host, "sha256sum setright/batch")? != "${host.runner}  setright/batch\n" {
+        return RemoteReply { cause: "runner_mismatch" }
+    }
+    let plan = remote_batch(host, .None)?
+    let fp = plan.fingerprint.clone()
+    plan.fingerprint = .None
+    if plan.cause != .none { return remote_result(plan)? }
+    let .Some(key) = move fp else { fail Transport {} }
+    let binding = RemoteBinding { host: host.name.clone(), port: host.port, pins: host.pins.clone(),
+        runner: host.runner.clone(), batch: key.clone() }
+    let fingerprint = digest(std.json.encode(binding))
+    if approval is .Some(expected) {
+        if expected != fingerprint { return RemoteReply { cause: "stale_plan", next: .plan } }
+        if ssh(host, "sha256sum setright/batch")? != "${host.runner}  setright/batch\n" {
+            return RemoteReply { cause: "runner_mismatch" }
+        }
+        return remote_result(remote_batch(host, .Some(move key))?)?
+    }
+    let reply = remote_result(plan)?
+    reply.fingerprint = .Some(move fingerprint)
+    move reply
+}
+
+priv fn remote_command(args: Vec<str>) -> RemoteReply needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { Transport, Rejected, std.sys.IoError, std.os.Errno, std.Malformed } {
+    let simple = args.len() == 2 && (args[0] == "install" || args[0] == "plan")
+    let apply = args.len() == 4 && args[0] == "apply" && args[2] == "--plan" && hex64(args[3])
+    if (!simple && !apply) || !batch_slot(args[1]) { return RemoteReply { cause: "invalid_input", next: .help } }
+    let port: Option<u64> = try std.json.decode(std.sys.Fs.read_text(".lab/${args[1]}.port")?)
+    let .Some(n) = port else { return RemoteReply { cause: "invalid_input", next: .help } }
+    if n < 1024 || n > 65535 { return RemoteReply { cause: "invalid_input", next: .help } }
+    let pins = std.sys.Fs.read(".lab/known_hosts")?
+    let runner = std.sys.Fs.read(".lab/batch")?
+    let host = Endpoint { name: args[1].clone(), port: n, pins: digest(pins.view_of()), runner: digest(runner.view_of()) }
+    if args[0] == "install" { return install_runner(host)? }
+    remote_run(host, if apply { .Some(args[3].clone()) } else { .None })?
+}
+
+pub fn remote.main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let reply = remote_command(std.os.args()) catch {
+            Transport { host_key } => RemoteReply { result: "incomplete", cause: if host_key { "host_key" } else { "transport" } }
+            Rejected { .. } => RemoteReply { cause: "unsafe_state" }
+            std.sys.IoError { .. } => RemoteReply { cause: "io_error" }
+            std.os.Errno { .. } => RemoteReply { cause: "metadata_error" }
+            std.Malformed { .. } => RemoteReply { cause: "invalid_input", next: .help }
+        }
+        let text = std.json.encode(reply)
+        if text.len() >= 8192 {
+            let limit = RemoteReply { result: "incomplete", cause: "output_limit" }
+            return std.sys.Stdio.write_out("${std.json.encode(limit)}\n")?
+        }
+        std.sys.Stdio.write_out("$text\n")?
+    }
+}
+
+test "remote rejects shell fragments and malformed approvals before local or remote IO" {
+    provide { std.sys.Host, std.os.Libc } {
+        for name in ["", "-o", "a/b", "host:port", "a;b", "two\n", "a b"] {
+            assert remote_command(["install", name.clone()])?.cause == "invalid_input"
+        }
+        assert remote_command(["apply", "one"])?.cause == "invalid_input"
+        assert remote_command(["apply", "one", "--plan", "bad;id"])?.cause == "invalid_input"
+    }
+}
+
+test "remote never promotes a contradictory batch response to success" {
+    let step = BatchStep { slot: "data", target: "cache", action: .none, phase: .approval,
+        result: .current, cause: .none, published: .no, attempted: true }
+    let reply = BatchReply { result: .current, next: .done, completed: 2, steps: [step.clone(), step.clone()] }
+    reply.steps[1].slot = "web"
+    assert decode_batch(std.json.encode(reply), true)?.result == .current
+    reply.steps[1].published = .unknown
+    let bad: Option<BatchReply> = try decode_batch(std.json.encode(reply), true)
+    assert bad is .None
+    reply.steps[1].published = .no
+    reply.result = .applied
+    let false_change: Option<BatchReply> = try decode_batch(std.json.encode(reply), true)
+    assert false_change is .None
+}
