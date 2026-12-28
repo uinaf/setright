@@ -73,55 +73,62 @@ fn upload(host: Endpoint, source: str, target: str) needs { std.sys.Process } fa
     if transport("/usr/bin/scp", args)? != "" { fail Transport {} }
 }
 
-priv fn install_runner(host: Endpoint) -> RemoteReply
+priv fn install_runner(host: Endpoint, slots: Vec<str>) -> RemoteReply
     needs { std.sys.Process, std.sys.Fs, std.os.Libc }
     fails { Transport, Rejected, std.sys.IoError, std.os.Errno } {
     let root = ".lab/${host.name}"
     let lock = lock_root(root)?
     defer std.sys.close_quiet(move lock)
-    let sums: Vec<str> = []
-    for slot in ["data", "web"] {
+    let paths = "setright/batch"
+    let expected = "${host.runner}  setright/batch\n"
+    let dirs = "mkdir -m 700"
+    for slot in slots {
         let dir = "$root/$slot"
         let fd = open_root(dir)?
         defer std.sys.close_quiet(move fd)
         let raw = read_regular("$dir/desired.json", 65536, .Record)?
-        sums.push(digest(raw.view_of()))
+        let path = "setright/$slot/desired.json"
+        paths = "$paths $path"
+        dirs = "$dirs setright/$slot"
+        expected = "$expected${digest(raw.view_of())}  $path\n"
         let _ = resource_intent(std.text.from_utf8(std.bytes.Bytes.into_vec(move raw)) catch {
             std.Malformed { .. } => fail Rejected { reason: "invalid declaration" }
         })?
     }
     if ssh(host, "mkdir -m 700 setright")? != "" { fail Transport {} }
-    if ssh(host, "mkdir -m 700 setright/data setright/web")? != "" { fail Transport {} }
+    if ssh(host, dirs)? != "" { fail Transport {} }
     upload(host, ".lab/batch", "setright/batch")?
-    upload(host, "$root/data/desired.json", "setright/data/desired.json")?
-    upload(host, "$root/web/desired.json", "setright/web/desired.json")?
-    let actual = ssh(host, "sha256sum setright/batch setright/data/desired.json setright/web/desired.json")?
-    if actual != "${host.runner}  setright/batch\n${sums[0]}  setright/data/desired.json\n${sums[1]}  setright/web/desired.json\n" {
+    for slot in slots {
+        upload(host, "$root/$slot/desired.json", "setright/$slot/desired.json")?
+    }
+    if ssh(host, "sha256sum $paths")? != expected {
         return RemoteReply { result: "incomplete", cause: "copy_mismatch" }
     }
     if ssh(host, "chmod 700 setright/batch")? != "" { fail Transport {} }
     RemoteReply { result: "installed", next: .plan }
 }
 
-priv fn remote_batch(host: Endpoint, key: Option<str>) -> BatchReply
+priv fn remote_batch(host: Endpoint, slots: Vec<str>, key: Option<str>) -> BatchReply
     needs { std.sys.Process } fails { Transport } {
     let command = if key is .Some(k) {
         if !hex64(k) { fail Transport {} }
-        "setright/batch apply setright --plan $k data web"
-    } else { "setright/batch plan setright data web" }
-    decode_batch(ssh(host, command)?, key is .Some(_))?
+        "setright/batch apply setright --plan $k"
+    } else { "setright/batch plan setright" }
+    for slot in slots { command = "$command $slot" }
+    decode_batch(ssh(host, command)?, key is .Some(_), slots)?
 }
 
-priv fn decode_batch(raw: str, apply: bool) -> BatchReply fails { Transport } {
+priv fn decode_batch(raw: str, apply: bool, slots: Vec<str>) -> BatchReply fails { Transport } {
     let decoded: Option<BatchReply> = try std.json.decode(raw)
     let .Some(reply) = move decoded else { fail Transport {} }
-    if reply.version != 1 || reply.steps.len() > 2 || reply.completed > 2 { fail Transport {} }
+    if reply.version != 1 || reply.steps.len() > slots.len() || reply.completed > reply.steps.len() { fail Transport {} }
+    for i in 0u64..reply.steps.len() {
+        if reply.steps[i].slot != slots[i] { fail Transport {} }
+    }
     if reply.cause == .none {
-        if reply.steps.len() != 2 || reply.steps[0].slot != "data" || reply.steps[1].slot != "web" {
-            fail Transport {}
-        }
+        if reply.steps.len() != slots.len() { fail Transport {} }
         if apply {
-            if reply.completed != 2 || reply.fingerprint is .Some(_) || reply.next != .done ||
+            if reply.completed != slots.len() || reply.fingerprint is .Some(_) || reply.next != .done ||
                 (reply.result != .applied && reply.result != .current) { fail Transport {} }
             let changed = false
             for step in reply.steps {
@@ -156,11 +163,11 @@ priv fn remote_result(batch: BatchReply) -> RemoteReply fails { Transport } {
     RemoteReply { result: move status, cause: move reason, next: batch.next, batch: .Some(batch.clone()) }
 }
 
-priv fn remote_run(host: Endpoint, approval: Option<str>) -> RemoteReply needs { std.sys.Process } fails { Transport } {
+priv fn remote_run(host: Endpoint, slots: Vec<str>, approval: Option<str>) -> RemoteReply needs { std.sys.Process } fails { Transport } {
     if ssh(host, "sha256sum setright/batch")? != "${host.runner}  setright/batch\n" {
         return RemoteReply { cause: "runner_mismatch" }
     }
-    let plan = remote_batch(host, .None)?
+    let plan = remote_batch(host, slots, .None)?
     let fp = plan.fingerprint.clone()
     plan.fingerprint = .None
     if plan.cause != .none { return remote_result(plan)? }
@@ -173,7 +180,7 @@ priv fn remote_run(host: Endpoint, approval: Option<str>) -> RemoteReply needs {
         if ssh(host, "sha256sum setright/batch")? != "${host.runner}  setright/batch\n" {
             return RemoteReply { cause: "runner_mismatch" }
         }
-        return remote_result(remote_batch(host, .Some(move key))?)?
+        return remote_result(remote_batch(host, slots, .Some(move key))?)?
     }
     let reply = remote_result(plan)?
     reply.fingerprint = .Some(move fingerprint)
@@ -227,13 +234,13 @@ priv fn audit_result(declaration: Drift, resources: RemoteReply) -> RemoteReply 
         next: if current { .done } else { .plan }, audit: .Some(report) }
 }
 
-priv fn audit_role(host: Endpoint) -> RemoteReply
+priv fn audit_role(host: Endpoint, file: str, slots: Vec<str>) -> RemoteReply
     needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     fails { Transport, Rejected, std.sys.IoError, std.os.Errno } {
-    let declaration = remote_revision(host, .None)?
+    let declaration = remote_revision(host, file, .None)?
     let confirmed = observation(declaration)
     if confirmed == .unknown { return audit_stop(declaration) }
-    let resources = remote_run(host, .None) catch {
+    let resources = remote_run(host, slots, .None) catch {
         Transport { .. } => RemoteReply { result: "incomplete", cause: "transport" }
     }
     audit_result(confirmed, resources)
@@ -266,7 +273,48 @@ priv layer RemotePlatform: PlatformProbe needs { std.sys.Process } {
     fn read(host: Endpoint) -> str fails { Transport } { ssh(host, "uname -sm")? }
 }
 
-priv fn owned_role(host: Endpoint, args: Vec<str>) -> RemoteReply
+priv enum RemoteOperation {
+    Facts,
+    Install(Vec<str>),
+    Audit(str, Vec<str>),
+    Revision(str, Option<str>),
+    Resources(Vec<str>, Option<str>)
+}
+
+priv fn remote_operation(args: Vec<str>) -> Option<RemoteOperation> {
+    if args.len() < 2 || args.len() > 12 || !batch_slot(args[1]) { return .None }
+    let op = args[0]
+    if op == "facts" && args.len() == 2 { return .Some(.Facts) }
+    if op == "revision-plan" || op == "revision-apply" {
+        if args.len() < 3 || !batch_slot(args[2]) || args[2] == "batch" { return .None }
+        if op == "revision-plan" && args.len() == 3 { return .Some(.Revision(args[2].clone(), .None)) }
+        if op == "revision-apply" && args.len() == 5 && args[3] == "--plan" && hex64(args[4]) {
+            return .Some(.Revision(args[2].clone(), .Some(args[4].clone())))
+        }
+        return .None
+    }
+    let start = match op {
+        "install" | "plan" => 2u64
+        "audit" => 3u64
+        "apply" => {
+            if args.len() < 5 || args[2] != "--plan" || !hex64(args[3]) { return .None }
+            4u64
+        }
+        _ => return .None
+    }
+    if args.len() <= start { return .None }
+    let slots: Vec<str> = []
+    for i in start..args.len() { slots.push(args[i].clone()) }
+    if !valid_slots(slots) || slots.contains("batch") { return .None }
+    if op == "install" { return .Some(.Install(move slots)) }
+    if op == "audit" {
+        if !slots.contains(args[2]) { return .None }
+        return .Some(.Audit(args[2].clone(), move slots))
+    }
+    .Some(.Resources(move slots, if op == "apply" { .Some(args[3].clone()) } else { .None }))
+}
+
+priv fn owned_role(host: Endpoint, operation: RemoteOperation) -> RemoteReply
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, PlatformProbe }
     fails { Transport, Rejected, std.sys.IoError, std.os.Errno } {
     let cmd = std.sys.command("/usr/bin/ssh")
@@ -283,16 +331,16 @@ priv fn owned_role(host: Endpoint, args: Vec<str>) -> RemoteReply
         Transport { host_key } => fail Transport { host_key }
         _ => fail Transport {}
     }
-    let reply = if args[0] == "install" || args[0] == "facts" {
-            let install = args[0] == "install"
-            let checked = platform_reply(PlatformProbe.read(host)?, install)
-            if install && checked.result == "observed" { install_runner(host)? } else { move checked }
+    let reply = match operation {
+        .Facts => platform_reply(PlatformProbe.read(host)?, false)
+        .Install(slots) => {
+            let checked = platform_reply(PlatformProbe.read(host)?, true)
+            if checked.result == "observed" { install_runner(host, slots)? } else { move checked }
         }
-        else if args[0] == "audit" { audit_role(host)? }
-        else if args[0] == "revision-plan" || args[0] == "revision-apply" {
-            remote_revision(host, if args[0] == "revision-apply" { .Some(args[3].clone()) } else { .None })?
-        }
-        else { remote_run(host, if args[0] == "apply" { .Some(args[3].clone()) } else { .None })? }
+        .Audit(file, slots) => audit_role(host, file, slots)?
+        .Revision(file, key) => remote_revision(host, file, key)?
+        .Resources(slots, key) => remote_run(host, slots, key)?
+    }
     let clean = stop_master(mut master) catch { std.sys.IoError { .. } => false }
     after_shutdown(reply, clean)
 }
@@ -325,18 +373,15 @@ priv fn finish_role(dir: str, reply: RemoteReply) -> RemoteReply needs { std.sys
 
 priv fn remote_command(args: Vec<str>) -> RemoteReply needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random, PlatformProbe }
     fails { Transport, std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
-    let simple = args.len() == 2 && (args[0] == "install" || args[0] == "plan" ||
-        args[0] == "revision-plan" || args[0] == "audit" || args[0] == "facts")
-    let apply = args.len() == 4 && (args[0] == "apply" || args[0] == "revision-apply") && args[2] == "--plan" && hex64(args[3])
-    if (!simple && !apply) || !batch_slot(args[1]) { return RemoteReply { cause: "invalid_input", next: .help } }
-    let runner = if args[0] == "facts" { "" } else { input_digest(".lab/batch")? }
+    let .Some(operation) = remote_operation(args) else { return RemoteReply { cause: "invalid_input", next: .help } }
+    let runner = if operation is .Facts { "" } else { input_digest(".lab/batch")? }
     let .Some(host) = operator_endpoint(args[1], runner)? else { return RemoteReply { cause: "invalid_input", next: .help } }
     let token = std.sys.Random.bytes(16)?
     if token.len() != 16 { fail Transport {} }
     let dir = ".lab/mux-${std.enc.hex_str(token)}"
     std.sys.Fs.create_dir_mode(dir, 448)?
     host.socket = "$dir/control"
-    let reply = owned_role(host, args) catch {
+    let reply = owned_role(host, operation) catch {
         Transport { host_key } => RemoteReply { result: "incomplete", cause: if host_key { "host_key" } else { "transport" } }
         Rejected { .. } => RemoteReply { cause: "unsafe_state" }
         std.sys.IoError { .. } => RemoteReply { result: "incomplete", cause: "io_error" }
@@ -404,7 +449,7 @@ pub fn platform_cut.main() fails { std.sys.IoError, std.os.Errno, std.Malformed,
         let args = std.os.args()
         require(args.len() == 1 && (args[0] == "unsupported" || args[0] == "malformed"), "expected platform fault")?
         let raw = if args[0] == "unsupported" { "Linux aarch64\n" } else { "Linux x86_64\nextra\n" }
-        let reply = provide { FixturePlatform(raw) } { remote_command(["install", "one"])? }
+        let reply = provide { FixturePlatform(raw) } { remote_command(["install", "one", "data", "web"])? }
         std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
     }
 }
@@ -413,8 +458,8 @@ priv fn remote_usage(mut reply: RemoteReply) {
     if reply.result != "help" && reply.next != .help { return }
     reply.help = .Some(match reply.cause {
         "unsupported_platform" => "Run remote facts NAME. This runner requires Linux x86_64."
-        "invalid_declaration" => "Check the affected slot's desired.json. A web revision requires two valid file declarations with the same name. Correct the declaration and plan again."
-        _ => "Disposable loopback fixture only. remote facts NAME | remote install NAME | remote audit NAME | remote revision-plan NAME | remote revision-apply NAME --plan HEX | remote plan NAME | remote apply NAME --plan HEX. Install once on a fresh target. Revision changes web/desired.json only. Use a separate plan for live files. After lost output, audit before replanning. Stop on review."
+        "invalid_declaration" => "Check the affected slot's desired.json. A revision requires two valid file declarations with the same name. Correct the declaration and plan again."
+        _ => "Disposable loopback fixture only. remote facts NAME | remote install NAME SLOT... | remote audit NAME FILE_SLOT SLOT... | remote revision-plan NAME SLOT | remote revision-apply NAME SLOT --plan HEX | remote plan NAME SLOT... | remote apply NAME --plan HEX SLOT... . Install once on a fresh target. Use 1-8 distinct slots excluding batch. Include FILE_SLOT in the audit list. Revision changes SLOT/desired.json only. Use a separate plan for live files. After lost output, audit before replanning. Stop on review."
     })
 }
 
@@ -452,13 +497,20 @@ pub fn remote.main() fails { std.sys.IoError } {
 test "remote rejects shell fragments and malformed approvals before local or remote IO" {
     provide { std.sys.Host, std.os.Libc, RemotePlatform } {
         for name in ["", "-o", "a/b", "host:port", "a;b", "two\n", "a b"] {
-            assert remote_command(["install", name.clone()])?.cause == "invalid_input"
-            assert remote_command(["audit", name.clone()])?.cause == "invalid_input"
+            assert remote_command(["install", name.clone(), "catalog"])?.cause == "invalid_input"
+            assert remote_command(["audit", name.clone(), "catalog", "catalog"])?.cause == "invalid_input"
             assert remote_command(["facts", name.clone()])?.cause == "invalid_input"
         }
         assert remote_command(["audit", "one", "--plan", digest("plan")])?.cause == "invalid_input"
         assert remote_command(["apply", "one"])?.cause == "invalid_input"
-        assert remote_command(["apply", "one", "--plan", "bad;id"])?.cause == "invalid_input"
+        assert remote_command(["apply", "one", "--plan", "bad;id", "catalog"])?.cause == "invalid_input"
+        for slot in ["batch", "../dir", "a;id", "-o", "a b", ""] {
+            assert remote_operation(["install", "one", slot.clone()]) is .None
+            assert remote_operation(["revision-plan", "one", slot.clone()]) is .None
+            assert remote_operation(["apply", "one", "--plan", digest("key"), slot.clone()]) is .None
+        }
+        assert remote_operation(["plan", "one", "mail", "mail"]) is .None
+        assert remote_operation(["audit", "one", "mail", "queue"]) is .None
     }
 }
 
@@ -467,12 +519,15 @@ test "remote never promotes a contradictory batch response to success" {
         result: .current, cause: .none, published: .no, attempted: true }
     let reply = BatchReply { result: .current, next: .done, completed: 2, steps: [step.clone(), step.clone()] }
     reply.steps[1].slot = "web"
-    assert decode_batch(std.json.encode(reply), true)?.result == .current
+    let slots: Vec<str> = ["data", "web"]
+    assert decode_batch(std.json.encode(reply), true, slots)?.result == .current
+    let reversed: Option<BatchReply> = try decode_batch(std.json.encode(reply), true, ["web", "data"])
+    assert reversed is .None
     reply.steps[1].published = .unknown
-    let bad: Option<BatchReply> = try decode_batch(std.json.encode(reply), true)
+    let bad: Option<BatchReply> = try decode_batch(std.json.encode(reply), true, slots)
     assert bad is .None
     reply.steps[1].published = .no
     reply.result = .applied
-    let false_change: Option<BatchReply> = try decode_batch(std.json.encode(reply), true)
+    let false_change: Option<BatchReply> = try decode_batch(std.json.encode(reply), true, slots)
     assert false_change is .None
 }

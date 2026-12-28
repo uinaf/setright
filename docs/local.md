@@ -176,7 +176,7 @@ selector for larger inventories. `--limit` controls changes after preflight.
 **Migration:** local inventories that contain only `hosts` now fail before
 any host is opened. For the worker example, add `"slots":["data","web"]`
 beside `hosts` and plan again. Changing slot order invalidates approval.
-SSH and service fixtures still use their own host-only inventories.
+SSH resource rollouts use this same shape. Service inventories remain host-only.
 
 The [inventory example](../examples/src/inventory.blood) prepares three private host
 directories. The [controller](../src/rollout.blood) runs the local role in process.

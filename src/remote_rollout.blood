@@ -25,11 +25,18 @@ priv fn check_inventory(lock: std.os.Fd, plan: RolloutPlan) -> str needs { std.s
 @derive(Copy, Eq)
 priv enum FleetOperation { Resources, Revisions, Audit, Facts }
 
-priv fn observe_hosts(lock: std.os.Fd, plan: RolloutPlan, names: Vec<str>, facts: bool) -> FleetReply
+priv fn with_slots(args: Vec<str>, slots: Vec<str>) -> Vec<str> {
+    let request = args.clone()
+    for slot in slots { request.push(slot.clone()) }
+    move request
+}
+
+priv fn observe_hosts(lock: std.os.Fd, plan: RolloutPlan, project: ProjectSelection, facts: bool, slot: str) -> FleetReply
     needs { std.sys.Fs, std.os.Libc, FleetRunner } {
     let out = FleetReply { result: if facts { "observed" } else { "current" }, next: .done }
-    for name in names {
-        let reply = FleetRunner.run([if facts { "facts" } else { "audit" }, name.clone()])
+    for name in project.names {
+        let reply = if facts { FleetRunner.run(["facts", name.clone()]) }
+            else { FleetRunner.run(with_slots(["audit", name.clone(), slot.clone()], project.slots)) }
         let confirmed = if facts { fleet_facts(mut out, name, reply) } else { fleet_observe(mut out, name, reply) }
         if !confirmed { return move out }
         let cause = check_inventory(lock, plan)
@@ -42,7 +49,7 @@ priv fn observe_hosts(lock: std.os.Fd, plan: RolloutPlan, names: Vec<str>, facts
 }
 
 priv fn fleet_run(root: str, selector: str, approval: Option<str>, limit: Option<u64> = .None,
-    operation: FleetOperation = .Resources) -> FleetReply
+    operation: FleetOperation = .Resources, slot: str = "") -> FleetReply
     needs { std.sys.Fs, std.os.Libc, FleetRunner } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let lock = lock_root(root)?
     defer std.sys.close_quiet(move lock)
@@ -53,23 +60,28 @@ priv fn fleet_run(root: str, selector: str, approval: Option<str>, limit: Option
         }
         e => fail e
     }
-    let .Some(names) = select_hosts(raw, selector) else {
+    let .Some(project) = select_project(raw, selector) else {
         return FleetReply { cause: "invalid_input", next: .help }
     }
     let revision = operation == .Revisions
-    let schema = if revision { "setright.ssh.revisions.v1" } else { "setright.ssh.rollout.v1" }
+    if project.slots.contains("batch") || ((revision || operation == .Audit) && !project.slots.contains(slot)) {
+        return FleetReply { cause: "invalid_input", next: .help }
+    }
+    let schema = if revision { "setright.ssh.revisions.v2" } else { "setright.ssh.rollout.v2" }
     let plan = RolloutPlan { schema: move schema, root: root.clone(),
         selector: selector.clone(), inventory: digest(raw) }
-    if operation == .Audit || operation == .Facts { return observe_hosts(lock, plan, names, operation == .Facts) }
+    if operation == .Audit || operation == .Facts { return observe_hosts(lock, plan, project, operation == .Facts, slot) }
     let out = FleetReply {}
     let changed = false
-    for name in names {
-        let preview = FleetRunner.run([if revision { "revision-plan" } else { "plan" }, name.clone()])
+    for name in project.names {
+        let preview = if revision { FleetRunner.run(["revision-plan", name.clone(), slot.clone()]) }
+            else { FleetRunner.run(with_slots(["plan", name.clone()], project.slots)) }
         let .Some(key) = fleet_preview(mut out, name, preview) else { return move out }
         plan.keys.push(move key)
         if preview.result == "change_required" { changed = true }
     }
     let token = rollout_key(plan, limit)
+    if revision { token = digest("$token:$slot") }
     let .Some(expected) = approval else {
         let cause = check_inventory(lock, plan)
         if cause != "none" {
@@ -86,7 +98,7 @@ priv fn fleet_run(root: str, selector: str, approval: Option<str>, limit: Option
         return move out
     }
     let applied = 0u64
-    for i in 0u64..names.len() {
+    for i in 0u64..project.names.len() {
         let cause = check_inventory(lock, plan)
         if cause != "none" {
             fleet_stop(mut out, cause, if cause == "stale_plan" { .plan } else { .review }, false)
@@ -97,8 +109,12 @@ priv fn fleet_run(root: str, selector: str, approval: Option<str>, limit: Option
             out.next = .plan
             return move out
         }
-        let command = if revision { "revision-apply" } else { "apply" }
-        let reply = FleetRunner.run([move command, names[i].clone(), "--plan", plan.keys[i].clone()])
+        let name = project.names[i]
+        let reply = if revision {
+            FleetRunner.run(["revision-apply", name.clone(), slot.clone(), "--plan", plan.keys[i].clone()])
+        } else {
+            FleetRunner.run(with_slots(["apply", name.clone(), "--plan", plan.keys[i].clone()], project.slots))
+        }
         if !fleet_progress(mut out, i, reply, revision) { return move out }
         if reply.result == "applied" { applied += 1 }
     }
@@ -109,13 +125,18 @@ priv fn fleet_run(root: str, selector: str, approval: Option<str>, limit: Option
 
 priv fn fleet_command(args: Vec<str>, root: str = ".lab/fleet") -> FleetReply needs { std.sys.Fs, std.os.Libc, FleetRunner } {
     if args.len() == 1 && args[0] == "--help" { return FleetReply { result: "help", next: .done } }
-    let audit = args.len() == 2 && args[0] == "audit"
+    let audit = args.len() == 3 && args[0] == "audit"
     let facts = args.len() == 2 && args[0] == "facts"
     let revision = !args.is_empty() && (args[0] == "revision-plan" || args[0] == "revision-apply")
     let normalized = args.clone()
     if audit || facts { normalized[0] = "plan" }
     if revision { normalized[0] = if args[0] == "revision-plan" { "plan" } else { "apply" } }
-    let .Some(options) = rollout_options(normalized, 1) else { return FleetReply { cause: "invalid_input", next: .help } }
+    let file = audit || revision
+    let .Some(options) = rollout_options(normalized, if file { 2u64 } else { 1u64 }) else {
+        return FleetReply { cause: "invalid_input", next: .help }
+    }
+    let slot = if file { args[2].clone() } else { "" }
+    if file && (!batch_slot(slot) || slot == "batch") { return FleetReply { cause: "invalid_input", next: .help } }
     if args[1] != "all" {
         let parts = std.text.split(args[1], ":")
         if parts.len() != 2 || (parts[0] != "host" && parts[0] != "group") || !batch_slot(parts[1]) {
@@ -124,7 +145,7 @@ priv fn fleet_command(args: Vec<str>, root: str = ".lab/fleet") -> FleetReply ne
     }
     let op = if facts { FleetOperation.Facts } else if audit { FleetOperation.Audit }
         else if revision { FleetOperation.Revisions } else { FleetOperation.Resources }
-    fleet_run(root, args[1], options.approval, options.limit, op) catch {
+    fleet_run(root, args[1], options.approval, options.limit, op, slot) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock { return FleetReply { cause: "busy", next: .plan } }
             if kind == .NotFound { return FleetReply { cause: "missing_root", next: .help } }
@@ -139,7 +160,7 @@ pub fn remote_rollout.main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc, PinnedRunner } {
         let reply = fleet_command(std.os.args())
         if reply.result == "help" || reply.next == .help {
-            reply.help = .Some("Disposable loopback fixture only. remote-rollout facts SELECTOR | remote-rollout audit SELECTOR | remote-rollout plan SELECTOR [--limit N] | remote-rollout apply SELECTOR [--limit N] --plan HEX | remote-rollout revision-plan SELECTOR [--limit N] | remote-rollout revision-apply SELECTOR [--limit N] --plan HEX. Use all, host:NAME or group:NAME from .lab/fleet/inventory.json. Check facts before installation: this runner requires Linux x86_64. Keep the same limit (1-6 changed hosts) for apply. Approve live files separately after revisions. Audit and replan after lost output. Stop on review.")
+            reply.help = .Some("Disposable loopback fixture only. remote-rollout facts SELECTOR | remote-rollout audit SELECTOR SLOT | remote-rollout plan SELECTOR [--limit N] | remote-rollout apply SELECTOR [--limit N] --plan HEX | remote-rollout revision-plan SELECTOR SLOT [--limit N] | remote-rollout revision-apply SELECTOR SLOT [--limit N] --plan HEX. Use all, host:NAME or group:NAME and ordered slots from .lab/fleet/inventory.json. SLOT must be a listed file slot. The runner reserves batch. Check facts before installation: this runner requires Linux x86_64. Keep the same limit (1-6 changed hosts) for apply. Approve live files separately after revisions. Audit and replan after lost output. Stop on review.")
         }
         std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
     }
@@ -186,6 +207,7 @@ pub fn remote_rollout_cut.main() fails { std.sys.IoError, Rejected } {
         let reply = provide { RolloutFault(args[0]) } {
             let op = if args[0] == "revision-lost" { "revision-apply" } else { "apply" }
             let request: Vec<str> = [move op, "all"]
+            if args[0] == "revision-lost" { request.push("web") }
             if limited { request.push("--limit"); request.push("2") }
             request.push("--plan")
             request.push(args[1].clone())
@@ -197,7 +219,9 @@ pub fn remote_rollout_cut.main() fails { std.sys.IoError, Rejected } {
 
 priv layer ChangedInventory(path: str): FleetRunner needs { std.sys.Fs } {
     fn run(args: Vec<str>) -> RemoteReply {
-        if args != ["audit", "one"] && args != ["facts", "one"] { return RemoteReply { cause: "unexpected_contact" } }
+        if args != ["audit", "one", "config", "logs", "config"] && args != ["facts", "one"] {
+            return RemoteReply { cause: "unexpected_contact" }
+        }
         std.sys.write_text(path, "{\"hosts\":[]}") catch {
             std.sys.IoError { .. } => return RemoteReply { cause: "fixture_error" }
         }
@@ -213,13 +237,14 @@ test "fleet audit stops before the next host when inventory changes during obser
         std.sys.Fs.create_dir_mode(root, 448)?
         defer std.os.rmdir_bytes(root)?
         let path = "$root/inventory.json"
-        std.sys.write_text(path, "{\"hosts\":[{\"name\":\"one\",\"group\":\"g\"},{\"name\":\"two\",\"group\":\"g\"}]}")?
+        let raw = "{\"hosts\":[{\"name\":\"one\",\"group\":\"g\"},{\"name\":\"two\",\"group\":\"g\"}],\"slots\":[\"logs\",\"config\"]}"
+        std.sys.write_text(path, raw)?
         defer std.sys.Fs.remove(path)?
-        let reply = provide { ChangedInventory(path) } { fleet_command(["audit", "group:g"], root) }
+        let reply = provide { ChangedInventory(path) } { fleet_command(["audit", "group:g", "config"], root) }
         assert reply.result == "incomplete" && reply.cause == "stale_plan" && reply.next == .plan
         assert reply.completed == 1 && reply.hosts.len() == 1 && reply.fingerprint is .None
         assert reply.hosts[0].audit is .Some(report) && report.resources == .current
-        std.sys.write_text(path, "{\"hosts\":[{\"name\":\"one\",\"group\":\"g\"},{\"name\":\"two\",\"group\":\"g\"}]}")?
+        std.sys.write_text(path, raw)?
         let facts = provide { ChangedInventory(path) } { fleet_command(["facts", "all"], root) }
         assert facts.result == "incomplete" && facts.cause == "stale_plan" && facts.next == .plan
         assert facts.completed == 1 && facts.hosts.len() == 1 && facts.fingerprint is .None
@@ -229,6 +254,16 @@ test "fleet audit stops before the next host when inventory changes during obser
 
 priv layer LostReply: FleetRunner {
     fn run(args: Vec<str>) -> RemoteReply {
+        let name = args[1]
+        if args != ["facts", name.clone()] &&
+            args != ["audit", name.clone(), "config", "logs", "config"] &&
+            args != ["plan", name.clone(), "logs", "config"] &&
+            args != ["apply", name.clone(), "--plan", digest(name), "logs", "config"] &&
+            args != ["revision-plan", name.clone(), "config"] &&
+            args != ["revision-plan", name.clone(), "logs"] &&
+            args != ["revision-apply", name.clone(), "config", "--plan", digest(name)] {
+            return RemoteReply { cause: "unexpected_arguments" }
+        }
         if args[0] == "facts" {
             if args[1] == "one" { return platform_reply("Darwin arm64\n", false) }
             if args[1] == "two" { return platform_reply("Linux x86_64\n", false) }
@@ -245,7 +280,6 @@ priv layer LostReply: FleetRunner {
         if args[0] == "plan" || args[0] == "revision-plan" {
             return RemoteReply { result: "change_required", next: .apply, fingerprint: .Some(digest(args[1])) }
         }
-        if args[3] != digest(args[1]) { return RemoteReply { cause: "wrong_approval" } }
         if args[1] == "one" {
             if args[0] == "revision-apply" {
                 let evidence = PlanReply { target: "desired.json", observed: "file", action: .replace_file,
@@ -255,6 +289,56 @@ priv layer LostReply: FleetRunner {
             return RemoteReply { result: "applied", next: .done }
         }
         RemoteReply { result: "incomplete", cause: "transport" }
+    }
+}
+
+test "SSH rejects missing slots, runner collisions and nonmember files before contact" {
+    provide { std.sys.Host, std.os.Libc, LostReply } {
+        let root = ".lab/fleet-slots-${std.sys.Process.pid()}"
+        assert fleet_command(["--help"], root).result == "help"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.os.rmdir_bytes(root)?
+        let path = "$root/inventory.json"
+        let hosts = "\"hosts\":[{\"name\":\"one\",\"group\":\"g\"}]"
+        std.sys.write_text(path, "{$hosts,\"slots\":[\"logs\",\"config\"]}")?
+        defer std.sys.Fs.remove(path)?
+        let invalid: Vec<Vec<str>> = [["audit", "all"], ["revision-plan", "all"],
+            ["revision-apply", "all", "--plan", digest("test")], ["audit", "all", "other"],
+            ["revision-plan", "all", "other"], ["revision-apply", "all", "other", "--plan", digest("test")]]
+        for args in invalid {
+            let refused = fleet_command(args, root)
+            assert refused.cause == "invalid_input" && refused.next == .help && refused.hosts.is_empty()
+        }
+        let commands: Vec<Vec<str>> = [["facts", "all"], ["plan", "all"], ["apply", "all", "--plan", digest("test")],
+            ["audit", "all", "config"], ["revision-plan", "all", "config"],
+            ["revision-apply", "all", "config", "--plan", digest("test")]]
+        for suffix in ["", ",\"slots\":[\"config\",\"batch\"]", ",\"slots\":[\"config\",\"../logs\"]"] {
+            std.sys.write_text(path, "{$hosts$suffix}")?
+            for args in commands {
+                let refused = fleet_command(args, root)
+                assert refused.cause == "invalid_input" && refused.next == .help && refused.hosts.is_empty()
+            }
+        }
+    }
+}
+
+test "SSH dispatch preserves ordered project slots and passes the file separately" {
+    provide { std.sys.Host, std.os.Libc, LostReply } {
+        let root = ".lab/fleet-order-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.os.rmdir_bytes(root)?
+        let path = "$root/inventory.json"
+        std.sys.write_text(path, "{\"hosts\":[{\"name\":\"one\",\"group\":\"g\"}],\"slots\":[\"logs\",\"config\"]}")?
+        defer std.sys.Fs.remove(path)?
+        let audit = fleet_command(["audit", "all", "config"], root)
+        assert audit.completed == 1 && audit.hosts[0].audit is .Some(_)
+        let plan = fleet_command(["plan", "all"], root)
+        let .Some(key) = plan.fingerprint else { assert false; return }
+        assert fleet_command(["apply", "all", "--plan", key.clone()], root).result == "applied"
+        let revision = fleet_command(["revision-plan", "all", "config", "--limit", "1"], root)
+        let .Some(token) = revision.fingerprint else { assert false; return }
+        let applied = fleet_command(["revision-apply", "all", "config", "--limit", "1", "--plan", token.clone()], root)
+        assert applied.result == "applied" && applied.next == .plan
     }
 }
 
@@ -281,19 +365,21 @@ test "SSH rollout stops at a lost second reply and never returns a reusable appr
         std.sys.Fs.create_dir_mode(root, 448)?
         defer std.os.rmdir_bytes(root)?
         let path = "$root/inventory.json"
-        let raw = "{\"hosts\":[{\"name\":\"one\",\"group\":\"g\"},{\"name\":\"two\",\"group\":\"g\"},{\"name\":\"three\",\"group\":\"g\"}]}"
+        let raw = "{\"hosts\":[{\"name\":\"one\",\"group\":\"g\"},{\"name\":\"two\",\"group\":\"g\"},{\"name\":\"three\",\"group\":\"g\"}],\"slots\":[\"logs\",\"config\"]}"
         let fd = std.sys.Fs.open(path, .CreateNew)?
         defer std.sys.Fs.remove(path)?
         defer std.sys.Fs.close(move fd)?
         std.sys.set_file_mode(fd, 384)?
         std.sys.Fs.write_all(fd, raw)?
-        let audit = fleet_command(["audit", "all"], root)
+        let audit = fleet_command(["audit", "all", "config"], root)
         assert audit.result == "incomplete" && audit.cause == "transport" && audit.next == .review
         assert audit.completed == 1 && audit.hosts.len() == 2 && audit.fingerprint is .None
         assert audit.hosts[0].name == "one" && audit.hosts[1].name == "two"
         assert audit.hosts[1].audit is .Some(report) && report.declaration == .current && report.resources == .unknown
         assert fleet_command(["audit", "all", "--limit", "1"], root).cause == "invalid_input"
         assert fleet_command(["audit", "all", "--plan", digest("test")], root).cause == "invalid_input"
+        assert fleet_command(["audit", "all", "config", "--limit", "1"], root).cause == "invalid_input"
+        assert fleet_command(["audit", "all", "config", "--plan", digest("test")], root).cause == "invalid_input"
         let facts = fleet_command(["facts", "group:g"], root)
         assert facts.result == "incomplete" && facts.cause == "transport" && facts.next == .review
         assert facts.completed == 2 && facts.hosts.len() == 3 && facts.fingerprint is .None
@@ -307,18 +393,19 @@ test "SSH rollout stops at a lost second reply and never returns a reusable appr
         let plan = fleet_run(root, "all", .None)?
         assert plan.result == "change_required" && plan.hosts.len() == 3
         let .Some(key) = plan.fingerprint else { assert false; return }
-        let revisions = fleet_command(["revision-plan", "all"], root)
+        let revisions = fleet_command(["revision-plan", "all", "config"], root)
         assert revisions.result == "change_required" && revisions.hosts.len() == 3
         let .Some(revision) = revisions.fingerprint else { assert false; return }
         assert revision != key
         let invalid: Vec<Vec<str>> = [["apply", "all", "--plan", revision.clone()],
-            ["revision-apply", "all", "--plan", key.clone()],
-            ["revision-apply", "all", "--limit", "1", "--plan", revision.clone()]]
+            ["revision-apply", "all", "config", "--plan", key.clone()],
+            ["revision-apply", "all", "logs", "--plan", revision.clone()],
+            ["revision-apply", "all", "config", "--limit", "1", "--plan", revision.clone()]]
         for args in invalid {
             let refused = fleet_command(args, root)
             assert refused.cause == "stale_plan" && refused.completed == 0 && !refused.hosts[0].attempted
         }
-        let lost = fleet_command(["revision-apply", "all", "--plan", revision], root)
+        let lost = fleet_command(["revision-apply", "all", "config", "--plan", revision], root)
         assert lost.result == "incomplete" && lost.cause == "transport" && lost.next == .review
         assert lost.completed == 1 && lost.fingerprint is .None
         assert lost.hosts[0].attempted && lost.hosts[1].attempted && !lost.hosts[2].attempted
