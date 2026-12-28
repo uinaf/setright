@@ -1,0 +1,154 @@
+namespace lab
+
+priv fn send_revision(host: Endpoint, input: str, key: Option<str>) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Transport } {
+    if input.len() > 65536 || host.socket == "" { fail Transport {} }
+    let cmd = std.sys.command("/usr/bin/ssh")
+    cmd.args = session_args(host)
+    cmd.args.push("tester@127.0.0.1")
+    if key is .Some(k) {
+        if !hex64(k) { fail Transport {} }
+        cmd.args.push("setright/batch revision-apply setright --plan $k")
+    } else { cmd.args.push("setright/batch revision-plan setright") }
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    cmd.timeout_ns = 15000000000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    })?
+    defer child.abort()
+    child.write_all(input)?
+    child.close_stdin()
+    let output = std.bytes.Bytes.with_capacity(8192)
+    while child.read_stdout_within(mut output, 15000000000)? != 0 {
+        if output.len() >= 8192 { fail Transport {} }
+    }
+    let error = std.bytes.Bytes.with_capacity(1)
+    if child.read_stderr_within(mut error, 15000000000)? != 0 ||
+        child.wait_within(15000000000)? != .Some(.Code(0)) { fail Transport {} }
+    output.to_str()?
+}
+
+priv fn decode_revision(text: str, apply: bool) -> PlanReply fails { Transport } {
+    let decoded: Option<PlanReply> = try std.json.decode(text)
+    let .Some(r) = move decoded else { fail Transport {} }
+    if r.version != 2 || r.target != "desired.json" || r.attempts != 0 ||
+        text != "${std.json.encode(r)}\n" || (r.observed != "" && r.observed != "file") { fail Transport {} }
+    if r.cause != .none {
+        if r.fingerprint is .Some(_) || r.next == .done || r.next == .apply { fail Transport {} }
+        if r.result == .refused && r.published == .no { return move r }
+        if apply && r.result == .incomplete && r.next == .review { return move r }
+        fail Transport {}
+    }
+    if r.observed != "file" { fail Transport {} }
+    if apply {
+        if r.fingerprint is .Some(_) { fail Transport {} }
+        if r.result == .applied && r.phase == .verify && r.action == .replace_file &&
+            r.published == .yes && r.next == .plan { return move r }
+    } else {
+        let .Some(fp) = r.fingerprint else { fail Transport {} }
+        if !hex64(fp) { fail Transport {} }
+        if r.result == .change_required && r.phase == .approval && r.action == .replace_file &&
+            r.published == .no && r.next == .apply { return move r }
+    }
+    if r.result != .current || r.phase != .approval || r.action != .none ||
+        r.next != .done || r.published != .no { fail Transport {} }
+    move r
+}
+
+priv fn revision_call(host: Endpoint, raw: str, key: Option<str>) -> PlanReply
+    needs { std.sys.Process } fails { Transport } {
+    let text = send_revision(host, raw, key) catch { _ => fail Transport {} }
+    decode_revision(text, key is .Some(_))?
+}
+
+@derive(std.Json)
+struct RevisionApproval { endpoint: RemoteBinding, input: str }
+
+priv fn revision_key(host: Endpoint, raw: str, key: str) -> str {
+    let endpoint = RemoteBinding { schema: "setright.ssh.revision.v1", host: host.name.clone(),
+        port: host.port, pins: host.pins.clone(), runner: host.runner.clone(), batch: key.clone() }
+    digest(std.json.encode(RevisionApproval { endpoint: move endpoint, input: digest(raw) }))
+}
+
+priv fn revision_reply(r: PlanReply) -> RemoteReply fails { Transport } {
+    let result: Option<str> = try std.json.decode(std.json.encode(r.result))
+    let cause: Option<str> = try std.json.decode(std.json.encode(r.cause))
+    let .Some(status) = move result else { fail Transport {} }
+    let .Some(reason) = move cause else { fail Transport {} }
+    RemoteReply { result: move status, cause: move reason, next: r.next, revision: .Some(r.clone()) }
+}
+
+fn remote_revision(host: Endpoint, approval: Option<str>) -> RemoteReply
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { Transport, Rejected, std.sys.IoError, std.os.Errno } {
+    let root = ".lab/${host.name}"
+    let lock = lock_root(root)?
+    defer std.sys.close_quiet(move lock)
+    let slot = lock_root("$root/web")?
+    defer std.sys.close_quiet(move slot)
+    let raw = resource_text("$root/web/desired.json", .Record)?
+    let parsed: Option<(Resource, FileMode)> = try resource_intent(raw)
+    if !(parsed is .Some(pair) && pair.0 is .file { .. }) {
+        return RemoteReply { cause: "invalid_declaration", next: .help }
+    }
+    let expected = "${host.runner}  setright/batch\n"
+    if ssh(host, "sha256sum setright/batch")? != expected { return RemoteReply { cause: "runner_mismatch" } }
+    let plan = revision_call(host, raw, .None)?
+    if plan.cause != .none { return revision_reply(plan)? }
+    let .Some(key) = plan.fingerprint.clone() else { fail Transport {} }
+    plan.fingerprint = .None
+    let token = revision_key(host, raw, key)
+    let .Some(given) = approval else {
+        let reply = revision_reply(plan)?
+        reply.fingerprint = .Some(move token)
+        return move reply
+    }
+    if given != token { return RemoteReply { cause: "stale_plan", next: .plan } }
+    check_root(root, lock)?
+    check_root("$root/web", slot)?
+    if resource_text("$root/web/desired.json", .Record)? != raw {
+        return RemoteReply { cause: "stale_plan", next: .plan }
+    }
+    if ssh(host, "sha256sum setright/batch")? != expected { return RemoteReply { cause: "runner_mismatch" } }
+    revision_reply(revision_call(host, raw, .Some(move key))?)?
+}
+
+test "SSH revision approval binds the input, target, runner and remote declaration plan" {
+    let host = Endpoint { name: "one", port: 2222, pins: "pins", runner: "runner" }
+    let key = revision_key(host, "raw", "plan")
+    assert revision_key(host, "raw\n", "plan") != key && revision_key(host, "raw", "other") != key
+    host.socket = "another-private-socket"
+    assert revision_key(host, "raw", "plan") == key
+    host.name = "two"
+    assert revision_key(host, "raw", "plan") != key
+    host.name = "one"
+    host.port += 1
+    assert revision_key(host, "raw", "plan") != key
+    host.port -= 1
+    host.pins = "changed"
+    assert revision_key(host, "raw", "plan") != key
+    host.pins = "pins"
+    host.runner = "other"
+    assert revision_key(host, "raw", "plan") != key
+}
+
+test "SSH revision cannot turn incomplete publication into verified success" {
+    let r = PlanReply { target: "desired.json", observed: "file", action: .replace_file,
+        phase: .verify, result: .applied, published: .yes, next: .plan }
+    assert decode_revision("${std.json.encode(r)}\n", true)?.result == .applied
+    let leaks: Option<PlanReply> = try decode_revision("${std.json.encode(r)}\n", false)
+    assert leaks is .None
+    r.fingerprint = .Some(digest("unexpected"))
+    let extra: Option<PlanReply> = try decode_revision("${std.json.encode(r)}\n", true)
+    assert extra is .None
+    r.fingerprint = .None
+    r.published = .unknown
+    let false_success: Option<PlanReply> = try decode_revision("${std.json.encode(r)}\n", true)
+    assert false_success is .None
+    r.result = .incomplete
+    r.cause = .io_error
+    r.next = .review
+    let reply = revision_reply(decode_revision("${std.json.encode(r)}\n", true)?)?
+    assert reply.result == "incomplete" && reply.next == .review
+    assert reply.revision is .Some(evidence) && evidence.published == .unknown
+}

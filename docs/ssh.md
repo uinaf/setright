@@ -42,6 +42,29 @@ It checks isolation, ownership, permissions, unchanged repeat applies and
 refusal of a wrong host key, stale plan, foreign approval or modified runner.
 This lab measures neither network latency nor fleet throughput.
 
+## Update an installed worker declaration
+
+After installation, edit `.lab/one/web/desired.json` in the disposable
+fixture. Keep the same file name. Review its contents and run:
+
+```sh
+.lab/remote revision-plan one
+```
+
+For `change_required`, set `REVISION` to the returned fingerprint. The
+[controller](../src/remote_revision.blood) sends the declaration on stdin.
+It checks the installed runner and the remote declaration before writing.
+
+```sh
+.lab/remote revision-apply one --plan "$REVISION"
+.lab/remote plan one
+```
+
+The revision replaces only `setright/web/desired.json`. The live configuration
+still needs a separately approved resource apply. A revision fingerprint cannot
+approve that operation. On lost output, inspect the target and repeat the
+revision plan. On `review`, preserve the evidence and stop.
+
 ## Approve an ordered SSH rollout
 
 The [rollout fixture](../examples/src/remote_rollout_lab.blood) installs runners
