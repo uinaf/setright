@@ -1,10 +1,10 @@
 # Enabled timer across user manager restarts
 
-Run this lab only through the GitHub-hosted Ubuntu coordinator for issue #229.
+Run this lab only through the GitHub-hosted Ubuntu coordinator for issues #229 and #238.
 It owns a fresh disposable account, proves that each restart replaced that
 account's user manager, collects evidence and verifies account cleanup.
 The fixture runs unprivileged in the account's home with one writer. It never
-starts a unit or restarts a manager.
+starts the service or restarts a manager.
 
 Stage `setright`, `cycle-job` and `persistent-timer` in `.lab` with mode 0700
 on the directory and binaries. The fixture expects `HOME` to match the working
@@ -30,9 +30,32 @@ It uses `/usr/bin/systemctl --user` and `/usr/bin/busctl --user`.
    absence and the unchanged receipt twice, 3.5 seconds apart. This exceeds
    the two-second activation delay and 10 ms accuracy window.
 
-On failure, stop the sequence. Preserve `.lab/persistent-*`, the user unit
-links under `.config/systemd/user` and coordinator diagnostics before account
+## Missed calendar deadline
+
+The [calendar trial](../examples/src/calendar_trial.blood) uses a separate
+unit pair and approval. It publishes one absolute UTC deadline 30 seconds
+ahead with `Persistent=yes`. After rejecting a stale key, the fixture enables
+and starts the timer. It requires the raw D-Bus deadline to match, a stamp
+before the deadline and no receipts.
+
+The coordinator stops the disposable manager. It checks inactivity on both
+sides of the deadline and looks for intervening manager events in the system
+journal. A bounded wait must begin more than two seconds before the deadline
+and finish at least two seconds after it. A missed window is inconclusive.
+The stamp must stay unchanged and the receipt directory must still contain
+only the input.
+
+After startup, the service must finish within 15 seconds of the resume
+observation. The fixture checks raw realtime and monotonic timestamps,
+the updated stamp and exactly one receipt. A second restart must restore
+the previous trigger without a new monotonic trigger. The fixture checks
+twice, 3.5 seconds apart, before cleaning the stamp and removing both units.
+A final restart checks absence and the original receipt.
+
+On failure, stop the sequence. Preserve `.lab/persistent-*`, `.lab/calendar-*`,
+the timer stamp under `.local/share/systemd/timers`, the user unit links
+under `.config/systemd/user` and coordinator diagnostics before account
 cleanup. An interrupted command can leave partial state. The fixture assumes
 exclusive access; its local verification records do not authenticate a writer.
 The observation covers a bounded interval on one boot. It makes no claim about
-reboot, missed runs or `Persistent=yes` calendar timers.
+reboot, clock changes or multiple missed deadlines.
