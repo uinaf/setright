@@ -4,7 +4,10 @@ namespace example
 struct RemoteReply { version: u64, result: str, cause: str, next: str, fingerprint: Option<str> }
 
 @derive(Copy, Eq, std.Show)
-enum RemotePhase { WrongKey, Install, Preview, Foreign, Drift, Publish, Verify, Repeat, Corrupt }
+enum RemotePhase {
+    WrongKey, Install, Preview, Foreign, Drift, Publish, Verify, Repeat, Corrupt,
+    RevisionPlan, RevisionStale, RevisionApply, RevisionLost, RevisionCurrent, RevisionRepeat
+}
 
 fn approval(text: str, phase: RemotePhase) -> str fails { Failed } {
     let decoded: Option<RemoteReply> = try std.json.decode(text)
@@ -12,15 +15,17 @@ fn approval(text: str, phase: RemotePhase) -> str fails { Failed } {
     let (result, cause, next) = match phase {
         .WrongKey => ("incomplete", "host_key", "review")
         .Install => ("installed", "none", "plan")
-        .Preview => ("change_required", "none", "apply")
-        .Foreign | .Drift => ("refused", "stale_plan", "plan")
+        .Preview | .RevisionPlan => ("change_required", "none", "apply")
+        .Foreign | .Drift | .RevisionStale => ("refused", "stale_plan", "plan")
+        .RevisionApply => ("applied", "none", "plan")
+        .RevisionLost => fail Failed { reason: "discarded reply cannot authorize work" }
         .Publish => ("applied", "none", "done")
-        .Verify | .Repeat => ("current", "none", "done")
+        .Verify | .Repeat | .RevisionCurrent | .RevisionRepeat => ("current", "none", "done")
         .Corrupt => ("refused", "runner_mismatch", "review")
     }
     expect(reply.version == 1 && reply.result == result && reply.cause == cause && reply.next == next,
-        "$phase: expected $result cause=$cause next=$next; got ${reply.result} ${reply.cause} ${reply.next}")?
-    let plan = phase == .Preview || phase == .Verify
+        "$phase: expected $result cause=$cause next=$next")?
+    let plan = phase == .Preview || phase == .Verify || phase == .RevisionPlan || phase == .RevisionCurrent
     if reply.fingerprint is .Some(hex) {
         expect(plan && hex.len() == 64, "$phase: unexpected fingerprint")?
         for i in 0u64..hex.len() {
@@ -60,6 +65,18 @@ test "remote approval requires a plan and lowercase hex" {
     assert upper is .None
 }
 
+test "revision publication requires another plan and grants no approval" {
+    let reply = RemoteReply { version: 1, result: "applied", cause: "none", next: "plan", fingerprint: .None }
+    assert approval(std.json.encode(reply), .RevisionApply)? == ""
+    reply.fingerprint = .Some("a".repeat(64))
+    let leaked: Option<str> = try approval(std.json.encode(reply), .RevisionApply)
+    assert leaked is .None
+    reply.fingerprint = .None
+    reply.next = "done"
+    let done: Option<str> = try approval(std.json.encode(reply), .RevisionApply)
+    assert done is .None
+}
+
 fn remote(host: str, phase: RemotePhase, key: str) -> str
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
     let server = if phase == .WrongKey { "one" } else { host.clone() }
@@ -76,8 +93,18 @@ fn run_remote(host: str, phase: RemotePhase, key: str) -> str
         .WrongKey | .Install => ["install", host.clone()]
         .Preview | .Verify | .Corrupt => ["plan", host.clone()]
         .Foreign | .Drift | .Publish | .Repeat => ["apply", host.clone(), "--plan", key.clone()]
+        .RevisionPlan | .RevisionCurrent => ["revision-plan", host.clone()]
+        .RevisionStale | .RevisionApply | .RevisionLost | .RevisionRepeat =>
+            ["revision-apply", host.clone(), "--plan", key.clone()]
     }
-    let token = approval(capture(".lab/remote", args, "$host $phase")?, phase)?
+    let raw = capture(".lab/remote", args, "$host $phase")?
+    expect(!raw.contains("listen=") && !raw.contains("workers=") && !raw.contains("127.0.0.1"),
+        "$host $phase: reply exposed worker content")?
+    if phase == .RevisionLost {
+        std.sys.Stdio.write_out("$host $phase: output discarded\n")?
+        return ""
+    }
+    let token = approval(raw, phase)?
     std.sys.Stdio.write_out("$host $phase: reply verified\n")?
     move token
 }
@@ -128,6 +155,84 @@ fn publish_remote(host: str, role: Role, text: str, digest: str, key: str) -> st
     move saved
 }
 
+priv fn unchanged_except_web_file(before: str, after: str, file: str) fails { Failed } {
+    let lines = std.text.split(after, "\n")
+    for line in std.text.split(before, "\n") {
+        if line.starts_with("setright/web d ") { continue }
+        if line.starts_with("setright/web/$file f ") {
+            expect(!lines.contains(line), "expected $file replacement")?
+        } else {
+            expect(lines.contains(line), "unexpected change outside $file")?
+        }
+    }
+}
+
+test "revision snapshots reject live, runner and data changes" {
+    let before = "setright/web d old\nsetright/web/desired.json f old\n"
+    let after = "setright/web d new\nsetright/web/desired.json f new\n"
+    for path in ["web/worker.conf", "batch", "data/desired.json", "data/cache"] {
+        let old = "setright/$path f old\n"
+        unchanged_except_web_file("$before$old", "$after$old", "desired.json")?
+        let rejected = false
+        unchanged_except_web_file("$before$old", "${after}setright/$path f new\n", "desired.json") catch {
+            Failed { .. } => { rejected = true }
+        }
+        assert rejected
+    }
+}
+
+struct ConvergedHosts { one: str, two: str }
+
+priv fn revise_one(original: Role, edited: Role, a: str, b: str, digest: str, hosts: ConvergedHosts)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let path = ".lab/one/web/desired.json"
+    let next = worker(Profile { port: 9090, workers: 4 })?
+    let live = "listen=127.0.0.1:9090\nworkers=4\n"
+    std.sys.write_text(path, edited.config)?
+    let old = remote("one", .RevisionPlan, "")?
+    std.sys.write_text(path, next.config)?
+    let _ = remote("one", .RevisionStale, old)?
+    expect(snapshot("one", original, a, digest)? == hosts.one, "changed input wrote remote files")?
+    let key = remote("one", .RevisionPlan, "")?
+    expect(key != old && snapshot("one", original, a, digest)? == hosts.one, "revision input binding")?
+
+    let _ = docker("one", ["/usr/bin/sed", "-i", "s/8080/9090/", "setright/web/desired.json"])?
+    let drift = snapshot("one", edited, a, digest)?
+    unchanged_except_web_file(hosts.one, drift, "desired.json")?
+    let _ = remote("one", .RevisionStale, key)?
+    expect(snapshot("one", edited, a, digest)? == drift, "stale revision overwrote drift")?
+    std.sys.write_text(".lab/two/web/desired.json", next.config)?
+    let foreign = remote("two", .RevisionPlan, "")?
+    std.sys.write_text(".lab/two/web/desired.json", original.config)?
+    let fresh = remote("one", .RevisionPlan, "")?
+    expect(fresh != key && fresh != foreign, "revision approval reused")?
+    let _ = remote("one", .RevisionStale, foreign)?
+    expect(snapshot("one", edited, a, digest)? == drift, "foreign revision changed disk")?
+
+    let _ = remote("one", .RevisionLost, fresh)?
+    let revised = snapshot("one", next, a, digest)?
+    unchanged_except_web_file(drift, revised, "desired.json")?
+    let current = remote("one", .RevisionCurrent, "")?
+    expect(snapshot("one", next, a, digest)? == revised, "revision replan changed disk")?
+    let _ = remote("one", .RevisionRepeat, current)?
+    expect(snapshot("one", next, a, digest)? == revised, "revision no-op changed disk")?
+    let resource = remote("one", .Preview, "")?
+    expect(resource != fresh && snapshot("one", next, a, digest)? == revised, "resource preview")?
+    let published = publish_remote("one", next, live, digest, resource)?
+    unchanged_except_web_file(revised, published, "worker.conf")?
+
+    std.sys.write_text(path, original.config)?
+    let restore = remote("one", .RevisionPlan, "")?
+    let _ = remote("one", .RevisionApply, restore)?
+    let restored = snapshot("one", original, live, digest)?
+    unchanged_except_web_file(published, restored, "desired.json")?
+    let restored_live = publish_remote("one", original, a, digest, remote("one", .Preview, "")?)?
+    unchanged_except_web_file(restored, restored_live, "worker.conf")?
+    expect(snapshot("two", edited, b, digest)? == hosts.two, "revision changed peer")?
+    std.sys.Stdio.write_out("revision refusals, lost output, separate publication and restoration verified\n")?
+}
+
 pub fn ssh_lab.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
     provide { std.sys.Host } {
         verify_ssh() catch {
@@ -171,9 +276,10 @@ priv fn verify_ssh() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
         let b = "listen=127.0.0.1:9090\nworkers=2\n"
         let saved = publish_remote("one", original, a, digest, one)?
         expect(snapshot("two", edited, "", digest)? == changed, "publishing one changed two")?
-        let _ = publish_remote("two", edited, b, digest, fresh)?
+        let peer = publish_remote("two", edited, b, digest, fresh)?
         expect(snapshot("one", original, a, digest)? == saved, "publishing two changed one")?
         std.sys.Stdio.write_out("foreign and stale approvals left disk unchanged; hosts isolated\n")?
+        revise_one(original, edited, a, b, digest, ConvergedHosts { one: move saved, two: move peer })?
         let _ = docker("two", ["/usr/bin/truncate", "-s", "0", "setright/batch"])?
         let empty = std.enc.hex_str(std.crypto.sha256(""))
         let damaged = snapshot("two", edited, b, empty)?
