@@ -3,7 +3,7 @@ namespace lab
 @derive(std.Json)
 struct SshHelpReply { version: u64, result: str, cause: str, next: str, help: str }
 
-priv fn ssh_help_case(cwd: str, tool: str, args: Vec<str>, label: str)
+priv fn offline_output(cwd: str, tool: str, args: Vec<str>, label: str) -> str
     needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, Rejected } {
     let cmd = std.sys.command(std.sys.Fs.resolve(".lab/$tool")?)
@@ -14,9 +14,17 @@ priv fn ssh_help_case(cwd: str, tool: str, args: Vec<str>, label: str)
     let out = std.sys.run_bytes(cmd, 8192)?
     let name = "$tool $label"
     require(std.sys.Fs.list(cwd)?.len() == 0, "$name wrote to the empty directory")?
-    require(out.status == .Code(0) && !out.truncated && out.stderr.len() == 0, "$name transport")?
+    require(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0, "$name transport")?
     let text = std.text.from_utf8(out.stdout)?
     require(!text.contains("private-input"), "$name echoed input")?
+    move text
+}
+
+priv fn ssh_help_case(cwd: str, tool: str, args: Vec<str>, label: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let name = "$tool $label"
+    let text = offline_output(cwd, tool, args, label)?
     let decoded: Option<SshHelpReply> = try std.json.decode(text)
     let .Some(reply) = move decoded else { fail Rejected { reason: "$name missing JSON help" } }
     let explicit = args.len() == 1 && args[0] == "--help"
@@ -33,12 +41,54 @@ priv fn ssh_help_case(cwd: str, tool: str, args: Vec<str>, label: str)
     for term in terms { require(reply.help.contains(term), "$name missing $term")? }
 }
 
+@derive(std.Json)
+priv struct ControllerUsage { version: u64, result: str, next: str, help: str }
+
+priv fn controller_help_case(cwd: str, tool: str, args: Vec<str>, label: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let text = offline_output(cwd, tool, args, label)?
+    let decoded: Option<ControllerUsage> = try std.json.decode(text)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "$tool $label missing usage" } }
+    let explicit = label == "--help"
+    require(text == "${std.json.encode(reply)}\n" && reply.version == 1 &&
+        reply.result == (if explicit { "help" } else { "invalid_input" }) &&
+        reply.next == (if explicit { "done" } else { "help" }), "$tool $label invalid usage")?
+    let terms: Vec<str> = if tool == "service" {
+        ["install NAME", "check NAME PORT WORKERS", "apply NAME PORT WORKERS", "restart", "lost reply", "1024", "65535", "1-64"]
+    } else {
+        ["setup NAME", "apply NAME VERSION SHA256", "remove NAME", "pair-setup NAME",
+            "pair-apply NAME DEMO_SHA ADDON_SHA", "pair-remove NAME", "trusted", "separate", "incomplete"]
+    }
+    require(reply.help.contains("Disposable") && reply.help.contains("review"), "$tool safety")?
+    for term in terms { require(reply.help.contains(term), "$tool missing $term")? }
+}
+
 pub fn ssh_help_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
     provide { std.sys.Host, std.os.Libc } {
         let base = ".lab/ssh-help-${std.enc.hex_str(std.sys.Random.bytes(12)?)}"
         std.sys.Fs.create_dir_mode(base, 448)?
         let cwd = std.sys.Fs.resolve(base)?
         let failures = 0u64
+        for tool in ["service", "deb"] {
+            for label in ["--help", "empty", "unknown", "extra", "missing", "bad value", "bad target", "bad request"] {
+                let args: Vec<str> = match label {
+                    "--help" => ["--help"]
+                    "empty" => []
+                    "unknown" => ["private-input"]
+                    "extra" => ["--help", "private-input"]
+                    "missing" => ["apply", "one"]
+                    "bad value" => ["apply", "one", "1", "private-input"]
+                    "bad target" => [if tool == "service" { "install" } else { "setup" }, "../private-input"]
+                    _ => if tool == "service" { ["check", "one", "8080", "65"] }
+                        else { ["pair-apply", "one", digest("demo"), "private-input"] }
+                }
+                controller_help_case(cwd, tool, args, label) catch {
+                    Rejected { reason } => { std.sys.Stdio.eprintln(reason); failures += 1 }
+                    _ => ?
+                }
+            }
+        }
         ssh_help_case(cwd, "remote-rollout", ["facts", "all", "--limit", "1"], "limited facts")?
         ssh_help_case(cwd, "remote-rollout", ["facts", "all", "--plan", digest("test")], "approved facts")?
         for tool in ["remote", "remote-rollout"] {
