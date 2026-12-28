@@ -1,0 +1,118 @@
+# Recover a running worker
+
+Use the [macOS setup](../README.md#try-a-file-and-a-directory). This lab starts a supervisor and a loopback
+worker on unprivileged, temporary ports. It never installs a service. The writer uses
+ordinary resource convergence under a single controller. It does not accept operator
+approval or manage arbitrary processes.
+
+```sh
+mkdir -p .lab
+(cd worker && blood --db ../.lab/fixture-store build -o ../.lab/worker)
+blood --db .lab/store build worker_writer.main -o .lab/worker-writer
+blood --db .lab/store build worker_lab.main -o .lab/worker-lab
+.lab/worker-lab smoke > .lab/smoke.jsonl
+```
+
+Read `interrupt` and `lost` in `.lab/smoke.jsonl`. After the writer dies, disk contains
+the new port but the worker still reports `workers=1` on the old port. A new writer
+reads the pending change, restarts the worker and loses its reply. The next run must
+read `workers=4` on the new port without another restart. The old port must refuse connections.
+
+Run `.lab/worker-lab > .lab/worker.jsonl` for the full set of interruptions, rollback,
+failed restoration and drift. Keep the JSON lines and `git rev-parse HEAD` together.
+Run `.lab/worker-lab wrong-count` to check the judge. Expect a nonzero exit with
+`wrong-count: loaded generation mismatch`. The other controls are `stale`,
+`missing-restart` and `false-success`.
+
+The [writer](../src/worker_io.blood) records intent before publishing and records each
+restart before requesting it. If a repair fails, it restores the most recently verified
+profile, even when that profile is also the repair target.
+An unconfirmed restart or rejected change blocks further
+activation. Preserve both directories and the evidence. Let the lab owner stop the
+supervisor, verify both ports are closed and start a fresh trial. Never signal a saved PID.
+The [judge](../src/worker_lab.blood) checks the loaded profile over TCP and counts restart
+requests received by the [supervisor](../worker/src/manager.blood). These checks cover
+local process death at the named boundaries. They do not establish power-loss durability
+or recovery on a remote host.
+
+## Compare reload behavior
+
+After building the three worker binaries above, run the [comparison](../src/compare.blood)
+from the disposable checkout. CI runs the Setright arm. The two local reference arms
+require an absolute path to `ansible-playbook` (tested with Ansible 15.1.0).
+
+```sh
+git rev-parse HEAD > .lab/revision
+blood --version > .lab/environment.txt 2>&1
+sw_vers >> .lab/environment.txt
+blood --db .lab/store build compare.main -o .lab/compare
+.lab/compare setright - > .lab/setright.jsonl
+.lab/compare corrected "$ANSIBLE_PLAYBOOK" > .lab/corrected.jsonl
+.lab/compare original "$ANSIBLE_PLAYBOOK" > .lab/original.jsonl
+```
+
+Use the runner. It creates private roots, starts the supervisor, clears the inherited
+environment and selects only `localhost` with a local connection. Never supply a real
+inventory or service. Keep `.lab/compare-*/` with the JSON lines and revision.
+Append a case name such as `interrupt` to replay one trial.
+The Ansible arms end the play after publication so Ansible can reap its own workers.
+Setright kills the writer at that boundary. This tests recovery from the same file and
+live state. It does not test killing the Ansible controller. Each trial has one writer.
+The playbooks do not request a writer lock or explicit durable sync.
+
+The [original](../reference/ansible/original.yml) reloads on file change. It should fail
+the interruption trial: look for `retry-interrupt` reporting success while `loaded_a`
+still serves the old profile. A setup error provides no evidence. The
+[corrected playbook](../reference/ansible/corrected.yml) also checks the running generation.
+The [same judge](../src/compare_policy.blood) checks all three arms against the same
+twelve cases. `lost` discards the writer’s final answer. `unconfirmed` withholds the
+supervisor’s restart acknowledgement. The latter must leave the new profile intact
+and block both old and new requests for review.
+Read `failures.json` and each `teardown.json` before discarding the checkout.
+Expect the original to pass create, update, no-op and lost reply. It misses drift and
+interrupted reloads, writes an invalid profile, reports success for `verify` and `skip`,
+and lacks the required review stops for `fail`, `restore` and `unconfirmed`.
+
+`launches` counts top-level Setright or Ansible commands. `requests` lists tokens from numbered
+supervisor receipts. The judge checks the attempt count, final request and order of
+any tokens sampled during execution. `changed_records` counts visible metadata differences
+between snapshots. Output sizes cover captured stdout and stderr. These counts omit
+internal subprocesses, transient writes and network transport.
+
+## Measure local writer cost
+
+Run on a quiet Mac. Use the same binaries and checkout for all stages. Save the
+two passing evidence paths above as `CORRECTED_DIR` and `SETRIGHT_DIR`. Each must
+contain all twelve cases. Retain failed and noisy trials. The original handler cannot
+enter the timing comparison.
+
+```sh
+blood --db .lab/store build cost.main -o .lab/cost
+.lab/cost controls noop "$ANSIBLE_PLAYBOOK" "$CORRECTED_DIR" "$SETRIGHT_DIR"
+# Set CONTROLS_DIR to the path printed after all controls pass.
+.lab/cost measure noop "$ANSIBLE_PLAYBOOK" "$CORRECTED_DIR" "$SETRIGHT_DIR" "$CONTROLS_DIR"
+```
+
+Repeat both commands for `startup` (only `--version`) and `create` (fresh service).
+`noop` runs a new writer against a warm service. Start measurement immediately after
+controls. The timer includes process launch, execution and output capture. It excludes
+fixture setup, judging and teardown. The [runner](../src/cost.blood) checks the recorded
+revision, binary hashes, playbooks and version output. Keep the Python environment
+unchanged: it does not hash dependencies. The known Ansible DSA deprecation warning
+is recorded and accepted during startup.
+
+Each series alternates 30 batches of eight pairs. The [policy](../src/cost_policy.blood)
+checks identical inputs in both directions and tests a 4 ms slowdown on Setright.
+Ansible sensitivity at 4 ms is untested. Inspect `run.json`, `series.json` and
+`report.json`. Treat a failed control or noisy measurement as inconclusive.
+These runs exclude remote transport, updates and recovery time.
+
+## Check a transient systemd service
+
+The [systemd lab](../src/unit_lab.blood) requires a disposable GitHub-hosted
+Linux runner with a running user manager. It starts a transient user unit with
+a 60-second limit. It checks that an unchanged apply keeps the same invocation.
+Changing the file alone must leave the old configuration visible through TCP,
+even while the manager reports `active`. Only an explicit restart loads the
+new configuration. The lab checks both ports and unit removal at teardown.
+It does not install a unit or test recovery across a reboot.

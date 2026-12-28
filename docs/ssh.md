@@ -1,0 +1,151 @@
+# SSH experiments
+
+Run these commands only inside the disposable CI fixture. Never supply fleet credentials.
+
+## Distribute a native runner over SSH
+
+The [SSH lab](../.github/workflows/verify.yml) runs on a disposable Ubuntu 24.04
+runner. It starts [five Linux containers](../.github/ssh/Dockerfile) with separate
+host keys. All publish SSH only on loopback. The targets need OpenSSH with
+SFTP, a shell, coreutils and a compatible Linux runtime. They need no Blood
+compiler. Use only disposable targets with a trusted home directory and one writer.
+
+The [experimental controller](../src/remote.blood) reads a loopback port from
+`.lab/NAME.port`, a pinned host key by alias from `.lab/known_hosts`, and an
+ephemeral client identity at `.lab/client`. The lab generates these inputs
+and prepares two private slots under `.lab/NAME`. Never supply fleet keys.
+Inside that fixture the commands are:
+
+```sh
+.lab/remote install one
+.lab/remote plan one
+.lab/remote apply one --plan "$FINGERPRINT"
+```
+
+Each invocation owns one SSH connection and a fresh private control socket.
+Plan and apply authenticate separately. A missing socket stops the command.
+If the controller dies, inspect any `.lab/mux-*` residue before discarding
+the checkout. Never reuse a socket from an earlier invocation.
+
+Install creates `setright` in the `tester` account's home, copies `.lab/batch`
+and the two declarations, then compares SHA-256 digests. Use a fresh target for
+each install. Plan reads the remote declarations. Inspect them before approving.
+Apply binds the alias, port, host key file, runner digest and remote batch plan.
+The digest check assumes a trusted target between verification and execution.
+Individual transfer and command calls have a 15-second deadline and an 8 KiB limit
+per stream. The SSH master connection has separate startup and shutdown deadlines.
+Check the JSON even on exit 0. On `incomplete` or `review`, stop and inspect:
+a local timeout cannot confirm that remote work stopped.
+
+The [independent judge](../examples/src/ssh_lab.blood) reads files through Docker.
+It checks isolation, ownership, permissions, unchanged repeat applies and
+refusal of a wrong host key, stale plan, foreign approval or modified runner.
+This lab measures neither network latency nor fleet throughput.
+
+## Approve an ordered SSH rollout
+
+The [rollout fixture](../examples/src/remote_rollout_lab.blood) installs runners
+on three separate targets. It writes `.lab/fleet/inventory.json` with mode
+`0600` under a `0700` directory. List one to six hosts. Use `all`, `host:NAME`
+or `group:NAME`:
+
+```sh
+.lab/remote-rollout plan group:web
+.lab/remote-rollout apply group:web --plan "$FINGERPRINT"
+```
+
+The [controller](../src/remote_rollout.blood) preflights every selected host
+before applying any change. Approval covers the exact inventory bytes,
+selector and ordered SSH plans. Each host rechecks its plan before writing.
+The first failure stops the rollout. Check `completed` and each host's
+`attempted` flag. A lost preflight reply can return `incomplete` before any
+apply attempt. On `busy`, plan again after the other controller stops.
+Earlier changes remain in place. Inspect uncertain outcomes
+before planning again. Installation and service restarts need separate commands.
+
+## Recover a supervised worker over SSH
+
+The [service lab](../src/service_lab.blood) uses two disposable SSH
+targets. It keeps a supervisor open through a dedicated SSH session. Closing
+its input stops the worker. The [service controller](../src/service.blood)
+installs into fresh private directories and checks both executables before
+each apply. Run `.lab/service install one` first. Then `.lab/service apply one 18080 1` explicitly
+authorizes configuration and restart. File approvals cannot start a service.
+
+The [TCP witness](../worker/src/witness.blood) runs through Docker and reads
+the worker's loaded configuration. The lab compares both ports, disk bytes
+and numbered restart receipts after each interruption. A retry can finish
+publication or restoration. An unconfirmed restart requires review, even
+when the port responds. A verified rollback also blocks further changes.
+Inspect the evidence before discarding the fixture. This experiment assumes
+one writer and a trusted target. It does not manage systemd or launchd.
+
+## Converge a Debian fixture over SSH
+
+The [package lab](../examples/src/deb_lab.blood) builds two trusted, script-free
+`setright-demo` archives. The [controller](../src/deb.blood) copies them to each
+fresh disposable target. Run `.lab/deb setup one` once inside the fixture,
+then `.lab/deb apply one 1 "$SHA256"` with the digest of `.lab/v1.deb`.
+Use version `2` and its digest to upgrade. `.lab/deb remove one` purges it.
+
+The [runner](../src/deb_runner.blood) uses unprivileged `dpkg` under `deb/root`
+with a separate database. It checks the installed version and literal payload
+before reporting success. Stop on `review` and inspect the target. The lab
+assumes one writer, a trusted home and the two locally built archives.
+Never substitute third-party packages. This fixture does not resolve
+dependencies, manage system packages or recover interrupted transactions.
+
+## Compare SSH role behavior
+
+The [comparison](../examples/src/parity.blood) runs on one disposable loopback
+target after runner installation. Setright plans and applies a role. Ansible
+uses pipelining and a persistent SSH connection. Mitogen runs both Ansible
+tasks in one session. pyinfra uses one `files.sync` operation.
+
+Docker checks bytes, owner, permissions and identity for creation, repeat
+and content repair. The judge rejects stale bytes before each repair.
+It counts SSH logins and sessions, then checks a separate Ansible run with
+reuse and pipelining disabled. Exclude permission drift from cost comparisons:
+Setright refuses a public file and the other tools repair it.
+These checks measure behavior only. Account for runner transfer, approval
+and connection lifetime separately when measuring cost.
+
+### Inspect serial SSH costs
+
+The manual [SSH cost workflow](../.github/workflows/ssh-cost.yml) defaults to `diagnostic` mode. It runs two
+[diagnostic sweeps](../examples/src/ssh_cost.blood) on 20 loopback containers.
+It reverses tool order on the second sweep. Each tool runs on one host at a
+time, with separate invocations for creation, repeat and repair. Ansible
+keeps its SSH connection across these three phases. Setright runs plan and
+approved apply for each phase. Its initial runner transfer is a separate
+sample. The clock includes controller startup, input preparation inside
+each adapter, verbose output and reply checks. Docker inspections run
+outside the clock.
+
+The Actions log retains each sample and [totals](../examples/src/sweep.blood)
+for the first 1, 5 and 20 hosts. These sums exclude work between samples.
+They cannot predict parallel rollout time or real network latency. Two
+sweeps cannot establish a performance verdict.
+
+Choose `smoke` to check [the paired fixtures](../examples/src/series_fixture.blood)
+and evidence upload. Choose `full` for [alternating pairs](../examples/src/ssh_series.blood).
+Each pair runs on one host. The series rotates through 20 hosts. Recovery
+starts with the cache intact and the configuration missing. It measures
+one convergence attempt from partial state. Startup runs `--version`
+without SSH. Mitogen shares the Ansible CLI and has no separate startup job.
+
+Ansible uses a warm connection. Each invocation's setup time and one login
+are separate from the role timer. The other tools authenticate inside it.
+Setright requires a plan and approved apply. Each rival runs one command.
+For `full`, download `series.jsonl` and `report.txt` within 14 days. Replay a full job
+with its `series.jsonl` under `.lab` in a disposable checkout:
+
+```sh
+blood --db .lab/store build ssh_judge.main -o .lab/ssh-judge
+.lab/ssh-judge repeat ansible "$(git rev-parse HEAD)"
+```
+
+Use the job's phase, rival and revision. The [judge](../src/ssh_judge.blood)
+checks six series of 30 batches of eight pairs. Each tool has calibration
+and identical runs. Only Setright receives the 4 ms slowdown. If a control
+fails, the measurement remains inconclusive even when the job succeeds.

@@ -6,6 +6,7 @@ and `libc6-dev`. Use a local filesystem and one writer. Set `BLOOD_ARCHIVE` to t
 From the checkout root:
 
 ```sh
+(
 set -eu
 uname -srm
 stat -f -c %T .
@@ -20,6 +21,7 @@ blood --db .lab/store build agent.main -o .lab/setright
 (cd examples && blood --db ../.lab/example-store build -o ../.lab/example)
 .lab/example
 .lab/example
+)
 ```
 
 Record `git rev-parse HEAD` before syncing a clean checkout to a sandbox.

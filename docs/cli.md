@@ -1,0 +1,154 @@
+# Setright CLI
+
+Build `.lab/setright` with the [quickstart](../README.md#try-a-file-and-a-directory).
+Run commands from the checkout root. Read the JSON even on exit 0.
+On `review`, stop and preserve the root.
+
+## Files and directories
+
+Use a fresh directory with one writer. Keep secrets out of `desired.json`.
+This creates a `0700` root and a `0600` declaration:
+
+```sh
+mkdir -m 700 sandbox &&
+  (umask 077 && printf '%s\n' '{"kind":"file","name":"config.txt","text":"hello\n"}' > sandbox/desired.json)
+```
+
+Use a relative root path without `./`, a trailing slash or symlinks.
+For a directory, use `{"kind":"directory","name":"cache"}`.
+If you need approval, skip to [Plan a change](#plan-a-change).
+
+### Apply the latest declaration
+
+Version 1 reads the latest declaration on each invocation. A check does not bind a later apply.
+
+```text
+.lab/setright resource check sandbox
+.lab/setright resource apply sandbox
+.lab/setright resource check sandbox
+```
+
+`observed` describes the initial target: `missing`, `file` or `directory`.
+Check and unchanged apply only read. Apply replaces changed files atomically and verifies
+the result from disk. It leaves directory contents alone. See `.lab/setright resource --help`.
+
+After lost output or `incomplete`, run `resource check` again unless `next` says `review`.
+Apply reserves `--plan` and paths starting with `--plan=` to prevent an unapproved write.
+
+### Plan a change
+
+Use version 2 for both steps. Run the first command and review the target, action and local
+declaration. Replace `FINGERPRINT` with the exact value from that response:
+
+```text
+.lab/setright resource plan sandbox
+.lab/setright resource apply sandbox --plan FINGERPRINT
+```
+
+Plan reads without writing. Its fingerprint binds the root, target identity or absence,
+contents, permissions, declaration bytes and action. It detects drift and grants no authority.
+Apply checks the binding under lock, even for a no-op. A `stale_plan` refusal changes
+nothing. Plan again and get fresh approval before applying. Never fall back to version 1.
+
+Read the single JSON line (8192 bytes maximum). `phase` identifies the last step.
+`published` is `no`, `yes` or `unknown`. Publication alone does not confirm verification.
+After lost output or `incomplete`, plan again unless `next` says `review`. Stop on
+`current` or `review`. Preserve the root for review. Only a successful plan returns a
+fingerprint.
+
+### Resource limits
+
+Use a trusted root with no other writers. Files must be UTF-8 and `0600`, directories `0700`.
+The declaration and target file each have a 65,536-byte limit. Use one direct child name
+of 1–128 lowercase ASCII letters, digits, dots, underscores or hyphens. No leading dot.
+Setright reserves `desired.json`, `cleanup-review`, `live`, `pending`, `journal` and release names.
+It refuses links, files with multiple hard links, unexpected owners, permission mismatches and
+type changes. It does not delete resources, preserve extended metadata or run probes.
+Use separate roots for resources and executable upgrades.
+
+### Interrupted writes
+
+An interrupted write can leave a private staging file named `.<name>.blood-tmp-<pid>-<number>`.
+If a check finds such a name directly under the root, Setright stops for review.
+If apply finds one after publication, it returns `incomplete`. Stop on `review` even then.
+Preserve the root and inspect both the target and staging file before deciding what to keep.
+The name alone cannot establish ownership. Never delete files by pattern.
+
+## Executable upgrades
+
+Never use an installed program as a fixture. Use a separate private `0700` directory
+relative to the checkout. Stage trusted `0700` Mach-O executables no larger than
+64 MiB. Each must include arm64 code. Name each release `v` followed by 1–31 digits.
+Setright hashes the bytes and
+runs `--version` with an empty environment, a three-second timeout and a 1024-byte limit per output stream.
+The header check does not authenticate the program. The probe must tolerate repeated execution.
+Setright stops the probe's process group even after a successful exit. It allows up to
+500 ms to confirm the group is gone. Use probes whose children stay in that group.
+Processes that start another group or session, or outlive a killed Setright writer, can survive.
+
+| Command | Effect |
+| --- | --- |
+| `.lab/setright inspect ROOT` | Read the journal and live release. |
+| `.lab/setright check ROOT v2` | Preview the change without launching a probe. |
+| `.lab/setright apply ROOT v2` | Lock, recheck, then recover or apply. |
+| `.lab/setright acknowledge ROOT JOURNAL_SHA256` | Clear a reviewed rejection after archiving the journal. |
+
+Read the single version 1 JSON response (at most 8192 bytes). A successful command transport
+can report a refused change. `observed` is empty if Setright could not identify
+a live release. Otherwise it names the initial release. `attempts` counts probe
+attempts. `cause` describes the last failure without including probe output.
+Follow `next`: `help`, `inspect`, `check`, `apply`, `done` or `review`.
+For `cleanup_failed`, stop and review the installation and remaining processes. Setright creates
+an empty `ROOT/cleanup-review` directory before replying. Any entry at that path blocks
+inspection, checks, changes and acknowledgement. Only an operator should remove the empty directory,
+after confirming the processes are gone and checking the journal and live link.
+Inspect again. Removing the marker does not clear an unconfirmed probe.
+For `cleanup_unrecorded`, stop for the same review. Setright could not save the warning.
+Before starting each probe, Setright records its phase in the journal. If the writer dies before
+recording the outcome, `probe_unconfirmed` stops further probes even without a cleanup marker.
+Treat older `Switching` and `Restoring` records the same way. A conflicting pending link
+requires review. Older writers can leave an empty or `Verified` root during preflight.
+After uncertain output from an older writer, follow the offline steps below before upgrading.
+After missing output or other `incomplete` results, inspect before retrying.
+A change may already be live.
+If the directory is busy, inspect again when the other command finishes.
+For `recovery_required`, repeat the original apply. Another writer may finish recovery first,
+so the requested version must still be the one you intend to install.
+For `recovered_not_applied`, check the requested version again. For `review`, stop and preserve
+the directory. Failed restoration and detached first installs (`no_active_release`) require manual review.
+
+### After a rejected executable
+
+If `candidate_rejected` reports `missing_candidate`, review the staged files.
+There is no new rejection to acknowledge. Check again after correcting the setup.
+
+A failed preflight can also return `candidate_rejected`. `rolled_back` means the previous executable
+passed restoration. Neither permits an automatic retry. Inspect the journal for the rejected
+release and cause. A `Declined` or `RolledBack` record blocks all candidates, including changed
+bytes, until an operator reviews the failure. A verified identity describes the last successful
+probe. It does not establish current health.
+
+After resolving the cause, archive the exact `ROOT/journal` bytes outside the root.
+Use `shasum -a 256` on that archive and pass the lowercase digest to `acknowledge`.
+The command checks the journal and active identity under lock. It clears only the rejection.
+Each rejection has a fresh identifier, so the same failure needs a new acknowledgement.
+If Setright cannot generate an identifier, `entropy_unavailable` leaves the probe record
+in place. Follow the offline steps below. An unrecorded outcome cannot be reconstructed.
+After a lost acknowledgement reply, inspect again. Check the desired version before applying.
+
+For `restore_failed`, preserve both releases and the journal. The reply gives the restoration
+cause. The `Failed` record also preserves the original failure when known. Older records
+can lack that information. `acknowledge` cannot clear a failed restoration, an unconfirmed
+probe or a detached installation.
+
+### Resolve an unconfirmed probe offline
+
+1. Stop callers and writers. Keep the entire original root for review. Do not edit its journal.
+2. Confirm that no probe or descendant can still act. A stored PID alone cannot identify
+   a process after the writer dies. If you cannot establish this, isolate the environment
+   and stop. For a disposable sandbox, preserve the evidence and retire the sandbox.
+3. Start with a new private `0700` root. Stage a trusted, independently verified executable
+   there as `v1`. Never copy an uncertain `live` link, journal or marker into the new root.
+4. Run `check NEW_ROOT v1`, review the result, then `apply NEW_ROOT v1`.
+   Require `applied` and a subsequent `inspect NEW_ROOT` reporting `verified` for `v1`.
+   Verify the consumer separately before letting callers use the new root.
