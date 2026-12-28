@@ -16,6 +16,13 @@ The [experimental controller](../src/remote.blood) reads a loopback port from
 `.lab/NAME.port`, a pinned host key by alias from `.lab/known_hosts`, and an
 ephemeral client identity at `.lab/client`. The lab generates these inputs
 and prepares two private slots under `.lab/NAME`. Never supply fleet keys.
+
+Before connecting, the controllers check the local port file (up to 64 bytes),
+pin file (64 KiB) and required programs (16 MiB each). Each must be a nonempty
+regular file owned by the current user with one link. Keep them stable until
+the command finishes. OpenSSH reads the client identity. Service installation
+checks both programs before creating directories on the target.
+
 Inside that fixture the commands are:
 
 ```sh

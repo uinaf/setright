@@ -64,14 +64,14 @@ priv fn service_disk(host: Endpoint, disk: str, attempts: str, phase: WorkerPhas
     if phase == .Review { require(s.recovery == .RolledBack, "missing rollback record")? }
 }
 
-priv fn cut_service(host: Endpoint, point: str)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Rejected, Transport } {
-    verify_service(host, ["worker", "worker-writer", "service-cut"])?
+priv fn cut_service(host: Endpoint, cuts: ServiceDigests, point: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected, Transport } {
+    verify_service(host, cuts)?
     require(ssh(host, "exec .lab/service-cut $point")? == "SIGKILL $point\n", "missing kill evidence")?
     std.sys.Stdio.write_out("${host.name}: SIGKILL $point\n")?
 }
 
-priv fn service_cases(host: Endpoint) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+priv fn service_cases(host: Endpoint, cuts: ServiceDigests) needs { std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, Rejected, std.Malformed, Transport } {
     let old = "listen=127.0.0.1:18080\nworkers=1\n"
     let new = "listen=127.0.0.1:19090\nworkers=4\n"
@@ -81,7 +81,7 @@ priv fn service_cases(host: Endpoint) needs { std.sys.Process, std.sys.Fs, std.s
     service_disk(host, old, "r", .Verified)?
     ports_match(host, old, off)?
     if host.name == "one" {
-        cut_service(host, "after-publish")?
+        cut_service(host, cuts, "after-publish")?
         service_disk(host, new, "r", .Prepared)?
         ports_match(host, old, off)?
         let rejected = false
@@ -96,7 +96,7 @@ priv fn service_cases(host: Endpoint) needs { std.sys.Process, std.sys.Fs, std.s
         ports_match(host, off, new)?
         service_cli(host, "new", "current", .done)?
         service_disk(host, new, "rr", .Verified)?
-        cut_service(host, "after-restoring")?
+        cut_service(host, cuts, "after-restoring")?
         service_disk(host, old, "rrr", .Restoring)?
         ports_match(host, "${old}extra\n", off)?
         service_cli(host, "old", "rolled_back", .review)?
@@ -106,14 +106,14 @@ priv fn service_cases(host: Endpoint) needs { std.sys.Process, std.sys.Fs, std.s
         ports_match(host, off, new)?
         std.sys.Stdio.write_out("one: health failure and rollback verified; four restarts; both retries blocked\n")?
     } else {
-        cut_service(host, "after-verified")?
+        cut_service(host, cuts, "after-verified")?
         service_cli(host, "new", "current", .done)?
         service_disk(host, new, "rr", .Verified)?
         ports_match(host, off, new)?
         service_cli(host, "old", "applied", .done)?
         service_disk(host, old, "rrr", .Verified)?
         ports_match(host, old, off)?
-        cut_service(host, "after-restart")?
+        cut_service(host, cuts, "after-restart")?
         service_cli(host, "old", "unconfirmed", .review)?
         service_cli(host, "new", "unconfirmed", .review)?
         service_disk(host, new, "rrrr", .Starting)?
@@ -122,12 +122,13 @@ priv fn service_cases(host: Endpoint) needs { std.sys.Process, std.sys.Fs, std.s
     }
 }
 
-priv fn service_trial(host: Endpoint) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+priv fn service_trial(host: Endpoint, programs: ServiceDigests, cuts: ServiceDigests) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, Rejected, std.Malformed, Transport } {
     service_cli(host, "install", "installed", .done)?
     for program in ["worker-writer", "service-cut"] { upload(host, ".lab/$program", ".lab/$program")? }
     require(ssh(host, "chmod 700 .lab/worker-writer .lab/service-cut")? == "", "cut permissions")?
-    verify_service(host, ["worker", "service-agent"])?
+    verify_service(host, programs)?
     ports_match(host, "refused\n", "refused\n")?
     let cmd = std.sys.command("/usr/bin/ssh")
     cmd.args = remote_args(host)
@@ -141,23 +142,25 @@ priv fn service_trial(host: Endpoint) -> std.sys.IoChild needs { std.sys.Process
     errdefer manager.abort()
     let ready = std.bytes.Bytes.with_capacity(1)
     require(manager.read_stdout_within(mut ready, 15000000000)? == 1 && ready.to_str()? == "R", "SSH supervisor readiness")?
-    service_cases(host)?
+    service_cases(host, cuts)?
     manager.close_stdin()
     require(manager.wait_within(5000000000)? == .Some(.Code(0)), "SSH supervisor exit")?
     move manager
 }
 
-priv fn service_check(name: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, Rejected, std.Malformed, Transport } {
+priv fn service_check(name: str) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, Transport } {
+    let programs = service_digests(["worker", "service-agent"])?
+    let cuts = service_digests(["worker", "worker-writer", "service-cut"])?
     let host = service_host(name)?
-    let manager = service_trial(host)?
+    let manager = service_trial(host, programs, cuts)?
     require(manager.wait()? == .Code(0), "manager exit")?
     ports_match(host, "refused\n", "refused\n")?
     std.sys.Stdio.write_out("$name: supervisor exited; both ports refused\n")?
 }
 
-pub fn service_lab.main() fails { std.sys.IoError, Rejected, std.Malformed, Transport } {
-    provide { std.sys.Host } {
+pub fn service_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed, Transport } {
+    provide { std.sys.Host, std.os.Libc } {
         for name in ["one", "two"] {
             service_check(name) catch {
                 Rejected { reason } => {

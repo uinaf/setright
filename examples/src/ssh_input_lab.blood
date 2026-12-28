@@ -1,0 +1,90 @@
+namespace example
+
+@derive(std.Json)
+priv struct InputRefusal {
+    version: u64 = 1, result: str = "refused", cause: str, next: str = "review",
+    fingerprint: Option<str> = .None, batch: Option<str> = .None
+}
+
+priv fn check_input(root: str, program: str, args: Vec<str>, io: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let cmd = std.sys.command(std.sys.Fs.resolve(".lab/$program")?)
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 512) catch {
+        e => { std.sys.Stdio.eprintln("$root $program ${args[0]}: ${e.kind}"); fail e }
+    }
+    let reason = if io { "io_error" } else { "unsafe_state" }
+    let expected = if program == "remote" {
+        "${std.json.encode(InputRefusal { cause: reason.clone() })}\n"
+    } else {
+        deb_input_reply(if program == "service" && !io { "refused" } else { reason.clone() })
+    }
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0 &&
+        out.stdout == std.bytes.of_str(expected), "$root $program ${args[0]}: expected $expected")?
+    for entry in std.sys.Fs.list("$root/.lab")? {
+        expect(entry.name != "client" && !entry.name.starts_with("mux-"), "unexpected SSH state")?
+    }
+}
+
+priv fn input_trial(base: str, name: str, scenario: DebInput)
+    needs { std.sys.Fs, std.os.Libc, ProfilePipe, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let path = "$base/$name-$scenario"
+    std.sys.Fs.create_dir_mode(path, 448)?
+    let root = std.sys.Fs.resolve(path)?
+    let dir = "$root/.lab"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let port = name == "one.port"
+    let pins = name == "known_hosts"
+    let open_error = scenario == .Missing || scenario == .Link || scenario == .Dangling
+    // An exact input must reach the missing next file. A missing input must
+    // fail before the FIFO that follows it. No trial has a usable endpoint.
+    if pins { std.sys.write_text("$dir/one.port", "65000")? }
+    else if open_error { plant_deb_input(dir, if port { "known_hosts" } else { "one.port" }, .Fifo)? }
+    if port && scenario == .Exact {
+        std.sys.write_text("$dir/$name", "65000${std.text.repeat(" ", 59)}")?
+    } else if (port || pins) && scenario == .Oversize {
+        std.sys.write_text("$dir/$name", std.text.repeat("a", if port { 65u64 } else { 65537u64 }))?
+    } else {
+        plant_deb_input(dir, name, scenario)?
+    }
+    let io = open_error || scenario == .Exact || scenario == .Valid
+    if port || pins {
+        // Facts must reach the port and pins even without a batch binary.
+        check_input(root, "remote", ["facts", "one"], io)?
+        for file in ["batch", "worker", "service-agent", "deb-runner"] {
+            plant_deb_input(dir, file, .Valid)?
+        }
+    }
+    if port || pins || name == "batch" { check_input(root, "remote", ["plan", "one"], io)? }
+    if port || pins || name == "deb-runner" { check_input(root, "deb", ["remove", "one"], io)? }
+    if name == "worker" { plant_deb_input(dir, "service-agent", .Valid)? }
+    if name == "service-agent" { plant_deb_input(dir, "worker", .Valid)? }
+    if port || pins || name == "worker" || name == "service-agent" {
+        check_input(root, "service", ["install", "one"], io)?
+        check_input(root, "service", ["apply", "one", "8080", "2"], io)?
+    }
+}
+
+pub fn ssh_input_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc, ProfilePipe } {
+        let base = ".lab/ssh-input-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        std.sys.Stdio.eprintln("evidence on failure: $base")
+        for name in ["one.port", "known_hosts", "batch", "worker", "service-agent", "deb-runner"] {
+            for scenario in [DebInput.Fifo, .Missing, .Empty, .Link, .Dangling, .Hardlink, .Directory, .Oversize, .Exact, .Valid] {
+                if name == "known_hosts" && (scenario == .Exact || scenario == .Valid) { continue }
+                if name == "one.port" && scenario == .Valid { continue }
+                input_trial(base, name, scenario) catch {
+                    Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
+                    e => fail e
+                }
+            }
+        }
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.eprintln("SSH ports, pins and programs: offline refusals and deadlines verified")
+    }
+}

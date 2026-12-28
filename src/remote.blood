@@ -180,9 +180,14 @@ priv fn remote_run(host: Endpoint, approval: Option<str>) -> RemoteReply needs {
     move reply
 }
 
-fn ssh_port(name: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn ssh_pins() -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    input_digest(".lab/known_hosts", 65536)?
+}
+
+fn ssh_port(name: str) -> Option<u64> needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     if !batch_slot(name) { return .None }
-    let text = std.sys.Fs.read_text(".lab/$name.port")?
+    let text = std.text.from_utf8(read_input(".lab/$name.port", 64)?)?
     let port: Option<u64> = try std.json.decode(text)
     let .Some(n) = port else { return .None }
     if n < 1024 || n > 65535 { return .None }
@@ -333,20 +338,20 @@ priv fn finish_role(dir: str, reply: RemoteReply) -> RemoteReply needs { std.sys
 }
 
 priv fn remote_command(args: Vec<str>) -> RemoteReply needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random, PlatformProbe }
-    fails { Transport, std.sys.IoError, std.os.Errno, std.Malformed } {
+    fails { Transport, std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
     let simple = args.len() == 2 && (args[0] == "install" || args[0] == "plan" ||
         args[0] == "revision-plan" || args[0] == "audit" || args[0] == "facts")
     let apply = args.len() == 4 && (args[0] == "apply" || args[0] == "revision-apply") && args[2] == "--plan" && hex64(args[3])
     if (!simple && !apply) || !batch_slot(args[1]) { return RemoteReply { cause: "invalid_input", next: .help } }
+    let runner = if args[0] == "facts" { "" } else { input_digest(".lab/batch")? }
     let .Some(n) = ssh_port(args[1])? else { return RemoteReply { cause: "invalid_input", next: .help } }
-    let pins = std.sys.Fs.read(".lab/known_hosts")?
-    let runner = if args[0] == "facts" { "" } else { digest(std.sys.Fs.read(".lab/batch")?.view_of()) }
+    let pins = ssh_pins()?
     let token = std.sys.Random.bytes(16)?
     if token.len() != 16 { fail Transport {} }
     let dir = ".lab/mux-${std.enc.hex_str(token)}"
     std.sys.Fs.create_dir_mode(dir, 448)?
     let socket = "$dir/control"
-    let host = Endpoint { name: args[1].clone(), port: n, pins: digest(pins.view_of()),
+    let host = Endpoint { name: args[1].clone(), port: n, pins: move pins,
         runner: move runner, socket: socket.clone() }
     let reply = owned_role(host, args) catch {
         Transport { host_key } => RemoteReply { result: "incomplete", cause: if host_key { "host_key" } else { "transport" } }
@@ -399,6 +404,7 @@ test "socket cleanup failure after publication requires review and retains batch
 
 fn remote_reply(args: Vec<str>) -> RemoteReply needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random } {
     provide { RemotePlatform } { remote_command(args)? } catch {
+        Rejected { .. } => RemoteReply { cause: "unsafe_state" }
         Transport { host_key } => RemoteReply { result: "incomplete", cause: if host_key { "host_key" } else { "transport" } }
         std.sys.IoError { .. } => RemoteReply { cause: "io_error" }
         std.os.Errno { .. } => RemoteReply { cause: "metadata_error" }
