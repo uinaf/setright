@@ -140,6 +140,29 @@ build `.lab/setright` and run:
 .lab/exporter-unit offline
 ```
 
+### Roll out the selected binary and repair a live metric
+
+The [rollout trial](../examples/src/exporter_rollout.blood) runs three
+commands on disposable hosted Linux. `select 1.13.1` stages the pinned
+exporter and switches `releases/live`. `publish UNIT` writes the metric
+and unit file without starting the service. `activate UNIT APPROVAL`
+checks the selected bytes, unit, metric and runtime directory before
+starting the exporter. The trusted workflow supplies all three approvals
+and keeps the staged input stable.
+
+The trial checks the running process against the selected executable and
+scrapes `setright_jobs`. It changes the sample from 17 to 31 on disk.
+The old file approval must leave 31 intact. A fresh plan restores 17 on
+the same invocation. Cleanup stops the unit, removes the runtime link,
+checks the listener is closed and removes the fixture.
+
+For just the file and approval checks, build `.lab/setright` and run:
+
+```sh
+(cd examples && blood --db ../.lab/example-store build exporter_rollout.main -o ../.lab/exporter-rollout)
+.lab/exporter-rollout offline
+```
+
 ## Schedule a disposable job
 
 The [timer planner](../examples/src/timer_policy.blood) accepts a logical job

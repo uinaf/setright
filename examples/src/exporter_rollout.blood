@@ -1,0 +1,137 @@
+namespace example
+
+priv fn rollout_release() -> ExporterRelease {
+    ExporterRelease { name: "v1131", source: ".lab/node_exporter", version: "1.13.1" }
+}
+
+priv fn selected_exporter(dir: str, release: ExporterRelease)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let saved = exporter_snapshot(dir)?
+    exporter_command(dir, release.name, release.name, .Inspect)?
+    expect(exporter_witness(dir, release)?, "unexpected selected exporter")?
+    expect(exporter_snapshot(dir)? == saved, "inspection changed release")?
+}
+
+priv fn exporter_approval(root: str, unit: RuntimeUnit, text: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let _ = read_file(unit.fragment, text)?
+    let metric = "setright_jobs 17\n"
+    let _ = read_file("$root/metrics/jobs.prom", metric)?
+    for (dir, name, value) in [("unit", unit.name.clone(), text.clone()), ("metrics", "jobs.prom", metric.clone())] {
+        let declaration = std.json.encode(File { kind: "file", name: name.clone(), text: value.clone() })
+        let _ = read_file("$root/$dir/desired.json", declaration)?
+        expect(std.sys.Fs.list("$root/$dir")?.len() == 2, "unexpected $dir residue")?
+    }
+    let release = rollout_release()
+    let dir = "$root/releases"
+    expect(std.sys.Fs.read_link("$dir/live")? == release.name, "release link changed")?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/${release.name}", 67108864)?
+    let fields: Vec<str> = ["exporter-start-v1", unit.fragment.clone(), unit.runtime.clone(),
+        text.clone(), move metric, release.name.clone(), std.enc.hex_str(std.crypto.sha256(bytes.view_of()))]
+    std.enc.hex_str(std.crypto.sha256(std.json.encode(fields)))
+}
+
+priv fn serve_rollout(root: str, unit: RuntimeUnit, text: str, approval: str) -> u16
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(exporter_approval(root, unit, text)? == approval, "stale exporter activation")?
+    let release = rollout_release()
+    let dir = "$root/releases"
+    let executable = "${std.sys.Fs.resolve(".")?}/$dir/${release.name}"
+    let before = exporter_snapshot(dir)?
+    let fragment = read_file(unit.fragment, text)?
+    let metric = read_file("$root/metrics/jobs.prom", "setright_jobs 17\n")?
+    expect(link_missing(unit.link)? && unloaded(unit)?, "occupied exporter unit")?
+    defer unlink_unit(unit)?
+    let _ = manager(unit, ["--runtime", "--quiet", "link", unit.fragment.clone()])?
+    owned_fragment(unit)?
+    for (property, expected) in [("DropInPaths", ""), ("NeedDaemonReload", "no")] {
+        let value = manager(unit, ["show", "--property=$property", "--value", unit.name.clone()])?
+        expect(value.trim() == expected, "unexpected manager state: $property")?
+    }
+    expect(exporter_approval(root, unit, text)? == approval, "exporter changed after link")?
+    let _ = manager(unit, ["start", unit.name.clone()])?
+    let port = exporter_unit_port(root)?
+    let id = exporter_process(unit, executable)?
+    textfile_scrape(port, .Some(17))?
+    exporter_command(dir, release.name, release.name, .Repeat)?
+    expect(publish_unit_file("$root/unit", unit.name, text, true)? == fragment &&
+        read_file("$root/metrics/jobs.prom", "setright_jobs 17\n")? == metric &&
+        exporter_snapshot(dir)? == before && exporter_process(unit, executable)? == id,
+        "repeat changed exporter")?
+    exporter_metric_recovery("$root/metrics", .Some(port))?
+    expect(exporter_snapshot(dir)? == before && read_file(unit.fragment, text)? == fragment &&
+        exporter_process(unit, executable)? == id && exporter_approval(root, unit, text)? == approval,
+        "repair changed exporter invocation or configuration")?
+    port
+}
+
+priv fn rollout_exporter(args: Vec<str>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
+    let offline = args == ["offline"]
+    let select = args == ["select", "1.13.1"]
+    let publish = args.len() == 2 && args[0] == "publish"
+    expect(offline || select || publish || (args.len() == 3 && args[0] == "activate"), "invalid rollout arguments")?
+    let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown uid" } }
+    expect(uid != 0, "requires unprivileged user")?
+    if !offline {
+        expect(std.os.linux() && std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
+            std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted"), "requires hosted Linux")?
+    }
+    let name = if select || offline { "setright-${std.enc.hex_str(std.sys.Random.bytes(16)?)}.service" }
+        else { args[1].clone() }
+    let root = ".lab/rollout-$name"
+    let cwd = std.sys.Fs.resolve(".")?
+    let text = exporter_unit_text(cwd, root, name, .Selected)?
+    let dir = "$root/releases"
+    let release = rollout_release()
+    std.sys.Stdio.eprintln("exporter rollout evidence on failure: $root")
+    if select || offline { std.sys.Fs.create_dir_mode(root, 448)? }
+    let identity = directory(root)?
+    expect(std.sys.Fs.resolve(root)? == "$cwd/$root", "unexpected rollout root")?
+    if select {
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        stage_exporter(dir, release)?
+        exporter_command(dir, release.name, "", .Preview)?
+        exporter_command(dir, release.name, "", .Apply)?
+        selected_exporter(dir, release)?
+        std.sys.Stdio.write_out("$name\n")?
+        return
+    }
+    if !offline { selected_exporter(dir, release)? }
+    let runtime = "/run/user/$uid"
+    let unit = RuntimeUnit { name: name.clone(), runtime: runtime.clone(),
+        fragment: "$cwd/$root/unit/$name", link: "$runtime/systemd/user/$name" }
+    if publish || offline {
+        std.sys.Fs.create_dir_mode("$root/unit", 448)?
+        std.sys.Fs.create_dir_mode("$root/metrics", 448)?
+        publish_metric("$root/metrics", "setright_jobs 17\n")?
+        let saved = publish_unit_file("$root/unit", name, text, false)?
+        expect(publish_unit_file("$root/unit", name, text, true)? == saved, "unit changed on repeat")?
+        if publish {
+            expect(link_missing(unit.link)? && unloaded(unit)?, "publication activated service")?
+            std.sys.Stdio.write_out("${exporter_approval(root, unit, text)?}\n")?
+            return
+        }
+        exporter_metric_recovery("$root/metrics", .None)?
+    } else {
+        let port = serve_rollout(root, unit, text, args[2])?
+        expect(link_missing(unit.link)? && unloaded(unit)?, "exporter still loaded")?
+        scrape_closed(port)?
+        std.sys.Stdio.write_out("exporter 1.13.1: selected process verified, 17 -> 31 -> 17 on one invocation, listener closed\n")?
+    }
+    expect(directory(root)?.file_id() == identity.file_id(), "rollout root changed")?
+    std.sys.Fs.remove_tree(root)?
+    expect(link_missing(root)?, "rollout residue")?
+    std.sys.Stdio.write_out("exporter rollout: stale repair refused, fresh repair verified, fixture removed\n")?
+}
+
+pub fn exporter_rollout.main() fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        rollout_exporter(std.os.args()) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}

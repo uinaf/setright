@@ -6,39 +6,109 @@ priv struct MetricReply {
     fingerprint: Option<str>, attempts: u64
 }
 
-priv fn metric_reply(raw: str, applied: bool) -> MetricReply fails { Failed } {
-    let (result, next, published) = if applied { ("applied", "done", "yes") } else { ("change_required", "apply", "no") }
+@derive(Copy, Eq, std.Show)
+priv enum MetricPhase { Current, Change, Stale, Apply, Repeat }
+
+priv fn metric_reply(raw: str, phase: MetricPhase) -> str fails { Failed } {
+    let (result, cause, next, published) = match phase {
+        .Current | .Repeat => ("current", "none", "done", "no")
+        .Change => ("change_required", "none", "apply", "no")
+        .Stale => ("refused", "stale_plan", "plan", "no")
+        .Apply => ("applied", "none", "done", "yes")
+    }
     let decoded: Option<MetricReply> = try std.json.decode(raw)
     let .Some(reply) = move decoded else { fail Failed { reason: "invalid resource reply" } }
     expect(reply.version == 2 && reply.target == "jobs.prom" && reply.result == result &&
-        reply.next == next && reply.published == published && reply.cause == "none" &&
-        reply.attempts == 0, "unexpected metric publication status")?
-    move reply
+        reply.next == next && reply.published == published && reply.cause == cause &&
+        reply.attempts == 0, "metric $phase: expected $result cause=$cause next=$next published=$published")?
+    if phase == .Current || phase == .Change { return project_key(reply.fingerprint, "metric plan")? }
+    expect(reply.fingerprint is .None, "reusable apply approval")?
+    ""
+}
+
+test "metric plans alone return approval keys" {
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let reply = MetricReply { version: 2, target: "jobs.prom", result: "current", cause: "none",
+        next: "done", published: "no", fingerprint: .Some(key.clone()), attempts: 0 }
+    assert metric_reply(std.json.encode(reply), .Current)? == key
+    let reusable: Option<str> = try metric_reply(std.json.encode(reply), .Repeat)
+    assert reusable is .None
+    reply.fingerprint = .None
+    assert metric_reply(std.json.encode(reply), .Repeat)? == ""
+    let missing: Option<str> = try metric_reply(std.json.encode(reply), .Current)
+    assert missing is .None
+}
+
+test "stale metric approval must be refused without publication" {
+    let reply = MetricReply { version: 2, target: "jobs.prom", result: "refused", cause: "stale_plan",
+        next: "plan", published: "no", fingerprint: .None, attempts: 0 }
+    assert metric_reply(std.json.encode(reply), .Stale)? == ""
+    reply.cause = "busy"
+    let busy: Option<str> = try metric_reply(std.json.encode(reply), .Stale)
+    assert busy is .None
+    reply.cause = "stale_plan"
+    reply.published = "yes"
+    let changed: Option<str> = try metric_reply(std.json.encode(reply), .Stale)
+    assert changed is .None
+}
+
+priv fn metric_plan(root: str, phase: MetricPhase) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let raw = capture(".lab/setright", ["resource", "plan", root.clone()], "metric plan")?
+    metric_reply(raw, phase)?
 }
 
 fn publish_metric(root: str, text: str, discard: bool = false)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
     let declaration = std.json.encode(File { kind: "file", name: "jobs.prom", text: text.clone() })
     std.sys.write_text("$root/desired.json", declaration)?
-    let raw = capture(".lab/setright", ["resource", "plan", root.clone()], "metric plan")?
-    let plan = metric_reply(raw, false)?
-    let key = project_key(plan.fingerprint, "metric plan")?
+    let key = metric_plan(root, .Change)?
+    metric_apply(root, key, .Apply, discard)?
+    let saved = read_file("$root/jobs.prom", text)?
+    step(root, .Verify, "file")?
+    step(root, .Repeat, "file")?
+    expect(read_file("$root/jobs.prom", text)? == saved, "metric rewritten on repeat")?
+}
+
+priv fn metric_apply(root: str, key: str, phase: MetricPhase, discard: bool = false)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let cmd = std.sys.command(".lab/setright")
-    cmd.args = ["resource", "apply", root.clone(), "--plan", move key]
+    cmd.args = ["resource", "apply", root.clone(), "--plan", key.clone()]
     cmd.env = .Some([])
     cmd.timeout_ns = 5000000000
     if discard { cmd.stdout = .Null }
     let out = std.sys.run_bytes(cmd, 8192)?
     expect(out.status == .Code(0) && !out.truncated && !out.timed_out && out.stderr.len() == 0, "metric apply transport")?
     if discard { expect(out.stdout.len() == 0, "unexpected apply output")? }
-    else {
-        let applied = metric_reply(std.text.from_utf8(out.stdout)?, true)?
-        expect(applied.fingerprint is .None, "reusable apply approval")?
-    }
-    let saved = read_file("$root/jobs.prom", text)?
-    step(root, .Verify, "file")?
-    step(root, .Repeat, "file")?
-    expect(read_file("$root/jobs.prom", text)? == saved, "metric rewritten on repeat")?
+    else { expect(metric_reply(std.text.from_utf8(out.stdout)?, phase)? == "", "unexpected metric apply key")? }
+}
+
+fn exporter_metric_recovery(root: str, port: Option<u16>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let path = "$root/jobs.prom"
+    let text = "setright_jobs 17\n"
+    let drift = "setright_jobs 31\n"
+    let declaration = std.json.encode(File { kind: "file", name: "jobs.prom", text: text.clone() })
+    let source = read_file("$root/desired.json", declaration)?
+    let initial = read_file(path, text)?
+    let approved = metric_plan(root, .Current)?
+    expect(read_file(path, text)? == initial, "metric plan changed disk")?
+    std.sys.write_text(path, drift)?
+    let planted = read_file(path, drift)?
+    if port is .Some(live) { textfile_scrape(live, .Some(31))? }
+    metric_apply(root, approved, .Stale)?
+    expect(read_file(path, drift)? == planted && read_file("$root/desired.json", declaration)? == source,
+        "stale metric approval changed disk")?
+    let fresh = metric_plan(root, .Change)?
+    expect(fresh != approved, "metric drift reused approval")?
+    metric_apply(root, fresh, .Apply)?
+    let saved = read_file(path, text)?
+    let repeat = metric_plan(root, .Current)?
+    metric_apply(root, repeat, .Repeat)?
+    expect(read_file(path, text)? == saved, "metric rewritten on approved repeat")?
+    expect(read_file("$root/desired.json", declaration)? == source, "metric declaration changed during repair")?
+    if port is .Some(live) { textfile_scrape(live, .Some(17))? }
 }
 
 priv fn textfile_trial(root: str) -> u16
