@@ -72,6 +72,43 @@ priv fn timer_property(unit: RuntimeUnit, name: str) -> str
     manager(unit, ["show", "--property=$name", "--value", unit.name.clone()])?
 }
 
+priv fn bus_timestamp(raw: str) -> Option<u64> {
+    let fields = raw.split(" ")
+    if fields.len() != 2 || fields[0] != "t" { return .None }
+    let value: Option<u64> = try std.json.decode(fields[1])
+    if value is .Some(n) && n > 0 && raw == "t $n\n" { return .Some(n) }
+    .None
+}
+
+test "timer observations require a positive raw D-Bus uint64" {
+    assert bus_timestamp("t 201946692\n") == .Some(201946692)
+    for bad in ["3min 21.946692s\n", "t 0\n", "t -1\n", "u 1\n", "t 12\n13\n", "t 3.1\n", ""] {
+        assert bus_timestamp(bad) is .None
+    }
+}
+
+// systemctl show formats LastTriggerUSecMonotonic as a human-readable duration.
+priv fn timer_timestamp(timer: RuntimeUnit, interface_name: str, property: str) -> u64
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let parts = timer.name.split("-")
+    expect(parts.len() == 2 && parts[0] == "setright", "unexpected timer prefix")?
+    let suffix = parts[1].split(".")
+    expect(suffix.len() == 2 && suffix[0].len() == 32 && suffix[1] == "timer", "unexpected timer suffix")?
+    let path = "/org/freedesktop/systemd1/unit/setright_2d${suffix[0]}_2etimer"
+    let cmd = std.sys.command("/usr/bin/busctl")
+    cmd.args = ["--user", "--no-pager", "get-property", "org.freedesktop.systemd1", move path,
+        "org.freedesktop.systemd1.$interface_name", property.clone()]
+    cmd.env = .Some(["XDG_RUNTIME_DIR=${timer.runtime}", "DBUS_SESSION_BUS_ADDRESS=unix:path=${timer.runtime}/bus"])
+    cmd.timeout_ns = 5_000_000_000
+    let out = std.sys.run_bytes(cmd, 1024)?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.is_empty(),
+        "cannot read $property")?
+    let .Some(value) = bus_timestamp(std.text.from_utf8(out.stdout)?) else {
+        fail Failed { reason: "invalid $property" }
+    }
+    value
+}
+
 @derive(Copy, Eq)
 priv enum TimerControl { Normal, AfterLink, LostStart }
 
@@ -117,12 +154,10 @@ priv fn run_schedule(saved: PublishedSchedule, key: str, expected: str, hosted: 
         expect(std.sys.Clock.now() < end, "scheduled job did not finish")?
         std.sys.Clock.sleep(std.time.millis(100))
     }
-    let triggered = timer_property(timer, "LastTriggerUSecMonotonic")?
-    let trigger: Option<u64> = try std.json.decode(triggered)
-    let active: Option<u64> = try std.json.decode(timer_property(timer, "ActiveEnterTimestampMonotonic")?)
-    std.sys.Stdio.eprintln("timer ${timer.name} trigger=${triggered.trim()} delay=${saved.delay}s")
-    expect(trigger is .Some(t) && active is .Some(a) && a > 0 && t >= a &&
-        t - a + 50_000 >= saved.delay * 1_000_000 &&
+    let t = timer_timestamp(timer, "Timer", "LastTriggerUSecMonotonic")?
+    let a = timer_timestamp(timer, "Unit", "ActiveEnterTimestampMonotonic")?
+    std.sys.Stdio.eprintln("timer ${timer.name} active_us=$a trigger_us=$t delay=${saved.delay}s")
+    expect(t >= a && t - a + 50_000 >= saved.delay * 1_000_000 &&
         std.sys.Clock.now() >= start + saved.delay * 1_000_000_000,
         "missing or early timer trigger")?
     expect(manager(job, ["show", "--property=Result", "--value", job.name.clone()])? == "success\n",
@@ -238,7 +273,10 @@ pub fn timer_lab.main() fails { std.sys.IoError, std.Malformed, std.os.Errno, Fa
                     timer_control(saved, key, .Normal, "scheduled job failed: exit-code 1")?
                 } else {
                     let expected = if plan.job == "inventory" { "7\n" } else { "harbor\n" }
-                    run_schedule(saved, approval.key, expected, true)?
+                    run_schedule(saved, approval.key, expected, true) catch {
+                        Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+                        _ => ?
+                    }
                     schedule_absent(saved)?
                     std.sys.Stdio.write_out("${plan.job}: timer triggered, receipt verified\n")?
                 }
