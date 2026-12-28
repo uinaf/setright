@@ -1,9 +1,10 @@
 namespace lab
 
-@derive(Copy, Eq)
-enum DebAction { Setup, Apply, Remove }
-
-struct DebArgs { action: DebAction, version: str, digest: str }
+@derive(Eq)
+enum DebAction {
+    Setup, Apply { version: str, digest: str }, Remove,
+    PairSetup, PairApply { demo: str, addon: str }, PairRemove
+}
 
 struct DebRoot { cwd: str, root: str }
 
@@ -20,15 +21,21 @@ fn valid_deb_version(text: str) -> bool {
     text == "1" || text == "2"
 }
 
-fn parse_deb_args(args: Vec<str>) -> Option<DebArgs> {
-    if args.len() == 1 && args[0] == "setup" {
-        return .Some(DebArgs { action: .Setup, version: "", digest: "" })
-    }
-    if args.len() == 1 && args[0] == "remove" {
-        return .Some(DebArgs { action: .Remove, version: "", digest: "" })
+fn parse_deb_args(args: Vec<str>) -> Option<DebAction> {
+    if args.len() == 1 {
+        return match args[0] {
+            "setup" => .Some(.Setup)
+            "remove" => .Some(.Remove)
+            "pair-setup" => .Some(.PairSetup)
+            "pair-remove" => .Some(.PairRemove)
+            _ => .None
+        }
     }
     if args.len() == 3 && args[0] == "apply" && valid_deb_version(args[1]) && hex64(args[2]) {
-        return .Some(DebArgs { action: .Apply, version: args[1].clone(), digest: args[2].clone() })
+        return .Some(.Apply { version: args[1].clone(), digest: args[2].clone() })
+    }
+    if args.len() == 3 && args[0] == "pair-apply" && hex64(args[1]) && hex64(args[2]) {
+        return .Some(.PairApply { demo: args[1].clone(), addon: args[2].clone() })
     }
     .None
 }
@@ -107,10 +114,10 @@ fn deb_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std
     .Some(move stat)
 }
 
-fn payload_state(root: str) -> PayloadState
+fn payload_state(root: str, package: str = "setright-demo") -> PayloadState
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
     let dir = root.clone()
-    for part in ["usr", "share", "setright-demo"] {
+    for part in ["usr", "share", package.clone()] {
         dir.push("/$part")
         let .Some(entry) = deb_entry(dir)? else { return .Missing }
         if entry.kind != .Dir { return .Changed }
@@ -135,8 +142,15 @@ fn payload_state(root: str) -> PayloadState
 }
 
 fn dpkg_query(root: str) -> DbState needs { std.sys.Process } {
-    let format = "--showformat="
-    format.push(r#"${Status}|${Package}|${Version}|${Architecture}\n"#)
+    let .Some(text) = dpkg_records(root, false) else { return .Unknown }
+    if text == "" { return .Absent }
+    parse_query_ok(text)
+}
+
+fn dpkg_records(root: str, dependencies: bool) -> Option<str> needs { std.sys.Process } {
+    let format = r#"--showformat=${Status}|${Package}|${Version}|${Architecture}"#
+    if dependencies { format.push(r#"|${Depends}"#) }
+    format.push("\\n")
     let cmd = std.sys.command("/usr/bin/dpkg-query")
     let args: Vec<str> = ["--admindir=$root/var/lib/dpkg", format.clone()]
     args.push("--show")
@@ -144,19 +158,14 @@ fn dpkg_query(root: str) -> DbState needs { std.sys.Process } {
     cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "LANG=C"])
     cmd.timeout_ns = 5_000_000_000
     let out = std.sys.run_bytes(cmd, 4096) catch {
-        std.sys.IoError { .. } => return .Unknown
+        std.sys.IoError { .. } => return .None
     }
-    if out.timed_out || out.truncated { return .Unknown }
-    if out.spawn is .Some(_) { return .Unknown }
-    if out.status != .Code(0) || out.stderr.len() != 0 { return .Unknown }
-    if out.stdout.len() == 0 { return .Absent }
-    let text = std.text.from_utf8(out.stdout) catch {
-        std.Malformed { .. } => return .Unknown
-    }
-    parse_query_ok(text)
+    if out.timed_out || out.truncated || out.spawn is .Some(_) ||
+        out.status != .Code(0) || out.stderr.len() != 0 { return .None }
+    try std.text.from_utf8(out.stdout)
 }
 
-fn dpkg_mutate(root: str, remove: bool, archive: str) -> bool needs { std.sys.Process } {
+fn dpkg_mutate(root: str, remove: bool, archive: str, package: str = "setright-demo") -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/dpkg")
     let args: Vec<str> = [
         "--root=$root", "--admindir=$root/var/lib/dpkg", "--log=$root/var/log/dpkg.log",
@@ -164,7 +173,7 @@ fn dpkg_mutate(root: str, remove: bool, archive: str) -> bool needs { std.sys.Pr
     ]
     if remove {
         args.push("--purge")
-        args.push("setright-demo")
+        args.push(package.clone())
     } else {
         args.push("--install")
         args.push(archive.clone())
@@ -180,10 +189,10 @@ fn dpkg_mutate(root: str, remove: bool, archive: str) -> bool needs { std.sys.Pr
     out.status == .Code(0)
 }
 
-priv fn setup_deb(cwd: str) -> str
+priv fn setup_deb(cwd: str, pair: bool) -> str
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let _ = read_input("$cwd/deb/v1.deb")?
-    let _ = read_input("$cwd/deb/v2.deb")?
+    let _ = read_input(if pair { "$cwd/deb/addon.deb" } else { "$cwd/deb/v2.deb" })?
     let .None = deb_entry("deb/root")? else { fail Rejected { reason: "unexpected root" } }
     for rel in ["root", "root/var", "root/var/lib", "root/var/lib/dpkg",
         "root/var/lib/dpkg/info", "root/var/lib/dpkg/updates", "root/var/lib/dpkg/triggers",
@@ -270,7 +279,23 @@ priv fn run_deb(args: Vec<str>) -> str
     let lock = lock_root("deb")?
     defer std.sys.close_quiet(move lock)
     let cwd = std.sys.Fs.resolve(".")?
-    if req.action == .Setup { return setup_deb(cwd)? }
+    let pair = match req {
+        .PairSetup | .PairRemove | .PairApply { .. } => true
+        _ => false
+    }
+    let expected = if pair { "addon.deb" } else { "v2.deb" }
+    let foreign = if pair { "v2.deb" } else { "addon.deb" }
+    if deb_entry("deb/$expected")? is .None || deb_entry("deb/$foreign")? is .Some(_) { return "incomplete" }
+    let mode = if pair { "deb/pair" } else { "deb/single" }
+    let other = if pair { "deb/single" } else { "deb/pair" }
+    if deb_entry(other)? is .Some(_) { return "incomplete" }
+    if req is .Setup || req is .PairSetup {
+        let result = setup_deb(cwd, pair)?
+        std.sys.Fs.create_dir_mode(mode, 448)?
+        return result
+    }
+    let marker = open_root(mode)?
+    defer std.sys.close_quiet(move marker)
     let root_fd = open_root("deb/root")?
     defer std.sys.close_quiet(move root_fd)
     let root = std.sys.Fs.resolve("deb/root")?
@@ -282,10 +307,17 @@ priv fn run_deb(args: Vec<str>) -> str
     if status.kind != .File || status.nlink != 1 || std.sys.Fs.list("$root/var/lib/dpkg/updates")?.len() != 0 {
         return "incomplete"
     }
-    match req.action {
-        .Setup => "incomplete"
-        .Apply => apply_deb(DebRoot { cwd: cwd.clone(), root: root.clone() }, req.version, req.digest)?
+    match req {
+        .Setup | .PairSetup => "incomplete"
+        .Apply { version, digest } => apply_deb(DebRoot { cwd: cwd.clone(), root: root.clone() }, version, digest)?
         .Remove => remove_deb(root)?
+        .PairApply { demo, addon } => {
+            if input_digest("$cwd/deb/v1.deb")? != demo || input_digest("$cwd/deb/addon.deb")? != addon {
+                return "digest_mismatch"
+            }
+            converge_pair(root, cwd, false)?
+        }
+        .PairRemove => converge_pair(root, cwd, true)?
     }
 }
 
