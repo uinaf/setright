@@ -149,3 +149,6 @@ profiles stop for review.
 
 If the worker exits before it listens, the restart stays unconfirmed.
 Preserve the `Starting` record even if the unit has disappeared.
+The lab exercises both a clean exit and a failure. In the failure trial,
+`ExecStopPost` checks the manager's exit status for the same invocation.
+Neither profile may restart the worker or overwrite the evidence.

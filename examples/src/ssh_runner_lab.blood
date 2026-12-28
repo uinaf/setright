@@ -1,0 +1,90 @@
+namespace example
+
+priv fn stage_cut(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    for slot in ["catalog", "blobs"] {
+        std.sys.Fs.create_dir_mode("$root/$slot", 448)?
+        std.sys.write_text("$root/$slot/desired.json", project_desired(slot))?
+    }
+}
+
+priv fn local_cut() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let root = ".lab/cut-${std.sys.Process.pid()}"
+    stage_cut(root)?
+    let raw = capture(".lab/batch", ["plan", root.clone(), "catalog", "blobs"], "cut preview")?
+    let decoded: Option<BatchReply> = try std.json.decode(raw)
+    let .Some(plan) = move decoded else { fail Failed { reason: "invalid cut preview" } }
+    let key = project_key(plan.fingerprint, "cut preview")?
+    let cmd = std.sys.command(".lab/batch")
+    cmd.args = ["apply", root.clone(), "--plan", move key, "catalog", "blobs"]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(out.status == .Signal(9) && !out.truncated && !out.timed_out &&
+        out.stdout.len() == 0 && out.stderr.len() == 0, "missed runner kill")?
+    let _ = read_file("$root/catalog/manifest.txt", "tidepool")?
+    expect(std.sys.Fs.list("$root/catalog")?.len() == 2 && std.sys.Fs.list("$root/blobs")?.len() == 1 &&
+        std.sys.Fs.read_text("$root/blobs/desired.json")? == project_desired("blobs"), "wrong runner cut")?
+    std.sys.Fs.remove_tree(root)?
+    std.sys.Stdio.write_out("runner SIGKILL after manifest rename; objects absent; no output\n")?
+}
+
+priv fn cut_command(phase: RemotePhase, key: str = "") -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let args: Vec<str> = if phase == .Install { ["install", "shoal"] }
+        else if key == "" { ["plan", "shoal"] }
+        else { ["apply", "shoal", "--plan", key.clone()] }
+    args.push("catalog")
+    args.push("blobs")
+    approval(capture(".lab/remote", args, "runner $phase")?, phase)?
+}
+
+priv fn cut_disk(path: str) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    docker("shoal", ["/usr/bin/find", path.clone(), "-printf", "%p %y %m %u %D:%i %T@ %C@\\n"])?
+}
+
+priv fn remote_cut() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    stage_cut(".lab/shoal")?
+    let _ = cut_command(.Install)?
+    let untouched = cut_disk("setright/blobs")?
+    let key = cut_command(.Preview)?
+    let raw = capture(".lab/remote", ["apply", "shoal", "--plan", key.clone(), "catalog", "blobs"], "runner death")?
+    let decoded: Option<RemoteReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Failed { reason: "invalid runner death reply" } }
+    expect(reply.version == 1 && reply.result == "incomplete" && reply.next == "review" &&
+        reply.cause == "transport" && reply.fingerprint is .None, "runner death was not reported for review")?
+    let first = cut_disk("setright/catalog")?
+    expect(first.contains("setright/catalog/manifest.txt f 600 tester ") &&
+        docker("shoal", ["/usr/bin/cat", "setright/catalog/manifest.txt"])? == "tidepool" &&
+        cut_disk("setright/blobs")? == untouched, "expected only the first publication")?
+    let partial = cut_disk("setright")?
+    let _ = cut_command(.Drift, key)?
+    expect(cut_disk("setright")? == partial, "stale retry changed disk")?
+    let fresh = cut_command(.Preview)?
+    expect(fresh != key, "partial progress reused approval")?
+    let _ = cut_command(.Publish, fresh)?
+    expect(cut_disk("setright/catalog")? == first &&
+        cut_disk("setright/blobs")?.contains("setright/blobs/objects d 700 tester "), "incorrect resume")?
+    let complete = cut_disk("setright")?
+    let _ = cut_command(.Repeat, cut_command(.Verify)?)?
+    expect(cut_disk("setright")? == complete, "repeat rewrote the recovered archive")?
+    std.sys.Fs.remove_tree(".lab/shoal")?
+    std.sys.Stdio.write_out("SSH runner death: transport review; stale approval refused; only objects created on resume; repeat unchanged\n")?
+}
+
+pub fn ssh_runner_lab.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            expect(args.is_empty() || args == ["offline"], "expected optional offline")?
+            local_cut()?
+            if args.is_empty() { remote_cut()? }
+        } catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
+            _ => ?
+        }
+    }
+}
