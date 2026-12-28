@@ -6,6 +6,11 @@ struct ServiceReply { version: u64 = 1, result: str, next: PlanNext = .review }
 pub fn service_agent.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     provide { std.sys.Host, std.os.Libc } {
         let args = std.os.args()
+        if args.len() == 3 && args[0] == "check" {
+            let profile = worker_profile(args[1], args[2])?
+            let result = check_worker("service", profile)?
+            return std.sys.Stdio.write_out("$result\n")?
+        }
         require(args.len() == 2, "expected port and count")?
         let profile = worker_profile(args[0], args[1])?
         let result = reconcile_worker(WorkerRequest { root: "service", want: profile, fault: "normal", cut: "" })?
@@ -42,8 +47,8 @@ fn verify_service(host: Endpoint, check: ServiceDigests) needs { std.sys.Process
 priv fn service_command(args: Vec<str>) -> ServiceReply needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     fails { Transport, Rejected, std.sys.IoError, std.os.Errno, std.Malformed } {
     let install = args.len() == 2 && args[0] == "install"
-    let apply = args.len() == 4 && args[0] == "apply"
-    if (!install && !apply) || !batch_slot(args[1]) { return ServiceReply { result: "invalid_input", next: .help } }
+    let request = args.len() == 4 && (args[0] == "apply" || args[0] == "check")
+    if (!install && !request) || !batch_slot(args[1]) { return ServiceReply { result: "invalid_input", next: .help } }
     let programs: Vec<str> = ["worker", "service-agent"]
     if install {
         let check = service_digests(programs)?
@@ -60,6 +65,9 @@ priv fn service_command(args: Vec<str>) -> ServiceReply needs { std.sys.Fs, std.
     let check = service_digests(programs)?
     let host = service_host(args[1])?
     verify_service(host, check)?
+    if args[0] == "check" {
+        return inspection_reply(ssh(host, "exec .lab/service-agent check ${profile.port} ${profile.workers}")?)?
+    }
     let text = ssh(host, "exec .lab/service-agent ${profile.port} ${profile.workers}")?
     match text {
         "current\n" => ServiceReply { result: "current", next: .done }
@@ -71,6 +79,24 @@ priv fn service_command(args: Vec<str>) -> ServiceReply needs { std.sys.Fs, std.
         "changed_intent\n" => ServiceReply { result: "changed_intent" }
         "review\n" => ServiceReply { result: "review" }
         _ => fail Transport {}
+    }
+}
+
+priv fn inspection_reply(text: str) -> ServiceReply fails { Transport } {
+    match text {
+        "current\n" => ServiceReply { result: "current", next: .done }
+        "change_required\n" => ServiceReply { result: "change_required" }
+        "review\n" => ServiceReply { result: "review" }
+        _ => fail Transport {}
+    }
+}
+
+test "service inspection cannot acknowledge a change or extra output" {
+    assert inspection_reply("current\n")?.next == .done
+    for text in ["change_required\n", "review\n"] { assert inspection_reply(text)?.next == .review }
+    for text in ["", "applied\n", "rolled_back\n", "current", "current\nreview\n"] {
+        let reply: Option<ServiceReply> = try inspection_reply(text)
+        assert reply is .None
     }
 }
 
@@ -92,5 +118,8 @@ test "service convergence is explicit and separate from file approvals" {
         assert service_command(["apply", "one", "--plan", digest("test")])?.next == .help
         assert service_command(["install", "one;two"])?.next == .help
         assert service_command(["apply", "one", "18080", "1", "skip"])?.next == .help
+        assert service_command(["check", "one", "--plan", digest("test")])?.next == .help
+        assert service_command(["check", "one", "18080", "1", "skip"])?.next == .help
+        assert service_command(["check", "one", "18080"])?.next == .help
     }
 }

@@ -198,6 +198,16 @@ installs into fresh private directories and checks both executables before
 each apply. Run `.lab/service install one` first. Then `.lab/service apply one 18080 1` explicitly
 authorizes configuration and restart. File approvals cannot start a service.
 
+After a lost reply, run `.lab/service check one 18080 1`. It takes the
+control lock and never publishes, restarts or restores a worker. `current`
+requires a verified record for the requested profile, matching files, the
+expected response on the active port and a refused connection on any retired
+port. A different request returns `change_required` without probing its port.
+Confirmed drift also returns `change_required`. Both require review. Missing
+or interrupted state and uncertain observations also stop for review.
+An `incomplete` reply can mean the control lock was busy, a record was
+damaged or the SSH command failed. Inspect the fixture before retrying.
+
 The [TCP witness](../worker/src/witness.blood) runs through Docker and reads
 the worker's loaded configuration. The lab compares both ports, disk bytes
 and numbered restart receipts after each interruption. A retry can finish
