@@ -1,0 +1,53 @@
+namespace lab
+
+// This project switches an index pointer. A source match alone never
+// substitutes for the resource plan authorizing the symlink replacement.
+priv layer IndexPointer(root: str, recorded: str, approval: str): TransitionTarget
+    needs { std.sys.Fs, std.os.Libc } {
+    fn confirm() -> bool fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        let expected = if recorded == "winter" { "cold" } else { "warm" }
+        resource_text("$root/$recorded", .Record)? == expected &&
+            std.sys.Fs.read_link("$root/index")? == recorded
+    }
+
+    fn advance() -> str fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        let reply = run_resource(root, .Approved(approval.clone()))
+        if reply.result == .applied && reply.published == .yes { "applied" } else { "review" }
+    }
+}
+
+priv fn switch_index(root: str, from: str, key: str) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let lock = lock_root("$root-control")?
+    defer std.sys.close_quiet(move lock)
+    let recorded = std.sys.Fs.read_link("$root/index")?
+    if recorded != "winter" && recorded != "summer" { return "review" }
+    let change = Transition { from: from.clone(), to: "summer" }
+    provide { IndexPointer(root, recorded, key) } { transition_locked(change, recorded)? }
+}
+
+test "index transition checks the active payload and requires separate resource approval" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".lab/index-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.create_dir_mode("$root-control", 448)?
+        defer std.sys.Fs.remove_tree("$root-control")?
+        std.sys.write_text("$root/winter", "cold")?
+        std.sys.write_text("$root/summer", "warm")?
+        std.sys.Fs.symlink("winter", "$root/index")?
+        std.sys.write_text("$root/desired.json", "{\"kind\":\"symlink\",\"name\":\"index\",\"target\":\"summer\"}")?
+        let .Some(key) = run_resource(root, .Plan).fingerprint else { assert false; return }
+        let before = std.sys.Fs.lstat("$root/index")?
+        assert switch_index(root, "spring", key)? == "review"
+        assert switch_index(root, "winter", digest("unrelated"))? == "review"
+        assert std.sys.Fs.lstat("$root/index")? == before
+        assert switch_index(root, "winter", key)? == "applied"
+        let after = std.sys.Fs.lstat("$root/index")?
+        assert std.sys.Fs.read_link("$root/index")? == "summer"
+        assert switch_index(root, "winter", key)? == "current"
+        std.sys.write_text("$root/summer", "drift")?
+        assert switch_index(root, "winter", key)? == "review"
+        assert std.sys.Fs.lstat("$root/index")? == after
+    }
+}

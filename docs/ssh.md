@@ -233,6 +233,20 @@ when the port responds. A verified rollback also blocks further changes.
 Inspect the evidence before discarding the fixture. This experiment assumes
 one writer and a trusted target. It does not manage systemd or launchd.
 
+### Require a known starting profile
+
+`.lab/service transition one 18080 1 19090 4` explicitly requests a restart
+from port 18080 with one worker to port 19090 with four. The runner holds the
+control lock while checking the saved profile, declaration, disk, live response
+and any retired port. It starts the change only from the verified old profile.
+If the new profile is already verified and current, repeating the command
+returns `current` without another restart.
+
+After a lost reply, inspect the new profile with `service check` first.
+Drift, an interrupted change or an uncertain observation requires review.
+The transition command does not resume an interrupted change. It grants no
+fleet approval and uses no plan fingerprint. Keep the fixture single-writer.
+
 ## Check a group of supervised workers
 
 Use a private `0700` directory `.lab/services` with a `0600` `inventory.json`

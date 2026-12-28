@@ -98,6 +98,29 @@ priv fn service_disk(host: Endpoint, disk: str, attempts: str, phase: WorkerPhas
     if phase == .Review { require(s.recovery == .RolledBack, "missing rollback record")? }
 }
 
+priv fn transition_cli(host: Endpoint, source: WorkerProfile, target: WorkerProfile, expected: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected, std.Malformed } {
+    let args: Vec<str> = ["transition", host.name.clone(), "${source.port}", "${source.workers}",
+        "${target.port}", "${target.workers}"]
+    let out = worker_exec(".lab/service", args, 45000000000)?
+    require(out.status == .Code(0) && out.stderr.len() == 0, "service transition failed")?
+    if expected != "output discarded" {
+        let actual = std.text.from_utf8(out.stdout)?
+        let want = ServiceReply { result: expected.clone(), next: if expected == "review" { .review } else { .done } }
+        require(actual == "${std.json.encode(want)}\n", "${host.name} transition expected $expected got $actual")?
+    }
+    std.sys.Stdio.write_out("${host.name} transition ${source.port} ${source.workers} -> ${target.port} ${target.workers}: $expected\n")?
+}
+
+priv fn unchanged_transition(host: Endpoint, source: WorkerProfile, target: WorkerProfile,
+    expected: str, attempts: str, ports: (str, str))
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected, std.Malformed } {
+    let (left, right) = ports
+    let before = check_evidence(host, attempts, left, right)?
+    transition_cli(host, source, target, expected)?
+    require(check_evidence(host, attempts, left, right)? == before, "$expected transition changed files")?
+}
+
 priv fn cut_service(host: Endpoint, cuts: ServiceDigests, point: str)
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected, Transport } {
     verify_service(host, cuts)?
@@ -205,16 +228,24 @@ priv fn service_cases(host: Endpoint, cuts: ServiceDigests) needs { std.sys.Proc
     let second = (off.clone(), new.clone())
     if host.name == "one" {
         check_trial(host, b, "change_required", "r", first)?
+        let stale = WorkerProfile { port: 18080, workers: 2 }
+        unchanged_transition(host, stale, b, "review", "r", first)?
+        service_disk(host, old, "r", .Verified)?
         require(independent(host, ["mv", "service/desired.json", "saved.json"])? == "", "hide declaration")?
         check_trial(host, a, "change_required", "r", first)?
+        unchanged_transition(host, a, b, "review", "r", first)?
+        service_disk(host, old, "r", .Verified)?
         require(independent(host, ["mv", "saved.json", "service/desired.json"])? == "", "restore declaration")?
         require(independent(host, ["sed", "-i", "s/^workers=1$$/workers=2/", "service/worker.conf"])? == "", "plant drift")?
         require(independent(host, ["cat", "service/worker.conf"])? == "listen=127.0.0.1:18080\nworkers=2\n", "missing drift")?
         check_trial(host, a, "change_required", "r", first)?
+        unchanged_transition(host, a, b, "review", "r", first)?
+        service_disk(host, "listen=127.0.0.1:18080\nworkers=2\n", "r", .Verified)?
         require(independent(host, ["sed", "-i", "s/^workers=2$$/workers=1/", "service/worker.conf"])? == "", "restore drift")?
         require(independent(host, ["cat", "service/worker.conf"])? == old, "restore service bytes")?
         cut_service(host, cuts, "after-publish")?
         check_trial(host, b, "review", "r", first)?
+        unchanged_transition(host, a, b, "review", "r", first)?
         service_disk(host, new, "r", .Prepared)?
         ports_match(host, old, off)?
         let rejected = false
@@ -235,25 +266,37 @@ priv fn service_cases(host: Endpoint, cuts: ServiceDigests) needs { std.sys.Proc
         ports_match(host, "${old}extra\n", off)?
         service_cli(host, "old", "rolled_back", .review)?
         check_trial(host, b, "review", "rrrr", second)?
+        unchanged_transition(host, b, a, "review", "rrrr", second)?
         service_cli(host, "old", "review", .review)?
         service_cli(host, "new", "review", .review)?
         service_disk(host, new, "rrrr", .Review)?
         ports_match(host, off, new)?
         std.sys.Stdio.write_out("one: health failure and rollback verified; four restarts; both retries blocked\n")?
     } else {
-        cut_service(host, cuts, "after-verified")?
-        check_trial(host, b, "current", "rr", second)?
-        service_cli(host, "new", "current", .done)?
+        transition_cli(host, a, b, "output discarded")?
         service_disk(host, new, "rr", .Verified)?
+        require(independent(host, ["cat", "service/desired.json"])? == worker_declaration(b), "transition declaration B")?
+        ports_match(host, off, new)?
+        unchanged_transition(host, a, b, "current", "rr", second)?
+        service_disk(host, new, "rr", .Verified)?
+        transition_cli(host, b, a, "applied")?
+        service_disk(host, old, "rrr", .Verified)?
+        require(independent(host, ["cat", "service/desired.json"])? == worker_declaration(a), "transition declaration A")?
+        ports_match(host, old, off)?
+        cut_service(host, cuts, "after-verified")?
+        check_trial(host, b, "current", "rrrr", second)?
+        service_cli(host, "new", "current", .done)?
+        service_disk(host, new, "rrrr", .Verified)?
         ports_match(host, off, new)?
         service_cli(host, "old", "applied", .done)?
-        service_disk(host, old, "rrr", .Verified)?
+        service_disk(host, old, "rrrrr", .Verified)?
         ports_match(host, old, off)?
         cut_service(host, cuts, "after-restart")?
-        check_trial(host, b, "review", "rrrr", second)?
+        check_trial(host, b, "review", "rrrrrr", second)?
+        unchanged_transition(host, a, b, "review", "rrrrrr", second)?
         service_cli(host, "old", "unconfirmed", .review)?
         service_cli(host, "new", "unconfirmed", .review)?
-        service_disk(host, new, "rrrr", .Starting)?
+        service_disk(host, new, "rrrrrr", .Starting)?
         ports_match(host, off, new)?
         std.sys.Stdio.write_out("two: lost verified reply needed no restart; unconfirmed restart blocked both retries\n")?
     }
