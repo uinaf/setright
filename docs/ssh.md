@@ -1,6 +1,8 @@
 # SSH experiments
 
 Run these commands only inside the disposable CI fixture. Never supply fleet credentials.
+Use `.lab/remote --help` or `.lab/remote-rollout --help` for the JSON command
+reference. Both work offline before you prepare the fixture.
 
 ## Distribute a native runner over SSH
 
