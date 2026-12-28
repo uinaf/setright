@@ -1,0 +1,214 @@
+namespace example
+
+priv struct PersistentPair {
+    service: RuntimeUnit, timer: RuntimeUnit, wants: str, work: str,
+    service_text: str, timer_text: str, program: str
+}
+
+priv fn persistent_pair(home: str, runtime: str) -> PersistentPair fails { Failed } {
+    let stem = "setright-00000000000000000000000000000229"
+    check_unit_paths(home, ".lab", "$stem.service")?
+    let config = "$home/.config/systemd/user"
+    let work = "$home/.lab/persistent-work"
+    let program = "$home/.lab/cycle-job"
+    let service = RuntimeUnit { name: "$stem.service", runtime: runtime.clone(),
+        fragment: "$home/.lab/persistent-job/$stem.service", link: "$config/$stem.service" }
+    let timer = RuntimeUnit { name: "$stem.timer", runtime: runtime.clone(),
+        fragment: "$home/.lab/persistent-schedule/$stem.timer", link: "$config/$stem.timer" }
+    let service_text = "[Service]\nType=oneshot\nRemainAfterExit=yes\nTimeoutStartSec=5s\nWorkingDirectory=$work\nExecStart=\"$program\"\n"
+    let timer_text = "[Timer]\nOnActiveSec=2s\nAccuracySec=10ms\nUnit=$stem.service\n\n[Install]\nWantedBy=timers.target\n"
+    PersistentPair { service: move service, timer: move timer, wants: "$config/timers.target.wants/$stem.timer",
+        work: move work, program: move program, service_text: move service_text, timer_text: move timer_text }
+}
+
+priv fn persistent_mark(stat: std.sys.Stat) -> str {
+    "${stat.dev}:${stat.inode}:${stat.inode_hi}:${stat.modified.ns}:${stat.changed.ns}"
+}
+
+priv fn persistent_key(pair: PersistentPair) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let fields: Vec<str> = ["setright-enable-v1", pair.timer.runtime.clone(), pair.wants.clone()]
+    for (unit, text) in [(pair.service.clone(), pair.service_text.clone()), (pair.timer.clone(), pair.timer_text.clone())] {
+        expect(std.sys.Fs.resolve(unit.fragment)? == unit.fragment, "redirected fragment")?
+        check_owner(unit.fragment, false)?
+        fields.push(unit.fragment.clone())
+        fields.push(text.clone())
+        fields.push(persistent_mark(read_file(unit.fragment, text)?))
+    }
+    let program = pair.program
+    let stat = std.sys.Fs.lstat(program)?
+    expect(std.sys.Fs.resolve(program)? == program && stat.kind == .File && stat.nlink == 1 &&
+        (stat.mode & 4095u16) == 448u16 && stat.len > 0 && stat.len <= 16777216, "unsafe cycle job")?
+    check_owner(program, false)?
+    fields.push(persistent_mark(stat))
+    fields.push(std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(program)?)))
+    fields.push("schedule\n")
+    fields.push(persistent_mark(read_file("${pair.work}/input", "schedule\n")?))
+    std.enc.hex_str(std.crypto.sha256(std.json.encode(fields)))
+}
+
+priv fn persistent_property(unit: RuntimeUnit, name: str) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    manager(unit, ["show", "--property=$name", "--value", unit.name.clone()])?
+}
+
+priv fn persistent_enabled(pair: PersistentPair)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    for unit in [pair.timer.clone(), pair.service.clone()] {
+        owned_fragment(unit)?
+        expect(persistent_property(unit, "Id")? == "${unit.name}\n" &&
+            persistent_property(unit, "LoadState")? == "loaded\n" &&
+            persistent_property(unit, "DropInPaths")?.trim().is_empty() &&
+            persistent_property(unit, "NeedDaemonReload")? == "no\n", "unexpected ${unit.name} definition")?
+    }
+    expect(manager(pair.timer, ["is-enabled", pair.timer.name.clone()])? == "enabled\n" &&
+        std.sys.Fs.lstat(pair.wants)?.kind == .Symlink &&
+        std.sys.Fs.resolve(pair.wants)? == pair.timer.fragment, "missing persistent timer dependency")?
+}
+
+priv fn persistent_missing(pair: PersistentPair)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(link_missing(pair.wants)?, "timer dependency present")?
+    // systemctl returns 1 when no files match. Require a known positive match.
+    let files = manager(pair.timer, ["list-unit-files", "--no-legend", "--plain", "timers.target",
+        pair.timer.name.clone(), pair.service.name.clone()])?
+    expect(files.starts_with("timers.target ") && files.trim().split("\n").len() == 1,
+        "expected only timers.target: $files")?
+    for unit in [pair.timer.clone(), pair.service.clone()] {
+        expect(link_missing(unit.link)? && link_missing("${unit.runtime}/systemd/user/${unit.name}")? &&
+            unloaded(unit)?,
+            "unit present: ${unit.name}")?
+    }
+}
+
+priv fn persistent_result(pair: PersistentPair, key: str) -> str
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
+    persistent_enabled(pair)?
+    let timer = invocation(pair.timer)?
+    let service = invocation(pair.service)?
+    expect(timer != service && persistent_property(pair.service, "SubState")? == "exited\n" &&
+        persistent_property(pair.service, "Result")? == "success\n" &&
+        persistent_property(pair.service, "ExecMainStatus")? == "0\n" &&
+        persistent_property(pair.timer, "Result")? == "success\n", "unsuccessful scheduled job")?
+    let active = unit_timestamp(pair.timer, "Unit", "ActiveEnterTimestampMonotonic")?
+    let trigger = unit_timestamp(pair.timer, "Timer", "LastTriggerUSecMonotonic")?
+    let started = unit_timestamp(pair.service, "Service", "ExecMainStartTimestampMonotonic")?
+    let finished = unit_timestamp(pair.service, "Unit", "ActiveEnterTimestampMonotonic")?
+    std.sys.Stdio.eprintln("timer=$active trigger=$trigger started=$started finished=$finished (monotonic us)")
+    expect(trigger >= active + 1_950_000 && trigger <= active + 12_000_000 &&
+        started >= trigger && finished >= started, "unexpected timer trigger order")?
+    persistent_receipts(pair.work, 1)?
+    expect(persistent_key(pair)? == key, "schedule changed during execution")?
+    let receipt = persistent_mark(std.sys.Fs.lstat("${pair.work}/receipt-1")?)
+    let timer_link = persistent_mark(std.sys.Fs.lstat(pair.timer.link)?)
+    let service_link = persistent_mark(std.sys.Fs.lstat(pair.service.link)?)
+    let wants = persistent_mark(std.sys.Fs.lstat(pair.wants)?)
+    timer_cleanup_key(key, "$timer$service$receipt\n$timer_link\n$service_link\n$wants")
+}
+
+priv fn persistent_remove(pair: PersistentPair, key: str)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
+    let binding = persistent_result(pair, key)?
+    let _ = read_file(".lab/persistent-verified", binding)?
+    let receipt = persistent_mark(std.sys.Fs.lstat("${pair.work}/receipt-1")?)
+    expect(link_missing(".lab/persistent-removed")?, "prior removal present")?
+    let _ = manager(pair.timer, ["stop", pair.timer.name.clone(), pair.service.name.clone()])?
+    persistent_enabled(pair)?
+    for unit in [pair.timer.clone(), pair.service.clone()] {
+        expect(persistent_property(unit, "ActiveState")? == "inactive\n", "stop unconfirmed")?
+    }
+    expect(persistent_key(pair)? == key, "schedule changed before disable")?
+    // Disable reloads the unit search path, including the removed service link.
+    std.sys.Fs.remove(pair.service.link)?
+    let _ = manager(pair.timer, ["--quiet", "disable", pair.timer.name.clone()])?
+    persistent_missing(pair)?
+    expect(persistent_key(pair)? == key, "schedule changed before removal")?
+    std.sys.Fs.remove(pair.timer.fragment)?
+    std.sys.Fs.remove(pair.service.fragment)?
+    persistent_receipts(pair.work, 1)?
+    expect(persistent_mark(std.sys.Fs.lstat("${pair.work}/receipt-1")?) == receipt, "receipt changed during removal")?
+    std.sys.write_text(".lab/persistent-removed", receipt)?
+}
+
+priv fn persistent_trial(args: Vec<str>)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
+    expect(args == ["publish"] || args == ["absent"] || (args.len() == 2 &&
+        (args[0] == "enable" || args[0] == "verify" || args[0] == "remove")), "expected publish, enable KEY, verify KEY, remove KEY or absent")?
+    let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown uid" } }
+    let home = std.sys.Fs.resolve(".")?
+    expect(uid != 0 && std.os.linux() && std.sys.Env.var("HOME") == .Some(home.clone()) &&
+        std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
+        std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted"), "requires disposable hosted Linux user in HOME")?
+    let pair = persistent_pair(home, "/run/user/$uid")?
+    let _ = directory(".lab")?
+    check_owner(".lab", false)?
+    check_owner(".", false)?
+    if args == ["publish"] {
+        persistent_missing(pair)?
+        expect(link_missing(".lab/persistent-verified")?, "prior verification present")?
+        std.sys.Fs.create_dir_mode(pair.work, 448)?
+        std.sys.write_text("${pair.work}/input", "schedule\n")?
+        std.sys.Fs.create_dir_mode(".lab/persistent-job", 448)?
+        std.sys.Fs.create_dir_mode(".lab/persistent-schedule", 448)?
+        let _ = publish_unit_file(".lab/persistent-job", pair.service.name, pair.service_text, false)?
+        let _ = publish_unit_file(".lab/persistent-schedule", pair.timer.name, pair.timer_text, false)?
+        persistent_receipts(pair.work, 0)?
+        let key = persistent_key(pair)?
+        std.sys.Stdio.write_out("$key\n")?
+        return
+    }
+    if args == ["absent"] {
+        let receipt = std.sys.Fs.lstat("${pair.work}/receipt-1")?
+        let _ = read_file(".lab/persistent-removed", persistent_mark(receipt))?
+        for pass in [0u64, 1u64] {
+            if pass == 1 { std.sys.Clock.sleep(std.time.millis(3500)) }
+            persistent_missing(pair)?
+            expect(link_missing(pair.timer.fragment)? && link_missing(pair.service.fragment)?, "fragment remains")?
+            persistent_receipts(pair.work, 1)?
+            expect(std.sys.Fs.lstat("${pair.work}/receipt-1")? == receipt, "receipt changed after removal")?
+        }
+        std.sys.Stdio.write_out("Both units absent after restart; one unchanged receipt after 3.5s\n")?
+        return
+    }
+    let key = args[1]
+    expect(persistent_key(pair)? == key, "stale persistent schedule approval")?
+    if args[0] == "remove" { return persistent_remove(pair, key)? }
+    expect(link_missing(".lab/persistent-verified")?, "prior verification present")?
+    if args[0] == "enable" {
+        persistent_missing(pair)?
+        persistent_receipts(pair.work, 0)?
+        let _ = manager(pair.service, ["--quiet", "link", pair.service.fragment.clone()])?
+        let _ = manager(pair.timer, ["--quiet", "enable", pair.timer.fragment.clone()])?
+        persistent_enabled(pair)?
+        for unit in [pair.timer.clone(), pair.service.clone()] {
+            expect(persistent_property(unit, "ActiveState")? == "inactive\n", "unexpected activation")?
+        }
+        expect(persistent_key(pair)? == key, "schedule changed during enable")?
+        persistent_receipts(pair.work, 0)?
+        std.sys.Stdio.write_out("Enabled timer inactive; zero receipts before manager restart\n")?
+        return
+    }
+    let end = std.sys.Clock.now() + 15_000_000_000
+    while true {
+        let state = persistent_property(pair.service, "SubState")?
+        expect(state != "failed\n" && std.sys.Clock.now() < end, "scheduled service did not exit successfully: $state")?
+        if state == "exited\n" { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let binding = persistent_result(pair, key)?
+    std.sys.write_text(".lab/persistent-verified", binding)?
+    let _ = read_file(".lab/persistent-verified", binding)?
+    std.sys.Stdio.write_out("Manager activated enabled timer; verified one successful job and receipt\n")?
+}
+
+pub fn persistent_timer.main() fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        persistent_trial(std.os.args()) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}

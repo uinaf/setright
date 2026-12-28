@@ -109,6 +109,119 @@ jobs:
             approval=$(.lab/timer-lab publish "$job")
             .lab/timer-lab activate "$job" "$approval"
           done
+      - name: Verify an enabled timer across isolated user manager restarts
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
+          (cd examples && blood --db ../.lab/example-store build persistent_timer.main -o ../.lab/persistent-timer)
+          export PATH=/usr/bin:/bin
+          umask 077
+          account="sr$(openssl rand -hex 10)"
+          home="/home/$account"
+          archive="$RUNNER_TEMP/persistent-timer.tar"
+          uid=
+          if getent passwd "$account" || sudo -n test -e "$home" || sudo -n test -L "$home" ||
+             sudo -n test -e "/var/lib/systemd/linger/$account"; then exit 1; fi
+
+          # Pass only the hosted runner indicators and the disposable user's environment.
+          fixture() {
+            sudo -n -u "$account" -- /usr/bin/env -i HOME="$home" USER="$account" LOGNAME="$account" \
+              GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+              PATH=/usr/bin:/bin XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+              /bin/sh -ec 'cd "$HOME"; exec "$@"' sh "$@"
+          }
+          cleanup() {
+            status=$?
+            trap - EXIT INT TERM
+            record=$(getent passwd "$account") || { echo "::error::No account record after setup attempt"; exit 1; }
+            IFS=: read -r name _ current _ marker directory _ <<< "$record"
+            if [[ "$name" != "$account" || "$directory" != "$home" || "$marker" != "timer-$account" ||
+                  ! "$current" =~ ^[1-9][0-9]*$ || ( -n "$uid" && "$current" != "$uid" ) ]]; then
+              echo "::error::Cannot confirm disposable account identity"
+              exit 1
+            fi
+            uid=$current
+            systemctl show "user@$uid.service" -p InvocationID -p ActiveState -p Result || status=1
+            if (( status != 0 )); then
+              sudo -n /usr/bin/journalctl -b --no-pager -n 50 -u "user@$uid.service" || status=1
+            fi
+            if ! fixture /bin/sh -ec 'set -- .lab
+                if test -d .config/systemd/user; then set -- "$@" .config/systemd/user; fi
+                exec tar --exclude=.lab/setright --exclude=.lab/cycle-job --exclude=.lab/persistent-timer -cf - "$@"' \
+                > "$archive" || ! tar -tf "$archive" >/dev/null; then
+              echo "::error::Failed to preserve timer evidence; retaining home on disposable runner"
+              sudo -n /usr/bin/systemctl stop "user@$uid.service" "user-runtime-dir@$uid.service"
+              sudo -n /usr/sbin/userdel "$account"
+              exit 1
+            fi
+            sudo -n /usr/bin/systemctl stop "user@$uid.service" "user-runtime-dir@$uid.service" || status=1
+            sudo -n /usr/sbin/userdel --remove "$account" || status=1
+            if getent passwd "$account" || getent passwd "$uid" || sudo -n test -e "$home" ||
+               sudo -n test -e "/run/user/$uid" || systemctl is-active --quiet "user@$uid.service"; then
+              echo "::error::Disposable account cleanup incomplete"
+              exit 1
+            fi
+            if (( status == 0 )); then rm "$archive"; fi
+            echo 'Disposable timer account, home and runtime removed'
+            exit "$status"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          skeleton=$(mktemp -d)
+          sudo -n /usr/sbin/useradd --create-home --skel "$skeleton" --home-dir "$home" --no-user-group \
+            --comment "timer-$account" --gid nogroup --shell /usr/sbin/nologin -K HOME_MODE=0700 "$account"
+          rmdir "$skeleton"
+          uid=$(id -u "$account")
+          [[ "$uid" =~ ^[1-9][0-9]*$ ]]
+          fixture mkdir -m 0700 .lab
+          tar -cf - .lab/{setright,cycle-job,persistent-timer} | fixture tar --no-same-owner -xf -
+          fixture chmod 0700 .lab/{setright,cycle-job,persistent-timer}
+          manager="user@$uid.service"
+          invocation() {
+            local value
+            systemctl is-active --quiet "$manager" || return 1
+            value=$(systemctl show "$manager" -p InvocationID --value) || return 1
+            [[ "$value" =~ ^[0-9a-f]{32}$ && "$value" != 00000000000000000000000000000000 ]] || return 1
+            echo "$value"
+          }
+          restart_manager() {
+            local before=$expected
+            [[ "$(invocation)" == "$before" ]]
+            echo "Stopping $manager"
+            sudo -n /usr/bin/systemctl stop "$manager"
+            [[ "$(systemctl show "$manager" -p ActiveState --value)" == inactive ]]
+            echo "Starting $manager"
+            sudo -n /usr/bin/systemctl start "$manager"
+            expected=$(invocation)
+            [[ "$before" != "$expected" ]]
+            echo "User manager restarted: $before -> $expected"
+          }
+          sudo -n /usr/bin/systemctl start "$manager"
+          expected=$(invocation)
+          key=$(fixture .lab/persistent-timer publish)
+          [[ "$key" =~ ^[0-9a-f]{64}$ ]]
+          if fixture .lab/persistent-timer enable "${key}0" 2>"$RUNNER_TEMP/stale-enable.log"; then exit 1; fi
+          grep -Fx 'stale persistent schedule approval' "$RUNNER_TEMP/stale-enable.log"
+          fixture .lab/persistent-timer enable "$key"
+          restart_manager
+          fixture .lab/persistent-timer verify "$key"
+          [[ "$(invocation)" == "$expected" ]]
+          fixture .lab/persistent-timer remove "$key"
+          restart_manager
+          fixture .lab/persistent-timer absent
+          [[ "$(invocation)" == "$expected" ]]
+      - name: Preserve isolated timer failure evidence
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: persistent-timer-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/persistent-timer.tar
+          if-no-files-found: ignore
+          retention-days: 1
       - name: Preserve timer files and receipts
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
