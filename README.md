@@ -2,8 +2,8 @@
 
 # Setright
 
-Setright is an experimental CLI that previews a change to one local file or
-directory, applies it and checks the result on disk. On Macs with Apple silicon,
+Setright is an experimental CLI that previews a change to one local file,
+directory or relative symlink, applies it and checks the result on disk. On Macs with Apple silicon,
 it can also switch between executable versions and recover interrupted upgrades.
 
 Suppose you change the port in `worker.conf` from `8080` to `9090` and lose
@@ -61,6 +61,7 @@ and `next` in the JSON reply. **On `review`, stop and preserve the directory.**
 ## Guides
 
 - [Files and directories](docs/cli.md#files-and-directories): write `desired.json` and choose whether to require approval.
+- [Relative links](docs/cli.md#relative-links): switch between two files in the same directory.
 - [Executable upgrades](docs/cli.md#executable-upgrades): inspect a switch and handle a rejected release.
 - Experiments: [local rollouts](docs/local.md), [worker restarts](docs/worker.md) and [SSH in disposable containers](docs/ssh.md).
 - [Contributing](CONTRIBUTING.md): run the checks and reproduce failures.
