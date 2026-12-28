@@ -1,0 +1,108 @@
+namespace lab
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReportInput { account: str, zone: str }
+
+@derive(Copy, Eq)
+priv enum Consumer { Queue, Report }
+
+priv fn target_value(consumer: Consumer, marker: str) -> str {
+    match consumer {
+        .Queue => marker.clone(),
+        .Report => std.json.encode(ReportInput { account: marker.clone(), zone: "west" })
+    }
+}
+
+priv fn consumes(consumer: Consumer, marker: str) -> bool
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    match consumer {
+        .Queue => {
+            let bytes = service_input("queue")?
+            std.bytes.Bytes.into_vec(move bytes) == std.bytes.of_str(marker)
+        }
+        .Report => {
+            let bytes = service_input("report")?
+            let decoded: Option<ReportInput> = try std.json.decode(bytes.to_str()?)
+            let .Some(profile) = move decoded else { return false }
+            profile.account == marker && profile.zone == "west"
+        }
+    }
+}
+
+priv fn refused_input(name: str) needs { std.sys.Fs, std.os.Libc } fails { Rejected } {
+    let result: Option<std.bytes.Bytes> = try service_input(name)
+    require(result is .None, "unexpected local input")?
+}
+
+priv fn target_fixture(consumer: Consumer)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let entries = std.sys.Fs.list(".")?
+    require(entries.len() == 1 && entries[0].name == "project" && entries[0].kind == .Dir,
+        "expected an isolated target")?
+    std.sys.Fs.create_dir_mode(".operator", 448)?
+    defer std.sys.Fs.remove_tree(".operator")?
+    std.sys.Fs.create_dir_mode(".operator/values", 448)?
+    let grants = ".operator/grants.json"
+    let queue = r#"{"service":"queue","reference":"primary","slot":"dispatch"}"#
+    let report = r#"{"service":"report","reference":"primary","slot":"ledger"}"#
+    let mapping = "{\"grants\":[$queue,$report]}"
+    let (trusted, other, slot, peer, grant) = if consumer == .Queue {
+        ("queue", "report", "dispatch", "ledger", queue.clone())
+    } else { ("report", "queue", "ledger", "dispatch", report.clone()) }
+    let path = ".operator/values/$slot"
+    let first = std.enc.hex_str(std.sys.Random.bytes(32)?)
+    let next = std.enc.hex_str(std.sys.Random.bytes(32)?)
+    require(first.len() == 64 && next.len() == 64 && first != next, "fixture generation failed")?
+    std.sys.write_text(path, target_value(consumer, first))?
+    std.sys.write_text(".operator/values/$peer", "unrelated")?
+    refused_input(trusted)?
+    std.sys.write_text(grants, "{\"grants\":[]}")?
+    refused_input(trusted)?
+    std.sys.write_text(grants, "{\"grants\":[$grant,$grant]}")?
+    refused_input(trusted)?
+    std.sys.write_text(grants, "$mapping${std.text.repeat(" ", 8193 - mapping.len())}")?
+    refused_input(trusted)?
+    std.sys.write_text(grants, mapping)?
+    refused_input(other)?
+    require(consumes(consumer, first)?, "initial consumption failed")?
+    let before = std.sys.Fs.lstat(grants)?
+    std.sys.write_text(".operator/values/new", target_value(consumer, next))?
+    std.sys.Fs.rename(".operator/values/new", path)?
+    require(!consumes(consumer, first)? && consumes(consumer, next)? &&
+        std.sys.Fs.lstat(grants)? == before, "rotation failed")?
+    for file in [path.clone(), grants.clone(), ".operator/values", ".operator"] {
+        let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        let mode = (std.sys.Fs.stat_fd(fd)?.mode & 4095u16).to_u32()
+        std.sys.set_file_mode(fd, mode | 32u32)?
+        refused_input(trusted)?
+        std.sys.set_file_mode(fd, mode)?
+        require(consumes(consumer, next)?, "private mode restoration failed")?
+    }
+    std.sys.Fs.rename(path, ".operator/values/saved")?
+    refused_input(trusted)?
+    std.sys.Fs.symlink("saved", path)?
+    refused_input(trusted)?
+    std.sys.Fs.remove(path)?
+    std.sys.write_text(path, std.text.repeat("x", 4096))?
+    require(service_input(trusted)?.len() == 4096, "maximum input refused")?
+    std.sys.write_text(path, std.text.repeat("x", 4097))?
+    refused_input(trusted)?
+}
+
+priv fn run_target(consumer: Consumer) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    require(std.os.args().is_empty(), "unexpected arguments")?
+    target_fixture(consumer)?
+    std.sys.Stdio.write_out("{\"version\":1,\"result\":\"verified\"}\n")?
+}
+
+pub fn queue_target.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    provide { std.sys.Host, std.os.Libc } { run_target(.Queue)? }
+}
+
+pub fn report_target.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    provide { std.sys.Host, std.os.Libc } { run_target(.Report)? }
+}

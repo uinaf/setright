@@ -163,6 +163,49 @@ the source leaves the existing executable alone. A separate rebuild restores
 the expected output. This covers project setup with a staged compiler.
 Installing system tools and configuring a login account remain separate work.
 
+## Request a target-local input
+
+The [reference lab](../src/reference_lab.blood) uses synthetic values only.
+The project supplies `project/request.json`:
+
+```json
+{"service":"queue","reference":"primary"}
+```
+
+The trusted launcher selects the service independently. The target operator
+maps each pair to a local slot in `.operator/grants.json`:
+
+```json
+{"grants":[
+  {"service":"queue","reference":"primary","slot":"dispatch"},
+  {"service":"report","reference":"primary","slot":"ledger"}
+]}
+```
+
+The [policy](../src/reference_policy.blood) rejects the entire mapping if a
+pair repeats or any entry is invalid. Use 1–16 grants. Each name starts with
+a lowercase ASCII letter and contains up to 32 lowercase letters, digits or
+hyphens. The target reads only the granted `.operator/values/SLOT`.
+Use owner-only directories (`0700`) and single-link files (`0600`). Limits
+are 1,024 bytes for the request, 8,192 for the mapping and 4,096 for the value.
+
+```sh
+blood --db .lab/store build queue_target.main -o .lab/queue-target
+blood --db .lab/store build report_target.main -o .lab/report-target
+blood --db .lab/store run reference_lab.main
+```
+
+The [target fixtures](../src/reference_target.blood) generate and rotate
+their own inputs. The queue checks opaque bytes. The report service reads a
+structured profile. The controller checks a fixed result and an unchanged
+request. Values stay out of declarations, command arguments, environment,
+approval fingerprints and logs.
+
+Use a disposable checkout with a trusted working directory and one writer.
+The processes share a user ID. This tests the data passed between them;
+it provides no isolation from another process with that user's permissions.
+Never stage real credentials here.
+
 ## Change the worker declaration
 
 Both revision commands require a slot after the host directory. The worker
