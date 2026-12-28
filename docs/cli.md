@@ -16,6 +16,7 @@ mkdir -m 700 sandbox &&
 
 Use a relative root path without `./`, a trailing slash or symlinks.
 For a directory, use `{"kind":"directory","name":"cache"}`.
+For a symlink, see [Relative links](#relative-links).
 If you need approval, skip to [Plan a change](#plan-a-change).
 
 ### Apply the latest declaration
@@ -28,12 +29,33 @@ Version 1 reads the latest declaration on each invocation. A check does not bind
 .lab/setright resource check sandbox
 ```
 
-`observed` describes the initial target: `missing`, `file` or `directory`.
+`observed` describes the initial target: `missing`, `file`, `directory` or `symlink`.
 Check and unchanged apply only read. Apply replaces changed files atomically and verifies
 the result from disk. It leaves directory contents alone. See `.lab/setright resource --help`.
 
 After lost output or `incomplete`, run `resource check` again unless `next` says `review`.
 Apply reserves `--plan` and paths starting with `--plan=` to prevent an unapproved write.
+
+### Relative links
+
+To make `current` point to `release` in the same root, put this in `desired.json`:
+
+```json
+{"kind":"symlink","name":"current","target":"release"}
+```
+
+Create `release` first. Both the existing and requested destinations must be
+regular files you own, each with mode `0600`, one hard link and at most 65,536
+bytes. Use a single filename for each. A missing destination, another symlink
+or a path outside the root stops the change. File and directory declarations
+still refuse to replace a symlink.
+
+Use the same commands as for files. A plan binds both destinations and their
+contents. `create_symlink` creates the link. `replace_symlink` stages a link
+named `pending` and renames it over the old link. If `pending` remains, stop
+and preserve the root for review. After a lost reply, check again or obtain a
+fresh plan if you used approval. `current` verifies the link and its destination
+on disk. Check running consumers separately.
 
 ### Plan a change
 

@@ -1,0 +1,82 @@
+namespace lab
+
+@derive(Eq, std.Json)
+struct Sibling { name: str, identity: PlanIdentity, digest: str }
+
+@derive(Eq)
+struct ResourceView { entry: Observation, siblings: Vec<Sibling> = [] }
+
+@derive(std.Json)
+struct LinkApproval { plan: PlanBinding, siblings: Vec<Sibling> }
+
+priv fn sibling(root: str, name: str) -> Sibling
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let path = "$root/$name"
+    let .Some(stat) = resource_entry(path)? else { fail Rejected { reason: "dangling link" } }
+    check_entry(stat)?
+    require(stat.kind == .File, "resource kind mismatch")?
+    let bytes = read_regular(path, 65536, .Content)?
+    require(std.sys.Fs.lstat(path)? == stat, "changed sibling")?
+    Sibling { name: name.clone(), identity: plan_identity(stat)?, digest: digest(bytes.view_of()) }
+}
+
+priv fn link_observation(dir: std.os.DirFd, name: str) -> Observation
+    needs { std.os.Libc } fails { std.os.Errno, Rejected } {
+    let .Some(stat) = link_stat(dir, name)? else { return Observation { identity: .None, state: .Missing } }
+    require(stat.kind == .Symlink, "resource kind mismatch")?
+    let buf: [u8; 129] = [0u8; 129]
+    let n = std.os.readlinkat(dir, name, mut buf)?
+    require(n < buf.len && link_stat(dir, name)? == .Some(stat), "long or changed symlink")?
+    let target = std.bytes.to_str(buf[0..n]) catch { _ => fail Rejected { reason: "invalid link" } }
+    check_resource_name(target)?
+    require(target != name, "self link")?
+    Observation { identity: .Some(plan_identity(stat)?), state: .Symlink(move target) }
+}
+
+fn resource_view(root: str, want: Resource) -> ResourceView
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let .symlink { name, target } = want else {
+        return ResourceView { entry: observe_resource("$root/${resource_name(want)}")? }
+    }
+    let dir = std.os.DirFd.open_dir_nofollow(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let entry = link_observation(dir, name)?
+    let siblings: Vec<Sibling> = [sibling(root, target)?]
+    if entry.state is .Symlink(old) && old != target { siblings.push(sibling(root, old)?) }
+    ResourceView { entry: move entry, siblings: move siblings }
+}
+
+fn publish_link(root: str, locked: std.os.Fd, raw: str, want: Resource, before: ResourceView, mut report: PlanReply)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let .symlink { name, target } = want else { fail Rejected { reason: "expected link" } }
+    let dir = std.os.DirFd.open_dir_nofollow(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    require(std.sys.stat_meta(dir.borrow().fstat()?).file_id() == std.sys.Fs.stat_fd(locked)?.file_id(), "root changed")?
+    report.phase = .publish
+    report.result = .incomplete
+    report.next = .review
+    let created = before.entry.state is .Missing
+    let stage = if created { name.clone() } else { "pending" }
+    if created { report.published = .unknown }
+    std.os.symlinkat(target, dir, stage)?
+    if created { report.published = .yes }
+    let staged = link_observation(dir, stage)?
+    require(staged.state == .Symlink(target.clone()), "unexpected staging link")?
+    if !created {
+        check_root(root, locked)?
+        require(resource_text("$root/desired.json", .Record)? == raw && resource_view(root, want)? == before &&
+            link_observation(dir, stage)? == staged, "changed during staging")?
+        report.published = .unknown
+        dir.rename_at_bytes(stage, dir, name)?
+        report.published = .yes
+    }
+    report.phase = .verify
+    check_root(root, locked)?
+    std.os.sync_dir(root)?
+    check_resource_root(root)?
+    require(link_observation(dir, name)? == staged && resource_text("$root/desired.json", .Record)? == raw,
+        "symlink verification failed")?
+    for file in before.siblings { require(sibling(root, file.name)? == file, "sibling changed")? }
+    report.result = .applied
+    report.next = .done
+}
