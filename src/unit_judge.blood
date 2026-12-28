@@ -19,7 +19,13 @@ priv fn unit_request(unit: UnitLab, target: str, cut: str, expected: str)
 }
 
 priv fn unit_disk(expected: WorkerState, saved: Option<WorkerState>, config: str, desired: str) -> bool {
-    saved == .Some(expected) && config == worker_config(expected.target) && desired == worker_declaration(expected.target)
+    if saved != .Some(expected) { return false }
+    let disk = expected.target
+    if expected.recovery == .RolledBack {
+        let .Some(previous) = expected.previous else { return false }
+        disk = previous
+    }
+    config == worker_config(disk) && desired == worker_declaration(disk)
 }
 
 priv fn unit_snapshot(unit: UnitLab, expected: WorkerState, live: WorkerProfile, wait: bool) -> str
@@ -33,7 +39,7 @@ priv fn unit_snapshot(unit: UnitLab, expected: WorkerState, live: WorkerProfile,
     let b = if live.port.to_u64() == unit.b { worker_config(live) } else { "refused\n" }
     require(unit_health(unit.a, unit.b, a, b, wait)?, "unit recovery health mismatch")?
     let id = running_unit(unit)?
-    std.sys.Stdio.write_out("invocation $id disk=${expected.target.port} state=${std.json.encode(expected.phase)}\n")?
+    std.sys.Stdio.write_out("invocation $id config=${std.json.encode(config)} state=${std.json.encode(expected)}\n")?
     move id
 }
 
@@ -67,12 +73,63 @@ fn unit_recovery(unit: UnitLab)
         unit_request(unit, target, "none", "unconfirmed")?
         require(unit_snapshot(unit, change, a, false)? == uncertain, "unconfirmed retry restarted unit")?
     }
-    for id in [applied.clone(), lost.clone(), uncertain.clone()] {
+    unit_receipts([applied.clone(), lost.clone(), uncertain.clone()])?
+}
+
+priv fn unit_receipts(ids: Vec<str>) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    for id in ids {
         let receipt = open_root(".lab/unit-root/invocations/$id")?
         std.sys.Fs.close(move receipt)?
     }
-    require(std.sys.Fs.list(".lab/unit-root/invocations")?.len() == 3, "unexpected worker invocation count")?
-    std.sys.Stdio.write_out("three worker invocations during recovery; no extra starts\n")?
+    require(std.sys.Fs.list(".lab/unit-root/invocations")?.len() == ids.len(), "unexpected worker invocation count")?
+    std.sys.Stdio.write_out("${ids.len()} worker invocations during recovery; no extra starts\n")?
+}
+
+fn unit_rollback(unit: UnitLab)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let a = worker_profile("${unit.a}", "1")?
+    let wrong = worker_profile("${unit.a}", "2")?
+    let b = worker_profile("${unit.b}", "4")?
+    let verified = WorkerState { phase: .Verified, target: b, previous: .Some(a), retired: .Some(a) }
+    let initial = unit_snapshot(unit, verified, b, false)?
+    let marker = ".lab/unit-root/wrong-workers"
+    std.sys.write_text(marker, "2")?
+    unit_request(unit, "a", "after-restoring", "SIGKILL")?
+    let state = WorkerState { phase: .Restoring, cause: .Verification, target: a, previous: .Some(b), retired: .Some(b) }
+    let failed = unit_snapshot(unit, state, wrong, false)?
+    require(failed != initial, "missing unhealthy invocation")?
+    std.sys.Fs.remove(marker)?
+    unit_request(unit, "b", "none", "rolled_back")?
+    state.phase = .Review
+    state.recovery = .RolledBack
+    let restored = unit_snapshot(unit, state, b, false)?
+    require(restored != initial && restored != failed, "missing restoration invocation")?
+    let root = ".lab/unit-root"
+    let record = std.sys.Fs.lstat("$root-control/state")?
+    let config = std.sys.Fs.lstat("$root/worker.conf")?
+    let desired = std.sys.Fs.lstat("$root/desired.json")?
+    for target in ["a", "b"] {
+        unit_request(unit, target, "none", "review")?
+        require(unit_snapshot(unit, state, b, false)? == restored, "review retry restarted unit")?
+        require(record == std.sys.Fs.lstat("$root-control/state")? && config == std.sys.Fs.lstat("$root/worker.conf")? &&
+            desired == std.sys.Fs.lstat("$root/desired.json")?, "review retry rewrote evidence")?
+    }
+    unit_receipts([failed.clone(), restored.clone()])?
+}
+
+test "rollback retains the failed target in evidence and restores the previous files" {
+    let a = WorkerProfile { port: 8100, workers: 1 }
+    let b = WorkerProfile { port: 8200, workers: 4 }
+    let state = WorkerState { phase: .Review, target: a, previous: .Some(b), retired: .Some(b),
+        cause: .Verification, recovery: .RolledBack }
+    assert unit_disk(state, .Some(state), worker_config(b), worker_declaration(b))
+    assert !unit_disk(state, .Some(state), worker_config(a), worker_declaration(b))
+    assert !unit_disk(state, .Some(state), worker_config(b), worker_declaration(a))
+    let missing = state
+    missing.cause = .None
+    assert !unit_disk(state, .Some(missing), worker_config(b), worker_declaration(b))
 }
 
 test "unit recovery requires silent SIGKILL and exact retry replies" {

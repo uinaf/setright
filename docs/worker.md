@@ -116,3 +116,14 @@ Changing the file alone must leave the old configuration visible through TCP,
 even while the manager reports `active`. Only an explicit restart loads the
 new configuration. The lab checks both ports and unit removal at teardown.
 It does not install a unit or test recovery across a reboot.
+
+The [recovery checks](../src/unit_judge.blood) kill the writer while the
+service keeps running. A retry can finish a published change. After durable
+verification, it checks the running worker without restarting it. If the
+restart has no durable confirmation, both profiles return `unconfirmed`.
+Stop for review even when the new worker answers.
+
+In a separate trial, the worker reports the wrong worker count. The writer
+dies after recording the failed check. A request for the previous profile
+finishes rollback. The record keeps the original failure and both profiles
+then return `review`. The trial requires a running unit throughout recovery.
