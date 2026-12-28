@@ -47,6 +47,20 @@ blood --db .lab/store build agent.main -o .lab/setright
 The check discards an apply reply and verifies the targets on disk. It runs
 without a monitoring service, network scrape or reload.
 
+To check which endpoints receive requests, keep `.lab/setright` and run:
+
+```sh
+(cd worker && blood --db ../.lab/fixture-store build metrics.main -o ../.lab/metrics)
+(cd examples && blood --db ../.lab/example-store build scrape_lab.main -o ../.lab/scrape-lab)
+.lab/scrape-lab
+```
+
+The [scrape check](../examples/src/scrape_lab.blood) starts two loopback HTTP
+fixtures. It verifies the complete `targets.json` before each round and checks
+each sample against the expected host. After a group move and a lost apply
+reply, only `one` receives another request. Disabling both leaves the counts
+at two and one. This exercise uses no Prometheus or node_exporter installation.
+
 ## Try a role on two local hosts
 
 The [role example](../examples/src/role.blood) uses two disposable directories as hosts.

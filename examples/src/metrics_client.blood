@@ -1,0 +1,68 @@
+namespace example
+
+priv fn metrics_matches(name: str, response: str) -> bool {
+    let one = "HTTP/1.0 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\r\nsetright_fixture_info{instance=\"one\"} 1\n"
+    let two = "HTTP/1.0 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\r\nsetright_fixture_info{instance=\"two\"} 1\n"
+    (name == "one" && response == one) || (name == "two" && response == two)
+}
+
+fn scrape_sample(port: u16, name: str) needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let timeout = std.os.Timespec { sec: 0i64, nsec: 500_000_000i64 }
+    let deadline = std.sys.Clock.now() + 500_000_000
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout))?
+    defer std.sys.Net.close_quiet(move socket)
+    let request = std.bytes.Bytes.with_capacity(32)
+    request.push_str("GET /metrics HTTP/1.0\r\n\r\n")
+    std.sys.Net.set_nonblocking(socket, true)?
+    std.sys.Net.send(socket, request.view_of())?
+    std.sys.Net.shutdown_write(socket)?
+    let response = std.bytes.Bytes.with_capacity(513)
+    while std.sys.Clock.now() < deadline {
+        let count = std.sys.Net.recv_upto(socket, mut response, 513 - response.len()) catch {
+            e => {
+                if e.kind != .WouldBlock { fail e }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        if response.len() > 512 { fail Failed { reason: "wrong metric sample" } }
+        if count == 0 {
+            if !metrics_matches(name, response.to_str()?) {
+                fail Failed { reason: "wrong metric sample" }
+            }
+            return
+        }
+    }
+    fail Failed { reason: "response deadline exceeded" }
+}
+
+fn scrape_closed(port: u16) needs { std.sys.Net }
+    fails { std.sys.IoError, Failed } {
+    let timeout = std.os.Timespec { sec: 0i64, nsec: 500_000_000i64 }
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout)) catch {
+        e => {
+            if e.kind == (.Other { code: std.os.ECONNREFUSED }) { return }
+            fail e
+        }
+    }
+    defer std.sys.Net.close_quiet(move socket)
+    fail Failed { reason: "expected connection refused" }
+}
+
+test "metric samples compare exactly for one and two" {
+    let one = "HTTP/1.0 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\r\nsetright_fixture_info{instance=\"one\"} 1\n"
+    let two = "HTTP/1.0 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\r\nsetright_fixture_info{instance=\"two\"} 1\n"
+    assert metrics_matches("one", one) && metrics_matches("two", two)
+    assert !metrics_matches("one", two) && !metrics_matches("two", one)
+    assert !metrics_matches("three", one) && !metrics_matches("one", "")
+    let head = "HTTP/1.0 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\r\n"
+    for bad in [
+        "${head}setright_fixture_info{instance=\"one\"} 1",
+        "${head}setright_fixture_info{instance=\"one\"} 1\n\n",
+        "${head}setright_fixture_info{instance=\"one\"} 2\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\r\nsetright_fixture_info{instance=\"one\"} 1\n"
+    ] {
+        assert !metrics_matches("one", bad)
+    }
+}
