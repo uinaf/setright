@@ -110,6 +110,49 @@ fn direct_deb_runner(host: str, args: Vec<str>, expected: str) needs { std.sys.P
     expect(text == expected, "$host runner: expected $expected; got $text")?
 }
 
+priv fn journal_stop(remote: bool, version: str, digest: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let args: Vec<str> = if version == "" { ["remove"] } else { ["apply"] }
+    if remote { args.push("shoal") }
+    if version != "" {
+        args.push(version.clone())
+        args.push(digest.clone())
+    }
+    if remote { deb_command(args, "incomplete")? }
+    else { direct_deb_runner("shoal", args, "incomplete\n")? }
+}
+
+priv fn journal_trial(first: str, second: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let system = docker("shoal", ["sha256sum", "/var/lib/dpkg/status"])?
+    std.sys.write_text(".lab/shoal.packages.json", example_packages(false))?
+    deb_command(["setup", "shoal"], "installed")?
+    deb_command(["apply", "shoal", "1", first.clone()], "applied")?
+    deb_command(["apply", "shoal", "1", first.clone()], "current")?
+    let _ = deb_snapshot("shoal", .First)?
+    let status = "deb/root/var/lib/dpkg/status"
+    let pending = "deb/root/var/lib/dpkg/updates/0000"
+    let bytes = docker("shoal", ["cat", status.clone()])?
+    expect(bytes.contains("Status: install ok installed\n"), "missing installed status")?
+    let _ = docker("shoal", ["cp", status.clone(), pending.clone()])?
+    let hash = std.enc.hex_str(std.crypto.sha256(bytes))
+    let both = "$hash  $status\n$hash  $pending\n"
+    let files: Vec<str> = ["sha256sum", status, pending]
+    // The query still agrees with the payload. Only the pending update blocks work.
+    let planted = deb_snapshot("shoal", .First)?
+    for remote in [false, true] {
+        for version in ["1", "2", ""] {
+            if version == "1" { journal_stop(remote, version, first)? }
+            else { journal_stop(remote, version, second)? }
+            unchanged_deb("shoal", .First, planted)?
+            expect(docker("shoal", files)? == both,
+                "pending update or status changed")?
+        }
+    }
+    expect(system == docker("shoal", ["sha256sum", "/var/lib/dpkg/status"])?, "journal trial changed system status")?
+    std.sys.Stdio.write_out("pending dpkg journal preserved through same-version apply, upgrade and removal, directly and over SSH\n")?
+}
+
 fn deb_trial() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, Failed } {
     let first = deb_archive("1")?
@@ -145,6 +188,11 @@ fn deb_trial() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     deb_command(["apply", "two", "1", first.clone()], "applied")?
     let other = deb_snapshot("two", .First)?
     unchanged_deb("one", .First, installed)?
+
+    journal_trial(first, second)?
+    unchanged_deb("one", .First, installed)?
+    unchanged_deb("two", .First, other)?
+    unchanged_system_deb(system, peer)?
 
     deb_command(["apply", "one", "2", first.clone()], "digest_mismatch")?
     unchanged_deb("one", .First, installed)?
