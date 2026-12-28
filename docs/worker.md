@@ -127,3 +127,11 @@ In a separate trial, the worker reports the wrong worker count. The writer
 dies after recording the failed check. A request for the previous profile
 finishes rollback. The record keeps the original failure and both profiles
 then return `review`. The trial requires a running unit throughout recovery.
+
+If the restored worker also reports the wrong count, the files can match the
+previous profile while the service remains unhealthy. `restore_failed` keeps
+the original verification failure and the failed restoration together. Both
+profiles stop for review.
+
+If the worker exits before it listens, the restart stays unconfirmed.
+Preserve the `Starting` record even if the unit has disappeared.

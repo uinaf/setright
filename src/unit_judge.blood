@@ -27,7 +27,7 @@ priv fn unit_request(unit: UnitLab, target: str, cut: str, expected: str)
 priv fn unit_disk(expected: WorkerState, saved: Option<WorkerState>, config: str, desired: str) -> bool {
     if saved != .Some(expected) { return false }
     let disk = expected.target
-    if expected.recovery == .RolledBack {
+    if expected.recovery == .RolledBack || expected.recovery == .RestoreFailed {
         let .Some(previous) = expected.previous else { return false }
         disk = previous
     }
@@ -92,7 +92,7 @@ priv fn unit_receipts(ids: Vec<str>) needs { std.sys.Fs, std.os.Libc, std.sys.St
     std.sys.Stdio.write_out("${ids.len()} worker invocations during recovery; no extra starts\n")?
 }
 
-fn unit_rollback(unit: UnitLab)
+fn unit_rollback(unit: UnitLab, fail_restore: bool)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
     let a = worker_profile("${unit.a}", "1")?
@@ -106,11 +106,12 @@ fn unit_rollback(unit: UnitLab)
     let state = WorkerState { phase: .Restoring, cause: .Verification, target: a, previous: .Some(b), retired: .Some(b) }
     let failed = unit_snapshot(unit, state, wrong, false)?
     require(failed != initial, "missing unhealthy invocation")?
-    std.sys.Fs.remove(marker)?
-    unit_request(unit, "b", "none", "rolled_back")?
+    if !fail_restore { std.sys.Fs.remove(marker)? }
+    unit_request(unit, "b", "none", if fail_restore { "restore_failed" } else { "rolled_back" })?
     state.phase = .Review
-    state.recovery = .RolledBack
-    let restored = unit_snapshot(unit, state, b, false)?
+    state.recovery = if fail_restore { .RestoreFailed } else { .RolledBack }
+    let live = if fail_restore { worker_profile("${unit.b}", "2")? } else { b }
+    let restored = unit_snapshot(unit, state, live, false)?
     require(restored != initial && restored != failed, "missing restoration invocation")?
     let root = ".lab/unit-root"
     let record = std.sys.Fs.lstat("$root-control/state")?
@@ -118,7 +119,7 @@ fn unit_rollback(unit: UnitLab)
     let desired = std.sys.Fs.lstat("$root/desired.json")?
     for target in ["a", "b"] {
         unit_request(unit, target, "none", "review")?
-        require(unit_snapshot(unit, state, b, false)? == restored, "review retry restarted unit")?
+        require(unit_snapshot(unit, state, live, false)? == restored, "review retry restarted unit")?
         require(record == std.sys.Fs.lstat("$root-control/state")? && config == std.sys.Fs.lstat("$root/worker.conf")? &&
             desired == std.sys.Fs.lstat("$root/desired.json")?, "review retry rewrote evidence")?
     }
@@ -183,6 +184,21 @@ test "rollback retains the failed target in evidence and restores the previous f
     let missing = state
     missing.cause = .None
     assert !unit_disk(state, .Some(missing), worker_config(b), worker_declaration(b))
+}
+
+test "failed restoration keeps the saved files and both failures" {
+    let a = WorkerProfile { port: 8100, workers: 1 }
+    let b = WorkerProfile { port: 8200, workers: 4 }
+    let expected = WorkerState { phase: .Review, target: a, previous: .Some(b), retired: .Some(b),
+        cause: .Verification, recovery: .RestoreFailed }
+    assert unit_disk(expected, .Some(expected), worker_config(b), worker_declaration(b))
+    assert !unit_disk(expected, .Some(expected), worker_config(a), worker_declaration(a))
+    let false_success = expected
+    false_success.recovery = .RolledBack
+    assert !unit_disk(expected, .Some(false_success), worker_config(b), worker_declaration(b))
+    let lost = expected
+    lost.cause = .None
+    assert !unit_disk(expected, .Some(lost), worker_config(b), worker_declaration(b))
 }
 
 test "unit recovery requires silent SIGKILL and exact retry replies" {
