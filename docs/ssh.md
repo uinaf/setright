@@ -381,7 +381,8 @@ and payload. For exactly one trusted, script-free package in
 .lab/deb configure-plan one 1 "$SHA256"
 ```
 
-Review the result before passing its fingerprint as `KEY`:
+Look for `change_required` with `next: configure`. Review the result
+before passing its fingerprint as `KEY`:
 
 ```sh
 .lab/deb configure one 1 "$SHA256" "$KEY"
@@ -391,8 +392,9 @@ The [runner](../src/deb_configure.blood) rechecks the target binding,
 root identity, manifest, archive, status, control files and payload under
 the fixture lock. It runs `dpkg --no-triggers --configure` for that package
 alone and verifies installed status and unchanged payload. Ordinary apply
-and remove still stop on unpacked state. A stale plan requires fresh
-inspection. Unexpected scripts, pending updates and other partial states
+and remove still stop on unpacked state. `stale_plan` returns `next: review`.
+Inspect the state again before requesting a new configuration plan.
+Unexpected scripts, pending updates and other partial states
 require review. The trial uses a completed `dpkg --unpack`; recovery from
 a killed `dpkg` process remains unproven.
 
