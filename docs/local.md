@@ -231,6 +231,10 @@ Host names must be unique. Each selected host needs all the declared slots.
 `missing_declaration` at the inventory root means `inventory.json` is missing.
 Keep `inventory.json` private (`0600`, at most
 4,096 bytes) inside a `0700` root. Use one controller and stable parents.
+Before returning a plan and before each host in an apply, the controller
+checks that the root still matches the locked directory and the inventory
+bytes still match the preview. An inventory edit requires a fresh plan.
+If the root was replaced, stop for review.
 
 Read `result` and `next` even on exit 0. The controller checks all selected
 hosts before applying in order. A later refusal leaves completed work in place.
