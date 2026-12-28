@@ -1,6 +1,6 @@
 namespace lab
 
-priv fn send_revision(host: Endpoint, input: str, key: Option<str>) -> str
+priv fn send_revision(host: Endpoint, name: str, input: str, key: Option<str>) -> str
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Transport } {
     if input.len() > 65536 || host.socket == "" { fail Transport {} }
     let cmd = std.sys.command("/usr/bin/ssh")
@@ -8,8 +8,8 @@ priv fn send_revision(host: Endpoint, input: str, key: Option<str>) -> str
     cmd.args.push("tester@127.0.0.1")
     if key is .Some(k) {
         if !hex64(k) { fail Transport {} }
-        cmd.args.push("setright/batch revision-apply setright web --plan $k")
-    } else { cmd.args.push("setright/batch revision-plan setright web") }
+        cmd.args.push("setright/batch revision-apply setright $name --plan $k")
+    } else { cmd.args.push("setright/batch revision-plan setright $name") }
     cmd.env = .Some(["PATH=/usr/bin:/bin"])
     cmd.timeout_ns = 15000000000
     revision_exchange(cmd, input)?
@@ -85,7 +85,7 @@ test "SSH revision lock contention requests a fresh plan before any transfer" {
         for path in [dir.clone(), "$dir/web"] {
             let held = lock_root(path)?
             defer std.sys.close_quiet(move held)
-            let reply = remote_revision(host, .None)?
+            let reply = remote_revision(host, "web", .None)?
             assert reply.result == "refused" && reply.cause == "busy" && reply.next == .plan
         }
     }
@@ -118,9 +118,9 @@ priv fn decode_revision(text: str, apply: bool) -> PlanReply fails { Transport }
     move r
 }
 
-priv fn revision_call(host: Endpoint, raw: str, key: Option<str>) -> PlanReply
+priv fn revision_call(host: Endpoint, name: str, raw: str, key: Option<str>) -> PlanReply
     needs { std.sys.Process } fails { Transport } {
-    let text = send_revision(host, raw, key) catch { _ => fail Transport {} }
+    let text = send_revision(host, name, raw, key) catch { _ => fail Transport {} }
     decode_revision(text, key is .Some(_))?
 }
 
@@ -150,23 +150,23 @@ priv fn revision_lock(path: str) -> Option<std.os.Fd>
     .Some(move fd)
 }
 
-fn remote_revision(host: Endpoint, approval: Option<str>) -> RemoteReply
+fn remote_revision(host: Endpoint, name: str, approval: Option<str>) -> RemoteReply
     needs { std.sys.Process, std.sys.Fs, std.os.Libc }
     fails { Transport, Rejected, std.sys.IoError, std.os.Errno } {
     let root = ".lab/${host.name}"
     let busy = RemoteReply { cause: "busy", next: .plan }
     let .Some(lock) = revision_lock(root)? else { return move busy }
     defer std.sys.close_quiet(move lock)
-    let .Some(slot) = revision_lock("$root/web")? else { return move busy }
+    let .Some(slot) = revision_lock("$root/$name")? else { return move busy }
     defer std.sys.close_quiet(move slot)
-    let raw = resource_text("$root/web/desired.json", .Record)?
+    let raw = resource_text("$root/$name/desired.json", .Record)?
     let parsed: Option<(Resource, FileMode)> = try resource_intent(raw)
     if !(parsed is .Some(pair) && pair.0 is .file { .. }) {
         return RemoteReply { cause: "invalid_declaration", next: .help }
     }
     let expected = "${host.runner}  setright/batch\n"
     if ssh(host, "sha256sum setright/batch")? != expected { return RemoteReply { cause: "runner_mismatch" } }
-    let plan = revision_call(host, raw, .None)?
+    let plan = revision_call(host, name, raw, .None)?
     if plan.cause != .none { return revision_reply(plan)? }
     let .Some(key) = plan.fingerprint.clone() else { fail Transport {} }
     plan.fingerprint = .None
@@ -178,12 +178,12 @@ fn remote_revision(host: Endpoint, approval: Option<str>) -> RemoteReply
     }
     if given != token { return RemoteReply { cause: "stale_plan", next: .plan } }
     check_root(root, lock)?
-    check_root("$root/web", slot)?
-    if resource_text("$root/web/desired.json", .Record)? != raw {
+    check_root("$root/$name", slot)?
+    if resource_text("$root/$name/desired.json", .Record)? != raw {
         return RemoteReply { cause: "stale_plan", next: .plan }
     }
     if ssh(host, "sha256sum setright/batch")? != expected { return RemoteReply { cause: "runner_mismatch" } }
-    revision_reply(revision_call(host, raw, .Some(move key))?)?
+    revision_reply(revision_call(host, name, raw, .Some(move key))?)?
 }
 
 test "SSH revision approval binds the input, target, runner and remote declaration plan" {

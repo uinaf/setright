@@ -1,0 +1,67 @@
+namespace example
+
+priv fn archive_disk() -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    docker("atlas", ["/usr/bin/find", "setright", "-printf", "%p %y %m %u %D:%i %T@ %C@\\n"])?
+}
+
+priv fn archive_plan(args: Vec<str>, phase: FleetPhase, revision: bool = false) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let raw = capture(".lab/remote-rollout", args, "archive $phase")?
+    let decoded: Option<RemoteRolloutReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Failed { reason: "archive $phase: invalid reply" } }
+    let changes: Vec<str> = if phase == .Verify || phase == .Repeat { [] } else { ["atlas"] }
+    judge_fleet(reply, Selection { selector: "host:atlas", names: ["atlas"], changes }, phase, revision)?
+}
+
+fn verify_archive() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let path = ".lab/fleet/inventory.json"
+    let inventory = project_inventory("[\"catalog\",\"blobs\",\"pages\"]")
+    std.sys.Fs.create_dir_mode(".lab/fleet", 448)?
+    std.sys.Fs.create_dir_mode(".lab/atlas", 448)?
+    std.sys.write_text(path, inventory)?
+    for slot in ["catalog", "blobs", "pages"] {
+        std.sys.Fs.create_dir_mode(".lab/atlas/$slot", 448)?
+        std.sys.write_text(".lab/atlas/$slot/desired.json", project_desired(slot))?
+    }
+    let install = capture(".lab/remote", ["install", "atlas", "catalog", "blobs", "pages"], "archive install")?
+    let _ = approval(install, .Install)?
+    let initial = archive_disk()?
+    let plan: Vec<str> = ["plan", "host:atlas"]
+    let key = archive_plan(plan, .Preview)?
+    for order in ["[\"blobs\",\"catalog\",\"pages\"]", "[\"catalog\",\"pages\"]"] {
+        std.sys.write_text(path, project_inventory(order))?
+        let _ = archive_plan(["apply", "host:atlas", "--plan", key.clone()], .Stale)?
+        expect(archive_disk()? == initial, "changed slots published stale archive")?
+    }
+    std.sys.write_text(path, inventory)?
+    let _ = archive_plan(["apply", "host:atlas", "--plan", key.clone()], .Publish)?
+    let published = archive_disk()?
+    expect(published.contains("setright/blobs/objects d 700 tester ") &&
+        docker("atlas", ["/usr/bin/cat", "setright/catalog/manifest.txt", "setright/pages/index.html"])? == "tidepoolharbor",
+        "wrong archive resources")?
+    let updated = "{\"kind\":\"file\",\"name\":\"index.html\",\"text\":\"bay\"}"
+    std.sys.write_text(".lab/atlas/pages/desired.json", updated)?
+    let revision = archive_plan(["revision-plan", "host:atlas", "pages"], .Preview, true)?
+    let _ = archive_plan(["revision-apply", "host:atlas", "pages", "--plan", revision.clone()], .Publish, true)?
+    expect(docker("atlas", ["/usr/bin/cat", "setright/pages/desired.json"])? == updated &&
+        docker("atlas", ["/usr/bin/cat", "setright/pages/index.html"])? == "harbor", "revision published live bytes")?
+    let audit = capture(".lab/remote-rollout", ["audit", "host:atlas", "pages"], "archive drift")?
+    let expected = audit_json([audited("atlas", .current, .change_required)], "change_required", "plan")
+    expect(audit == "$expected\n", "wrong archive drift")?
+    let fresh = archive_plan(plan, .Preview)?
+    let _ = archive_plan(["apply", "host:atlas", "--plan", fresh.clone()], .Publish)?
+    let final = archive_disk()?
+    expect(docker("atlas", ["/usr/bin/cat", "setright/pages/index.html"])? == "bay", "archive publication missing")?
+    for line in std.text.split(published, "\n") {
+        if line.starts_with("setright/catalog/") || line.starts_with("setright/blobs/") {
+            expect(final.contains(line), "archive peer changed")?
+        }
+    }
+    let noop = archive_plan(plan, .Verify)?
+    let _ = archive_plan(["apply", "host:atlas", "--plan", noop.clone()], .Repeat)?
+    expect(archive_disk()? == final, "archive repeat rewrote disk")?
+    std.sys.Fs.remove_tree(".lab/fleet")?
+    std.sys.Fs.remove_tree(".lab/atlas")?
+    std.sys.Stdio.write_out("SSH archive: order and membership changes refused; pages revised, audited and published; peers unchanged\n")?
+}

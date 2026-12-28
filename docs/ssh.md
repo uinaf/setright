@@ -8,7 +8,7 @@ before you prepare the fixture. Malformed arguments also return usage.
 ## Distribute a native runner over SSH
 
 The [SSH lab](../.github/workflows/verify.yml) runs on a disposable Ubuntu 24.04
-runner. It starts [five Linux containers](../.github/ssh/Dockerfile) with separate
+runner. It starts [six Linux containers](../.github/ssh/Dockerfile) with separate
 host keys. All publish SSH only on loopback. The targets need OpenSSH with
 SFTP, a shell, coreutils and a compatible Linux runtime. They need no Blood
 compiler. Use only disposable targets with a trusted home directory and one writer.
@@ -35,9 +35,9 @@ Inside that fixture the commands are:
 
 ```sh
 .lab/remote facts one
-.lab/remote install one
-.lab/remote plan one
-.lab/remote apply one --plan "$FINGERPRINT"
+.lab/remote install one data web
+.lab/remote plan one data web
+.lab/remote apply one --plan "$FINGERPRINT" data web
 ```
 
 `facts` reads `uname -sm` over the pinned connection. It needs no installed
@@ -54,8 +54,12 @@ Plan and apply authenticate separately. A missing socket stops the command.
 If the controller dies, inspect any `.lab/mux-*` residue before discarding
 the checkout. Never reuse a socket from an earlier invocation.
 
+Choose one to eight distinct slots. The runner reserves `batch`. Supply the
+ordered list to install, plan and apply. The [archive example](../examples/src/ssh_archive.blood)
+uses `catalog blobs pages` with the same binaries.
+
 Install creates `setright` in the `tester` account's home, copies `.lab/batch`
-and the two declarations, then compares SHA-256 digests. Use a fresh target for
+and each slot's declaration, then compares SHA-256 digests. Use a fresh target for
 each install. Plan reads the remote declarations. Inspect them before approving.
 Apply binds the alias, port, host key file, runner digest and remote batch plan.
 The digest check assumes a trusted target between verification and execution.
@@ -71,13 +75,15 @@ This lab measures neither network latency nor fleet throughput.
 
 ## Check drift without requesting approval
 
-Run `.lab/remote audit one` inside the fixture. If `audit` is absent, neither
+Run `.lab/remote audit one web data web` inside the fixture. The first `web`
+selects the file declaration to compare. The remaining arguments list the
+resource slots in order and must include that file slot. If `audit` is absent, neither
 check was confirmed. Otherwise read both fields:
 
 | Field | What `change_required` means | Next command |
 | --- | --- | --- |
-| `declaration` | The installed worker declaration differs from the controller file. | `.lab/remote revision-plan one` |
-| `resources` | The live files or directories differ from the installed declarations. | `.lab/remote plan one` |
+| `declaration` | The installed worker declaration differs from the controller file. | `.lab/remote revision-plan one web` |
+| `resources` | The live files or directories differ from the installed declarations. | `.lab/remote plan one data web` |
 
 If both differ, review the declaration first. Audit again after updating it.
 The checks run in order over one connection and assume a single writer.
@@ -93,7 +99,7 @@ After installation, edit `.lab/one/web/desired.json` in the disposable
 fixture. Keep the same file name. Review its contents and run:
 
 ```sh
-.lab/remote revision-plan one
+.lab/remote revision-plan one web
 ```
 
 For `change_required`, set `REVISION` to the returned fingerprint. The
@@ -101,8 +107,8 @@ For `change_required`, set `REVISION` to the returned fingerprint. The
 It checks the installed runner and the remote declaration before writing.
 
 ```sh
-.lab/remote revision-apply one --plan "$REVISION"
-.lab/remote plan one
+.lab/remote revision-apply one web --plan "$REVISION"
+.lab/remote plan one data web
 ```
 
 The revision replaces only `setright/web/desired.json`. The live configuration
@@ -144,6 +150,12 @@ inventory directory. Before writing, it checks that `fleet` and every proposed
 host path are vacant. Even a dangling symlink blocks preparation. Use one writer
 and preserve the root if a later write fails.
 
+Use the [local inventory format](local.md#select-hosts-from-a-local-inventory)
+for every SSH fleet command, including facts. Add `slots` to old inventories,
+recreate disposable targets with the current runner and obtain fresh approvals.
+The worker example uses `"slots":["data","web"]`. Fleet audit and revision
+commands take one file slot from that list after the selector.
+
 List one to six hosts. Use `all`, `host:NAME` or `group:NAME`:
 
 ```sh
@@ -156,7 +168,7 @@ Its port override keeps it on `8080`. The fixture approves the declaration,
 checks that the live file still has two workers, then approves the live change.
 It moves `node2` back and checks both peers after each step.
 
-Use `.lab/remote-rollout audit group:web` to check both kinds of drift in
+Use `.lab/remote-rollout audit group:web web` to check both kinds of drift in
 inventory order. Each selected host gets one login. The audit accepts neither
 `--limit` nor `--plan` and returns no approval. `completed` counts hosts
 with both observations confirmed, including hosts with drift. If SSH cleanup
@@ -198,8 +210,8 @@ To deliver edited declarations, use the same selector and limit with
 `.lab/NAME/web/desired.json`. For example:
 
 ```sh
-.lab/remote-rollout revision-plan all --limit 1
-.lab/remote-rollout revision-apply all --limit 1 --plan "$REVISION"
+.lab/remote-rollout revision-plan all web --limit 1
+.lab/remote-rollout revision-apply all web --limit 1 --plan "$REVISION"
 ```
 
 Review each plan before setting `REVISION`. Repeat until the declaration plan
