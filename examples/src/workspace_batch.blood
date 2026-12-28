@@ -1,0 +1,78 @@
+namespace example
+
+priv fn check_workspace_batch(reply: DependencyReply, slots: Vec<str>, phase: Phase, repair: bool) -> str
+    fails { Failed } {
+    let (result, cause, next) = match phase {
+        .Preview => ("change_required", "none", "apply")
+        .Stale => ("refused", "stale_plan", "plan")
+        .Publish => ("applied", "none", "done")
+        .Verify | .Repeat => ("current", "none", "done")
+        .Lost => fail Failed { reason: "unexpected discarded workspace reply" }
+    }
+    let attempted = phase == .Publish || phase == .Repeat
+    let completed = if attempted { 3u64 } else { 0u64 }
+    expect(reply.version == 1 && reply.result == result && reply.cause == cause && reply.next == next &&
+        reply.completed == completed && reply.steps.len() == 3 && slots.len() == 3,
+        "$phase: expected $result cause=$cause next=$next completed=$completed of three workspace steps")?
+    for i in 0u64..3u64 {
+        let step = reply.steps[i]
+        let slot = slots[i]
+        let target = match slot { "store" => "db", "output" => "bin", _ => "main.blood" }
+        let current = phase == .Verify || phase == .Repeat || (repair && slot != "src")
+        let action = if current { "none" } else if slot != "src" { "create_directory" }
+            else if repair { "replace_file" } else { "create_file" }
+        let status = if current { "current" } else if attempted { "applied" } else { "change_required" }
+        let published = if status == "applied" { "yes" } else { "no" }
+        expect(step.slot == slot && step.target == target && step.action == action && step.result == status &&
+            step.cause == "none" && step.attempted == attempted && step.published == published,
+            "$phase: expected $slot/$target $action $status attempted=$attempted published=$published at index $i")?
+    }
+    if phase == .Preview || phase == .Verify { return project_key(reply.fingerprint, "$phase")? }
+    expect(reply.fingerprint is .None, "$phase: unexpected workspace fingerprint")?
+    ""
+}
+
+fn workspace_batch(root: str, slots: Vec<str>, phase: Phase, key: str, repair: bool = false) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let ordered = slots == ["store", "output", "src"]
+    if phase == .Stale {
+        expect(!ordered && slots.len() == 3 && slots.contains("store") && slots.contains("output") &&
+            slots.contains("src"), "expected reordered workspace slots")?
+    } else {
+        expect(ordered && phase != .Lost, "expected store -> output -> src and a checked reply")?
+    }
+    let text = run_dependency_batch(root, slots, phase, key)?
+    let decoded: Option<DependencyReply> = try std.json.decode(text)
+    let .Some(reply) = move decoded else { fail Failed { reason: "$phase: invalid workspace batch reply" } }
+    std.sys.Stdio.eprintln("$root $phase: ${reply.result} cause=${reply.cause} completed=${reply.completed}")
+    check_workspace_batch(reply, slots, phase, repair)?
+}
+
+test "workspace repair attempts three steps and publishes only the source" {
+    let slots: Vec<str> = ["store", "output", "src"]
+    let reply = DependencyReply {
+        version: 1, result: "applied", cause: "none", next: "done", fingerprint: .None, completed: 3,
+        steps: [
+            DependencyStep { slot: "store", target: "db", action: "none", result: "current",
+                cause: "none", attempted: true, published: "no" },
+            DependencyStep { slot: "output", target: "bin", action: "none", result: "current",
+                cause: "none", attempted: true, published: "no" },
+            DependencyStep { slot: "src", target: "main.blood", action: "replace_file", result: "applied",
+                cause: "none", attempted: true, published: "yes" }
+        ]
+    }
+    assert check_workspace_batch(reply, slots, .Publish, true)? == ""
+    for i in 0u64..3u64 {
+        reply.steps[i].published = if i == 2 { "no" } else { "yes" }
+        let wrong: Option<str> = try check_workspace_batch(reply, slots, .Publish, true)
+        assert wrong is .None
+        reply.steps[i].published = if i == 2 { "yes" } else { "no" }
+    }
+    reply.steps[0].attempted = false
+    let skipped: Option<str> = try check_workspace_batch(reply, slots, .Publish, true)
+    assert skipped is .None
+    reply.steps[0].attempted = true
+    reply.completed = 1
+    let partial: Option<str> = try check_workspace_batch(reply, slots, .Publish, true)
+    assert partial is .None
+}

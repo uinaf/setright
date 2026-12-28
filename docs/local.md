@@ -144,6 +144,25 @@ With `.lab/batch` built, run the [combined check](../examples/src/dependency_lab
 .lab/dependency-lab
 ```
 
+## Build in a disposable developer workspace
+
+The [workspace trial](../examples/src/workspace_lab.blood) uses the same
+scheduler and `.lab/batch` to create a private compiler store, output directory
+and read-only source file. The project supplies its own package manifest.
+CI stages a digest-checked Blood 0.0.24 under `.lab/compiler` on macOS arm64
+and Linux x86_64. With that compiler and `.lab/batch` in place, run:
+
+```sh
+(cd examples && blood --db ../.lab/example-store build workspace_lab.main -o ../.lab/workspace-lab)
+.lab/workspace-lab
+```
+
+The trial runs the compiled program, repeats the batch with populated
+directories, then builds a program that prints the wrong answer. Repairing
+the source leaves the existing executable alone. A separate rebuild restores
+the expected output. This covers project setup with a staged compiler.
+Installing system tools and configuring a login account remain separate work.
+
 ## Change the worker declaration
 
 Both revision commands require a slot after the host directory. The worker
