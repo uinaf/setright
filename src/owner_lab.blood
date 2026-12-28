@@ -1,11 +1,11 @@
 namespace lab
 
 // Only fixture preparation and independent observations run as container root.
-priv fn owner_exec(args: Vec<str>, admin: bool = false) -> str
+priv fn owner_exec(args: Vec<str>, admin: bool = false, cwd: str = "/home/tester") -> str
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Rejected } {
     let cmd = std.sys.command("/usr/bin/docker")
     let user = if admin { "0" } else { "tester" }
-    cmd.args = ["exec", "-u", user, "-w", "/home/tester", "setright-shoal"]
+    cmd.args = ["exec", "-u", user, "-w", cwd.clone(), "setright-shoal"]
     for arg in args { cmd.args.push(arg.clone()) }
     cmd.env = .Some([])
     cmd.timeout_ns = 10_000_000_000
@@ -87,6 +87,76 @@ priv fn owner_trial(phase: PlanPhase, raw: str) needs { std.sys.Process, std.sys
     std.sys.Stdio.write_out("$root: wrong_owner on plan and approved apply; bytes and identities unchanged\n")?
 }
 
+priv fn deb_owner_snapshot(foreign: str) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let cwd = "/home/tester/deb-owner"
+    let tree = owner_exec(["find", ".", "-printf", "%p %y %m %u %n %D:%i %T@ %C@\\n"], false, cwd)?
+    require(tree.split("\n").len() == 12, "unexpected package fixture residue")?
+    let paths: Vec<str> = ["sha256sum", ".lab/single.packages.json", ".lab/pair.packages.json",
+        ".operator/single.port", ".operator/pair.port"]
+    for name in ["deb-runner", "v1.deb", "v2.deb", "addon.deb"] {
+        let owner = if name == foreign { "root" } else { "tester" }
+        require(tree.contains("\n./.lab/$name f 644 $owner 1 "), "unexpected owner or mode: $name")?
+        paths.push(".lab/$name")
+    }
+    // Read as tester to distinguish an owner refusal from denied file access.
+    let hashes = owner_exec(paths, false, cwd)?
+    for name in ["deb-runner", "v1.deb", "v2.deb", "addon.deb"] {
+        let hash = if name == "v2.deb" { digest("b") } else { digest("a") }
+        require(hashes.contains("\n$hash  .lab/$name\n"), "unexpected fixture bytes: $name")?
+    }
+    "$tree$hashes"
+}
+
+priv fn deb_owner_trial() needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let cwd = "/home/tester/deb-owner"
+    let _ = owner_exec(["mkdir", "-m", "700", "deb-owner"])?
+    let _ = owner_exec(["mkdir", "-m", "700", ".lab", ".operator"], false, cwd)?
+    for host in ["single", "pair"] {
+        let _ = owner_exec(["install", "-m", "600", "/tmp/deb-owner/$host", ".lab/$host.packages.json"], false, cwd)?
+        let _ = owner_exec(["install", "-m", "600", "/tmp/deb-owner/port", ".operator/$host.port"], false, cwd)?
+    }
+    let files: Vec<str> = ["deb-runner", "v1.deb", "v2.deb", "addon.deb"]
+    for name in files {
+        let _ = owner_exec(["install", "-m", "644", "/tmp/deb-owner/$name", ".lab/$name"], false, cwd)?
+    }
+    let binary = "/tmp/deb-controller"
+    let a = digest("a")
+    let b = digest("b")
+    for file in files {
+        let calls: Vec<Vec<str>> = []
+        if file != "addon.deb" {
+            calls.push([binary.clone(), "setup", "single"])
+            let version = if file == "v2.deb" { "2" } else { "1" }
+            calls.push([binary.clone(), "apply", "single", version, if file == "v2.deb" { b.clone() } else { a.clone() }])
+        }
+        if file != "v2.deb" {
+            calls.push([binary.clone(), "pair-setup", "pair"])
+            calls.push([binary.clone(), "pair-apply", "pair", a.clone(), a.clone()])
+        }
+        if file == "deb-runner" {
+            calls.push([binary.clone(), "remove", "single"])
+            calls.push([binary.clone(), "pair-remove", "pair"])
+        }
+        for changed in ["", file.clone()] {
+            let foreign = !changed.is_empty()
+            if foreign { let _ = owner_exec(["chown", "0", ".lab/$file"], true, cwd)? }
+            let saved = deb_owner_snapshot(changed)?
+            let reply = if foreign { DebReply { result: "unsafe_state" } }
+                else { DebReply { result: "invalid_input", next: .help } }
+            for args in calls {
+                require(owner_exec(args, false, cwd)? == "${std.json.encode(reply)}\n",
+                    "unexpected $file ${args[1]} reply, foreign=$foreign")?
+                require(deb_owner_snapshot(changed)? == saved,
+                    "package input changed")?
+            }
+        }
+        let _ = owner_exec(["chown", "tester", ".lab/$file"], true, cwd)?
+        std.sys.Stdio.write_out("$file: ${calls.len()} readable wrong-owner refusals; disk unchanged\n")?
+    }
+}
+
 pub fn owner_lab.main() fails { std.sys.IoError, std.Malformed, Rejected } {
     provide { std.sys.Host } {
         require(std.os.linux() && std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
@@ -100,6 +170,10 @@ pub fn owner_lab.main() fails { std.sys.IoError, std.Malformed, Rejected } {
                 Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
                 _ => ?
             }
+        }
+        deb_owner_trial() catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+            _ => ?
         }
     }
 }

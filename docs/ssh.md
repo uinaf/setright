@@ -312,6 +312,13 @@ through purge. Use a new disposable target to change the manifest or upgrade
 from the old runner. The same binaries run the [map project](../examples/src/deb_project_lab.blood)
 and the examples below.
 
+The controller must own the local runner and archives even when they are
+readable by everyone. The [ownership trial](../src/owner_lab.blood) changes
+one owner at a time in a disposable Linux container. With matching owners,
+the controller reaches a deliberately invalid port. With a foreign owner,
+it returns `unsafe_state` before transport. The trial compares file bytes
+and metadata after each command.
+
 ```json
 {"packages":[
   {"name":"atlas-base","version":"7.3","architecture":"all","archive":"atlas-base.deb",
