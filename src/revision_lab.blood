@@ -1,0 +1,237 @@
+namespace lab
+
+priv fn revision_pipe(host: str, raw: str, key: str, lost: bool, cut: str = "") -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let cmd = std.sys.command(if cut == "" { ".lab/batch" } else { ".lab/revision-cut" })
+    cmd.args = if cut != "" { [cut.clone(), host.clone(), key.clone()] }
+        else if key == "" { ["revision-plan", host.clone()] }
+        else { ["revision-apply", host.clone(), "--plan", key.clone()] }
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: if lost { .Null } else { .Capture }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true
+    })?
+    defer child.abort()
+    child.write_all(raw)?
+    child.close_stdin()
+    let output = std.bytes.Bytes.with_capacity(8192)
+    if !lost {
+        while output.len() <= 8192 {
+            let n = child.read_stdout_within(mut output, 12000000000)?
+            if n == 0 { break }
+        }
+    }
+    let status = child.wait_within(12000000000)?
+    if cut != "" {
+        require(status == .Some(.Signal(9)) && output.len() == 0, "missed revision cut")?
+        return ""
+    }
+    require(status == .Some(.Code(0)) && output.len() <= 8192, "revision transport")?
+    output.to_str()?
+}
+
+enum RevisionTrial { Plan, Apply { key: str }, Lost { key: str } }
+
+priv fn revision_case(host: str, raw: str, trial: RevisionTrial, expected: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Rejected } {
+    let before = judge_disk(host)?
+    let key = match trial { .Plan => "", .Apply(k) => k.clone(), .Lost(k) => k.clone() }
+    let text = revision_pipe(host, raw, key, trial is .Lost(_))?
+    if trial is .Lost(_) { return "" }
+    require(!text.contains("private-") && !text.contains("worker.conf"), "revision leaked input")?
+    let r = decode_approval(text)?
+    let applied = expected == "applied"
+    if !applied { require(before == judge_disk(host)?, "$expected changed disk")? }
+    require(r.target == "desired.json" && r.published == (if applied { "yes" } else { "no" }),
+        "revision target or publication: $expected")?
+    if expected == "invalid_declaration" || expected == "stale_plan" {
+        require(r.result == "refused" && r.cause == expected && r.fingerprint is .None &&
+            r.next == (if expected == "stale_plan" { "plan" } else { "help" }), "expected $expected")?
+        return ""
+    }
+    require(r.result == expected && r.cause == "none" &&
+        r.action == (if expected == "current" { "none" } else { "replace_file" }) &&
+        r.next == (if applied { "plan" } else if expected == "current" { "done" } else { "apply" }),
+        "revision expected $expected")?
+    if key == "" {
+        let .Some(fp) = move r.fingerprint else { fail Rejected { reason: "missing revision key" } }
+        require(hex64(fp), "invalid revision key")?
+        return move fp
+    }
+    require(r.fingerprint is .None, "unexpected revision key")?
+    ""
+}
+
+priv fn revision_resource(host: str, key: str, expected: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Rejected } {
+    let before = judge_disk(host)?
+    let cmd = std.sys.command(".lab/batch")
+    cmd.args = if key == "" { ["plan", host.clone(), "web", "data"] }
+        else { ["apply", host.clone(), "--plan", key.clone(), "web", "data"] }
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    require(out.status == .Code(0) && out.stderr.len() == 0 && !out.timed_out && !out.truncated, "batch transport")?
+    let text = std.text.from_utf8(out.stdout)?
+    let decoded: Option<LinkBatchReply> = try std.json.decode(text)
+    let .Some(r) = move decoded else { fail Rejected { reason: "invalid batch reply" } }
+    require(r.version == 1 && r.result == expected && r.cause == "none" && r.steps.len() == 2 &&
+        r.steps[0].slot == "web" && r.steps[0].result == expected && r.steps[0].target == "worker.conf" &&
+        r.steps[1].slot == "data" && r.steps[1].result == "current" && r.steps[1].published == "no",
+        "batch expected $expected")?
+    if key == "" {
+        require(before == judge_disk(host)?, "batch plan wrote to host")?
+        let .Some(fp) = move r.fingerprint else { fail Rejected { reason: "missing batch key" } }
+        require(hex64(fp), "invalid batch key")?
+        return move fp
+    }
+    require(r.completed == 2 && r.next == "done" && r.steps[0].published == "yes", "batch publication")?
+    ""
+}
+
+priv fn revision_drift(host: str, raw: str)
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Rejected } {
+    let web = "$host/web"
+    let spec = "$web/desired.json"
+    let old = std.sys.Fs.read_text(spec)?
+    let key = revision_case(host, raw, .Plan, "change_required")?
+    let exact = "$raw${std.text.repeat(" ", 65536u64 - raw.len())}"
+    let boundary = revision_case(host, exact, .Plan, "change_required")?
+    require(boundary != key, "ignored trailing whitespace")?
+    revision_case(host, "$exact ", .Apply(boundary), "invalid_declaration")?
+    revision_case(host, "$raw\n", .Apply(key.clone()), "stale_plan")?
+    for bad in ["{", "{\"kind\":\"directory\",\"name\":\"worker.conf\"}",
+        "{\"kind\":\"file\",\"name\":\"other\",\"text\":\"private-other\"}"] {
+        revision_case(host, bad, .Plan, "invalid_declaration")?
+        revision_case(host, bad, .Apply(key.clone()), "invalid_declaration")?
+    }
+    let prior = std.sys.Fs.lstat(spec)?
+    append(spec, "\n")?
+    require(std.sys.Fs.lstat(spec)?.file_id() == prior.file_id(), "expected same declaration inode")?
+    revision_case(host, raw, .Apply(key), "stale_plan")?
+    let edited = revision_case(host, raw, .Plan, "change_required")?
+    std.sys.write_text(spec, "$old\n")?
+    require(std.sys.Fs.lstat(spec)?.file_id() != prior.file_id(), "expected new declaration inode")?
+    revision_case(host, raw, .Apply(edited), "stale_plan")?
+    for dir in [web, host.clone()] {
+        let approved = revision_case(host, raw, .Plan, "change_required")?
+        std.sys.Fs.rename(dir, "$dir-old")?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        for entry in std.sys.Fs.list("$dir-old")? {
+            std.sys.Fs.rename("$dir-old/${entry.name}", "$dir/${entry.name}")?
+        }
+        revision_case(host, raw, .Apply(approved), "stale_plan")?
+        std.sys.Fs.remove_tree("$dir-old")?
+    }
+    std.sys.write_text(spec, "{")?
+    revision_case(host, raw, .Plan, "invalid_declaration")?
+    std.sys.write_text(spec, old)?
+}
+
+priv fn revision_publish(host: str, raw: str, lost: bool)
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Rejected } {
+    let web = "$host/web"
+    let spec = "$web/desired.json"
+    let data = judge_disk("$host/data")?
+    let live = judge_disk("$web/worker.conf")?
+    let root = std.sys.Fs.lstat(host)?
+    let slot = std.sys.Fs.lstat(web)?
+    let prior = std.sys.Fs.lstat(spec)?
+    let key = revision_case(host, raw, .Plan, "change_required")?
+    revision_case(host, raw, if lost { .Lost(key) } else { .Apply(key) }, "applied")?
+    let now = std.sys.Fs.lstat(spec)?
+    require(now.kind == .File && now.nlink == 1 && (now.mode & 4095u16) == 384u16 &&
+        now.file_id() != prior.file_id() && std.sys.Fs.read_text(spec)? == raw, "declaration replacement")?
+    require(root == std.sys.Fs.lstat(host)? && slot.file_id() == std.sys.Fs.lstat(web)?.file_id() &&
+        slot.mode == std.sys.Fs.lstat(web)?.mode && std.sys.Fs.list(web)?.len() == 2 &&
+        data == judge_disk("$host/data")? && live == judge_disk("$web/worker.conf")?, "collateral revision write")?
+    let current = revision_case(host, raw, .Plan, "current")?
+    let _ = revision_case(host, raw, .Apply(current), "current")?
+}
+
+priv fn revision_trials(base: str) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Rejected } {
+    let host = "$base/host"
+    let other = "$base/other"
+    let raw = "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"private-9090\"}"
+    for op in ["revision-plan", "revision-apply"] {
+        for explicit in [true, false] {
+            let cmd = std.sys.command(".lab/batch")
+            cmd.args = if explicit { [op.clone(), "--help"] } else { [op.clone()] }
+            cmd.env = .Some([])
+            cmd.timeout_ns = 5000000000
+            let out = std.sys.run_bytes(cmd, 8192)?
+            require(out.status == .Code(0) && !out.truncated && !out.timed_out && out.stderr.len() == 0,
+                "revision help transport")?
+            let decoded: Option<BatchReply> = try std.json.decode(std.text.from_utf8(out.stdout)?)
+            let .Some(help) = move decoded else { fail Rejected { reason: "missing revision usage" } }
+            require(help.help.contains("$op HOST") && (if explicit { help.result == .help && help.next == .done }
+                else { help.cause == .invalid_input && help.next == .help }), "wrong revision usage")?
+        }
+    }
+    for dir in [host.clone(), other.clone()] {
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        stage_route(if dir == host { .Edit } else { .Current }, "$dir/web")?
+        stage_route(.Keep, "$dir/data")?
+    }
+    let initial = revision_resource(host, "", "change_required")?
+    revision_resource(host, initial, "applied")?
+    require(std.sys.Fs.read_text("$host/web/worker.conf")? == worker_text("8080"), "ordinary apply disk")?
+    let _ = revision_resource(host, "", "current")?
+    for fault in ["file-before-rename", "file-after-rename"] {
+        let dir = "$base/$fault"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        stage_route(.Current, "$dir/web")?
+        let spec = "$dir/web/desired.json"
+        let live = judge_disk("$dir/web/worker.conf")?
+        let old = judge_disk(spec)?
+        let token = revision_case(dir, raw, .Plan, "change_required")?
+        let _ = revision_pipe(dir, raw, token, false, fault)?
+        if fault == "file-before-rename" {
+            require(judge_disk(spec)? == old, "early cut changed declaration")?
+            let disk = judge_disk(dir)?
+            for approval in ["", token.clone()] {
+                let refusal = decode_approval(revision_pipe(dir, raw, approval, false)?)?
+                require(refusal.result == "refused" && refusal.cause == "unsafe_state" && refusal.next == "review" &&
+                    refusal.fingerprint is .None && judge_disk(dir)? == disk, "revision residue bypass")?
+            }
+        } else {
+            require(std.sys.Fs.read_text(spec)? == raw, "late cut lost declaration")?
+            let _ = revision_case(dir, raw, .Plan, "current")?
+        }
+        require(judge_disk("$dir/web/worker.conf")? == live, "interruption changed live file")?
+        std.sys.Stdio.eprintln("revision $fault: verified declaration and live file")
+    }
+    std.sys.Stdio.eprintln("ordinary batch plan, apply and current verified; checking revision-plan")
+    let foreign = revision_case(other, raw, .Plan, "change_required")?
+    revision_case(host, raw, .Apply(foreign), "stale_plan")?
+    revision_drift(host, raw)?
+    revision_publish(other, raw, true)?
+    revision_publish(host, raw, false)?
+    let data = judge_disk("$host/data")?
+    let spec = judge_disk("$host/web/desired.json")?
+    let key = revision_resource(host, "", "change_required")?
+    revision_resource(host, key, "applied")?
+    require(std.sys.Fs.read_text("$host/web/worker.conf")? == "private-9090" &&
+        spec == judge_disk("$host/web/desired.json")? && data == judge_disk("$host/data")?, "resource disk")?
+    let _ = revision_resource(host, "", "current")?
+}
+
+pub fn revision_lab.main() fails { std.sys.IoError, std.Malformed, std.os.Errno, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = ".lab/revision-lab-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        std.sys.Stdio.eprintln("revision fixtures: $base")
+        revision_trials(base) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason: reason.clone() } }
+            _ => ?
+        }
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.eprintln("revision: drift, invalid input, foreign approval, lost output, no-op and separate apply checked")
+    }
+}

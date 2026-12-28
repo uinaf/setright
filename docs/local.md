@@ -54,6 +54,31 @@ Use a single controller and trusted, stable parent directories. Keep declaration
 free of secrets. This experiment runs locally, does not start the configured service
 and cannot roll back a whole host.
 
+## Change the worker declaration
+
+Keep the sandbox above. Edit [the profile](../examples/profile.json), then
+render and inspect the replacement:
+
+```sh
+(cd examples && blood --db ../.lab/example-store run render.main) > .lab/next.json
+cat .lab/next.json
+.lab/batch revision-plan "$SANDBOX" < .lab/next.json
+```
+
+Review the result and set `REVISION` to its fingerprint. Supply the same bytes
+to replace only `web/desired.json`:
+
+```sh
+.lab/batch revision-apply "$SANDBOX" --plan "$REVISION" < .lab/next.json
+.lab/batch plan "$SANDBOX" data web
+```
+
+The [revision command](../src/revision.blood) accepts one UTF-8 file declaration
+up to 65,536 bytes. The file name must match the existing declaration. It keeps
+the live file unchanged. Applying the new configuration needs separate approval
+of the batch plan. After lost output, repeat `revision-plan`. On `review`, stop
+and preserve the sandbox.
+
 ## Select hosts from a local inventory
 
 The [inventory example](../examples/src/inventory.blood) prepares three private host
