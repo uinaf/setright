@@ -1,0 +1,239 @@
+namespace lab
+
+@derive(std.Json)
+struct FleetHost { name: str, attempted: bool = false, result: str, cause: str }
+
+@derive(std.Json)
+struct FleetReply {
+    version: u64 = 1, result: str = "refused", cause: str = "none", next: PlanNext = .review,
+    fingerprint: Option<str> = .None, completed: u64 = 0, hosts: Vec<FleetHost> = []
+}
+
+fn fleet_stop(mut out: FleetReply, cause: str, next: PlanNext, uncertain: bool) {
+    out.fingerprint = .None
+    out.result = if uncertain || out.completed > 0 { "incomplete" } else { "refused" }
+    out.cause = cause.clone()
+    out.next = next
+}
+
+fn fleet_preview(mut out: FleetReply, name: str, reply: RemoteReply) -> Option<str> {
+    out.hosts.push(FleetHost {
+        name: name.clone(), attempted: false, result: reply.result.clone(), cause: reply.cause.clone()
+    })
+    let changed = reply.result == "change_required" && reply.next == .apply
+    let current = reply.result == "current" && reply.next == .done
+    if reply.version == 1 && reply.cause == "none" && (changed || current) {
+        let .Some(fp) = reply.fingerprint.clone() else {
+            fleet_stop(mut out, "invalid_reply", .review, false)
+            return .None
+        }
+        if hex64(fp) { return .Some(move fp) }
+    }
+    if reply.version == 1 && reply.result == "incomplete" && reply.cause != "none" &&
+        reply.fingerprint is .None {
+        let next: PlanNext = if reply.next == .apply || reply.next == .done { PlanNext.review } else { reply.next }
+        fleet_stop(mut out, reply.cause, next, true)
+        return .None
+    }
+    if reply.version == 1 && reply.result == "refused" && reply.cause != "none" &&
+        reply.fingerprint is .None && reply.next != .apply && reply.next != .done {
+        fleet_stop(mut out, reply.cause, reply.next, false)
+        return .None
+    }
+    let cause = if reply.cause == "none" { "invalid_reply" } else { reply.cause.clone() }
+    fleet_stop(mut out, cause, .review, reply.result == "incomplete")
+    .None
+}
+
+fn fleet_progress(mut out: FleetReply, i: u64, reply: RemoteReply) -> bool {
+    out.hosts[i].attempted = true
+    out.hosts[i].result = reply.result.clone()
+    out.hosts[i].cause = reply.cause.clone()
+    if reply.version == 1 && reply.cause == "none" && reply.next == .done &&
+        (reply.result == "applied" || reply.result == "current") {
+        out.completed += 1
+        return true
+    }
+    let error = reply.version == 1 && (reply.result == "refused" || reply.result == "incomplete") &&
+        reply.cause != "none" && reply.next != .apply && reply.next != .done &&
+        reply.fingerprint is .None
+    if error {
+        fleet_stop(mut out, reply.cause, reply.next, reply.result == "incomplete")
+        return false
+    }
+    let cause = if reply.cause == "none" { "invalid_reply" } else { reply.cause.clone() }
+    fleet_stop(mut out, cause, .review, reply.result == "incomplete")
+    false
+}
+
+test "fleet stop clears approval and keeps progress" {
+    let fp = digest("plan")
+    let host = FleetHost { name: "one", result: "change_required", cause: "none" }
+    let out = FleetReply {
+        result: "change_required", cause: "none", next: .apply, fingerprint: .Some(fp),
+        completed: 0, hosts: [host.clone()]
+    }
+    fleet_stop(mut out, "stale_plan", .plan, false)
+    assert out.result == "refused" && out.cause == "stale_plan" && out.next == .plan
+    assert out.fingerprint is .None && out.completed == 0 && out.hosts.len() == 1
+    assert out.hosts[0].name == "one"
+    let uncertain = FleetReply { fingerprint: .Some(digest("plan")) }
+    fleet_stop(mut uncertain, "transport", .review, true)
+    assert uncertain.result == "incomplete" && uncertain.cause == "transport"
+    assert uncertain.next == .review && uncertain.fingerprint is .None
+    let partial = FleetReply { completed: 2, hosts: [host, FleetHost { name: "two", result: "applied", cause: "none" }] }
+    fleet_stop(mut partial, "unsafe_state", .review, false)
+    assert partial.result == "incomplete" && partial.completed == 2 && partial.hosts.len() == 2
+    assert partial.fingerprint is .None
+}
+
+test "fleet preview accepts only complete change or current plans" {
+    let fp = digest("host")
+    for reply in [
+        RemoteReply { result: "change_required", next: .apply, fingerprint: .Some(fp.clone()) },
+        RemoteReply { result: "current", next: .done, fingerprint: .Some(fp.clone()) }
+    ] {
+        let out = FleetReply {}
+        let .Some(actual) = fleet_preview(mut out, "one", reply) else { assert false; return }
+        assert actual == fp && out.hosts.len() == 1
+        assert out.hosts[0].name == "one" && !out.hosts[0].attempted
+        assert out.hosts[0].result == reply.result && out.hosts[0].cause == "none"
+        assert out.result == "refused" && out.cause == "none" && out.fingerprint is .None
+    }
+    let out = FleetReply {}
+    assert fleet_preview(mut out, "two", RemoteReply {
+        result: "change_required", next: .apply, fingerprint: .Some(fp)
+    }) is .Some(_)
+    assert out.hosts.len() == 1 && out.hosts[0].name == "two"
+}
+
+test "fleet preview retains refusals and marks incomplete transport" {
+    let fp = digest("plan")
+    let out = FleetReply { fingerprint: .Some(fp.clone()) }
+    assert fleet_preview(mut out, "a", RemoteReply {
+        cause: "stale_plan", next: .plan
+    }) is .None
+    assert out.result == "refused" && out.cause == "stale_plan" && out.next == .plan
+    assert out.fingerprint is .None && out.hosts[0].result == "refused" && out.hosts[0].cause == "stale_plan"
+    let invalid = FleetReply { completed: 1, fingerprint: .Some(fp.clone()), hosts: [FleetHost { name: "a", result: "applied", cause: "none" }] }
+    assert fleet_preview(mut invalid, "b", RemoteReply {
+        result: "incomplete", cause: "transport", next: .review, fingerprint: .Some(fp)
+    }) is .None
+    assert invalid.result == "incomplete" && invalid.cause == "transport" && invalid.next == .review
+    assert invalid.fingerprint is .None && invalid.completed == 1 && invalid.hosts.len() == 2
+    assert invalid.hosts[1].result == "incomplete" && invalid.hosts[1].cause == "transport"
+    let fresh = FleetReply {}
+    assert fleet_preview(mut fresh, "c", RemoteReply {
+        result: "incomplete", cause: "host_key"
+    }) is .None
+    assert fresh.result == "incomplete" && fresh.cause == "host_key" && fresh.next == .review
+}
+
+test "fleet preview refuses malformed plans without issuing apply" {
+    let fp = digest("plan")
+    let bad = [
+        RemoteReply { result: "change_required", next: .review, fingerprint: .Some(fp.clone()) },
+        RemoteReply { result: "current", next: .apply, fingerprint: .Some(fp.clone()) },
+        RemoteReply { result: "change_required", cause: "stale_plan", next: .apply, fingerprint: .Some(fp.clone()) },
+        RemoteReply { result: "change_required", next: .apply },
+        RemoteReply { result: "current", next: .done, fingerprint: .Some("bad") },
+        RemoteReply { result: "change_required", next: .apply, fingerprint: .Some("A".repeat(64)) },
+        RemoteReply { result: "applied", next: .done, fingerprint: .Some(fp.clone()) },
+        RemoteReply { result: "change_required", next: .apply, fingerprint: .Some(fp.clone()), version: 2 },
+        RemoteReply { result: "refused", cause: "stale_plan", next: .apply, fingerprint: .None },
+        RemoteReply { result: "refused", cause: "unsafe_state", next: .done },
+        RemoteReply { result: "refused", cause: "stale_plan", next: .plan, fingerprint: .Some(fp.clone()) },
+        RemoteReply { result: "incomplete", cause: "transport", next: .apply },
+        RemoteReply { result: "incomplete", next: .review }
+    ]
+    for i in 0u64..bad.len() {
+        let reply = bad[i].clone()
+        let out = FleetReply { fingerprint: .Some(fp.clone()) }
+        assert fleet_preview(mut out, "h$i", reply) is .None
+        assert out.next != .apply && out.fingerprint is .None && out.hosts.len() == 1
+        assert !out.hosts[0].attempted && out.hosts[0].result == reply.result
+        assert out.hosts[0].cause == reply.cause
+    }
+    let out = FleetReply {}
+    assert fleet_preview(mut out, "missing", bad[3].clone()) is .None
+    assert out.cause == "invalid_reply" && out.next == .review && out.result == "refused"
+    let bad_fp = FleetReply {}
+    assert fleet_preview(mut bad_fp, "bad", bad[5].clone()) is .None
+    assert bad_fp.cause == "invalid_reply" && bad_fp.next == .review
+    let old = FleetReply {}
+    assert fleet_preview(mut old, "old", bad[7].clone()) is .None
+    assert old.cause == "invalid_reply" && old.next == .review
+    let refused_apply = FleetReply {}
+    assert fleet_preview(mut refused_apply, "ra", bad[8].clone()) is .None
+    assert refused_apply.cause == "stale_plan" && refused_apply.next == .review
+    let transport = FleetReply {}
+    assert fleet_preview(mut transport, "tr", bad[11].clone()) is .None
+    assert transport.result == "incomplete" && transport.cause == "transport" && transport.next == .review
+    let no_cause = FleetReply {}
+    assert fleet_preview(mut no_cause, "nc", bad[12].clone()) is .None
+    assert no_cause.result == "incomplete" && no_cause.cause == "invalid_reply" && no_cause.next == .review
+}
+
+test "fleet progress counts only complete applied or current replies" {
+    let host = FleetHost { name: "one", result: "change_required", cause: "none" }
+    let second = FleetHost { name: "two", result: "change_required", cause: "none" }
+    for result in ["applied", "current"] {
+        let out = FleetReply { hosts: [host.clone(), second.clone()] }
+        assert fleet_progress(mut out, 0, RemoteReply { result: result.clone(), next: .done })
+        assert out.completed == 1 && out.result == "refused" && out.cause == "none"
+        assert out.hosts[0].attempted && out.hosts[0].result == result && out.hosts[0].cause == "none"
+        assert !out.hosts[1].attempted && out.hosts[1].result == "change_required"
+    }
+    let out = FleetReply { hosts: [host.clone()] }
+    assert fleet_progress(mut out, 0, RemoteReply { result: "applied", next: .done, version: 2 }) == false
+    assert out.completed == 0 && out.cause == "invalid_reply" && out.next == .review
+    assert out.hosts[0].attempted && out.hosts[0].result == "applied"
+    let caused = FleetReply { hosts: [host.clone()] }
+    assert !fleet_progress(mut caused, 0, RemoteReply {
+        result: "applied", cause: "io_error", next: .done
+    })
+    assert caused.completed == 0 && caused.cause == "io_error" && caused.next == .review
+    let wrong_next = FleetReply { hosts: [host.clone()] }
+    assert !fleet_progress(mut wrong_next, 0, RemoteReply { result: "applied", next: .apply })
+    assert wrong_next.completed == 0 && wrong_next.cause == "invalid_reply" && wrong_next.next == .review
+}
+
+test "fleet progress stops on refusal and preserves incomplete uncertainty" {
+    let host = FleetHost { name: "one", result: "change_required", cause: "none" }
+    let refused = FleetReply {
+        fingerprint: .Some(digest("plan")), completed: 1, hosts: [host.clone(), host.clone()]
+    }
+    assert !fleet_progress(mut refused, 1, RemoteReply {
+        result: "refused", cause: "unsafe_state", next: .review
+    })
+    assert refused.result == "incomplete" && refused.cause == "unsafe_state" && refused.next == .review
+    assert refused.completed == 1 && refused.fingerprint is .None
+    assert refused.hosts[0].attempted == false && refused.hosts[1].attempted
+    assert refused.hosts[1].result == "refused" && refused.hosts[1].cause == "unsafe_state"
+    let clean = FleetReply { hosts: [host.clone()], fingerprint: .Some(digest("plan")) }
+    assert !fleet_progress(mut clean, 0, RemoteReply {
+        result: "refused", cause: "stale_plan", next: .plan
+    })
+    assert clean.result == "refused" && clean.cause == "stale_plan" && clean.next == .plan
+    assert clean.completed == 0 && clean.fingerprint is .None
+    let uncertain = FleetReply { hosts: [host] }
+    assert !fleet_progress(mut uncertain, 0, RemoteReply {
+        result: "incomplete", cause: "transport", next: .review
+    })
+    assert uncertain.result == "incomplete" && uncertain.cause == "transport" && uncertain.next == .review
+    assert uncertain.completed == 0 && uncertain.hosts[0].result == "incomplete"
+    assert uncertain.hosts[0].cause == "transport"
+}
+
+test "fleet reply JSON keeps default fields and host progress" {
+    let reply = FleetReply {
+        hosts: [FleetHost { name: "one", result: "change_required", cause: "none" }]
+    }
+    let text = std.json.encode(reply)
+    let decoded: Option<FleetReply> = try std.json.decode(text)
+    let .Some(copy) = decoded else { assert false; return }
+    assert copy.version == 1 && copy.result == "refused" && copy.cause == "none"
+    assert copy.next == .review && copy.fingerprint is .None && copy.completed == 0
+    assert copy.hosts.len() == 1 && !copy.hosts[0].attempted
+    assert copy.hosts[0].name == "one" && copy.hosts[0].result == "change_required"
+}
