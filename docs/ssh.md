@@ -205,6 +205,8 @@ expected response on the active port and a refused connection on any retired
 port. A different request returns `change_required` without probing its port.
 Confirmed drift also returns `change_required`. Both require review. Missing
 or interrupted state and uncertain observations also stop for review.
+An `incomplete` reply can mean the control lock was busy, a record was
+damaged or the SSH command failed. Inspect the fixture before retrying.
 
 The [TCP witness](../worker/src/witness.blood) runs through Docker and reads
 the worker's loaded configuration. The lab compares both ports, disk bytes
