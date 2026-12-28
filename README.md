@@ -230,6 +230,14 @@ when the port responds. A verified rollback also blocks further changes.
 Inspect the evidence before discarding the fixture. This experiment assumes
 one writer and a trusted target. It does not manage systemd or launchd.
 
+The separate [systemd lab](src/unit_lab.blood) requires a disposable GitHub-hosted
+Linux runner with a running user manager. It starts a transient user unit with
+a 60-second limit. It checks that an unchanged apply keeps the same invocation.
+Changing the file alone must leave the old configuration visible through TCP,
+even while the manager reports `active`. Only an explicit restart loads the
+new configuration. The lab checks both ports and unit removal at teardown.
+It does not install a unit or test recovery across a reboot.
+
 ## Converge a Debian fixture over SSH
 
 The [package lab](examples/src/deb_lab.blood) builds two trusted, script-free
