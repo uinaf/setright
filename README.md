@@ -137,6 +137,22 @@ for partial writes. Unattempted hosts show only preflight data. Plan again after
 lost output. Stop and preserve the sandbox on `review`. This experiment manages
 files and directories only. It uses no network and starts no services.
 
+### Interrupt a rollout
+
+After building `.lab/rollout`, run the [recovery check](examples/src/recovery.blood):
+
+```sh
+blood --db .lab/store build rollout_cut.main -o .lab/rollout-cut
+(cd examples && blood --db ../.lab/example-store build recovery.main -o ../.lab/rollout-recovery)
+.lab/rollout-recovery
+```
+
+The [fixture](src/rollout_cut.blood) kills its own controller after creating
+the second host's cache. A separate run changes the configuration at the same
+point. Both runs must reject the old approval and leave the third host alone
+until a fresh plan is approved. This tests process death on a local filesystem.
+It gives no power-loss guarantee.
+
 ## Agent commands
 
 Build with `blood --db .lab/store build agent.main -o .lab/setright`.

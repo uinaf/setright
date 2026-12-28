@@ -1,0 +1,90 @@
+namespace example
+
+priv fn interrupt(root: str, fault: str, key: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command(".lab/rollout-cut")
+    cmd.args = [fault.clone(), root.clone(), key.clone()]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(!out.timed_out && !out.truncated && out.stderr.len() == 0, "cut transport")?
+    if fault != "drift" {
+        expect(out.status == .Signal(9) && out.stdout.len() == 0, "expected SIGKILL without a reply")?
+        return
+    }
+    expect(out.status == .Code(0), "drift transport")?
+    let decoded: Option<RolloutReply> = try std.json.decode(std.text.from_utf8(out.stdout)?)
+    let .Some(r) = move decoded else { fail Failed { reason: "invalid drift reply" } }
+    expect(r.version == 1 && r.result == "incomplete" && r.cause == "stale_plan" && r.next == "plan" &&
+        r.fingerprint is .None && r.completed == 1 && r.hosts.len() == 3, "lost rollout progress")?
+    let first = r.hosts[0]
+    let second = r.hosts[1]
+    let third = r.hosts[2]
+    expect(first.name == "one" && first.attempted && first.batch.completed == 2 && first.batch.result == "applied" &&
+        second.name == "two" && second.attempted && second.batch.result == "incomplete" &&
+        second.batch.completed == 1 && second.batch.cause == "stale_plan" && second.batch.steps.len() == 2 &&
+        third.name == "three" && !third.attempted && third.batch.completed == 0, "wrong host progress")?
+    let steps = second.batch.steps
+    expect(steps[0].slot == "data" && steps[0].attempted && steps[0].published == "yes" &&
+        steps[1].slot == "web" && steps[1].attempted && steps[1].published == "no", "wrong slot progress")?
+}
+
+priv fn recover_rollout(fault: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed, InvalidProfile } {
+    let root = ".lab/inventory-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.Stdio.eprintln("evidence on failure: $root")
+    std.sys.write_text("$root/inventory.json", inventory_text())?
+    let small = worker(Profile { port: 8080, workers: 2 })?
+    let large = worker(Profile { port: 9090, workers: 4 })?
+    prepare("$root/one", small)?
+    prepare("$root/two", small)?
+    prepare("$root/three", large)?
+    let before = inventory_disk(root, small, large, [])?
+    let names: Vec<str> = ["one", "two", "three"]
+    let all = Selection { selector: "all", names: names.clone(), changes: names.clone() }
+    let key = rollout(root, all, .Preview, "")?
+    interrupt(root, fault, key)?
+    expect(std.sys.Fs.exists("$root/one/web/worker.conf")? && std.sys.Fs.exists("$root/two/data/cache")?,
+        "missed second host cut")?
+    let first = evidence("$root/one", small, "listen=127.0.0.1:8080\nworkers=2\n")?
+    let cache = directory("$root/two/data/cache")?
+    let target = "$root/two/web/worker.conf"
+    if fault != "drift" { expect(!std.sys.Fs.exists(target)?, "second config already present")? }
+    else { let _ = read_file(target, "drift")? }
+    expect(evidence("$root/three", large, "")? == before.three, "third host changed")?
+    let rest = Selection { selector: "all", names: names.clone(), changes: ["two", "three"], existing_cache: "two" }
+    let _ = rollout(root, rest, .Stale, key)?
+    let fresh = rollout(root, rest, .Preview, "")?
+    expect(evidence("$root/three", large, "")? == before.three, "retry changed third host")?
+    if fault != "drift" { expect(!std.sys.Fs.exists(target)?, "retry published second config")? }
+    else { let _ = read_file(target, "drift")? }
+    let _ = rollout(root, rest, .Publish, fresh)?
+    let done = inventory_disk(root, small, large, names)?
+    expect(done.one == first && directory("$root/two/data/cache")? == cache, "rewrote completed work")?
+    let current = Selection { selector: "all", names: names.clone() }
+    let final_key = rollout(root, current, .Verify, "")?
+    let _ = rollout(root, current, .Repeat, final_key)?
+    expect(inventory_disk(root, small, large, names)? == done, "repeat changed hosts")?
+    std.sys.Fs.remove_tree(root)?
+    std.sys.Stdio.write_out("$fault: host one and second cache preserved; third untouched until fresh approval\n")?
+}
+
+pub fn recovery.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed, InvalidProfile } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args == ["early"] {
+            recover_rollout("early") catch {
+                Failed { reason } => {
+                    std.sys.Stdio.eprintln(reason)
+                    fail Failed { reason: reason.clone() }
+                }
+                e => fail e
+            }
+            return
+        }
+        expect(args.is_empty(), "usage: recovery [early]")?
+        recover_rollout("kill")?
+        recover_rollout("drift")?
+    }
+}
