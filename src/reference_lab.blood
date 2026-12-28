@@ -1,0 +1,51 @@
+namespace lab
+
+// The controller only handles a public request and a fixed result. The child
+// owns synthetic input generation, consumption and rotation.
+priv fn reference_trial(program: str, service: str, scenario: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let root = ".lab/reference-${std.enc.hex_str(std.sys.Random.bytes(12)?)}"
+    std.sys.Fs.create_dir_mode(root, 448)?
+    defer std.sys.Fs.remove_tree(root)?
+    std.sys.Fs.create_dir_mode("$root/project", 448)?
+    let key = if scenario == "backup" || scenario == "unknown" { scenario.clone() } else { "primary" }
+    let request = "{\"service\":\"$service\",\"reference\":\"$key\"}"
+    let limit = if scenario == "oversize" { 1025u64 } else { 1024u64 }
+    request.push(std.text.repeat(" ", limit - request.len()))
+    let path = "$root/project/request.json"
+    std.sys.write_text(path, request)?
+    if scenario == "mode" {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 420)?
+    }
+    let before = std.sys.Fs.lstat(path)?
+    let cmd = std.sys.command(program)
+    cmd.args = [scenario.clone()]
+    cmd.cwd = std.sys.Fs.resolve(root)?
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 256)?
+    let label = "$service $scenario"
+    require(!out.timed_out, "$label timed out")?
+    require(!out.truncated && out.stderr.is_empty(), "$label unexpected output")?
+    require(out.status == .Code(0), "$label target failed")?
+    require(out.stdout == std.bytes.of_str("{\"version\":1,\"result\":\"verified\"}\n"), "$label unexpected reply")?
+    require(std.sys.Fs.list(root)?.len() == 1 && std.sys.Fs.list("$root/project")?.len() == 1 &&
+        std.sys.Fs.lstat(path)? == before && std.sys.Fs.read(path)? == std.bytes.of_str(request),
+        "target residue or changed project input")?
+}
+
+pub fn reference_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected } {
+    provide { std.sys.Host } {
+        // Fixture launch identities come from the operator, never from the request.
+        for scenario in ["primary", "backup", "oversize", "mode", "unknown"] {
+            reference_trial(std.sys.Fs.resolve(".lab/queue-target")?, "queue", scenario)?
+        }
+        reference_trial(std.sys.Fs.resolve(".lab/report-target")?, "report", "primary")?
+        reference_trial(std.sys.Fs.resolve(".lab/report-target")?, "queue", "mismatch")?
+        reference_trial(std.sys.Fs.resolve(".lab/queue-target")?, "report", "mismatch")?
+        std.sys.Stdio.write_out("target-local inputs: two consumers, rotation, cross-service refusal and cleanup verified\n")?
+    }
+}

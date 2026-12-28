@@ -1,0 +1,126 @@
+namespace lab
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReferenceRequest { service: str, reference: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReferenceGrant { service: str, reference: str, slot: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReferenceMapping { grants: Vec<ReferenceGrant> }
+
+priv fn reference_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if c >= 97 && c <= 122 { continue }
+        if i == 0 || !(c == 45 || (c >= 48 && c <= 57)) { return false }
+    }
+    true
+}
+
+fn reference_grant(trusted_service: str, request: str, mapping: str) -> Option<str> {
+    let requested: Option<ReferenceRequest> = try std.json.decode(request)
+    let .Some(want) = move requested else { return .None }
+    if want.service != trusted_service || !reference_name(want.service) || !reference_name(want.reference) {
+        return .None
+    }
+    let decoded: Option<ReferenceMapping> = try std.json.decode(mapping)
+    let .Some(table) = move decoded else { return .None }
+    if table.grants.is_empty() || table.grants.len() > 16 { return .None }
+
+    let slot: Option<str> = .None
+    for i in 0u64..table.grants.len() {
+        let grant = table.grants[i]
+        if !reference_name(grant.service) || !reference_name(grant.reference) || !reference_name(grant.slot) {
+            return .None
+        }
+        for j in 0u64..i {
+            let prior = table.grants[j]
+            if prior.service == grant.service && prior.reference == grant.reference { return .None }
+        }
+        if grant.service == trusted_service && grant.reference == want.reference {
+            slot = .Some(grant.slot.clone())
+        }
+    }
+    move slot
+}
+
+test "the trusted service and exact reference select the slot" {
+    let a = "{\"service\":\"a\",\"reference\":\"r\"}"
+    let b = "{\"service\":\"b\",\"reference\":\"r\"}"
+    let first = "{\"service\":\"a\",\"reference\":\"r\",\"slot\":\"x-1\"}"
+    let second = "{\"service\":\"b\",\"reference\":\"r\",\"slot\":\"y\"}"
+    let mapping = "{\"grants\":[$first,$second]}"
+    assert reference_grant("a", a, mapping) == .Some("x-1")
+    assert reference_grant("b", b, mapping) == .Some("y")
+    assert reference_grant("a", b, mapping) is .None
+    let shared = r#"{"grants":[{"service":"a","reference":"r","slot":"x"},{"service":"b","reference":"r","slot":"x"}]}"#
+    assert reference_grant("a", a, shared) == .Some("x")
+    assert reference_grant("b", b, shared) == .Some("x")
+    assert reference_grant("a", b, shared) is .None
+    assert reference_grant("b", b, "{\"grants\":[$first]}") is .None
+    assert reference_grant("a", "{\"service\":\"a\",\"reference\":\"s\"}", mapping) is .None
+}
+
+test "invalid or repeated pairs anywhere invalidate the entire mapping" {
+    let request = "{\"service\":\"a\",\"reference\":\"r\"}"
+    let grant = "{\"service\":\"a\",\"reference\":\"r\",\"slot\":\"x\"}"
+    let other = "{\"service\":\"b\",\"reference\":\"r\",\"slot\":\"y\"}"
+    for extra in [
+        grant.clone(),
+        "{\"service\":\"a\",\"reference\":\"r\",\"slot\":\"z\"}",
+        "$other,$other",
+        "{\"service\":\"B\",\"reference\":\"r\",\"slot\":\"y\"}",
+        "{\"service\":\"b\",\"reference\":\"r_1\",\"slot\":\"y\"}",
+        "{\"service\":\"b\",\"reference\":\"r\",\"slot\":\"../y\"}",
+        "{\"service\":\"b\",\"reference\":\"r\"}",
+        "{\"service\":\"b\",\"reference\":\"r\",\"slot\":1}",
+        "{\"service\":\"b\",\"reference\":\"r\",\"slot\":\"y\",\"slot\":\"y\"}",
+        "{\"service\":\"b\",\"reference\":\"r\",\"slot\":\"y\",\"extra\":true}"
+    ] {
+        assert reference_grant("a", request, "{\"grants\":[$grant,$extra]}") is .None
+    }
+}
+
+test "request and mapping require exactly the declared fields and one JSON document" {
+    let request = "{\"service\":\"a\",\"reference\":\"r\"}"
+    let grant = "{\"service\":\"a\",\"reference\":\"r\",\"slot\":\"x\"}"
+    let mapping = "{\"grants\":[$grant]}"
+    for bad in [
+        "{", "$request{}", "{\"service\":\"a\"}",
+        "{\"service\":\"a\",\"service\":\"a\",\"reference\":\"r\"}",
+        "{\"service\":\"a\",\"reference\":\"r\",\"slot\":\"x\"}"
+    ] {
+        assert reference_grant("a", bad, mapping) is .None
+    }
+    for bad in [
+        "{", "$mapping{}", "{\"grants\":[]}",
+        "{\"grants\":[$grant],\"grants\":[$grant]}",
+        "{\"grants\":[$grant],\"extra\":null}"
+    ] {
+        assert reference_grant("a", request, bad) is .None
+    }
+}
+
+test "reference names start with a lowercase ASCII letter and fit in 32 bytes" {
+    let longest = "abcdefghijklmnopqrstuvwxyz012345"
+    assert reference_name(longest)
+    for bad in ["", "-a", "0a", "aB", "a_b", "a.b", "aé", "${longest}6"] {
+        assert !reference_name(bad)
+    }
+}
+
+test "a seventeenth distinct grant invalidates a full mapping" {
+    let request = "{\"service\":\"a\",\"reference\":\"r0\"}"
+    let table = ReferenceMapping { grants: [] }
+    for i in 0u64..16 {
+        table.grants.push(ReferenceGrant { service: "a", reference: "r$i", slot: "x$i" })
+    }
+    assert reference_grant("a", request, std.json.encode(table)) == .Some("x0")
+    table.grants.push(ReferenceGrant { service: "a", reference: "r16", slot: "x16" })
+    assert reference_grant("a", request, std.json.encode(table)) is .None
+}

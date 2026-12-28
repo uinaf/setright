@@ -1,0 +1,84 @@
+namespace lab
+
+fn service_input(trusted_service: str) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let project = open_root("project")?
+    defer std.sys.Fs.close(move project)?
+    let operator = open_root(".operator")?
+    defer std.sys.Fs.close(move operator)?
+    let values = open_root(".operator/values")?
+    defer std.sys.Fs.close(move values)?
+    let request_bytes = read_regular("project/request.json", 1024, .Record)?
+    check_root("project", project)?
+    let mapping_bytes = read_regular(".operator/grants.json", 8192, .Record)?
+    check_root(".operator", operator)?
+    let request = std.text.from_utf8(std.bytes.Bytes.into_vec(move request_bytes))?
+    let mapping = std.text.from_utf8(std.bytes.Bytes.into_vec(move mapping_bytes))?
+    let .Some(slot) = reference_grant(trusted_service, request, mapping) else {
+        fail Rejected { reason: "missing reference grant" }
+    }
+    check_root(".operator", operator)?
+    check_root(".operator/values", values)?
+    let bytes = read_regular(".operator/values/$slot", 4096, .Record)?
+    check_root(".operator", operator)?
+    check_root(".operator/values", values)?
+    move bytes
+}
+
+priv fn reference_record_refused(path: str, limit: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let value: Option<std.bytes.Bytes> = try read_regular(path, limit, .Record)
+    value is .None
+}
+
+priv fn reference_root_refused(path: str) -> bool needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno } {
+    try {
+        let fd = open_root(path)?
+        std.sys.Fs.close(move fd)?
+        false
+    } catch {
+        Rejected { .. } => true
+        _ => ?
+    }
+}
+
+test "reference inputs require private bounded single-link records" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = ".lab/reference-input-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        defer std.sys.Fs.remove_tree(base)?
+        let values = "$base/values"
+        std.sys.Fs.create_dir_mode(values, 448)?
+        std.sys.write_text("$values/slot", "secret")?
+        assert read_regular("$values/slot", 6, .Record)?.to_str()? == "secret"
+        assert reference_record_refused("$values/slot", 5)
+        {
+            let fd = std.sys.Fs.open("$values/slot", .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close(move fd)?
+            for mode in [420u32, 256u32] {
+                std.sys.set_file_mode(fd, mode)?
+                assert reference_record_refused("$values/slot", 4096)
+            }
+            std.sys.set_file_mode(fd, 384)?
+        }
+        std.sys.write_text("$values/empty", "")?
+        assert reference_record_refused("$values/empty", 4096)
+        std.sys.Fs.create_dir_mode("$values/directory", 448)?
+        assert reference_record_refused("$values/directory", 4096)
+        std.sys.Fs.symlink("slot", "$values/link")?
+        assert reference_record_refused("$values/link", 4096)
+        let dir = std.os.DirFd.open_dir_nofollow(values)?
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.link_at_bytes("slot", dir, "alias", 0)?
+        assert reference_record_refused("$values/alias", 4096)
+        std.sys.Fs.symlink("values", "$base/root-link")?
+        assert reference_root_refused("$base/root-link")?
+        assert reference_root_refused("$values/slot")?
+        let shared = "$base/shared"
+        std.sys.Fs.create_dir_mode(shared, 448)?
+        let shared_fd = std.sys.Fs.open(shared, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move shared_fd)?
+        std.sys.set_file_mode(shared_fd, 493)?
+        assert reference_root_refused(shared)?
+    }
+}
