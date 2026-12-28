@@ -1,0 +1,197 @@
+namespace example
+
+// Only the operator's pinned release archive is eligible for extraction.
+priv fn archive_pin() -> str fails { Failed } {
+    if std.os.linux() { return "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94" }
+    if std.os.macos() { return "092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7" }
+    fail Failed { reason: "unsupported toolchain platform" }
+}
+
+priv fn tool_hash(path: str, limit: u64) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    let stat = std.sys.Fs.lstat(path)?
+    expect(stat.kind == .File && stat.nlink == 1 && stat.len <= limit, "unsafe toolchain file")?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+    expect(bytes.len() == stat.len && std.sys.Fs.lstat(path)? == stat, "toolchain file changed")?
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn extract_tools(archive: str, stage: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failed } {
+    expect(tool_hash(archive, 268435456)? == archive_pin()?, "unapproved compiler archive")?
+    std.sys.Fs.create_dir_mode(stage, 448)?
+    let cmd = std.sys.command("/usr/bin/tar")
+    cmd.args = ["-xzf", archive.clone(), "-C", stage.clone()]
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    cmd.timeout_ns = 60_000_000_000
+    let out = std.sys.run_bytes(cmd, 4096)?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated &&
+        out.stdout.is_empty() && out.stderr.is_empty(), "toolchain extraction failed")?
+    let _ = directory(stage)?
+}
+
+// Only the compiler executable may be repaired. Other changes require review.
+priv fn support_digest(root: str, depth: u64 = 0) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    expect(depth <= 12, "toolchain nesting limit")?
+    let entries = std.sys.Fs.list(root)?
+    expect(entries.len() <= 512, "too many toolchain entries")?
+    let rows: Vec<str> = []
+    for entry in entries {
+        if depth == 0 && entry.name == "blood" { continue }
+        let path = "$root/${entry.name}"
+        let stat = std.sys.Fs.lstat(path)?
+        let value = if stat.kind == .Dir { support_digest(path, depth + 1)? }
+            else { tool_hash(path, 134217728)? }
+        rows.push("${stat.mode}:$value:${entry.name}")
+    }
+    rows.sort()
+    std.enc.hex_str(std.crypto.sha256(std.json.encode(rows)))
+}
+
+priv struct ToolSource { archive: str, compiler: str, support: str }
+
+priv fn inspect_tools(project: str, source: ToolSource) -> ToolObservation
+    needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    let tools = "$project/tools"
+    let root = directory(tools)?
+    let path = std.sys.Fs.resolve(project)?
+    expect(path == "${std.sys.Fs.resolve(".")?}/$project", "unexpected project path")?
+    let release = "$tools/blood-0.0.24"
+    let actual: Option<str> = .None
+    if !link_missing(release)? {
+        let _ = directory(release)?
+        expect(std.sys.Fs.list(tools)?.len() == 1 &&
+            support_digest(release)? == source.support, "toolchain support files need review")?
+        let file = "$release/blood"
+        let stat = std.sys.Fs.lstat(file)?
+        expect(stat.kind == .File && ((stat.mode & 4095u16) == 493 || (stat.mode & 4095u16) == 448),
+            "unexpected compiler mode")?
+        actual = .Some(tool_hash(file, 134217728)?)
+    } else { expect(std.sys.Fs.list(tools)?.is_empty(), "interrupted toolchain installation")? }
+    ToolObservation { project: move path, device: root.dev, inode: root.inode, archive: archive_pin()?,
+        expected: source.compiler.clone(), actual: move actual }
+}
+
+priv fn apply_tools(project: str, source: ToolSource, key: str) -> ToolAction
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failed } {
+    let observed = inspect_tools(project, source)?
+    expect(tool_approval(observed) == key, "stale toolchain approval")?
+    let stage = "$project/pending"
+    expect(link_missing(stage)?, "interrupted toolchain extraction")?
+    let action = tool_action(observed)
+    if action == .Current { return action }
+    let release = "$project/tools/blood-0.0.24"
+    extract_tools(source.archive, stage)?
+    expect(tool_hash("$stage/blood", 134217728)? == source.compiler &&
+        support_digest(stage)? == source.support, "unexpected extracted toolchain")?
+    expect(tool_approval(inspect_tools(project, source)?) == key, "toolchain changed while extracting")?
+    if action == .Install { std.sys.Fs.rename(stage, release)? }
+    else {
+        std.sys.Fs.rename("$stage/blood", "$release/blood")?
+        std.sys.Fs.remove_tree(stage)?
+    }
+    expect(tool_action(inspect_tools(project, source)?) == .Current, "toolchain publication unverified")?
+    action
+}
+
+priv fn refuse_tools(project: str, source: ToolSource, key: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failed } {
+    let refused = false
+    try {
+        let _ = apply_tools(project, source, key)?
+    } catch {
+        Failed { reason } => { expect(reason == "stale toolchain approval", reason)?; refused = true }
+        _ => ?
+    }
+    expect(refused && link_missing("$project/pending")?, "missed stale toolchain approval")?
+}
+
+priv fn toolchain_trial(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let archive = ".lab/compiler.tar.gz"
+    let reference = "$base/reference"
+    std.sys.write_text("$base/wrong", "wrong archive")?
+    let rejected = false
+    extract_tools("$base/wrong", reference) catch {
+        Failed { reason } => { expect(reason == "unapproved compiler archive", reason)?; rejected = true }
+        _ => ?
+    }
+    expect(rejected && link_missing(reference)?, "unapproved archive reached extraction")?
+    extract_tools(archive, reference)?
+    let source = ToolSource { archive: archive.clone(), compiler: tool_hash("$reference/blood", 134217728)?,
+        support: support_digest(reference)? }
+    let north = "$base/north"
+    let south = "$base/south"
+    for project in [north.clone(), south.clone()] {
+        std.sys.Fs.create_dir_mode(project, 448)?
+        std.sys.Fs.create_dir_mode("$project/tools", 448)?
+    }
+    let install = tool_approval(inspect_tools(north, source)?)
+    refuse_tools(south, source, install)?
+    for (project, message) in [(north.clone(), "north"), (south.clone(), "south")] {
+        let key = tool_approval(inspect_tools(project, source)?)
+        expect(apply_tools(project, source, key)? == .Install, "expected toolchain install")?
+        let saved = std.sys.Fs.lstat("$project/tools/blood-0.0.24/blood")?
+        let repeat = tool_approval(inspect_tools(project, source)?)
+        expect(apply_tools(project, source, repeat)? == .Current &&
+            std.sys.Fs.lstat("$project/tools/blood-0.0.24/blood")? == saved, "toolchain repeat rewrote compiler")?
+        local_toolchain_build(project, message)?
+    }
+    let peer = "$south/tools/blood-0.0.24/blood"
+    let target = "$north/tools/blood-0.0.24/blood"
+    let saved = std.sys.Fs.lstat(peer)?
+    let products = workspace_products("$south/workspace")?
+    expect(saved.file_id() != std.sys.Fs.lstat(target)?.file_id(), "shared compiler file")?
+    let old = tool_approval(inspect_tools(north, source)?)
+    let extra = "$north/tools/blood-0.0.24/unexpected"
+    std.sys.write_text(extra, "review")?
+    let planted = read_file(extra, "review")?
+    let review = false
+    try {
+        let _ = apply_tools(north, source, old)?
+    } catch {
+        Failed { reason } => { expect(reason == "toolchain support files need review", reason)?; review = true }
+        _ => ?
+    }
+    expect(review && read_file(extra, "review")? == planted && link_missing("$north/pending")?,
+        "unexpected support file was not preserved")?
+    std.sys.Fs.remove(extra)?
+    std.sys.write_text("$north/drift", "incorrect compiler")?
+    {
+        let fd = std.sys.Fs.open("$north/drift", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 448)?
+    }
+    std.sys.Fs.rename("$north/drift", target)?
+    let drift = std.sys.Fs.lstat(target)?
+    refuse_tools(north, source, old)?
+    expect(std.sys.Fs.lstat(target)? == drift && std.sys.Fs.read_text(target)? == "incorrect compiler",
+        "stale approval changed compiler")?
+    let repair = inspect_tools(north, source)?
+    expect(tool_action(repair) == .Repair && apply_tools(north, source, tool_approval(repair))? == .Repair,
+        "expected compiler repair")?
+    local_toolchain_rebuild(north, "north")?
+    expect(tool_action(inspect_tools(south, source)?) == .Current && std.sys.Fs.lstat(peer)? == saved &&
+        workspace_products("$south/workspace")? == products, "peer toolchain or build changed")?
+}
+
+pub fn toolchain_lab.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    provide { std.sys.Host, std.os.Libc } {
+        let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown uid" } }
+        expect(uid != 0, "expected unprivileged builder")?
+        let base = ".lab/toolchain-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        let identity = directory(base)?
+        std.sys.Stdio.eprintln("project toolchain evidence on failure: $base")
+        toolchain_trial(base) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+        expect(directory(base)?.file_id() == identity.file_id(), "toolchain root replaced")?
+        std.sys.Fs.remove_tree(base)?
+        expect(link_missing(base)?, "toolchain residue")?
+        std.sys.Stdio.write_out("project toolchains: wrong archive, support drift, cross-project and stale approvals refused; separate builds, repeat, repair and peer isolation verified; fixture removed\n")?
+    }
+}

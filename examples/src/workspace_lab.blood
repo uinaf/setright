@@ -7,10 +7,10 @@ priv fn smoke_source(message: str) -> str {
     "namespace smoke\npub fn main() fails { std.sys.IoError } {\n    provide { std.sys.Host } { std.sys.Stdio.write_out(\"$message\\n\")? }\n}\n"
 }
 
-priv fn build_smoke(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+priv fn build_smoke(root: str, compiler: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, Failed } {
     let cwd = std.sys.Fs.resolve(root)?
-    let cmd = std.sys.command(std.sys.Fs.resolve(".lab/compiler/blood")?)
+    let cmd = std.sys.command(std.sys.Fs.resolve(compiler)?)
     cmd.cwd = cwd.clone()
     cmd.env = .Some(["HOME=$cwd-home", "TMPDIR=$cwd-home/tmp", "PATH=/usr/lib/llvm-18/bin:/usr/lib/llvm-16/bin:/usr/bin:/bin"])
     cmd.args = ["--db", "store/db", "build", "-o", "output/bin/hello"]
@@ -29,15 +29,24 @@ priv fn ready_program(program: str, label: str) -> bool
     output == "ready\n"
 }
 
-priv fn workspace_trial(root: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
-    let order = slot_order([
+priv fn workspace_order() -> Vec<str> fails { InvalidProfile } {
+    slot_order([
         Slot { name: "src", r#requires: ["store", "output"] },
         Slot { name: "output", r#requires: ["store"] },
         Slot { name: "store" }
     ])?
-    let text = smoke_source("ready")
+}
+
+priv fn workspace_home(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Blood requires the object cache to live outside its package checkout.
+    std.sys.Fs.create_dir_mode("$root-home", 448)?
+    std.sys.Fs.create_dir_mode("$root-home/tmp", 448)?
+}
+
+priv fn workspace_trial(root: str, order: Vec<str>, compiler: str, message: str) -> std.sys.Stat
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let text = smoke_source(message)
     let source = std.json.encode(SmokeSource { kind: "file", name: "main.blood", mode: "0400", text: text.clone() })
     std.sys.Fs.create_dir_mode(root, 448)?
     let identity = directory(root)?
@@ -54,17 +63,66 @@ priv fn workspace_trial(root: str)
     }
     let _ = workspace_batch(root, order, .Publish, initial)?
     let saved = workspace_source(root, text)?
-    // Blood requires the object cache to live outside its package checkout.
-    std.sys.Fs.create_dir_mode("$root-home", 448)?
-    std.sys.Fs.create_dir_mode("$root-home/tmp", 448)?
+    workspace_home(root)?
     std.sys.write_text("$root/package.blood", "Package { name: \"smoke\", toolchain: \"0.0.24\", entry: \"smoke.main\", caps: [.Stdio] }\n")?
-    build_smoke(root)?
-    let program = "$root/output/bin/hello"
-    expect(ready_program(program, "first build")?, "wrong first program")?
+    checked_build(root, compiler, message)?
     let products = workspace_products(root)?
     let key = workspace_batch(root, order, .Verify, "")?
     let _ = workspace_batch(root, order, .Repeat, key)?
     expect(workspace_source(root, text)? == saved && workspace_products(root)? == products, "repeat changed workspace")?
+    move identity
+}
+
+priv fn checked_build(root: str, compiler: str, message: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    build_smoke(root, compiler)?
+    let program = "$root/output/bin/hello"
+    if message == "ready" {
+        expect(ready_program(program, "first build")?, "wrong first program")?
+    } else {
+        expect(capture(program, [], "workspace build")? == "$message\n", "wrong program: $program")?
+    }
+}
+
+priv fn local_compiler(project: str, message: str) -> str fails { Failed } {
+    expect(message == "north" || message == "south", "unknown project smoke message")?
+    "$project/tools/blood-0.0.24/blood"
+}
+
+fn local_toolchain_build(project: str, message: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let compiler = local_compiler(project, message)?
+    let _ = workspace_trial("$project/workspace", workspace_order()?, compiler, message)?
+}
+
+fn local_toolchain_rebuild(project: str, message: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let compiler = local_compiler(project, message)?
+    let root = "$project/workspace"
+    let order = workspace_order()?
+    let _ = workspace_batch(root, order, .Verify, "")?
+    let _ = workspace_source(root, smoke_source(message))?
+    std.sys.Fs.remove("$root/output/bin/hello")?
+    std.sys.Fs.remove_tree("$root/store/db")?
+    std.sys.Fs.create_dir_mode("$root/store/db", 448)?
+    std.sys.Fs.remove_tree("$root-home")?
+    workspace_home(root)?
+    checked_build(root, compiler, message)?
+    let _ = workspace_products(root)?
+    let _ = workspace_batch(root, order, .Verify, "")?
+}
+
+priv fn staged_workspace_trial(root: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let order = workspace_order()?
+    let text = smoke_source("ready")
+    let compiler = ".lab/compiler/blood"
+    let identity = workspace_trial(root, order, compiler, "ready")?
+    let program = "$root/output/bin/hello"
 
     // Plant a different valid program; its successful exit alone must not pass.
     let wrong = smoke_source("wrong")
@@ -76,7 +134,7 @@ priv fn workspace_trial(root: str)
     }
     std.sys.Fs.rename("$root/src/replacement", "$root/src/main.blood")?
     let _ = workspace_source(root, wrong)?
-    build_smoke(root)?
+    build_smoke(root, compiler)?
     expect(!ready_program(program, "incorrect build")?, "missed incorrect program")?
     let drifted = workspace_products(root)?
     let repair = workspace_batch(root, order, .Preview, "", true)?
@@ -84,7 +142,7 @@ priv fn workspace_trial(root: str)
     let _ = workspace_source(root, text)?
     expect(workspace_products(root)? == drifted, "repair changed compiler products")?
     expect(!ready_program(program, "before rebuild")?, "repair replaced the built program")?
-    build_smoke(root)?
+    build_smoke(root, compiler)?
     expect(ready_program(program, "repaired build")?, "wrong repaired program")?
     expect(directory(root)?.file_id() == identity.file_id(), "workspace replaced")?
     std.sys.Fs.remove_tree("$root-home")?
@@ -96,7 +154,7 @@ pub fn workspace_lab.main() fails { std.sys.IoError, std.Malformed, Failed, Inva
     provide { std.sys.Host } {
         let root = ".lab/workspace-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
         std.sys.Stdio.eprintln("developer workspace evidence on failure: $root")
-        workspace_trial(root) catch {
+        staged_workspace_trial(root) catch {
             Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
             _ => ?
         }
