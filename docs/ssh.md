@@ -425,7 +425,23 @@ uses pipelining and a persistent SSH connection. Mitogen runs both Ansible
 tasks in one session. pyinfra uses one `files.sync` operation.
 
 Docker checks bytes, owner, permissions and identity for creation, repeat
-and content repair. The judge rejects stale bytes before each repair.
+and content repair. After the mode check, the judge removes `data/cache`
+and `web/worker.conf` and discards the reply to their recreation. Setright runs
+`remote plan` and `remote apply --plan` with the new fingerprint. Each
+other caller runs one command without Setright's approval step.
+
+Docker checks the recreated file and empty cache before the caller
+inspects the role. Setright runs a fresh `remote plan` and must report
+`current`. Ansible and Mitogen use `--check`, and pyinfra uses `--dry`.
+Each caller gets one inspection command. The judge reports
+command counts, SSH authentications and sessions separately for creation
+and inspection. It requires unchanged file and cache records across
+inspection, then replaces the file with identical bytes and permissions
+to check that a changed identity is detected. This simulates lost output
+after command completion. It does not interrupt SSH.
+
+The judge rejects stale bytes before each repair. A separate pyinfra dry run
+must flag the stale file on the expected host and leave it untouched.
 It counts SSH logins and sessions, then checks a separate Ansible run with
 reuse and pipelining disabled. Exclude permission drift from cost comparisons:
 Setright refuses a public file and the other tools repair it.

@@ -12,6 +12,34 @@ struct PyinfraResults { operations: Vec<PyinfraOperation>, totals: PyinfraTotals
 @derive(std.Json)
 struct PyinfraReply { results: PyinfraResults }
 
+@derive(std.Json)
+priv struct PyinfraPlanOperation { hosts_with_change: Vec<str>, hosts_with_conditional_change: Vec<str> }
+
+@derive(std.Json)
+priv struct PyinfraDryRun { plan: Vec<PyinfraPlanOperation>, results: std.json.Value }
+
+fn pyinfra_plan_matches(text: str, changes: Vec<str>) -> bool fails { Failed } {
+    let decoded: Option<PyinfraDryRun> = try std.json.decode(text)
+    let .Some(reply) = move decoded else { fail Failed { reason: "invalid pyinfra plan" } }
+    expect(reply.results is .Null && reply.plan.len() == 1, "pyinfra: expected one dry-run operation")?
+    let op = reply.plan[0]
+    op.hosts_with_change == changes && op.hosts_with_conditional_change.is_empty()
+}
+
+test "pyinfra dry run requires one operation without definite or conditional changes" {
+    let current = "{\"hosts_with_change\":[],\"hosts_with_conditional_change\":[]}"
+    let drift = "{\"plan\":[{\"hosts_with_change\":[\"127.0.0.1\"],\"hosts_with_conditional_change\":[]}],\"results\":null}"
+    assert pyinfra_plan_matches("{\"plan\":[$current],\"results\":null}", [])?
+    assert !pyinfra_plan_matches("{\"plan\":[$current],\"results\":null}", ["127.0.0.1"])?
+    assert !pyinfra_plan_matches(drift, [])?
+    assert pyinfra_plan_matches(drift, ["127.0.0.1"])?
+    assert !pyinfra_plan_matches("{\"plan\":[{\"hosts_with_change\":[],\"hosts_with_conditional_change\":[\"127.0.0.1\"]}],\"results\":null}", [])?
+    let empty: Option<bool> = try pyinfra_plan_matches("{\"plan\":[],\"results\":null}", [])
+    assert empty is .None
+    let applied: Option<bool> = try pyinfra_plan_matches("{\"plan\":[$current],\"results\":{}}", [])
+    assert applied is .None
+}
+
 priv fn pyinfra_changed(text: str) -> bool fails { Failed } {
     let decoded: Option<PyinfraReply> = try std.json.decode(text)
     let .Some(reply) = move decoded else { fail Failed { reason: "invalid pyinfra results" } }
@@ -31,7 +59,16 @@ priv fn pyinfra_changed(text: str) -> bool fails { Failed } {
 
 fn pyinfra(base: str, port: u64, changed: bool)
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let text = run_pyinfra_role(base, port, .Apply)?
+    let actual = pyinfra_changed(text)?
+    std.sys.Stdio.write_out("pyinfra: changed=$actual\n")?
+    expect(actual == changed, "pyinfra: expected changed=$changed")?
+}
+
+fn run_pyinfra_role(base: str, port: u64, run: RoleRun) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     expect(base.starts_with("/") && port > 1023 && port <= 65535, "invalid pyinfra fixture")?
+    let mode = if run == .Inspect { "--dry" } else { "--yes" }
     let cmd = std.sys.command("$base/tools/bin/pyinfra")
     cmd.cwd = "$base/home"
     cmd.env = .Some(["HOME=$base/home", "PATH=/usr/bin:/bin", "LANG=C.UTF-8"])
@@ -40,14 +77,13 @@ fn pyinfra(base: str, port: u64, changed: bool)
         "--ssh-key", "/dev/shm/setright/client", "--data", "ssh_config_file=$base/ssh_config",
         "--data", "ssh_known_hosts_file=$base/hosts", "--data", "ssh_strict_host_key_checking=yes",
         "--data", "ssh_allow_agent=false", "--data", "ssh_look_for_keys=false",
-        "--data", "ssh_forward_agent=false", "--yes", "--json"]
+        "--data", "ssh_forward_agent=false", mode, "--json"]
     cmd.timeout_ns = 30000000000
     let out = std.sys.run_bytes(cmd, 16384)?
     expect(out.status == .Code(0) && !out.timed_out && !out.truncated,
         "pyinfra: ${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr=${out.stderr.len()}")?
-    let actual = pyinfra_changed(std.text.from_utf8(out.stdout)?)?
-    std.sys.Stdio.write_out("pyinfra: changed=$actual\n")?
-    expect(actual == changed, "pyinfra: expected changed=$changed")?
+    if run == .Discard { return "" }
+    std.text.from_utf8(out.stdout)?
 }
 
 test "pyinfra distinguishes changed and current and rejects inconsistent results" {
