@@ -1,0 +1,126 @@
+namespace example
+
+priv fn exporter(base: str, name: str, wrong: bool) -> std.sys.IoChild
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let root = "$base/$name"
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.write_text("$root/receipts", "")?
+    let cmd = std.sys.command(std.sys.Fs.resolve(".lab/metrics")?)
+    cmd.cwd = std.sys.Fs.resolve(root)?
+    cmd.args = if wrong { [name.clone(), "wrong"] } else { [name.clone()] }
+    cmd.env = .Some([])
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+}
+
+priv fn announced(mut child: std.sys.IoChild) -> u64 fails { std.sys.IoError, std.Malformed, Failed } {
+    let bytes = std.bytes.Bytes.with_capacity(7)
+    while bytes.len() < 7 && !bytes.to_str()?.contains("\n") {
+        expect(child.read_stdout_within(mut bytes, 500_000_000)? > 0, "exporter exited")?
+    }
+    let line = bytes.to_str()?
+    let parsed: Option<u64> = try std.num.parse_u64(line.split("\n")[0])
+    let .Some(port) = parsed else { fail Failed { reason: "missing port" } }
+    expect(port >= 1024 && port <= 65535 && line == "$port\n", "invalid port")?
+    port
+}
+
+@derive(Copy)
+priv struct Exporters { one: u64, two: u64 }
+
+@derive(Copy, Eq)
+priv enum ScrapePhase { Both, Moved, Empty }
+
+priv fn consume(root: str, ports: Exporters, phase: ScrapePhase)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let raw = stable_input_text("$root/targets.json")?
+    let group = if phase == .Both { "blue" } else { "green" }
+    let one = "{\"targets\":[\"127.0.0.1:${ports.one}\"],\"labels\":{\"instance\":\"one\",\"group\":\"$group\"}}"
+    let two = "{\"targets\":[\"127.0.0.1:${ports.two}\"],\"labels\":{\"instance\":\"two\",\"group\":\"blue\"}}"
+    // Validate the entire canonical list before contacting even the first listener.
+    let expected = match phase { .Both => "[$two,$one]", .Moved => "[$one]", .Empty => "[]" }
+    expect(raw == expected, "unexpected discovery membership")?
+    if raw == "[]" { return }
+    if raw == "[$two,$one]" { scrape_sample(ports.two.to_u16(), "two")? }
+    scrape_sample(ports.one.to_u16(), "one")?
+}
+
+priv fn receipts(base: str, one: str, two: str) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(std.sys.Fs.read_text("$base/one/receipts")? == one &&
+        std.sys.Fs.read_text("$base/two/receipts")? == two, "unexpected scrape counts")?
+}
+
+priv fn exercise_scrapes(base: str, ports: Exporters)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let root = "$base/discovery"
+    let defaults = MonitorDefaults { port: 9300, enabled: true }
+    let _ = prepare_discovery(root, discovery_inventory("blue", true, ports.one, ports.two), defaults)?
+    let path = "$root/targets.json"
+    for bad in ["[", "[{\"targets\":[\"127.0.0.1:1\"],\"labels\":{\"instance\":\"one\",\"group\":\"green\"}}]"] {
+        std.sys.write_text(path, bad)?
+        let rejected = try { consume(root, ports, .Moved)?; false } catch {
+            Failed { reason } => reason == "unexpected discovery membership"
+            _ => ?
+        }
+        expect(rejected, "accepted invalid targets")?
+        std.sys.Fs.remove(path)?
+    }
+    receipts(base, "", "")?
+    step(root, .Publish, "missing")?
+    consume(root, ports, .Both)?
+    receipts(base, "r", "r")?
+    let moved = discovery_inventory("green", false, ports.one, ports.two)
+    std.sys.write_text("$root/desired.json", render_discovery(moved, defaults)?.declaration)?
+    step(root, .LoseOutput, "file")?
+    step(root, .Verify, "file")?
+    consume(root, ports, .Moved)?
+    receipts(base, "rr", "r")?
+    let off = MonitorDefaults { port: 9300, enabled: false }
+    std.sys.write_text("$root/desired.json", render_discovery(moved, off)?.declaration)?
+    step(root, .Publish, "file")?
+    consume(root, ports, .Empty)?
+    receipts(base, "rr", "r")?
+}
+
+priv fn scrape_trial(base: str, wrong: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let one = exporter(base, "one", wrong)?
+    defer one.abort()
+    let two = exporter(base, "two", false)?
+    defer two.abort()
+    let ports = Exporters { one: announced(mut one)?, two: announced(mut two)? }
+    let result = try { exercise_scrapes(base, ports)?; "" } catch {
+        Failed { reason } => reason.clone()
+        _ => ?
+    }
+    one.close_stdin()
+    two.close_stdin()
+    expect(one.wait_within(2_000_000_000)? == .Some(.Code(0)) &&
+        two.wait_within(2_000_000_000)? == .Some(.Code(0)), "exporter exit")?
+    scrape_closed(ports.one.to_u16())?
+    scrape_closed(ports.two.to_u16())?
+    std.sys.Stdio.eprintln("both exporters exited; both ports refused")
+    expect(result == "", result)?
+    receipts(base, "rr", "r")?
+}
+
+pub fn scrape_lab.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        expect(args.is_empty() || args == ["wrong"], "expected [wrong]")?
+        let base = ".lab/scrape-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        std.sys.Stdio.eprintln("scrape evidence: $base")
+        scrape_trial(base, !args.is_empty()) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
+            _ => ?
+        }
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.eprintln("scrapes one/two: 1/1 -> 2/1 after lost reply -> 2/1 disabled")
+    }
+}

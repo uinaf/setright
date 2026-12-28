@@ -1,0 +1,74 @@
+namespace worker
+
+pub fn metrics.main() fails { std.sys.IoError, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        let end = std.sys.Clock.now() + 30_000_000_000
+        let args = std.os.args()
+        require(args.len() == 1 || (args.len() == 2 && args[1] == "wrong"), "one | two [wrong]")?
+        require(args[0] == "one" || args[0] == "two", "expected one or two")?
+        if !owned(0)? { return }
+
+        let expected = "GET /metrics HTTP/1.0\r\n\r\n"
+        let response = std.bytes.Bytes.with_capacity(128)
+        response.push_str("HTTP/1.0 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\r\n")
+        if (args[0] == "one") == (args.len() == 1) {
+            response.push_str("setright_fixture_info{instance=\"one\"} 1\n")
+        } else {
+            response.push_str("setright_fixture_info{instance=\"two\"} 1\n")
+        }
+
+        let before = std.sys.Fs.lstat("receipts")?
+        require(before.kind == .File && before.nlink == 1, "invalid receipts")?
+        let receipts = std.sys.Fs.open("receipts", .Append)?
+        defer std.sys.Fs.close(move receipts)?
+        require(std.sys.Fs.stat_fd(receipts)?.file_id() == before.file_id(), "receipts changed")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.Stdio.write_out("$port\n")?
+
+        while std.sys.Clock.now() < end && owned(0)? {
+            let client = std.sys.Net.accept_nonblocking(listener) catch {
+                e => {
+                    if e.kind != .WouldBlock { fail e }
+                    if !owned(2_000_000)? { return }
+                    continue
+                }
+            }
+            defer std.sys.Net.close_quiet(move client)
+            std.sys.Fs.write_all(receipts, b"r")?
+            std.sys.Net.set_nonblocking(client, true)?
+            let deadline = std.sys.Clock.now() + 500_000_000
+            // Read one extra byte to reject trailing data without waiting for EOF.
+            let limit = expected.len() + 1
+            let request = std.bytes.Bytes.with_capacity(limit)
+            while std.sys.Clock.now() < deadline && std.sys.Clock.now() < end {
+                if !owned(0)? { return }
+                let n = std.sys.Net.recv_upto(client, mut request, limit - request.len()) catch {
+                    e => {
+                        if e.kind == (.Other { code: std.os.ECONNRESET }) { break }
+                        if e.kind != .WouldBlock { fail e }
+                        if !owned(1_000_000)? { return }
+                        continue
+                    }
+                }
+                if n == 0 || request.len() > expected.len() { break }
+                if request.len() < expected.len() { continue }
+                let text: Option<str> = try request.to_str()
+                let .Some(line) = move text else { break }
+                if line == expected {
+                    std.sys.Net.send(client, response.view_of()) catch {
+                        e => {
+                            if e.kind == .BrokenPipe || e.kind == .WouldBlock || e.kind == (.Other { code: std.os.ECONNRESET }) {
+                                break
+                            }
+                            fail e
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+}
