@@ -1,11 +1,14 @@
 namespace example
 
-struct TimerGrant { job: str, program: str }
-struct TimerPlan { job: str, program: str, delay_seconds: u64 }
+struct TimerGrant { job: str, program: str, recurring: bool = false }
+struct TimerPlan { job: str, program: str, delay_seconds: u64, interval_seconds: u64 = 0 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct TimerRequest { job: str, delay_seconds: u64 }
+priv struct TimerRequest {
+    job: str, delay_seconds: u64,
+    @std.Json(omit_empty) interval_seconds: std.FieldPatch<u64> = .Unchanged
+}
 
 priv fn timer_name(name: str) -> bool {
     if name.is_empty() || name.len() > 32 { return false }
@@ -22,6 +25,14 @@ fn timer_plan(request: str, grants: Vec<TimerGrant>) -> Option<TimerPlan> {
     let decoded: Option<TimerRequest> = try std.json.decode(request)
     let .Some(want) = move decoded else { return .None }
     if !timer_name(want.job) || want.delay_seconds < 1 || want.delay_seconds > 60 { return .None }
+    let interval: u64 = match want.interval_seconds {
+        .Unchanged => 0
+        .Set(seconds) => {
+            if seconds < 2 || seconds > 60 { return .None }
+            seconds
+        }
+        _ => return .None
+    }
 
     let jobs: Vec<str> = []
     let plan: Option<TimerPlan> = .None
@@ -29,8 +40,10 @@ fn timer_plan(request: str, grants: Vec<TimerGrant>) -> Option<TimerPlan> {
         if !timer_name(grant.job) || !timer_name(grant.program) || jobs.contains(grant.job) { return .None }
         jobs.push(grant.job.clone())
         if grant.job == want.job {
+            if interval != 0 && !grant.recurring { return .None }
             plan = .Some(TimerPlan {
-                job: grant.job.clone(), program: grant.program.clone(), delay_seconds: want.delay_seconds
+                job: grant.job.clone(), program: grant.program.clone(),
+                delay_seconds: want.delay_seconds, interval_seconds: interval
             })
         }
     }
@@ -44,6 +57,29 @@ test "only the operator can remap a timer job" {
     let second = timer_plan(request, [TimerGrant { job: "clean-1", program: "worker-b" }])
     assert second is .Some(b) && b.program == "worker-b"
     assert timer_plan(request, [TimerGrant { job: "other", program: "clean-1" }]) is .None
+}
+
+test "only the matching job grant can allow recurrence" {
+    let grants: Vec<TimerGrant> = [
+        TimerGrant { job: "b", program: "x", recurring: true },
+        TimerGrant { job: "a", program: "x" }
+    ]
+    assert timer_plan(r#"{"job":"a","delay_seconds":1,"interval_seconds":2}"#, grants) is .None
+    assert timer_plan(r#"{"job":"a","delay_seconds":1,"recurring":true,"interval_seconds":2}"#, grants) is .None
+    assert timer_plan(r#"{"job":"a","delay_seconds":1}"#, grants) is .Some(a) && a.interval_seconds == 0
+    assert timer_plan(r#"{"job":"b","delay_seconds":1}"#, grants) is .Some(b) && b.interval_seconds == 0
+}
+
+test "approved timer intervals require one integer from 2 through 60 when present" {
+    let grants: Vec<TimerGrant> = [TimerGrant { job: "a", program: "x", recurring: true }]
+    let low = timer_plan(r#"{"job":"a","delay_seconds":60,"interval_seconds":2}"#, grants)
+    assert low is .Some(a) && a.delay_seconds == 60 && a.interval_seconds == 2
+    let high = timer_plan(r#"{"job":"a","delay_seconds":1,"interval_seconds":60}"#, grants)
+    assert high is .Some(b) && b.delay_seconds == 1 && b.interval_seconds == 60
+    for bad in ["null", "0", "1", "61", "-2", "2.5", "\"2\"", "true"] {
+        assert timer_plan("{\"job\":\"a\",\"delay_seconds\":1,\"interval_seconds\":$bad}", grants) is .None
+    }
+    assert timer_plan(r#"{"job":"a","delay_seconds":1,"interval_seconds":2,"interval_seconds":2}"#, grants) is .None
 }
 
 test "timer requests require exactly one job and one integer delay" {

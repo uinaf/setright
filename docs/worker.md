@@ -146,6 +146,10 @@ The [timer planner](../examples/src/timer_policy.blood) accepts a logical job
 and a delay of 1–60 seconds, for example `{"job":"inventory","delay_seconds":1}`.
 Only the operator supplies the program name. The [trial](../examples/src/timer_lab.blood)
 maps `inventory` to a byte counter and `archive` to a file copier.
+The request `{"job":"cycle","delay_seconds":1,"interval_seconds":2}`
+asks for a first run after one second and another two seconds after each
+completion. The matching operator grant must allow recurrence. The lab
+accepts intervals of 2–60 seconds. Omit the interval for a single run.
 
 From a disposable checkout with `.lab/setright` built, verify publication
 without contacting a service manager:
@@ -153,8 +157,9 @@ without contacting a service manager:
 ```sh
 (cd examples && blood --db ../.lab/example-store build count_job.main -o ../.lab/count-job)
 (cd examples && blood --db ../.lab/example-store build copy_job.main -o ../.lab/copy-job)
+(cd examples && blood --db ../.lab/example-store build cycle_job.main -o ../.lab/cycle-job)
 (cd examples && blood --db ../.lab/example-store build timer_lab.main -o ../.lab/timer-lab)
-chmod 700 .lab/count-job .lab/copy-job
+chmod 700 .lab/count-job .lab/copy-job .lab/cycle-job
 .lab/timer-lab offline
 ```
 
@@ -170,8 +175,13 @@ unit file or input. It checks the timer trigger, manager result and job
 receipt. Separate controls change the input after linking, discard start
 confirmation before a 30-second timer fires and supply empty input to the
 counter to trigger a failure. Cleanup unloads the units and removes their
-runtime links. The trial covers one-shot jobs only. It never enables a
-schedule at login or tests recovery after controller death.
+runtime links.
+
+For `cycle`, the trial checks two manager trigger times and two distinct
+receipts. It stops the timer while leaving the job available, waits past
+the next interval and checks both receipts again. A third receipt fails
+the trial. The trial never enables a schedule at login or tests recovery
+after controller death.
 
 ## Check a transient systemd service
 
