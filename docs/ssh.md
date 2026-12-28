@@ -102,7 +102,11 @@ membership and worker declarations from [one inventory](../examples/src/ssh_inve
 before installing any runners. It writes `.lab/fleet/inventory.json` with mode
 `0600` under a `0700` directory and prepares each host under `.lab/NAME`.
 SSH ports and host keys stay separate. The fixture reserves `fleet` for the
-inventory directory. List one to six hosts. Use `all`, `host:NAME` or `group:NAME`:
+inventory directory. Before writing, it checks that `fleet` and every proposed
+host path are vacant. Even a dangling symlink blocks preparation. Use one writer
+and preserve the root if a later write fails.
+
+List one to six hosts. Use `all`, `host:NAME` or `group:NAME`:
 
 ```sh
 .lab/remote-rollout plan group:web
