@@ -48,9 +48,73 @@ jobs:
           .lab/workspace-lab
           (cd examples && blood --db ../.lab/example-store build toolchain_lab.main -o ../.lab/toolchain-lab)
           .lab/toolchain-lab /usr/lib/llvm-16/bin 16 16
+          (cd examples && blood --db ../.lab/example-store build account_lab.main -o ../.lab/account-lab)
           BUILD
           if compgen -G '.lab/workspace-[0-9]*'; then exit 1; fi
           if compgen -G '.lab/toolchain-[0-9]*'; then exit 1; fi
+      - name: Build and repair as two private Debian users
+        shell: bash
+        run: |
+          set -eu
+          box=$(docker run -d --network none --security-opt no-new-privileges setright-workspace sleep 600)
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            for user in north south; do
+              if docker exec "$box" id "$user" >/dev/null 2>&1; then
+                archive="$RUNNER_TEMP/account-$user.tar"
+                docker exec --user "$user" "$box" tar -C "/home/$user" \
+                  --exclude=./.lab/project/tools --exclude=./.lab/batch -cf - . \
+                  > "$archive" && tar -tf "$archive" >/dev/null || status=1
+              fi
+            done
+            for user in north south; do
+              if docker exec "$box" id "$user" >/dev/null 2>&1; then
+                docker exec "$box" /usr/sbin/userdel -r "$user" || status=1
+              fi
+              docker exec "$box" sh -ec 'if getent passwd "$1"; then exit 1; fi
+                test ! -e "/home/$1" && test ! -L "/home/$1"' sh "$user" || status=1
+            done
+            docker stop -t 2 "$box" && docker rm "$box" || status=1
+            if (( status == 0 )); then
+              echo 'Both accounts, homes and container removed'
+              rm -f "$RUNNER_TEMP"/account-{north,south}.tar
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          for file in compiler.tar.gz batch account-lab; do
+            docker cp ".lab/$file" "$box:/trial/$file"
+          done
+          docker exec "$box" chmod 555 /trial/batch /trial/account-lab
+          docker exec "$box" chmod 444 /trial/compiler.tar.gz
+          for user in north south; do
+            docker exec "$box" /usr/sbin/useradd -m -K HOME_MODE=0700 -s /usr/sbin/nologin "$user"
+            docker exec --user "$user" -w "/home/$user" "$box" sh -ec '
+              test "$(id -u)" -ne 0
+              umask 077
+              mkdir -p .lab/project/tools
+              install -m 700 /trial/batch .lab/batch'
+          done
+          trial() {
+            docker exec --user "$1" -e HOME="/home/$1" -w "/home/$1" "$box" \
+              /trial/account-lab "$2" "$1" "${@:3}"
+          }
+          trial north build
+          trial south build
+          trial north boundary
+          trial south boundary
+          for owner in north south; do
+            peer=north
+            if [[ "$owner" == north ]]; then peer=south; fi
+            trial "$peer" witness > "$RUNNER_TEMP/account-$peer-before.json"
+            trial "$owner" repair | tee "$RUNNER_TEMP/account-$owner-repair.log"
+            trial "$peer" unchanged "$(cat "$RUNNER_TEMP/account-$peer-before.json")" \
+              | tee "$RUNNER_TEMP/account-$peer-after.log"
+          done
+          trial north boundary
+          trial south boundary
       - name: Record failed project toolchain metadata
         if: failure()
         run: |
@@ -71,6 +135,10 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: workspace-debian12-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/workspace.tar
+          path: |
+            ${{ runner.temp }}/workspace.tar
+            ${{ runner.temp }}/account-*.tar
+            ${{ runner.temp }}/account-*.json
+            ${{ runner.temp }}/account-*.log
           if-no-files-found: ignore
           retention-days: 1
