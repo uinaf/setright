@@ -354,19 +354,34 @@ priv fn cleanup_survivor(saved: PublishedSchedule, approval: str)
     schedule_absent(saved)?
 }
 
-priv fn controller_death(saved: PublishedSchedule, ticket: str)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed, Failed } {
-    schedule_absent(saved)?
+priv fn cut_controller(ticket: str)
+    needs { std.sys.Process } fails { std.sys.IoError, Failed } {
     let cmd = std.sys.command(".lab/timer-lab")
     cmd.args = ["cut", "survive", ticket.clone()]
     cmd.env = .Some(["GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted"])
     cmd.timeout_ns = 20_000_000_000
-    let start = std.sys.Clock.now()
     let out = std.sys.run_bytes(cmd, 8192)?
+    let diagnostic: Option<str> = try std.text.from_utf8(out.stderr)
+    let .Some(message) = move diagnostic else { fail Failed { reason: "invalid UTF-8 in controller stderr" } }
     expect(out.status == .Signal(9) && !out.timed_out && !out.truncated &&
         out.stdout.is_empty() && out.stderr.is_empty(),
-        "controller exit ${out.status} timeout=${out.timed_out} truncated=${out.truncated} stdout=${out.stdout.len()} stderr=${out.stderr.len()}")?
+        "controller exit ${out.status} timeout=${out.timed_out} truncated=${out.truncated} stdout=${out.stdout.len()} stderr=${std.json.encode(message)}")?
+}
+
+priv fn controller_death(saved: PublishedSchedule, ticket: TimerApproval)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    schedule_absent(saved)?
+    let stale = TimerApproval { stem: ticket.stem.clone(), key: "stale" }
+    let diagnosed = false
+    cut_controller(std.json.encode(stale)) catch {
+        Failed { reason } => { expect(reason.contains("unapproved schedule"), reason)?; diagnosed = true }
+        _ => ?
+    }
+    expect(diagnosed, "missed child approval failure")?
+    schedule_absent(saved)?
+    let start = std.sys.Clock.now()
+    cut_controller(std.json.encode(ticket))?
     let id = surviving_timer(saved)?
     let receipt = verify_survivor(saved, id, start)?
     schedule_absent(saved)?
@@ -411,9 +426,9 @@ priv fn timer_control(saved: PublishedSchedule, key: str, control: TimerControl,
     std.sys.Stdio.write_out("timer control: $reason_wanted; no receipt, both units unloaded\n")?
 }
 
-pub fn timer_lab.main() fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
-    provide { std.sys.Host, std.os.Libc } {
-        let args = std.os.args()
+priv fn timer_trial(args: Vec<str>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Random, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
         let cut = args.len() == 3 && args[0] == "cut" && args[1] == "survive"
         let activate = cut || (args.len() == 3 && args[0] == "activate")
         let offline = args == ["offline"]
@@ -459,10 +474,7 @@ pub fn timer_lab.main() fails { std.sys.IoError, std.Malformed, std.os.Errno, Fa
             if offline && saved.interval != 0 { extra_cycle_control(saved)? }
             if activate {
                 if plan.job == "survive" {
-                    controller_death(saved, args[2]) catch {
-                        Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
-                        _ => ?
-                    }
+                    controller_death(saved, approval)?
                 } else if plan.job == "cancel" {
                     timer_control(saved, key, .AfterLink, "wrong bytes: ${saved.work}/input")?
                     timer_control(saved, key, .LostStart, "planted lost start confirmation")?
@@ -470,10 +482,7 @@ pub fn timer_lab.main() fails { std.sys.IoError, std.Malformed, std.os.Errno, Fa
                     timer_control(saved, key, .Normal, "scheduled job failed: exit-code 1")?
                 } else {
                     let expected = if plan.job == "inventory" { "7\n" } else { "harbor\n" }
-                    run_schedule(saved, approval.key, expected, true) catch {
-                        Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
-                        _ => ?
-                    }
+                    run_schedule(saved, approval.key, expected, true)?
                     schedule_absent(saved)?
                     std.sys.Stdio.write_out("${plan.job}: timer triggered, receipt verified\n")?
                 }
@@ -484,6 +493,14 @@ pub fn timer_lab.main() fails { std.sys.IoError, std.Malformed, std.os.Errno, Fa
                 std.sys.Fs.list("$root/schedule")?.len() == 2, "unexpected schedule residue")?
             std.sys.Fs.remove_tree(root)?
             std.sys.Stdio.write_out("${plan.job}: stale activation refused, cleanup verified\n")?
+        }
+}
+
+pub fn timer_lab.main() fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        timer_trial(std.os.args()) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
         }
     }
 }
