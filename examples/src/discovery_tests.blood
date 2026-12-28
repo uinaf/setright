@@ -1,0 +1,264 @@
+namespace example
+
+priv fn discovery_refused(input: WorkerInventory, defaults: MonitorDefaults) -> bool {
+    let result: Option<Discovery> = try render_discovery(input, defaults)
+    result is .None
+}
+
+priv fn ordinary_inventory() -> WorkerInventory {
+    WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [
+            WorkerGroup { name: "blue", settings: Settings { workers: .Some(4) } },
+            WorkerGroup { name: "green", monitor: MonitorSettings { port: .Some(9102) } }
+        ],
+        hosts: [
+            WorkerHost {
+                name: "one", group: "blue", settings: Settings { workers: .Some(2) },
+                monitor: MonitorSettings { port: .Some(9101) }
+            },
+            WorkerHost { name: "two", group: "green" },
+            WorkerHost {
+                name: "three", group: "blue", settings: Settings { port: .Some(9090) },
+                monitor: MonitorSettings { port: .Some(9103) }
+            }
+        ]
+    }
+}
+
+test "discovery rejects invalid exporter port defaults even when disabled" {
+    for defaults in [
+        MonitorDefaults { port: 0, enabled: true },
+        MonitorDefaults { port: 65536, enabled: true },
+        MonitorDefaults { port: 0, enabled: false },
+        MonitorDefaults { port: 65536, enabled: false }
+    ] {
+        let input = WorkerInventory {
+            defaults: Profile { port: 8080, workers: 2 },
+            groups: [WorkerGroup { name: "blue" }],
+            hosts: [WorkerHost { name: "one", group: "blue" }]
+        }
+        assert discovery_refused(input, defaults)
+    }
+    for port in [1u64, 65535] {
+        let input = WorkerInventory {
+            defaults: Profile { port: 8080, workers: 2 },
+            groups: [WorkerGroup { name: "blue" }],
+            hosts: [WorkerHost { name: "one", group: "blue" }]
+        }
+        let rendered = render_discovery(input, MonitorDefaults { port: port, enabled: true })?
+        assert rendered.declaration.contains("127.0.0.1:${port}")
+    }
+}
+
+test "discovery validates unused, shadowed and disabled monitor values" {
+    for port in [0u64, 65536] {
+        let unused = WorkerInventory {
+            defaults: Profile { port: 8080, workers: 2 },
+            groups: [
+                WorkerGroup { name: "blue" },
+                WorkerGroup {
+                    name: "unused",
+                    monitor: MonitorSettings { port: .Some(port), enabled: .Some(false) }
+                }
+            ],
+            hosts: [WorkerHost { name: "one", group: "blue" }]
+        }
+        assert discovery_refused(unused, MonitorDefaults { port: 9100, enabled: true })
+
+        let shadowed = WorkerInventory {
+            defaults: Profile { port: 8080, workers: 2 },
+            groups: [WorkerGroup { name: "blue", monitor: MonitorSettings { port: .Some(port) } }],
+            hosts: [
+                WorkerHost {
+                    name: "one", group: "blue",
+                    monitor: MonitorSettings { port: .Some(9200) }
+                }
+            ]
+        }
+        assert discovery_refused(shadowed, MonitorDefaults { port: 9100, enabled: true })
+
+        let disabled_host = WorkerInventory {
+            defaults: Profile { port: 8080, workers: 2 },
+            groups: [WorkerGroup { name: "blue" }],
+            hosts: [
+                WorkerHost {
+                    name: "one", group: "blue",
+                    monitor: MonitorSettings { port: .Some(port), enabled: .Some(false) }
+                }
+            ]
+        }
+        assert discovery_refused(disabled_host, MonitorDefaults { port: 9100, enabled: true })
+
+        let disabled_group = WorkerInventory {
+            defaults: Profile { port: 8080, workers: 2 },
+            groups: [
+                WorkerGroup {
+                    name: "blue",
+                    monitor: MonitorSettings { port: .Some(port), enabled: .Some(false) }
+                }
+            ],
+            hosts: [
+                WorkerHost {
+                    name: "one", group: "blue",
+                    monitor: MonitorSettings { enabled: .Some(false) }
+                }
+            ]
+        }
+        assert discovery_refused(disabled_group, MonitorDefaults { port: 9100, enabled: true })
+    }
+}
+
+test "discovery requires unique resolved ports including disabled hosts" {
+    let duplicate = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [WorkerGroup { name: "blue" }],
+        hosts: [
+            WorkerHost {
+                name: "one", group: "blue",
+                monitor: MonitorSettings { port: .Some(9200), enabled: .Some(false) }
+            },
+            WorkerHost {
+                name: "two", group: "blue",
+                monitor: MonitorSettings { port: .Some(9200), enabled: .Some(false) }
+            }
+        ]
+    }
+    assert discovery_refused(duplicate, MonitorDefaults { port: 9100, enabled: false })
+
+    let mixed = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [WorkerGroup { name: "blue" }],
+        hosts: [
+            WorkerHost {
+                name: "one", group: "blue",
+                monitor: MonitorSettings { port: .Some(9200), enabled: .Some(true) }
+            },
+            WorkerHost {
+                name: "two", group: "blue",
+                monitor: MonitorSettings { port: .Some(9200), enabled: .Some(false) }
+            }
+        ]
+    }
+    assert discovery_refused(mixed, MonitorDefaults { port: 9100, enabled: false })
+
+    let inherited = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [WorkerGroup { name: "blue" }],
+        hosts: [
+            WorkerHost { name: "one", group: "blue" },
+            WorkerHost { name: "two", group: "blue" }
+        ]
+    }
+    assert discovery_refused(inherited, MonitorDefaults { port: 9100, enabled: false })
+
+    let cross_level = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [
+            WorkerGroup { name: "blue", monitor: MonitorSettings { port: .Some(9200) } },
+            WorkerGroup { name: "green" }
+        ],
+        hosts: [
+            WorkerHost {
+                name: "one", group: "blue",
+                monitor: MonitorSettings { enabled: .Some(false) }
+            },
+            WorkerHost {
+                name: "two", group: "green",
+                monitor: MonitorSettings { port: .Some(9200), enabled: .Some(false) }
+            }
+        ]
+    }
+    assert discovery_refused(cross_level, MonitorDefaults { port: 9100, enabled: false })
+
+    let unique_disabled = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [WorkerGroup { name: "blue" }],
+        hosts: [
+            WorkerHost {
+                name: "one", group: "blue",
+                monitor: MonitorSettings { port: .Some(9200), enabled: .Some(false) }
+            },
+            WorkerHost {
+                name: "two", group: "blue",
+                monitor: MonitorSettings { port: .Some(9201), enabled: .Some(false) }
+            }
+        ]
+    }
+    let rendered = render_discovery(unique_disabled, MonitorDefaults { port: 9100, enabled: false })?
+    assert rendered.declaration == "{\"kind\":\"file\",\"name\":\"targets.json\",\"text\":\"[]\"}"
+}
+
+test "discovery preserves worker selection and role bytes" {
+    let baseline = render_inventory(ordinary_inventory())?
+    let discovery = render_discovery(ordinary_inventory(), MonitorDefaults { port: 9100, enabled: false })?
+    assert discovery.workers.selection == baseline.selection &&
+        discovery.workers.selection ==
+            "{\"hosts\":[{\"name\":\"one\",\"group\":\"blue\"},{\"name\":\"two\",\"group\":\"green\"},{\"name\":\"three\",\"group\":\"blue\"}]}"
+    assert discovery.workers.hosts.len() == baseline.hosts.len() && baseline.hosts.len() == 3
+    for i in 0u64..3 {
+        assert discovery.workers.hosts[i].name == baseline.hosts[i].name &&
+            discovery.workers.hosts[i].role.config == baseline.hosts[i].role.config &&
+            discovery.workers.hosts[i].role.cache == baseline.hosts[i].role.cache
+    }
+    assert discovery.workers.hosts[0].role.config ==
+        "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:8080\\nworkers=2\\n\"}"
+    assert discovery.workers.hosts[2].role.config ==
+        "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:9090\\nworkers=4\\n\"}"
+    assert discovery.declaration == "{\"kind\":\"file\",\"name\":\"targets.json\",\"text\":\"[]\"}"
+    assert discovery.declaration == monitoring([
+        MonitorHost { name: "one", group: "blue", port: 9101, enabled: false },
+        MonitorHost { name: "two", group: "green", port: 9102, enabled: false },
+        MonitorHost { name: "three", group: "blue", port: 9103, enabled: false }
+    ])?
+
+    let bad_workers = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [WorkerGroup { name: "blue" }],
+        hosts: [
+            WorkerHost {
+                name: "one", group: "missing",
+                monitor: MonitorSettings { port: .Some(9101) }
+            }
+        ]
+    }
+    assert discovery_refused(bad_workers, MonitorDefaults { port: 9100, enabled: false })
+}
+
+test "discovery resolves port and enabled independently at each level" {
+    let input = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [
+            WorkerGroup { name: "blue", monitor: MonitorSettings { port: .Some(9200) } },
+            WorkerGroup {
+                name: "green",
+                monitor: MonitorSettings { port: .Some(9210), enabled: .Some(false) }
+            },
+            WorkerGroup { name: "amber", monitor: MonitorSettings { enabled: .Some(false) } }
+        ],
+        hosts: [
+            WorkerHost { name: "one", group: "blue" },
+            WorkerHost {
+                name: "two", group: "blue",
+                monitor: MonitorSettings { port: .Some(9201) }
+            },
+            WorkerHost { name: "three", group: "green" },
+            WorkerHost {
+                name: "four", group: "green",
+                monitor: MonitorSettings { port: .Some(9211) }
+            },
+            WorkerHost {
+                name: "five", group: "amber",
+                monitor: MonitorSettings { enabled: .Some(true) }
+            }
+        ]
+    }
+    let discovery = render_discovery(input, MonitorDefaults { port: 9100, enabled: true })?
+    assert discovery.declaration ==
+        "{\"kind\":\"file\",\"name\":\"targets.json\",\"text\":\"[{\\\"targets\\\":[\\\"127.0.0.1:9200\\\"],\\\"labels\\\":{\\\"instance\\\":\\\"one\\\",\\\"group\\\":\\\"blue\\\"}},{\\\"targets\\\":[\\\"127.0.0.1:9201\\\"],\\\"labels\\\":{\\\"instance\\\":\\\"two\\\",\\\"group\\\":\\\"blue\\\"}},{\\\"targets\\\":[\\\"127.0.0.1:9100\\\"],\\\"labels\\\":{\\\"instance\\\":\\\"five\\\",\\\"group\\\":\\\"amber\\\"}}]\"}"
+    assert discovery.declaration == monitoring([
+        MonitorHost { name: "one", group: "blue", port: 9200, enabled: true },
+        MonitorHost { name: "two", group: "blue", port: 9201, enabled: true },
+        MonitorHost { name: "five", group: "amber", port: 9100, enabled: true }
+    ])?
+}

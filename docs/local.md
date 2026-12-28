@@ -26,6 +26,15 @@ reserve their names and ports. Disable all hosts to publish `[]`. Empty input
 is an error. The worker and monitoring templates both check the 65,536-byte
 declaration limit after JSON escaping.
 
+If you already have a `WorkerInventory`, use
+[`render_discovery`](../examples/src/discovery.blood) to produce the worker
+roles, selection and monitoring declaration from the same membership.
+Pass `MonitorDefaults { port: 9100, enabled: true }` and set `monitor` on
+groups or hosts. A host can override the exporter port and still inherit
+its group's enabled flag. Worker ports stay independent. Each loopback
+exporter needs a distinct port, even when disabled. Ordinary worker
+rendering ignores monitoring settings.
+
 Run the [file check](../examples/src/monitoring_lab.blood) in a disposable checkout:
 
 ```sh
