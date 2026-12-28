@@ -94,7 +94,8 @@ hosts before applying in order. A later refusal leaves completed work in place.
 `completed` counts verified hosts. For an attempted host, inspect `batch.steps`
 for partial writes. Unattempted hosts show only preflight data. Plan again after
 lost output. Stop and preserve the sandbox on `review`. This experiment manages
-files and directories only. It uses no network and starts no services.
+files, directories and [relative symlinks](cli.md#relative-links). It uses no
+network and starts no services.
 
 ### Change one host at a time
 
@@ -116,6 +117,14 @@ equal to `applied` count against the limit.
 the result, plan again and approve the new fingerprint before continuing.
 Changing or omitting the limit invalidates approval. A failure still stops
 the rollout immediately. This limit applies only to local rollouts.
+
+To run the [three-host check](../examples/src/waves.blood) after building
+`.lab/rollout`:
+
+```sh
+(cd examples && blood --db ../.lab/example-store build waves.main -o ../.lab/waves)
+.lab/waves
+```
 
 ### Interrupt a rollout
 
