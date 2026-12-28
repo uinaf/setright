@@ -207,6 +207,13 @@ fresh disposable target. Run `.lab/deb setup one` once inside the fixture,
 then `.lab/deb apply one 1 "$SHA256"` with the digest of `.lab/v1.deb`.
 Use version `2` and its digest to upgrade. `.lab/deb remove one` purges it.
 
+Before contacting a host, the controller checks the local runner and any
+archives the command needs. Each must be a regular file you own with one
+link and 1–16,777,216 bytes. It refuses symlinks and checks for changes
+during the read. Keep these files private and stable through upload.
+On `unsafe_state`, `io_error` or `metadata_error`, inspect the fixture
+before trying again.
+
 The [runner](../src/deb_runner.blood) uses unprivileged `dpkg` under `deb/root`
 with a separate database. It checks the installed version and literal payload
 before reporting success. If the package is unpacked but unconfigured, both
