@@ -154,6 +154,11 @@ priv fn lost_rejection(root: str, failed: bool)
         require(journal_at(dir)? == state, "cleared failed restoration")?
     } else {
         std.sys.write_text("$dir/reviewed", record)?
+        std.sys.Fs.symlink("absent", "$dir/desired.json")?
+        let mixed = snapshot_plan_root(dir)?
+        let blocked = invoke(ack, "refused", "unsafe_state")?
+        require(blocked.attempts == 0 && mixed == snapshot_plan_root(dir)?, "mixed root cleared rejection")?
+        std.sys.Fs.remove("$dir/desired.json")?
         let _ = invoke(ack, "verified", "none")?
         require(journal_at(dir)? == .Verified(old.clone()), "acknowledged wrong identity")?
         let _ = invoke(["check", dir.clone(), "v2"], "change_required", "none")?
@@ -218,12 +223,86 @@ priv fn replay_ack(root: str, rollback: bool) -> bool
     true
 }
 
+priv fn separation_suite(root: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    for declaration in ["file", "link"] {
+        let dir = "$root/executable-declaration-$declaration"
+        stage(dir, "pass", true)?
+        if declaration == "file" {
+            std.sys.write_text("$dir/desired.json", "{\"kind\":\"directory\",\"name\":\"cache\"}")?
+        } else {
+            std.sys.Fs.symlink("missing", "$dir/desired.json")?
+        }
+        let saved = witness(dir)?
+        let disk = snapshot_plan_root(dir)?
+        let desired = std.sys.Fs.lstat("$dir/desired.json")?
+        for op in ["inspect", "check", "apply"] {
+            let args: Vec<str> = [op.clone(), dir.clone()]
+            if op != "inspect" { args.push("v2") }
+            let reply = invoke(args, "refused", "unsafe_state")?
+            require(reply.attempts == 0 && reply.next == "review" && witness(dir)? == saved &&
+                snapshot_plan_root(dir)? == disk && std.sys.Fs.lstat("$dir/desired.json")? == desired &&
+                std.sys.Fs.read_text("$dir/receipts")? == "", "executable $op accepted $declaration declaration")?
+            if declaration == "link" {
+                require(std.sys.Fs.read_link("$dir/desired.json")? == "missing", "declaration link changed")?
+            }
+        }
+        std.sys.Fs.create_dir_mode("$dir/cleanup-review", 448)?
+        let review = snapshot_plan_root(dir)?
+        let stopped = witness(dir)?
+        for op in ["inspect", "check", "apply"] {
+            let args: Vec<str> = [op.clone(), dir.clone()]
+            if op != "inspect" { args.push("v2") }
+            let reply = invoke(args, "refused", "cleanup_failed")?
+            require(reply.attempts == 0 && reply.next == "review" && witness(dir)? == stopped &&
+                snapshot_plan_root(dir)? == review && std.sys.Fs.read_text("$dir/receipts")? == "",
+                "cleanup review lost precedence for $op with $declaration declaration")?
+        }
+    }
+    let resource_root = "$root/executable-resource"
+    stage(resource_root, "pass", true)?
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let declarations: Vec<str> = [
+        "{\"kind\":\"file\",\"name\":\"v2\",\"text\":\"payload\"}",
+        "{\"kind\":\"directory\",\"name\":\"v2\"}",
+        "{\"kind\":\"symlink\",\"name\":\"current\",\"target\":\"v2\"}"
+    ]
+    for spec in declarations {
+        std.sys.write_text("$resource_root/desired.json", spec)?
+        let saved = witness(resource_root)?
+        let disk = snapshot_plan_root(resource_root)?
+        let desired = std.sys.Fs.lstat("$resource_root/desired.json")?
+        for op in ["check", "apply"] {
+            let reply = invoke(["resource", op.clone(), resource_root.clone()], "refused", "unsafe_state")?
+            require(reply.attempts == 0 && reply.next == "review" && witness(resource_root)? == saved &&
+                snapshot_plan_root(resource_root)? == disk &&
+                std.sys.Fs.lstat("$resource_root/desired.json")? == desired &&
+                std.sys.Fs.read_link("$resource_root/live")? == "v1" &&
+                std.sys.Fs.read_text("$resource_root/receipts")? == "", "resource $op accepted executable root")?
+        }
+        let plan = approval_cli(["resource", "plan", resource_root.clone()])?
+        require(plan.result == "refused" && plan.cause == "unsafe_state" && plan.next == "review" &&
+            plan.published == "no" && plan.fingerprint is .None, "resource plan accepted executable root")?
+        let denied = approval_cli(["resource", "apply", resource_root.clone(), "--plan", zero.clone()])?
+        require(denied.result == "refused" && denied.cause == "unsafe_state" && denied.next == "review" &&
+            denied.published == "no" && denied.fingerprint is .None, "resource approval accepted executable root")?
+        require(witness(resource_root)? == saved && snapshot_plan_root(resource_root)? == disk &&
+            std.sys.Fs.lstat("$resource_root/desired.json")? == desired &&
+            std.sys.Fs.read_link("$resource_root/live")? == "v1" &&
+            std.sys.Fs.read_text("$resource_root/receipts")? == "",
+            "resource commands changed executable evidence")?
+    }
+    std.sys.Stdio.eprintln("separation: executable declarations refused; cleanup review first; resource executable root refused")
+}
+
 fn cli_suite(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow, Rejected } {
     let preflight = replay_ack(root, false)?
     let rollback = replay_ack(root, true)?
     require(preflight && rollback, "old acknowledgement cleared a later rejection")?
     offline_resolution(root)?
+    separation_suite(root)?
     resource_suite("$root/resources")?
     for failed in [false, true] { lost_rejection(root, failed)? }
     for stop in ["cleanup", "marked"] {
