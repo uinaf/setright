@@ -1,0 +1,117 @@
+namespace example
+
+priv fn calendar_number(raw: str) -> u64 fails { Failed } {
+    let parsed: Option<u64> = try std.json.decode(raw)
+    let .Some(n) = parsed else { fail Failed { reason: "invalid calendar timestamp" } }
+    expect(n > 0 && raw == "$n", "noncanonical calendar timestamp")?
+    n
+}
+
+priv fn calendar_now() -> u64 needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    calendar_number(capture("/usr/bin/date", ["+%s%6N"], "realtime microseconds")?.trim())?
+}
+
+priv fn calendar_time(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    calendar_number(std.sys.Fs.read_regular_bounded_nofollow(path, 32)?.to_str()?)?
+}
+
+priv fn calendar_stamp(path: str) -> std.sys.Stat
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Failed } {
+    let stat = std.sys.Fs.lstat(path)?
+    expect(stat.kind == .File && stat.nlink == 1 && std.sys.Fs.resolve(path)? == path, "invalid calendar stamp")?
+    check_owner(path, false)?
+    move stat
+}
+
+priv fn calendar_trial(home: str, runtime: str, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
+    let schedule = ".lab/calendar-deadline"
+    if args == ["calendar", "publish"] {
+        expect(link_missing(schedule)?, "prior calendar schedule")?
+        let seconds = calendar_now()? / 1_000_000 + 30
+        std.sys.write_text(schedule, "$seconds")?
+        return publish_pair(persistent_pair(home, runtime, seconds)?, "calendar")?
+    }
+    let seconds = calendar_time(schedule)?
+    expect(seconds < 10_000_000_000, "calendar deadline out of range")?
+    let deadline = seconds * 1_000_000
+    let pair = persistent_pair(home, runtime, seconds)?
+    let stamp = "$home/.local/share/systemd/timers/stamp-${pair.timer.name}"
+    if args == ["calendar", "absent"] {
+        pair_absent(pair, ".lab/calendar-removed")?
+        expect(link_missing(stamp)?, "calendar stamp reappeared")?
+        return
+    }
+    expect(args.len() == 3, "expected calendar phase and approval")?
+    let key = args[2]
+    expect(persistent_key(pair)? == key, "stale calendar approval")?
+    if args[1] == "arm" {
+        expect(link_missing(stamp)? && link_missing(".lab/calendar-armed")?, "prior calendar activation")?
+        enable_pair(pair, key)?
+        expect(calendar_now()? < deadline, "inconclusive: deadline passed before timer start")?
+        let _ = manager(pair.timer, ["start", pair.timer.name.clone()])?
+        let persistent = persistent_property(pair.timer, "Persistent")?
+        let timer = persistent_property(pair.timer, "SubState")?
+        let service = persistent_property(pair.service, "ActiveState")?
+        let next = unit_timestamp(pair.timer, "Timer", "NextElapseUSecRealtime", true)?
+        let armed = calendar_now()?
+        expect(armed < deadline, "inconclusive: missed calendar arm window")?
+        expect(persistent == "yes\n" && timer == "waiting\n" && service == "inactive\n",
+            "calendar timer did not arm")?
+        expect(next == deadline, "wrong calendar deadline: $next")?
+        let initial = calendar_stamp(stamp)?
+        expect(calendar_number("${initial.modified.ns}")? / 1000 < deadline, "late calendar stamp")?
+        persistent_receipts(pair.work, 0)?
+        std.sys.write_text(".lab/calendar-initial", persistent_mark(initial))?
+        std.sys.write_text(".lab/calendar-armed", "$armed")?
+        std.sys.Stdio.write_out("Calendar armed=$armed deadline=$deadline (realtime us); zero receipts\n")?
+        return
+    }
+    let armed = calendar_time(".lab/calendar-armed")?
+    if args[1] == "wait" {
+        let stopped = calendar_now()?
+        expect(link_missing(".lab/calendar-resume")? && armed <= stopped && stopped + 2_000_000 < deadline &&
+            deadline - stopped <= 30_000_000, "inconclusive: missed calendar stop window")?
+        std.sys.Clock.sleep(std.time.millis(((deadline - stopped) / 1000 + 2001).to_i64()))
+        let resume = calendar_now()?
+        expect(calendar_window(armed, stopped, deadline, resume) && resume >= deadline + 2_000_000,
+            "inconclusive: manager downtime did not span deadline")?
+        persistent_receipts(pair.work, 0)?
+        let _ = read_file(".lab/calendar-initial", persistent_mark(calendar_stamp(stamp)?))?
+        std.sys.write_text(".lab/calendar-resume", "$resume")?
+        std.sys.Stdio.write_out("Calendar stopped=$stopped deadline=$deadline resume=$resume (realtime us); stamp unchanged, zero receipts\n")?
+        return
+    }
+    let resume = calendar_time(".lab/calendar-resume")?
+    let verified = ".lab/calendar-verified"
+    if args[1] == "verify" {
+        expect(link_missing(verified)?, "prior calendar verification")?
+        await_pair(pair)?
+        let result = persistent_result(pair, key, resume)?
+        let fired = unit_timestamp(pair.timer, "Timer", "LastTriggerUSec")?
+        let updated = calendar_stamp(stamp)?
+        std.sys.write_text(".lab/calendar-observed", "trigger_us=$fired stamp_ns=${updated.modified.ns}\n")?
+        expect(calendar_number("${updated.modified.ns}")? / 1000 == fired, "stamp does not match trigger")?
+        std.sys.write_text(".lab/calendar-result", result)?
+        std.sys.write_text(verified, persistent_binding(pair, key, persistent_mark(updated))?)?
+        std.sys.Stdio.write_out("Verified one calendar catch-up and matching persistent stamp\n")?
+        return
+    }
+    expect(args[1] == "remove", "unknown calendar phase")?
+    for pass in [0u64, 1u64] {
+        if pass == 1 { std.sys.Clock.sleep(std.time.millis(3500)) }
+        persistent_enabled(pair)?
+        persistent_receipts(pair.work, 1)?
+        let restored = calendar_stamp(stamp)?
+        let _ = read_file(verified, persistent_binding(pair, key, persistent_mark(restored))?)?
+        expect(persistent_property(pair.timer, "SubState")? == "elapsed\n" &&
+            persistent_property(pair.service, "ActiveState")? == "inactive\n" &&
+            unit_timestamp(pair.timer, "Timer", "LastTriggerUSec")? == calendar_number("${restored.modified.ns}")? / 1000 &&
+            unit_timestamp(pair.timer, "Timer", "LastTriggerUSecMonotonic", true)? == 0,
+            "calendar restart did not restore the previous trigger")?
+    }
+    expect(persistent_key(pair)? == key, "calendar changed before removal")?
+    remove_verified_pair(pair, key, ".lab/calendar-removed", stamp)?
+    std.sys.Stdio.write_out("No duplicate after restart; calendar stamp and units removed\n")?
+}
