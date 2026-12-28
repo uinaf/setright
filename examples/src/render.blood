@@ -8,18 +8,43 @@ struct Profile { port: u64, workers: u64 }
 struct File { kind: str, name: str, text: str }
 
 @derive(Copy)
+struct Settings { port: Option<u64> = .None, workers: Option<u64> = .None }
+
+@derive(Copy)
 struct InvalidProfile {}
 
-fn render(input: str) -> str fails { InvalidProfile } {
-    let decoded: Option<Profile> = try std.json.decode(input)
-    let .Some(p) = move decoded else { fail InvalidProfile {} }
-    if p.port == 0 || p.port > 65535 || p.workers == 0 || p.workers > 64 {
+priv fn validate(profile: Profile) -> Profile fails { InvalidProfile } {
+    if profile.port == 0 || profile.port > 65535 || profile.workers == 0 || profile.workers > 64 {
         fail InvalidProfile {}
     }
+    profile
+}
+
+priv fn apply_settings(base: Profile, settings: Settings) -> Profile {
+    Profile {
+        port: if settings.port is .Some(port) { port } else { base.port },
+        workers: if settings.workers is .Some(workers) { workers } else { base.workers }
+    }
+}
+
+fn compose(defaults: Profile, group: Settings, host: Settings) -> Profile fails { InvalidProfile } {
+    let base = validate(defaults)?
+    let grouped = validate(apply_settings(base, group))?
+    validate(apply_settings(grouped, host))?
+}
+
+fn declaration(profile: Profile) -> str fails { InvalidProfile } {
+    let p = validate(profile)?
     std.json.encode(File {
         kind: "file", name: "worker.conf",
         text: "listen=127.0.0.1:${p.port}\nworkers=${p.workers}\n"
     })
+}
+
+fn render(input: str) -> str fails { InvalidProfile } {
+    let decoded: Option<Profile> = try std.json.decode(input)
+    let .Some(p) = move decoded else { fail InvalidProfile {} }
+    declaration(p)?
 }
 
 fn read_profile(path: str) -> str needs { std.sys.Fs, std.sys.Stdio }
@@ -51,4 +76,49 @@ test "only complete, bounded worker profiles render" {
         "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:1\\nworkers=1\\n\"}"
     assert render("{\"port\":65535,\"workers\":64}")? ==
         "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:65535\\nworkers=64\\n\"}"
+}
+
+test "compose resolves defaults, group and host per field" {
+    let defaults = Profile { port: 8080, workers: 2 }
+    let base = compose(defaults, Settings {}, Settings {})?
+    assert base.port == 8080 && base.workers == 2
+    let group = compose(defaults, Settings { port: .Some(9090), workers: .None }, Settings {})?
+    assert group.port == 9090 && group.workers == 2
+    let host = compose(defaults, Settings {}, Settings { port: .None, workers: .Some(8) })?
+    assert host.port == 8080 && host.workers == 8
+    let both_group = compose(defaults, Settings { port: .Some(9090), workers: .Some(4) }, Settings {})?
+    assert both_group.port == 9090 && both_group.workers == 4
+    let both_host = compose(defaults, Settings { port: .Some(9090), workers: .Some(4) },
+        Settings { port: .Some(9091), workers: .Some(5) })?
+    assert both_host.port == 9091 && both_host.workers == 5
+    let mixed_a = compose(defaults, Settings { port: .Some(9090), workers: .Some(4) },
+        Settings { port: .Some(9091), workers: .None })?
+    assert mixed_a.port == 9091 && mixed_a.workers == 4
+    let mixed_b = compose(defaults, Settings { port: .Some(9090), workers: .Some(4) },
+        Settings { port: .None, workers: .Some(5) })?
+    assert mixed_b.port == 9090 && mixed_b.workers == 5
+    let fallback = compose(Profile { port: 1, workers: 1 },
+        Settings { port: .None, workers: .Some(64) }, Settings { port: .Some(65535), workers: .None })?
+    assert fallback.port == 65535 && fallback.workers == 64
+}
+
+test "compose validates shadowed defaults, group and host values" {
+    let good = Profile { port: 8080, workers: 2 }
+    let shadow = Settings { port: .Some(9090), workers: .Some(4) }
+    for defaults in [Profile { port: 0, workers: 2 }, Profile { port: 65536, workers: 2 },
+        Profile { port: 8080, workers: 0 }, Profile { port: 8080, workers: 65 }] {
+        let bad: Option<Profile> = try compose(defaults, shadow, shadow)
+        assert bad is .None
+    }
+    for invalid in [Settings { port: .Some(0) }, Settings { port: .Some(65536) },
+        Settings { workers: .Some(0) }, Settings { workers: .Some(65) },
+        Settings { port: .Some(1), workers: .Some(65) },
+        Settings { port: .Some(9091), workers: .Some(65) }] {
+        let group: Option<Profile> = try compose(good, invalid, shadow)
+        let host: Option<Profile> = try compose(good, shadow, invalid)
+        assert group is .None && host is .None
+    }
+    let last = compose(good, Settings { port: .Some(9090), workers: .Some(4) },
+        Settings { port: .None, workers: .Some(64) })?
+    assert last.port == 9090 && last.workers == 64
 }
