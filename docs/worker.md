@@ -121,6 +121,25 @@ Ansible sensitivity at 4 ms is untested. Inspect `run.json`, `series.json` and
 `report.json`. Treat a failed control or noisy measurement as inconclusive.
 These runs exclude remote transport, updates and recovery time.
 
+## Run a published exporter unit
+
+The [runtime trial](../examples/src/exporter_unit.blood) publishes a user
+service file with the resource CLI. On disposable hosted Linux it links
+the file with `systemctl --user --runtime link`, checks the loaded fragment
+and explicitly starts the pinned exporter on loopback. Publishing a new
+metric changes the sample from 17 to 23 without replacing the invocation.
+
+The trial checks the link and fragment before stopping the service. It
+removes the runtime link, reloads the user manager and checks the port is
+closed. A separate run discards the start confirmation to exercise cleanup.
+Neither run enables the unit at login. To check file publication only,
+build `.lab/setright` and run:
+
+```sh
+(cd examples && blood --db ../.lab/example-store build exporter_unit.main -o ../.lab/exporter-unit)
+.lab/exporter-unit offline
+```
+
 ## Check a transient systemd service
 
 The [systemd lab](../src/unit_lab.blood) requires a disposable GitHub-hosted

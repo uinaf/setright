@@ -1,0 +1,153 @@
+namespace example
+
+priv struct RuntimeUnit { name: str, runtime: str, fragment: str, link: str }
+
+priv fn manager(unit: RuntimeUnit, args: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command("/usr/bin/systemctl")
+    cmd.args = ["--user", "--no-pager", "--no-ask-password"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LANG=C", "SYSTEMD_COLORS=0",
+        "XDG_RUNTIME_DIR=${unit.runtime}", "DBUS_SESSION_BUS_ADDRESS=unix:path=${unit.runtime}/bus"])
+    cmd.timeout_ns = 8_000_000_000
+    let out = std.sys.run_bytes(cmd, 4096)?
+    if out.status != .Code(0) || out.timed_out || out.truncated || out.stderr.len() != 0 {
+        std.sys.Stdio.eprintln("systemctl ${args[0]}: ${out.status} ${std.text.from_utf8(out.stderr)?}")
+        fail Failed { reason: "user manager command unconfirmed" }
+    }
+    std.text.from_utf8(out.stdout)?
+}
+
+priv fn link_missing(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        e => { if e.kind == .NotFound { return true }; fail e }
+    }
+    false
+}
+
+priv fn unloaded(unit: RuntimeUnit) -> bool needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    manager(unit, ["list-units", "--all", "--no-legend", "--plain", unit.name.clone()])? == ""
+}
+
+priv fn owned_link(unit: RuntimeUnit) needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    expect(std.sys.Fs.lstat(unit.link)?.kind == .Symlink &&
+        std.sys.Fs.read_link(unit.link)? == unit.fragment, "unexpected runtime link")?
+}
+
+priv fn owned_fragment(unit: RuntimeUnit) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    owned_link(unit)?
+    let raw = manager(unit, ["show", "--property=FragmentPath", "--value", unit.name.clone()])?
+    expect(raw == "${unit.fragment}\n" || raw == "${unit.link}\n", "unexpected manager fragment")?
+}
+
+priv fn invocation(unit: RuntimeUnit) -> str needs { std.sys.Process, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    owned_fragment(unit)?
+    expect(manager(unit, ["is-active", unit.name.clone()])? == "active\n", "inactive exporter")?
+    let raw = manager(unit, ["show", "--property=InvocationID", "--value", unit.name.clone()])?
+    expect(raw.len() == 33 && raw.ends_with("\n") && raw != "00000000000000000000000000000000\n",
+        "missing invocation")?
+    for i in 0u64..32u64 {
+        let c = raw.byte(i)
+        expect((c >= 48 && c <= 57) || (c >= 97 && c <= 102), "invalid invocation")?
+    }
+    move raw
+}
+
+priv fn unlink_unit(unit: RuntimeUnit)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    if !link_missing(unit.link)? {
+        owned_link(unit)?
+        if !unloaded(unit)? {
+            owned_fragment(unit)?
+            let _ = manager(unit, ["stop", unit.name.clone()])?
+        }
+        owned_link(unit)?
+        std.sys.Fs.remove(unit.link)?
+        let _ = manager(unit, ["daemon-reload"])?
+    }
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while !unloaded(unit)? {
+        expect(std.sys.Clock.now() < end, "runtime unit still loaded")?
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    expect(link_missing(unit.link)?, "runtime link remains")?
+}
+
+priv fn run_linked(unit: RuntimeUnit, root: str, saved: std.sys.Stat, discard: bool) -> u16
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(link_missing(unit.link)? && unloaded(unit)?, "runtime unit name occupied")?
+    defer unlink_unit(unit)?
+    let _ = manager(unit, ["--runtime", "--quiet", "link", unit.fragment.clone()])?
+    owned_fragment(unit)?
+    let start = manager(unit, ["start", unit.name.clone()])?
+    if !discard { expect(start == "", "unexpected start output")? }
+    let port = exporter_unit_port(root)?
+    if discard { fail Failed { reason: "planted lost exporter start confirmation" } }
+    let id = invocation(unit)?
+    textfile_scrape(port, .Some(17))?
+    expect(publish_exporter_unit(root, unit.name, true)? == saved && invocation(unit)? == id,
+        "unit repeat replaced file or invocation")?
+    textfile_scrape(port, .Some(17))?
+    publish_metric("$root/metrics", "setright_jobs 23\n")?
+    textfile_scrape(port, .Some(23))?
+    expect(invocation(unit)? == id, "metric publication restarted exporter")?
+    std.sys.Stdio.write_out("runtime exporter: 17 -> 23 on the same invocation; unit file unchanged\n")?
+    port
+}
+
+pub fn exporter_unit.main() fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args == ["offline"] {
+            let root = ".lab/unit-file-${std.sys.Process.pid()}"
+            let name = "setright-0123456789abcdef0123456789abcdef.service"
+            std.sys.Fs.create_dir_mode(root, 448)?
+            std.sys.Fs.create_dir_mode("$root/metrics", 448)?
+            std.sys.Fs.create_dir_mode("$root/unit", 448)?
+            let saved = publish_exporter_unit(root, name, false)?
+            expect(publish_exporter_unit(root, name, true)? == saved, "offline unit rewrite")?
+            std.sys.Fs.remove_tree(root)?
+            std.sys.Stdio.write_out("unit publication and repeat verified offline\n")?
+            return
+        }
+        expect(args.is_empty(), "expected optional offline")?
+        expect(std.os.linux() && std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
+            std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted") &&
+            std.sys.Env.var("RUNNER_OS") == .Some("Linux"), "requires hosted Linux")?
+        let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown uid" } }
+        expect(uid != 0, "expected unprivileged user")?
+        let runtime = "/run/user/$uid"
+        let cwd = std.sys.Fs.resolve(".")?
+        for discard in [true, false] {
+            let token = std.sys.Random.bytes(16)?
+            expect(token.len() == 16, "missing unit identity")?
+            let name = "setright-${std.enc.hex_str(token)}.service"
+            let root = ".lab/$name"
+            std.sys.Stdio.eprintln("runtime unit evidence on failure: $cwd/$root")
+            std.sys.Fs.create_dir_mode(root, 448)?
+            std.sys.Fs.create_dir_mode("$root/metrics", 448)?
+            std.sys.Fs.create_dir_mode("$root/unit", 448)?
+            publish_metric("$root/metrics", "setright_jobs 17\n")?
+            let saved = publish_exporter_unit(root, name, false)?
+            let unit = RuntimeUnit { runtime: runtime.clone(), name: name.clone(),
+                fragment: std.sys.Fs.resolve("$root/unit/$name")?, link: "$runtime/systemd/user/$name" }
+            let port = run_linked(unit, root, saved, discard) catch {
+                Failed { reason } => {
+                    std.sys.Stdio.eprintln(reason)
+                    expect(discard && reason == "planted lost exporter start confirmation", reason)?
+                    expect(link_missing(unit.link)? && unloaded(unit)?, "unconfirmed start leaked unit")?
+                    exporter_unit_port(root)?
+                }
+                _ => ?
+            }
+            scrape_closed(port)?
+            std.sys.Fs.remove_tree(root)?
+            std.sys.Stdio.write_out("runtime exporter discard=$discard: unit unloaded, link removed and listener closed\n")?
+        }
+    }
+}
