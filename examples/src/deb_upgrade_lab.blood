@@ -1,0 +1,67 @@
+namespace example
+
+priv fn palette_archive(stem: str, version: str, body: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    deb_project_archive(DebProjectPackage {
+        name: "harbor-colors", version: version.clone(), depends: "", architecture: "amd64",
+        path: "usr/share/harbor/palette", body: body.clone()
+    }, stem)?
+}
+
+fn deb_upgrade_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    for host in ["node2", "atlas"] {
+        expect(docker(host, ["/usr/bin/dpkg", "--print-architecture"])? == "amd64\n",
+            "$host: the upgrade trial requires a linux/amd64 container")?
+        expect(docker(host, ["id", "-un"])? == "tester\n", "expected unprivileged package root")?
+    }
+    let first = palette_archive("dawn", "2.7", "amber\n")?
+    let second = palette_archive("dusk", "3.1", "indigo\n")?
+    let wrong = palette_archive("wrong", "3.1", "ochre\n")?
+    expect(second != wrong, "payload plant did not change the digest")?
+    let fields = "\"name\":\"harbor-colors\",\"architecture\":\"amd64\",\"path\":\"usr/share/harbor/palette\",\"depends\":\"\""
+    let old = "{$fields,\"version\":\"2.7\",\"archive\":\"dawn.deb\",\"text\":\"amber\\n\"}"
+    let new = "{$fields,\"version\":\"3.1\",\"archive\":\"dusk.deb\",\"text\":\"indigo\\n\"}"
+    let plant = "{$fields,\"version\":\"3.1\",\"archive\":\"wrong.deb\",\"text\":\"indigo\\n\"}"
+    std.sys.write_text(".lab/node2.packages.json", "{\"packages\":[$old,$new]}")?
+    std.sys.write_text(".lab/atlas.packages.json", "{\"packages\":[$old,$plant]}")?
+    let system = docker("node2", ["sha256sum", "/var/lib/dpkg/status"])?
+    let peer = docker("atlas", ["sha256sum", "/var/lib/dpkg/status"])?
+    for host in ["node2", "atlas"] {
+        deb_command(["setup", host.clone()], "installed")?
+        let _ = upgrade_snapshot(host, .Empty)?
+    }
+    let untouched = upgrade_snapshot("atlas", .Empty)?
+    deb_command(["apply", "node2", "2.7", first.clone()], "applied")?
+    let installed = upgrade_snapshot("node2", .First)?
+    deb_command(["apply", "node2", "3.1", first], "digest_mismatch")?
+    expect(upgrade_snapshot("node2", .First)? == installed, "wrong digest changed the first version")?
+    let upgrade: Vec<str> = ["apply", "node2", "3.1", second]
+    deb_command(upgrade, "applied")?
+    let upgraded = upgrade_snapshot("node2", .Second)?
+    deb_command(upgrade, "current")?
+    expect(upgrade_snapshot("node2", .Second)? == upgraded, "repeat changed the upgrade")?
+    expect(upgrade_snapshot("atlas", .Empty)? == untouched, "upgrade touched a peer")?
+
+    // The authorized digest and package metadata agree. Only the installed bytes differ.
+    let bad: Vec<str> = ["apply", "atlas", "3.1", wrong]
+    deb_command(bad, "incomplete")?
+    let evidence = upgrade_snapshot("atlas", .Wrong)?
+    deb_command(bad, "drift")?
+    expect(upgrade_snapshot("atlas", .Wrong)? == evidence, "retry changed payload evidence")?
+    deb_command(["remove", "atlas"], "drift")?
+    expect(upgrade_snapshot("atlas", .Wrong)? == evidence, "purge erased payload evidence")?
+    expect(upgrade_snapshot("node2", .Second)? == upgraded, "wrong payload affected a peer")?
+
+    let _ = docker("node2", ["rm", "deb/dawn.deb", "deb/dusk.deb"])?
+    std.sys.Fs.remove(".lab/dawn.deb")?
+    std.sys.Fs.remove(".lab/dusk.deb")?
+    deb_command(["remove", "node2"], "applied")?
+    let empty = upgrade_snapshot("node2", .Empty)?
+    deb_command(["remove", "node2"], "current")?
+    expect(upgrade_snapshot("node2", .Empty)? == empty, "repeat changed the purged root")?
+    expect(upgrade_snapshot("atlas", .Wrong)? == evidence, "purge changed a peer")?
+    expect(docker("node2", ["sha256sum", "/var/lib/dpkg/status"])? == system &&
+        docker("atlas", ["sha256sum", "/var/lib/dpkg/status"])? == peer, "system database changed")?
+    std.sys.Stdio.write_out("amd64: 2.7 -> 3.1, repeat and archive-free purge verified; wrong bytes preserved on retry and removal\n")?
+}

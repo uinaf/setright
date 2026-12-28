@@ -307,6 +307,11 @@ bytes under `usr/share/`. Supply trusted SHA-256 digests separately. Apply
 checks archive metadata before installation and payload bytes afterwards.
 Purge needs the manifest but can run without the archives.
 
+The [native upgrade trial](../examples/src/deb_upgrade_lab.blood) requires
+`linux/amd64` containers. It checks the architecture on both targets before
+setup. It also tests an archive whose metadata and digest match but whose
+installed bytes differ from the declaration. Preserve that root for review.
+
 The [package lab](../examples/src/deb_lab.blood) builds two trusted, script-free
 `setright-demo` archives. The [controller](../src/deb.blood) copies them to each
 fresh disposable target. Run `.lab/deb setup one` once inside the fixture,
