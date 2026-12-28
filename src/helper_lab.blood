@@ -1,0 +1,133 @@
+namespace lab
+
+@derive(Copy, Eq)
+enum FixtureAccess { Operator, Project, Denied }
+
+fn helper_exec(args: Vec<str>, access: FixtureAccess = .Operator) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let user = if access == .Operator { "0" } else { "tester" }
+    let cwd = if access == .Operator { "/trial" } else { "/public" }
+    let argv: Vec<str> = ["exec", "-u", move user, "-w", move cwd, "setright-helper"]
+    for arg in args { argv.push(arg.clone()) }
+    let out = worker_exec("/usr/bin/docker", argv, 5_000_000_000)?
+    if access == .Denied {
+        require(out.status == .Code(1) && out.stdout.is_empty() &&
+            std.text.from_utf8(out.stderr)?.contains("Permission denied"), "expected private file refusal")?
+        return ""
+    }
+    require(out.status == .Code(0) && out.stderr.is_empty(), "helper fixture command failed: ${args[0]}")?
+    std.text.from_utf8(out.stdout)?
+}
+
+priv fn helper_reply(args: Vec<str>) -> PlanReply needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let command: Vec<str> = ["/operator-helper"]
+    for arg in args { command.push(arg.clone()) }
+    let raw = helper_exec(command)?
+    let decoded: Option<PlanReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "invalid helper response" } }
+    require(reply.version == 2 && raw == "${std.json.encode(reply)}\n" && reply.attempts == 0,
+        "unexpected helper response")?
+    move reply
+}
+
+priv fn helper_refused(args: Vec<str>, cause: PlanCause) needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let reply = helper_reply(args)?
+    require(reply.result == .refused && reply.cause == cause && reply.published == .no &&
+        reply.fingerprint is .None && reply.next != .done, "expected helper refusal: ${std.json.encode(cause)}")?
+}
+
+priv fn helper_key(request: str, action: PlanAction) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let reply = helper_reply(["plan", request.clone()])?
+    let .Some(key) = reply.fingerprint else { fail Rejected { reason: "missing helper plan" } }
+    require(hex64(key) && reply.action == action && reply.published == .no &&
+        reply.result == (if action == .none { .current } else { .change_required }), "wrong helper plan")?
+    key.clone()
+}
+
+priv fn helper_apply(request: str, key: str, action: PlanAction) needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let reply = helper_reply(["apply", request.clone(), "--plan", key.clone()])?
+    let repeat = action == .none
+    require(reply.action == action && reply.result == (if repeat { .current } else { .applied }) &&
+        reply.published == (if repeat { .no } else { .yes }) && reply.next == .done &&
+        reply.cause == .none && reply.fingerprint is .None, "wrong helper publication")?
+}
+
+priv fn helper_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = ".lab/helper-data"
+    std.sys.Fs.create_dir_mode(root, 448)?
+    let grants: Vec<HelperGrant> = [
+        HelperGrant { destination: "theme", slot: "display", name: "palette.conf", sha256: digest("ink") },
+        HelperGrant { destination: "retention", slot: "archive", name: "days", sha256: digest("14\n") }
+    ]
+    std.sys.write_text("$root/grants.json", "{\"grants\":${std.json.encode(grants)}}")?
+    std.sys.write_text("$root/display", r#"{"kind":"file","name":"palette.conf","text":"ink"}"#)?
+    std.sys.write_text("$root/archive", r#"{"kind":"file","name":"days","text":"14\n"}"#)?
+    std.sys.write_text("$root/changed", r#"{"kind":"file","name":"palette.conf","text":"old"}"#)?
+    std.sys.write_text("$root/old", "old")?
+}
+
+priv fn exercise_helper() needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    require(helper_exec(["id", "-un"], .Project)? == "tester\n", "unexpected project user")?
+    let theme = helper_exec(["cat", "theme.json"], .Project)?
+    let retention = helper_exec(["cat", "retention.json"], .Project)?
+    let _ = helper_exec(["mkdir", "-m", "700", "display", "archive"])?
+    for slot in ["display", "archive"] {
+        let _ = helper_exec(["install", "-m", "600", "/fixtures/$slot", "$slot/desired.json"])?
+    }
+    let _ = helper_exec(["install", "-m", "600", "/fixtures/grants.json", "grants.json"])?
+    let _ = helper_exec(["cat", "/trial/grants.json"], .Denied)?
+    let a = helper_snapshot("display", "palette.conf", .None)?
+    let b = helper_snapshot("archive", "days", .None)?
+    let first = helper_key(theme, .create_file)?
+    let second = helper_key(retention, .create_file)?
+    helper_refused(["apply", theme.clone()], .invalid_input)?
+    for bad in [r#"{"destination":"unknown"}"#, r#"{"destination":"../display"}"#,
+        r#"{"destination":"theme","path":"other"}"#] {
+        helper_refused(["apply", bad.clone(), "--plan", first.clone()], .invalid_input)?
+    }
+    helper_refused(["apply", retention.clone(), "--plan", first.clone()], .stale_plan)?
+    require(helper_snapshot("display", "palette.conf", .None)? == a &&
+        helper_snapshot("archive", "days", .None)? == b, "refusal changed a slot")?
+    let _ = helper_exec(["install", "-m", "600", "/fixtures/changed", "display/desired.json"])?
+    helper_refused(["apply", theme.clone(), "--plan", first.clone()], .unsafe_state)?
+    let _ = helper_snapshot("display", "palette.conf", .None)?
+    let _ = helper_exec(["install", "-m", "600", "/fixtures/display", "display/desired.json"])?
+    let _ = helper_exec(["install", "-m", "600", "/fixtures/old", "display/palette.conf"])?
+    let drift = helper_snapshot("display", "palette.conf", .Some("old"))?
+    helper_refused(["apply", theme.clone(), "--plan", first.clone()], .stale_plan)?
+    require(helper_snapshot("display", "palette.conf", .Some("old"))? == drift, "stale approval changed disk")?
+    let replace = helper_key(theme, .replace_file)?
+    let _ = helper_exec(["chmod", "644", "display/palette.conf"])?
+    helper_refused(["apply", theme.clone(), "--plan", replace.clone()], .wrong_mode)?
+    let _ = helper_exec(["chmod", "600", "display/palette.conf"])?
+    let _ = helper_snapshot("display", "palette.conf", .Some("old"))?
+    helper_apply(theme, helper_key(theme, .replace_file)?, .replace_file)?
+    let ready = helper_snapshot("display", "palette.conf", .Some("ink"))?
+    require(helper_snapshot("archive", "days", .None)? == b, "peer changed")?
+    helper_apply(retention, second, .create_file)?
+    let peer = helper_snapshot("archive", "days", .Some("14\n"))?
+    for request in [theme.clone(), retention.clone()] {
+        helper_apply(request, helper_key(request, .none)?, .none)?
+    }
+    require(helper_snapshot("display", "palette.conf", .Some("ink"))? == ready &&
+        helper_snapshot("archive", "days", .Some("14\n"))? == peer, "repeat changed disk")?
+    let _ = helper_exec(["cat", "/trial/display/palette.conf"], .Denied)?
+    std.sys.Stdio.write_out("operator helper: two requests; missing, cross-slot, unsafe and stale approvals refused; replacement, creation and unchanged repeats verified\n")?
+}
+
+pub fn helper_lab.main() fails { std.sys.IoError, std.Malformed, Rejected } {
+    provide { std.sys.Host } {
+        if std.os.args() == ["prepare"] { helper_fixture()?; return }
+        require(std.os.args().is_empty() && std.os.linux() && std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
+            std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted"), "requires hosted Linux")?
+        exercise_helper() catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+            _ => ?
+        }
+    }
+}
