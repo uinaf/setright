@@ -1,0 +1,131 @@
+namespace example
+
+@derive(Copy, Eq, std.Show)
+enum Wave { Preview, Invalid, Broken, Drift, Stale, Stop, Lost, Verify, Repeat }
+
+priv fn check_wave(r: RolloutReply, phase: Wave, current: u64) -> str fails { Failed } {
+    let names: Vec<str> = ["one", "two", "three"]
+    let all = Selection { selector: "all", names: names.clone() }
+    for i in current..names.len() { all.changes.push(names[i].clone()) }
+    match phase {
+        .Invalid => return check_rollout(r, Selection { selector: "all", names: [] }, .Invalid)?
+        .Preview => return check_rollout(r, all, .Preview)?
+        .Stale | .Drift => return check_rollout(r, all, .Stale)?
+        .Verify => return check_rollout(r, all, .Verify)?
+        .Repeat => return check_rollout(r, all, .Repeat)?
+        .Lost => fail Failed { reason: "decoded discarded output" }
+        .Broken | .Stop => {}
+    }
+    expect(r.version == 1 && r.fingerprint is .None && r.hosts.len() == 3, "wrong wave envelope")?
+    if phase == .Broken {
+        expect(r.result == "refused" && r.cause == "invalid_declaration" && r.next == "help" &&
+            r.completed == 0 && r.hosts[2].batch.cause == "invalid_declaration", "missed invalid third host")?
+    } else {
+        expect(r.result == "applied" && r.cause == "none" && r.next == "plan" &&
+            r.completed == current + 1, "wrong verified prefix")?
+    }
+    for i in 0u64..names.len() {
+        let h = r.hosts[i]
+        let attempted = i < r.completed
+        let changed = attempted && i == current
+        let result = if phase == .Broken && i == 2 { "refused" } else if changed { "applied" }
+            else if i < current { "current" } else { "change_required" }
+        expect(h.name == names[i] && h.attempted == attempted && h.batch.result == result &&
+            h.batch.completed == (if attempted { 2u64 } else { 0u64 }) && h.batch.steps.len() == 2,
+            "wrong progress: ${h.name}")?
+        for step in h.batch.steps {
+            expect(step.attempted == attempted && step.published == (if changed { "yes" } else { "no" }),
+                "wrong publication: ${h.name}/${step.slot}")?
+        }
+    }
+    ""
+}
+
+priv fn wave_text(installed: bool) -> str {
+    if installed { "listen=127.0.0.1:8080\nworkers=2\n" } else { "" }
+}
+
+priv fn wave(root: str, small: Role, current: u64, phase: Wave, args: Vec<str>) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let names: Vec<str> = ["one", "two", "three"]
+    let before: Vec<Vec<std.sys.Stat>> = []
+    let roles = [small.clone(), small.clone(), small.clone()]
+    if phase == .Broken { roles[2].config = "{}" }
+    if phase == .Drift { roles[2].config = "${small.config}\n" }
+    for i in 0u64..names.len() {
+        before.push(evidence("$root/${names[i]}", roles[i], wave_text(i < current))?)
+    }
+    let cmd = std.sys.command(".lab/rollout")
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0,
+        "$phase: rollout transport ${out.status}")?
+    let publish = phase == .Stop || phase == .Lost
+    for i in 0u64..names.len() {
+        let changed = publish && i == current
+        let after = evidence("$root/${names[i]}", roles[i], wave_text(changed || i < current))?
+        expect(changed || before[i] == after, "$phase changed ${names[i]}")?
+    }
+    if phase == .Lost {
+        std.sys.Stdio.eprintln("apply: output discarded")
+        return ""
+    }
+    let decoded: Option<RolloutReply> = try std.json.decode(std.text.from_utf8(out.stdout)?)
+    let .Some(r) = move decoded else { fail Failed { reason: "invalid rollout reply" } }
+    std.sys.Stdio.eprintln("$phase: ${r.result} cause=${r.cause} next=${r.next} completed=${r.completed}")
+    check_wave(r, phase, current)?
+}
+
+priv fn approve_wave(root: str, limit: str, key: str) -> Vec<str> {
+    ["apply", root.clone(), "all", "--limit", limit.clone(), "--plan", key.clone()]
+}
+
+pub fn waves.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed, InvalidProfile } {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".lab/waves-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        std.sys.Stdio.eprintln("evidence on failure: $root")
+        let small = worker(Profile { port: 8080, workers: 2 })?
+        for name in ["one", "two", "three"] { prepare("$root/$name", small)? }
+        let path = "$root/inventory.json"
+        std.sys.write_text(path, inventory_text())?
+        let plan: Vec<str> = ["plan", root.clone(), "all", "--limit", "1"]
+        let key = wave(root, small, 0, .Preview, plan)?
+        let six = wave(root, small, 0, .Preview, ["plan", root.clone(), "all", "--limit", "6"])?
+        let _ = wave(root, small, 0, .Stale, approve_wave(root, "1", six))?
+        for bad in ["", "0", "01", "+1", "-1", "7", "1x", " 1", "1 "] {
+            let _ = wave(root, small, 0, .Invalid, ["plan", root.clone(), "all", "--limit", bad.clone()])?
+            let _ = wave(root, small, 0, .Invalid, approve_wave(root, bad, key))?
+        }
+        let _ = wave(root, small, 0, .Invalid, ["plan", root.clone(), "all", "--limit"])?
+        let _ = wave(root, small, 0, .Invalid, ["apply", root.clone(), "all", "--plan", key.clone(), "--limit", "1"])?
+        let _ = wave(root, small, 0, .Stale, approve_wave(root, "2", key))?
+        let _ = wave(root, small, 0, .Stale, ["apply", root.clone(), "all", "--plan", key.clone()])?
+        std.sys.write_text(path, "${inventory_text()}\n")?
+        let _ = wave(root, small, 0, .Stale, approve_wave(root, "1", key))?
+        std.sys.write_text(path, inventory_text())?
+        let inventory = read_file(path, inventory_text())?
+        let third = "$root/three/web/desired.json"
+        let preview = wave(root, small, 0, .Preview, plan)?
+        std.sys.write_text(third, "${small.config}\n")?
+        let _ = wave(root, small, 0, .Drift, approve_wave(root, "1", preview))?
+        std.sys.write_text(third, "{}")?
+        let _ = wave(root, small, 0, .Broken, approve_wave(root, "1", preview))?
+        std.sys.write_text(third, small.config)?
+        let first = wave(root, small, 0, .Preview, plan)?
+        let _ = wave(root, small, 0, .Stop, approve_wave(root, "1", first))?
+        let _ = wave(root, small, 1, .Stale, approve_wave(root, "1", first))?
+        let second = wave(root, small, 1, .Preview, plan)?
+        let _ = wave(root, small, 1, .Stop, approve_wave(root, "1", second))?
+        let last = wave(root, small, 2, .Preview, plan)?
+        let _ = wave(root, small, 2, .Lost, approve_wave(root, "1", last))?
+        let done = wave(root, small, 3, .Verify, plan)?
+        let _ = wave(root, small, 3, .Repeat, approve_wave(root, "1", done))?
+        expect(read_file(path, inventory_text())? == inventory, "inventory changed")?
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Stdio.write_out("3 ordered changes; lost reply recovered; repeat preserved all hosts\n")?
+    }
+}
