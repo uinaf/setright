@@ -10,6 +10,33 @@ hard links and files that change during the read. Preview the file declaration
 with `(cd examples && blood --db ../.lab/example-store run render.main)`.
 The quickstart expects port 9090 and four workers. Use the sandbox below to try other values.
 
+## Render monitoring targets
+
+The [monitoring template](../examples/src/monitoring.blood) turns one to six
+`MonitorHost` values into a declaration for `targets.json`. Each enabled host
+contributes one Prometheus file discovery group, in input order:
+
+```json
+[{"targets":["127.0.0.1:9100"],"labels":{"instance":"one","group":"web"}}]
+```
+
+Host and group names follow the [slot rules](#try-a-role-on-two-local-hosts).
+Give each host a unique name and loopback port (1–65535). Disabled hosts still
+reserve their names and ports. Disable all hosts to publish `[]`. Empty input
+is an error. The worker and monitoring templates both check the 65,536-byte
+declaration limit after JSON escaping.
+
+Run the [file check](../examples/src/monitoring_lab.blood) in a disposable checkout:
+
+```sh
+blood --db .lab/store build agent.main -o .lab/setright
+(cd examples && blood --db ../.lab/example-store build monitoring_lab.main -o ../.lab/monitoring-lab)
+.lab/monitoring-lab
+```
+
+The check discards an apply reply and verifies the targets on disk. It runs
+without a monitoring service, network scrape or reload.
+
 ## Try a role on two local hosts
 
 The [role example](../examples/src/role.blood) uses two disposable directories as hosts.

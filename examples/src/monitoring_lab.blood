@@ -1,0 +1,67 @@
+namespace example
+
+priv fn monitor_hosts(two: bool, one: bool, last_port: u64) -> Vec<MonitorHost> {
+    [
+        MonitorHost { name: "two", group: "db", port: 9200, enabled: two },
+        MonitorHost { name: "one", group: "web", port: last_port, enabled: one }
+    ]
+}
+
+priv fn verify_targets(root: str, expected: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let path = "$root/targets.json"
+    let saved = read_file(path, expected)?
+    for op in [Step.Verify, Step.Repeat] {
+        step(root, op, "file")?
+        expect(read_file(path, expected)? == saved, "current target file changed: $path")?
+    }
+}
+
+priv fn exercise_monitoring(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let invalid = "$base/invalid"
+    let rejected = try {
+        prepare_monitoring(invalid, monitor_hosts(true, false, 65536))?
+        false
+    } catch {
+        InvalidProfile {} => true
+        _ => ?
+    }
+    expect(rejected && !std.sys.Fs.exists(invalid)?, "invalid disabled last host must fail before preparation")?
+
+    let root = "$base/discovery"
+    let path = "$root/targets.json"
+    let two = "{\"targets\":[\"127.0.0.1:9200\"],\"labels\":{\"instance\":\"two\",\"group\":\"db\"}}"
+    let one = "{\"targets\":[\"127.0.0.1:9100\"],\"labels\":{\"instance\":\"one\",\"group\":\"web\"}}"
+    prepare_monitoring(root, monitor_hosts(true, true, 9100))?
+    step(root, .Preview, "missing")?
+    expect(!std.sys.Fs.exists(path)?, "preview created targets.json")?
+    step(root, .Publish, "missing")?
+    verify_targets(root, "[$two,$one]")?
+
+    std.sys.write_text("$root/desired.json", monitoring(monitor_hosts(false, true, 9100))?)?
+    step(root, .Preview, "file", "expected targets.json to change after disabling two")?
+    let _ = read_file(path, "[$two,$one]")?
+    step(root, .LoseOutput, "file")?
+    verify_targets(root, "[$one]")?
+
+    std.sys.write_text("$root/desired.json", monitoring(monitor_hosts(false, false, 9100))?)?
+    step(root, .Publish, "file")?
+    verify_targets(root, "[]")?
+}
+
+pub fn monitoring_lab.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    provide { std.sys.Host } {
+        let base = ".lab/monitoring-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        std.sys.Stdio.eprintln("evidence on failure: $base")
+        exercise_monitoring(base) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
+            _ => ?
+        }
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.eprintln("targets.json: two, one -> one -> []; lost reply verified; repeats unchanged")
+    }
+}
