@@ -179,8 +179,10 @@ runtime links.
 
 For `cycle`, the trial checks two manager trigger times and two distinct
 receipts. It stops the timer while leaving the job available, waits past
-the next interval and checks both receipts again. A third receipt fails
-the trial. The trial never enables a schedule at login or tests recovery
+the next interval and checks both receipts again. If the stop confirmation
+misses the third deadline, the trial fails as inconclusive. A third receipt
+after a confirmed stop fails the cancellation check.
+The trial never enables a schedule at login or tests recovery
 after controller death.
 
 ## Check a transient systemd service
