@@ -1,0 +1,391 @@
+namespace example
+
+priv fn typed_inventory_example() -> WorkerInventory {
+    WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [
+            WorkerGroup { name: "blue", settings: Settings { workers: .Some(4) } },
+            WorkerGroup { name: "green" }
+        ],
+        hosts: [
+            WorkerHost { name: "one", group: "blue", settings: Settings { workers: .Some(2) } },
+            WorkerHost { name: "two", group: "green" },
+            WorkerHost { name: "three", group: "blue", settings: Settings { port: .Some(9090) } }
+        ]
+    }
+}
+
+test "inventory renders the three-host example with exact selection and worker bytes" {
+    let rendered = render_inventory(typed_inventory_example())?
+    assert rendered.selection ==
+        "{\"hosts\":[{\"name\":\"one\",\"group\":\"blue\"},{\"name\":\"two\",\"group\":\"green\"},{\"name\":\"three\",\"group\":\"blue\"}]}"
+    assert rendered.hosts.len() == 3
+    assert rendered.hosts[0].name == "one" &&
+        rendered.hosts[0].role.config ==
+            "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:8080\\nworkers=2\\n\"}"
+    assert rendered.hosts[1].name == "two" &&
+        rendered.hosts[1].role.config ==
+            "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:8080\\nworkers=2\\n\"}"
+    assert rendered.hosts[2].name == "three" &&
+        rendered.hosts[2].role.config ==
+            "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:9090\\nworkers=4\\n\"}"
+    assert rendered.hosts[0].role.cache == "{\"kind\":\"directory\",\"name\":\"cache\"}" &&
+        rendered.hosts[1].role.cache == "{\"kind\":\"directory\",\"name\":\"cache\"}" &&
+        rendered.hosts[2].role.cache == "{\"kind\":\"directory\",\"name\":\"cache\"}"
+}
+
+test "inventory preserves host order regardless of group definition order" {
+    let input = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [
+            WorkerGroup { name: "green", settings: Settings { workers: .Some(4) } },
+            WorkerGroup { name: "blue" }
+        ],
+        hosts: [
+            WorkerHost { name: "z", group: "blue" },
+            WorkerHost { name: "a", group: "green" },
+            WorkerHost { name: "m", group: "blue" }
+        ]
+    }
+    let rendered = render_inventory(input)?
+    assert rendered.selection ==
+        "{\"hosts\":[{\"name\":\"z\",\"group\":\"blue\"},{\"name\":\"a\",\"group\":\"green\"},{\"name\":\"m\",\"group\":\"blue\"}]}"
+    assert rendered.hosts.len() == 3
+    assert rendered.hosts[0].name == "z" && rendered.hosts[1].name == "a" && rendered.hosts[2].name == "m"
+    assert rendered.hosts[0].role.config ==
+        "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:8080\\nworkers=2\\n\"}"
+    assert rendered.hosts[1].role.config ==
+        "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:8080\\nworkers=4\\n\"}"
+    assert rendered.hosts[2].role.config ==
+        "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:8080\\nworkers=2\\n\"}"
+}
+
+test "moving a host between groups changes selection and worker bytes" {
+    let input = typed_inventory_example()
+    let before = render_inventory(input)?
+    assert before.selection ==
+        "{\"hosts\":[{\"name\":\"one\",\"group\":\"blue\"},{\"name\":\"two\",\"group\":\"green\"},{\"name\":\"three\",\"group\":\"blue\"}]}"
+    assert before.hosts[2].role.config ==
+        "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:9090\\nworkers=4\\n\"}"
+    input.hosts[2].group = "green"
+    let after = render_inventory(input)?
+    assert after.selection ==
+        "{\"hosts\":[{\"name\":\"one\",\"group\":\"blue\"},{\"name\":\"two\",\"group\":\"green\"},{\"name\":\"three\",\"group\":\"green\"}]}"
+    assert after.selection != before.selection
+    assert after.hosts[0].role.config == before.hosts[0].role.config &&
+        after.hosts[1].role.config == before.hosts[1].role.config
+    assert after.hosts[2].name == "three" &&
+        after.hosts[2].role.config ==
+            "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:9090\\nworkers=2\\n\"}"
+}
+
+test "inventory applies exact batch slot name rules to groups and hosts" {
+    for name in ["a", "config_1", "data-2", "abcdefghijklmnopqrstuvwxyz123456"] {
+        let host_input = WorkerInventory {
+            defaults: Profile { port: 8080, workers: 2 },
+            groups: [WorkerGroup { name: "g" }],
+            hosts: [WorkerHost { name: name.clone(), group: "g" }]
+        }
+        let rendered = render_inventory(host_input)?
+        assert rendered.hosts[0].name == name
+        let group_input = WorkerInventory {
+            defaults: Profile { port: 8080, workers: 2 },
+            groups: [WorkerGroup { name: name.clone() }],
+            hosts: [WorkerHost { name: "a", group: name.clone() }]
+        }
+        let grouped = render_inventory(group_input)?
+        assert grouped.selection == "{\"hosts\":[{\"name\":\"a\",\"group\":\"$name\"}]}"
+    }
+    for name in ["", ".", "..", "a/b", "A", "--plan", "2", "a b", "a\n",
+        "abcdefghijklmnopqrstuvwxyz1234567", "_a", "-a"] {
+        let bad_host_input = WorkerInventory {
+            defaults: Profile { port: 8080, workers: 2 },
+            groups: [WorkerGroup { name: "g" }],
+            hosts: [WorkerHost { name: name.clone(), group: "g" }]
+        }
+        let bad_host: Option<RenderedInventory> = try render_inventory(bad_host_input)
+        assert bad_host is .None
+        let bad_group_input = WorkerInventory {
+            defaults: Profile { port: 8080, workers: 2 },
+            groups: [WorkerGroup { name: name.clone() }],
+            hosts: [WorkerHost { name: "a", group: name.clone() }]
+        }
+        let bad_group: Option<RenderedInventory> = try render_inventory(bad_group_input)
+        assert bad_group is .None
+        let unused_group_input = WorkerInventory {
+            defaults: Profile { port: 8080, workers: 2 },
+            groups: [WorkerGroup { name: "g" }, WorkerGroup { name: name.clone() }],
+            hosts: [WorkerHost { name: "a", group: "g" }]
+        }
+        let bad_unused_group: Option<RenderedInventory> = try render_inventory(unused_group_input)
+        assert bad_unused_group is .None
+    }
+}
+
+test "inventory rejects unknown groups and duplicate groups or hosts" {
+    let unknown = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [WorkerGroup { name: "blue" }],
+        hosts: [
+            WorkerHost { name: "one", group: "blue" },
+            WorkerHost { name: "two", group: "green" }
+        ]
+    }
+    let unknown_group: Option<RenderedInventory> = try render_inventory(unknown)
+    assert unknown_group is .None
+
+    let duplicate_groups = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [
+            WorkerGroup { name: "blue" },
+            WorkerGroup { name: "blue", settings: Settings { workers: .Some(4) } }
+        ],
+        hosts: [WorkerHost { name: "one", group: "blue" }]
+    }
+    let duplicated_groups: Option<RenderedInventory> = try render_inventory(duplicate_groups)
+    assert duplicated_groups is .None
+
+    let duplicate_hosts_same = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [WorkerGroup { name: "blue" }],
+        hosts: [
+            WorkerHost { name: "one", group: "blue" },
+            WorkerHost { name: "one", group: "blue" }
+        ]
+    }
+    let same_group: Option<RenderedInventory> = try render_inventory(duplicate_hosts_same)
+    assert same_group is .None
+
+    let duplicate_hosts_cross = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [WorkerGroup { name: "blue" }, WorkerGroup { name: "green" }],
+        hosts: [
+            WorkerHost { name: "one", group: "blue" },
+            WorkerHost { name: "one", group: "green" }
+        ]
+    }
+    let cross_group: Option<RenderedInventory> = try render_inventory(duplicate_hosts_cross)
+    assert cross_group is .None
+}
+
+test "inventory rejects invalid unused groups and shadowed values" {
+    let good = Profile { port: 8080, workers: 2 }
+    let shadow_group = Settings { port: .Some(9090), workers: .Some(4) }
+    let shadow_host = Settings { port: .Some(9091), workers: .Some(5) }
+
+    for settings in [Settings { port: .Some(0) }, Settings { port: .Some(65536) },
+        Settings { workers: .Some(0) }, Settings { workers: .Some(65) }] {
+        let input = WorkerInventory {
+            defaults: good,
+            groups: [WorkerGroup { name: "blue" }, WorkerGroup { name: "unused", settings: settings }],
+            hosts: [WorkerHost { name: "one", group: "blue" }]
+        }
+        let bad: Option<RenderedInventory> = try render_inventory(input)
+        assert bad is .None
+    }
+
+    for defaults in [Profile { port: 0, workers: 2 }, Profile { port: 65536, workers: 2 },
+        Profile { port: 8080, workers: 0 }, Profile { port: 8080, workers: 65 }] {
+        let input = WorkerInventory {
+            defaults: defaults,
+            groups: [WorkerGroup { name: "blue", settings: shadow_group }],
+            hosts: [WorkerHost { name: "one", group: "blue", settings: shadow_host }]
+        }
+        let bad: Option<RenderedInventory> = try render_inventory(input)
+        assert bad is .None
+    }
+
+    for invalid in [Settings { port: .Some(0) }, Settings { port: .Some(65536) },
+        Settings { workers: .Some(0) }, Settings { workers: .Some(65) },
+        Settings { port: .Some(1), workers: .Some(65) }] {
+        let input = WorkerInventory {
+            defaults: good,
+            groups: [WorkerGroup { name: "blue", settings: invalid }],
+            hosts: [WorkerHost { name: "one", group: "blue", settings: shadow_host }]
+        }
+        let bad: Option<RenderedInventory> = try render_inventory(input)
+        assert bad is .None
+    }
+
+    for invalid in [Settings { port: .Some(0) }, Settings { port: .Some(65536) },
+        Settings { workers: .Some(0) }, Settings { workers: .Some(65) },
+        Settings { port: .Some(9091), workers: .Some(65) }] {
+        let input = WorkerInventory {
+            defaults: good,
+            groups: [WorkerGroup { name: "blue", settings: shadow_group }],
+            hosts: [WorkerHost { name: "one", group: "blue", settings: invalid }]
+        }
+        let bad: Option<RenderedInventory> = try render_inventory(input)
+        assert bad is .None
+    }
+}
+
+test "inventory enforces one to six groups and hosts" {
+    let no_groups: Vec<WorkerGroup> = []
+    let missing_groups = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: no_groups,
+        hosts: [WorkerHost { name: "a", group: "g" }]
+    }
+    let zero_groups: Option<RenderedInventory> = try render_inventory(missing_groups)
+    assert zero_groups is .None
+
+    let no_hosts: Vec<WorkerHost> = []
+    let missing_hosts = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [WorkerGroup { name: "g" }],
+        hosts: no_hosts
+    }
+    let zero_hosts: Option<RenderedInventory> = try render_inventory(missing_hosts)
+    assert zero_hosts is .None
+
+    for count in 1u64..7 {
+        let groups: Vec<WorkerGroup> = []
+        for i in 0u64..count {
+            groups.push(WorkerGroup { name: "g$i" })
+        }
+        let hosts: Vec<WorkerHost> = []
+        for i in 0u64..count {
+            hosts.push(WorkerHost { name: "h$i", group: "g$i" })
+        }
+        let input = WorkerInventory {
+            defaults: Profile { port: 8080, workers: 2 },
+            groups: move groups,
+            hosts: move hosts
+        }
+        let rendered = render_inventory(input)?
+        assert rendered.hosts.len() == count
+        assert rendered.hosts[count - 1].name == "h${count - 1}"
+    }
+
+    let seven_groups: Vec<WorkerGroup> = []
+    for i in 0u64..7 {
+        seven_groups.push(WorkerGroup { name: "g$i" })
+    }
+    let too_many_groups = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: move seven_groups,
+        hosts: [WorkerHost { name: "a", group: "g0" }]
+    }
+    let group_limit: Option<RenderedInventory> = try render_inventory(too_many_groups)
+    assert group_limit is .None
+
+    let seven_hosts: Vec<WorkerHost> = []
+    for i in 0u64..7 {
+        seven_hosts.push(WorkerHost { name: "h$i", group: "g" })
+    }
+    let too_many_hosts = WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [WorkerGroup { name: "g" }],
+        hosts: move seven_hosts
+    }
+    let host_limit: Option<RenderedInventory> = try render_inventory(too_many_hosts)
+    assert host_limit is .None
+}
+
+test "prepare workers writes rendered selection and roles under a new root" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".worker-inventory-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        assert !std.sys.Fs.exists(root)?
+        let rendered = prepare_workers(root, typed_inventory_example())?
+        defer std.sys.Fs.remove_tree(root)?
+        let selection =
+            "{\"hosts\":[{\"name\":\"one\",\"group\":\"blue\"},{\"name\":\"two\",\"group\":\"green\"},{\"name\":\"three\",\"group\":\"blue\"}]}"
+        let cache = "{\"kind\":\"directory\",\"name\":\"cache\"}"
+        let config_two =
+            "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:8080\\nworkers=2\\n\"}"
+        let config_three =
+            "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:9090\\nworkers=4\\n\"}"
+        assert rendered.selection == selection
+        let _ = directory(root)?
+        let _ = read_file("$root/inventory.json", selection)?
+        let _ = read_file("$root/one/data/desired.json", cache)?
+        let _ = read_file("$root/one/web/desired.json", config_two)?
+        let _ = read_file("$root/two/data/desired.json", cache)?
+        let _ = read_file("$root/two/web/desired.json", config_two)?
+        let _ = read_file("$root/three/data/desired.json", cache)?
+        let _ = read_file("$root/three/web/desired.json", config_three)?
+        assert std.sys.Fs.list(root)?.len() == 4
+    }
+}
+
+test "prepare workers rejects late invalid inventory without creating root" {
+    provide { std.sys.Host, std.os.Libc } {
+        let defaults = Profile { port: 8080, workers: 2 }
+        let cases: Vec<WorkerInventory> = [
+            WorkerInventory {
+                defaults: defaults,
+                groups: [WorkerGroup { name: "g" }],
+                hosts: [
+                    WorkerHost { name: "a", group: "g" },
+                    WorkerHost { name: "b", group: "g" },
+                    WorkerHost { name: "c", group: "g" },
+                    WorkerHost { name: "d", group: "g" },
+                    WorkerHost { name: "e", group: "g" },
+                    WorkerHost { name: "f", group: "missing" }
+                ]
+            },
+            WorkerInventory {
+                defaults: defaults,
+                groups: [WorkerGroup { name: "g" }],
+                hosts: [
+                    WorkerHost { name: "a", group: "g" },
+                    WorkerHost { name: "b", group: "g" },
+                    WorkerHost { name: "c", group: "g" },
+                    WorkerHost { name: "d", group: "g" },
+                    WorkerHost { name: "e", group: "g" },
+                    WorkerHost { name: "f", group: "g", settings: Settings { workers: .Some(65) } }
+                ]
+            },
+            WorkerInventory {
+                defaults: defaults,
+                groups: [WorkerGroup { name: "g" }],
+                hosts: [
+                    WorkerHost { name: "a", group: "g" },
+                    WorkerHost { name: "b", group: "g" },
+                    WorkerHost { name: "c", group: "g" },
+                    WorkerHost { name: "d", group: "g" },
+                    WorkerHost { name: "e", group: "g" },
+                    WorkerHost { name: "a", group: "g" }
+                ]
+            },
+            WorkerInventory {
+                defaults: defaults,
+                groups: [WorkerGroup { name: "g" }],
+                hosts: [
+                    WorkerHost { name: "a", group: "g" },
+                    WorkerHost { name: "b", group: "g" },
+                    WorkerHost { name: "c", group: "g" },
+                    WorkerHost { name: "d", group: "g" },
+                    WorkerHost { name: "e", group: "g" },
+                    WorkerHost { name: "f", group: "g" },
+                    WorkerHost { name: "h", group: "g" }
+                ]
+            },
+            WorkerInventory {
+                defaults: defaults,
+                groups: [
+                    WorkerGroup { name: "g" },
+                    WorkerGroup { name: "g1" },
+                    WorkerGroup { name: "g2" },
+                    WorkerGroup { name: "g3" },
+                    WorkerGroup { name: "g4" },
+                    WorkerGroup { name: "unused", settings: Settings { port: .Some(0) } }
+                ],
+                hosts: [WorkerHost { name: "a", group: "g" }]
+            }
+        ]
+        let root = ".worker-inventory-bad-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        for input in cases {
+            assert !std.sys.Fs.exists(root)?
+            let rejected = try {
+                let _ = prepare_workers(root, input)?
+                false
+            } catch {
+                InvalidProfile {} => true
+                _ => ?
+            }
+            assert rejected && !std.sys.Fs.exists(root)?
+        }
+    }
+}

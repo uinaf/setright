@@ -96,31 +96,22 @@ fn inventory_disk(root: str, small: Role, last: Role, installed: Vec<str>) -> In
     }
 }
 
-struct WorkerRoles { one: Role, two: Role, three: Role }
-
-priv fn inventory_defaults() -> Profile { Profile { port: 8080, workers: 2 } }
-
-priv fn blue_worker(settings: Settings) -> Profile fails { InvalidProfile } {
-    compose(inventory_defaults(), Settings { workers: .Some(4) }, settings)?
+priv fn inventory_spec(port: u64) -> WorkerInventory {
+    WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [WorkerGroup { name: "blue", settings: Settings { workers: .Some(4) } },
+            WorkerGroup { name: "green" }],
+        hosts: [
+            WorkerHost { name: "one", group: "blue", settings: Settings { workers: .Some(2) } },
+            WorkerHost { name: "two", group: "green" },
+            WorkerHost { name: "three", group: "blue", settings: Settings { port: .Some(port) } }
+        ]
+    }
 }
 
-priv fn inventory_roles(port: u64) -> WorkerRoles fails { InvalidProfile } {
-    let one = blue_worker(Settings { workers: .Some(2) })?
-    let green = Settings {}
-    let two = compose(inventory_defaults(), green, Settings {})?
-    let three = blue_worker(Settings { port: .Some(port) })?
-    WorkerRoles { one: worker(one)?, two: worker(two)?, three: worker(three)? }
-}
-
-priv fn prepare_inventory(root: str, port: u64) -> WorkerRoles
+priv fn prepare_inventory(root: str, port: u64) -> RenderedInventory
     needs { std.sys.Fs } fails { std.sys.IoError, InvalidProfile } {
-    let roles = inventory_roles(port)?
-    std.sys.Fs.create_dir_mode(root, 448)?
-    std.sys.write_text("$root/inventory.json", inventory_text())?
-    prepare("$root/one", roles.one)?
-    prepare("$root/two", roles.two)?
-    prepare("$root/three", roles.three)?
-    move roles
+    prepare_workers(root, inventory_spec(port))?
 }
 
 test "invalid last host leaves no inventory or earlier host" {
@@ -192,6 +183,22 @@ fn exercise_inventory(root: str, small: Role, initial_three: Role, large: Role)
         std.sys.Fs.list(root)?.len() == 4, "inventory changed")?
 }
 
+priv fn exercise_move(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed, InvalidProfile } {
+    let input = inventory_spec(9090)
+    input.hosts[2].group = "green"
+    let rendered = prepare_workers(root, input)?
+    let before = evidence("$root/one", rendered.hosts[0].role, "")?
+    let green = Selection { selector: "group:green", names: ["two", "three"], changes: ["two", "three"] }
+    let key = rollout(root, green, .Preview, "")?
+    let _ = rollout(root, green, .Publish, key)?
+    expect(evidence("$root/one", rendered.hosts[0].role, "")? == before, "green changed blue")?
+    let _ = evidence("$root/two", rendered.hosts[1].role, "listen=127.0.0.1:8080\nworkers=2\n")?
+    let _ = evidence("$root/three", rendered.hosts[2].role, "listen=127.0.0.1:9090\nworkers=2\n")?
+    std.sys.Fs.remove_tree(root)?
+    std.sys.Stdio.eprintln("group move: green selected two and three; port override preserved; blue untouched")
+}
+
 pub fn inventory.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed, InvalidProfile } {
     provide { std.sys.Host, std.os.Libc } {
         let args = std.os.args()
@@ -201,10 +208,14 @@ pub fn inventory.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Fa
             let _ = prepare_inventory(root, 9090)?
             return std.sys.Stdio.write_out("$root\n")?
         }
-        let updated = worker(blue_worker(Settings { port: .Some(9090) })?)?
+        let updated = render_inventory(inventory_spec(9090))?
+        let moved = "$root-move"
+        std.sys.Stdio.eprintln("evidence on failure: $moved")
+        exercise_move(moved)?
         std.sys.Stdio.eprintln("evidence on failure: $root")
         let roles = prepare_inventory(root, 8080)?
-        exercise_inventory(root, roles.one, roles.three, updated)?
+        expect(roles.selection == inventory_text(), "unexpected inventory selection")?
+        exercise_inventory(root, roles.hosts[0].role, roles.hosts[2].role, updated.hosts[2].role)?
         std.sys.Fs.remove_tree(root)?
         std.sys.Stdio.write_out("3 hosts current; invalid inventory and stale plan refused; lost reply recovered\n")?
     }
