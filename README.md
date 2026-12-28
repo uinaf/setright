@@ -204,6 +204,21 @@ when the port responds. A verified rollback also blocks further changes.
 Inspect the evidence before discarding the fixture. This experiment assumes
 one writer and a trusted target. It does not manage systemd or launchd.
 
+## Converge a Debian fixture over SSH
+
+The [package lab](examples/src/deb_lab.blood) builds two trusted, script-free
+`setright-demo` archives. The [controller](src/deb.blood) copies them to each
+fresh disposable target. Run `.lab/deb setup one` once inside the fixture,
+then `.lab/deb apply one 1 "$SHA256"` with the digest of `.lab/v1.deb`.
+Use version `2` and its digest to upgrade. `.lab/deb remove one` purges it.
+
+The [runner](src/deb_runner.blood) uses unprivileged `dpkg` under `deb/root`
+with a separate database. It checks the installed version and literal payload
+before reporting success. Stop on `review` and inspect the target. The lab
+assumes one writer, a trusted home and the two locally built archives.
+Never substitute third-party packages. This fixture does not resolve
+dependencies, manage system packages or recover interrupted transactions.
+
 ## Agent commands
 
 Build with `blood --db .lab/store build agent.main -o .lab/setright`.
