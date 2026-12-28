@@ -1,0 +1,157 @@
+namespace example
+
+@derive(Copy, Eq, std.Show)
+priv enum DebProjectStage { Empty, Installed, Unpacked }
+
+priv struct DebProjectPackage {
+    name: str, version: str, depends: str, path: str, body: str
+}
+
+priv fn deb_project_archive(spec: DebProjectPackage) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let dir = ".lab/project-${spec.name}"
+    let archive = ".lab/${spec.name}.deb"
+    std.sys.Fs.create_dir_mode(dir, 493)?
+    std.sys.Fs.create_dir_mode("$dir/DEBIAN", 493)?
+    let parent = dir.clone()
+    let parts = std.text.split(spec.path, "/")
+    for i in 0u64..parts.len() - 1 {
+        parent = "$parent/${parts[i]}"
+        std.sys.Fs.create_dir_mode(parent, 493)?
+    }
+    let dependency = if spec.depends == "" { "" } else { "Depends: ${spec.depends}\n" }
+    std.sys.write_text("$dir/DEBIAN/control",
+        "Package: ${spec.name}\nVersion: ${spec.version}\nArchitecture: all\n${dependency}Maintainer: Lab <lab@example.invalid>\nDescription: Setright project fixture\n")?
+    std.sys.write_text("$dir/${spec.path}", spec.body)?
+    let _ = capture("/usr/bin/dpkg-deb", ["--build", "--root-owner-group", dir, archive.clone()], "build $archive")?
+    std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(archive)?))
+}
+
+priv fn deb_project_snapshot(stage: DebProjectStage) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let root = "/home/tester/deb/root"
+    let db = "$root/var/lib/dpkg"
+    let expected = match stage {
+        .Empty => ""
+        .Installed => "atlas-base install ok installed 7.3 all\ntide-map install ok installed 4 all\n"
+        .Unpacked => "atlas-base install ok unpacked 7.3 all\n"
+    }
+    let format = "--showformat=$${Package} $${Status} $${Version} $${Architecture}\\n"
+    expect(docker("node1", ["/usr/bin/dpkg-query", "--admindir=$db", "-W", format])? == expected,
+        "$stage: unexpected private database")?
+    let tree = docker("node1", ["/usr/bin/find", root.clone(), "-printf", "%p %y %m %u %D:%i %T@ %C@\\n"])?
+    for line in std.text.split(tree, "\n") {
+        if line != "" {
+            let fields = std.text.split(line, " ")
+            expect(fields.len() == 7 && fields[3] == "tester", "$stage: unexpected package owner")?
+        }
+    }
+    expect(tree.contains("$db/status f "), "$stage: missing private status")?
+    let region_path = "$root/usr/share/atlas-base/region"
+    let title_path = "$root/usr/share/tide-map/title"
+    if stage == .Installed {
+        expect(tree.contains("$region_path f ") && docker("node1", ["/usr/bin/cat", region_path])? == "north\n",
+            "$stage: wrong atlas-base payload")?
+        expect(tree.contains("$title_path f ") && docker("node1", ["/usr/bin/cat", title_path])? == "deep bay\n",
+            "$stage: wrong tide-map payload")?
+    } else if stage == .Unpacked {
+        expect(tree.contains("$region_path f ") && docker("node1", ["/usr/bin/cat", region_path])? == "north\n",
+            "$stage: wrong atlas-base payload")?
+        expect(!tree.contains("$title_path "), "$stage: unexpected tide-map payload")?
+    } else {
+        expect(!tree.contains("$region_path ") && !tree.contains("$title_path "), "$stage: unexpected project payload")?
+    }
+    move tree
+}
+
+priv fn deb_project_order(log: str, expected: str) fails { Failed } {
+    let actions = ""
+    for line in std.text.split(log, "\n") {
+        let fields = std.text.split(line, " ")
+        if fields.len() >= 4 && (fields[2] == "install" || fields[2] == "configure" ||
+            fields[2] == "remove" || fields[2] == "upgrade") {
+            actions = "$actions${fields[2]} ${fields[3]}\n"
+        }
+    }
+    expect(actions == expected, "unexpected dpkg order: $actions")?
+}
+
+priv fn deb_project_log(expected: str) needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    deb_project_order(docker("node1", ["/usr/bin/cat", "deb/root/var/log/dpkg.log"])?, expected)?
+}
+
+fn deb_project_trial() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let base = deb_project_archive(DebProjectPackage {
+        name: "atlas-base", version: "7.3", depends: "",
+        path: "usr/share/atlas-base/region", body: "north\n"
+    })?
+    let map = deb_project_archive(DebProjectPackage {
+        name: "tide-map", version: "4", depends: "atlas-base (= 7.3)",
+        path: "usr/share/tide-map/title", body: "deep bay\n"
+    })?
+    expect(base != map, "identical project package digests")?
+    std.sys.write_text(".lab/node1.packages.json",
+        "{\"packages\":[{\"name\":\"atlas-base\",\"version\":\"7.3\",\"architecture\":\"all\",\"archive\":\"atlas-base.deb\",\"path\":\"usr/share/atlas-base/region\",\"text\":\"north\\n\",\"depends\":\"\"},{\"name\":\"tide-map\",\"version\":\"4\",\"architecture\":\"all\",\"archive\":\"tide-map.deb\",\"path\":\"usr/share/tide-map/title\",\"text\":\"deep bay\\n\",\"depends\":\"atlas-base (= 7.3)\"}]}")?
+    let manifest = std.sys.Fs.lstat(".lab/node1.packages.json")?
+    expect(manifest.kind == .File && (manifest.mode & 4095u16) == 384u16 && manifest.nlink == 1,
+        "project manifest must be private")?
+    let system = docker("one", ["sha256sum", "/var/lib/dpkg/status"])?
+    let peer = docker("two", ["sha256sum", "/var/lib/dpkg/status"])?
+    let host = docker("node1", ["sha256sum", "/var/lib/dpkg/status"])?
+    expect(docker("node1", ["/usr/bin/id", "-un"])? == "tester\n", "expected unprivileged node1")?
+    deb_command(["pair-setup", "node1"], "installed")?
+    let empty = deb_project_snapshot(.Empty)?
+    expect(docker("node1", ["sha256sum", "deb/atlas-base.deb", "deb/tide-map.deb"])? ==
+        "$base  deb/atlas-base.deb\n$map  deb/tide-map.deb\n", "wrong staged project archives")?
+    expect(docker("node1", ["/usr/bin/dpkg-deb", "-f", "deb/tide-map.deb", "Depends"])? ==
+        "atlas-base (= 7.3)\n", "wrong project dependency")?
+
+    let apply: Vec<str> = ["pair-apply", "node1", base.clone(), map.clone()]
+    deb_command(["pair-apply", "node1", map.clone(), base.clone()], "digest_mismatch")?
+    expect(deb_project_snapshot(.Empty)? == empty, "wrong project digest changed root")?
+
+    let install = "install atlas-base:all\nconfigure atlas-base:all\ninstall tide-map:all\nconfigure tide-map:all\n"
+    let purge = "${install}remove tide-map:all\nremove atlas-base:all\n"
+    deb_command(apply, "applied")?
+    let installed = deb_project_snapshot(.Installed)?
+    deb_project_log(install)?
+    deb_command(apply, "current")?
+    expect(deb_project_snapshot(.Installed)? == installed, "repeat rewrote project pair")?
+    let _ = docker("node1", ["mv", "deb/atlas-base.deb", "deb/saved-atlas-base.deb"])?
+    let _ = docker("node1", ["mv", "deb/tide-map.deb", "deb/saved-tide-map.deb"])?
+    deb_command(["pair-remove", "node1"], "applied")?
+    let removed = deb_project_snapshot(.Empty)?
+    deb_project_log(purge)?
+    deb_command(["pair-remove", "node1"], "current")?
+    let _ = docker("node1", ["mv", "deb/saved-atlas-base.deb", "deb/atlas-base.deb"])?
+    let _ = docker("node1", ["mv", "deb/saved-tide-map.deb", "deb/tide-map.deb"])?
+    expect(deb_project_snapshot(.Empty)? == removed, "repeat project purge rewrote root")?
+
+    let root = "/home/tester/deb/root"
+    let _ = docker("node1", ["/usr/bin/dpkg", "--root=$root", "--admindir=$root/var/lib/dpkg",
+        "--log=$root/var/log/dpkg.log", "--force-not-root", "--unpack", "/home/tester/deb/atlas-base.deb"])?
+    let partial = deb_project_snapshot(.Unpacked)?
+    deb_command(apply, "incomplete")?
+    expect(deb_project_snapshot(.Unpacked)? == partial, "project apply changed unpacked dependency")?
+    deb_command(["pair-remove", "node1"], "incomplete")?
+    expect(deb_project_snapshot(.Unpacked)? == partial, "project purge changed unpacked dependency")?
+
+    unchanged_system_deb(system, peer)?
+    expect(docker("node1", ["sha256sum", "/var/lib/dpkg/status"])? == host, "node1 system database changed")?
+    std.sys.Stdio.write_out("project pair order, bytes, database, repeat, reverse purge, interruption and isolation verified\n")?
+}
+
+pub fn deb_project_lab.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host } {
+        deb_project_trial() catch {
+            Failed { reason } => {
+                std.sys.Stdio.eprintln(reason)
+                fail Failed { reason: reason.clone() }
+            }
+            e => fail e
+        }
+    }
+}
