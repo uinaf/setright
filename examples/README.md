@@ -46,3 +46,9 @@ Run `.lab/example NAME` separately for each control. Expect exit 1 at the named 
 Save redacted output and exit codes. Inspect retained failure roots before disposing of
 the sandbox. This replay covers local resources only. It does not test changing ownership,
 Mach-O activation, process supervision or service recovery on Linux.
+
+The separate [hosted Linux trial](../src/owner_lab.blood) changes ownership
+inside a disposable container after approval. It checks the root, declaration
+and target separately. Setright runs as `tester` throughout. Both a fresh
+plan and the previously approved apply must report `wrong_owner` and stop for
+review. The container retains all three fixtures until teardown.
