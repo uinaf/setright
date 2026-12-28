@@ -1,0 +1,168 @@
+namespace lab
+
+@derive(std.Json)
+struct BudgetHost { name: str, result: str }
+
+@derive(std.Json)
+struct BudgetReply {
+    version: u64 = 1, result: str = "incomplete", next: PlanNext = .review,
+    completed: u64 = 0, drifted: u64 = 0, hosts: Vec<BudgetHost> = [],
+    @std.Json(omit_empty) help: Option<str> = .None
+}
+
+fn budget_observe(mut out: BudgetReply, name: str, reply: ServiceReply, maximum: u64) -> bool {
+    let valid = reply.version == 1 && reply.help is .None
+    if valid && reply.result == "current" && reply.next == .done {
+        out.hosts.push(BudgetHost { name: name.clone(), result: "current" })
+        out.completed += 1
+        out.result = if out.drifted > 0 { "change_required" } else { "current" }
+        out.next = if out.drifted > 0 { .review } else { .done }
+        return true
+    }
+    if valid && reply.result == "change_required" && reply.next == .review {
+        out.hosts.push(BudgetHost { name: name.clone(), result: "change_required" })
+        out.completed += 1
+        out.drifted += 1
+        out.next = .review
+        if out.drifted > maximum {
+            out.result = "budget_exceeded"
+            return false
+        }
+        out.result = "change_required"
+        return true
+    }
+    if valid && reply.result == "review" && reply.next == .review {
+        out.hosts.push(BudgetHost { name: name.clone(), result: "review" })
+        out.result = "review"
+        out.next = .review
+        return false
+    }
+    out.hosts.push(BudgetHost { name: name.clone(), result: "incomplete" })
+    out.result = "incomplete"
+    out.next = .review
+    false
+}
+
+test "budget observe reports a current prefix as current done" {
+    let out = BudgetReply {}
+    assert budget_observe(mut out, "one", ServiceReply { result: "current", next: .done }, 0)
+    assert out.result == "current" && out.next == .done && out.completed == 1 && out.drifted == 0
+    assert out.hosts.len() == 1 && out.hosts[0].name == "one" && out.hosts[0].result == "current"
+    assert budget_observe(mut out, "two", ServiceReply { result: "current", next: .done }, 6)
+    assert out.result == "current" && out.next == .done && out.completed == 2 && out.drifted == 0
+    assert out.hosts.len() == 2 && out.hosts[1].name == "two" && out.hosts[1].result == "current"
+}
+
+test "budget observe counts confirmed drift within budget and stops at the first excess" {
+    let out = BudgetReply {}
+    assert budget_observe(mut out, "one", ServiceReply { result: "change_required", next: .review }, 2)
+    assert out.result == "change_required" && out.next == .review
+    assert out.completed == 1 && out.drifted == 1
+    assert budget_observe(mut out, "two", ServiceReply { result: "current", next: .done }, 2)
+    assert out.result == "change_required" && out.next == .review
+    assert out.completed == 2 && out.drifted == 1
+    assert budget_observe(mut out, "three", ServiceReply { result: "change_required", next: .review }, 2)
+    assert out.result == "change_required" && out.next == .review
+    assert out.completed == 3 && out.drifted == 2
+    assert !budget_observe(mut out, "four", ServiceReply { result: "change_required", next: .review }, 2)
+    assert out.result == "budget_exceeded" && out.next == .review
+    assert out.completed == 4 && out.drifted == 3
+    assert out.hosts.len() == 4
+    assert out.hosts[0].name == "one" && out.hosts[0].result == "change_required"
+    assert out.hosts[1].name == "two" && out.hosts[1].result == "current"
+    assert out.hosts[2].name == "three" && out.hosts[2].result == "change_required"
+    assert out.hosts[3].name == "four" && out.hosts[3].result == "change_required"
+}
+
+test "budget observe stops at zero budget and at an exact one-host budget" {
+    let zero = BudgetReply {}
+    assert budget_observe(mut zero, "fine", ServiceReply { result: "current", next: .done }, 0)
+    assert !budget_observe(mut zero, "excess", ServiceReply { result: "change_required", next: .review }, 0)
+    assert zero.result == "budget_exceeded" && zero.next == .review
+    assert zero.completed == 2 && zero.drifted == 1
+    assert zero.hosts.len() == 2 && zero.hosts[0].result == "current"
+    assert zero.hosts[1].name == "excess" && zero.hosts[1].result == "change_required"
+
+    let exact = BudgetReply {}
+    assert budget_observe(mut exact, "drift", ServiceReply { result: "change_required", next: .review }, 1)
+    assert exact.result == "change_required" && exact.next == .review
+    assert exact.completed == 1 && exact.drifted == 1
+    assert exact.hosts.len() == 1 && exact.hosts[0].result == "change_required"
+}
+
+test "budget observe review stops without counting and preserves prior evidence" {
+    let out = BudgetReply {}
+    assert budget_observe(mut out, "one", ServiceReply { result: "current", next: .done }, 2)
+    assert !budget_observe(mut out, "two", ServiceReply { result: "review", next: .review }, 2)
+    assert out.result == "review" && out.next == .review
+    assert out.completed == 1 && out.drifted == 0
+    assert out.hosts.len() == 2 && out.hosts[0].name == "one" && out.hosts[0].result == "current"
+    assert out.hosts[1].name == "two" && out.hosts[1].result == "review"
+    let fresh = BudgetReply {}
+    assert !budget_observe(mut fresh, "only", ServiceReply { result: "review", next: .review }, 0)
+    assert fresh.result == "review" && fresh.next == .review
+    assert fresh.completed == 0 && fresh.drifted == 0
+    assert fresh.hosts.len() == 1 && fresh.hosts[0].result == "review"
+}
+
+test "budget observe stops on unconfirmed and contradictory replies" {
+    let cases = [
+        ServiceReply { result: "incomplete", next: .review },
+        ServiceReply { result: "refused", next: .review },
+        ServiceReply { result: "unknown", next: .done },
+        ServiceReply { result: "", next: .review },
+        ServiceReply { result: "current", next: .review },
+        ServiceReply { result: "current", next: .apply },
+        ServiceReply { result: "current", next: .plan },
+        ServiceReply { result: "change_required", next: .done },
+        ServiceReply { result: "change_required", next: .plan },
+        ServiceReply { result: "change_required", next: .apply },
+        ServiceReply { result: "review", next: .done },
+        ServiceReply { result: "review", next: .apply }
+    ]
+    for reply in cases {
+        let out = BudgetReply {
+            result: "change_required", next: .review, completed: 1, drifted: 1,
+            hosts: [BudgetHost { name: "prior", result: "change_required" }]
+        }
+        assert !budget_observe(mut out, "stopped", reply, 6)
+        assert out.result == "incomplete" && out.next == .review
+        assert out.completed == 1 && out.drifted == 1
+        assert out.hosts.len() == 2
+        assert out.hosts[0].name == "prior" && out.hosts[0].result == "change_required"
+        assert out.hosts[1].name == "stopped" && out.hosts[1].result == "incomplete"
+    }
+}
+
+test "budget observe rejects future versions and help in operational replies" {
+    for reply in [ServiceReply { version: 7, result: "current", next: .done },
+        ServiceReply { result: "change_required", next: .review, help: .Some("unexpected") }] {
+        let out = BudgetReply {}
+        assert !budget_observe(mut out, "one", reply, 1)
+        assert out.result == "incomplete" && out.next == .review
+        assert out.completed == 0 && out.drifted == 0
+        assert out.hosts.len() == 1 && out.hosts[0].result == "incomplete"
+    }
+}
+
+test "budget reply JSON keeps defaults and omits empty help" {
+    let empty = BudgetReply {}
+    let bare = std.json.encode(empty)
+    assert !bare.contains("help")
+    let decoded: Option<BudgetReply> = try std.json.decode(bare)
+    let .Some(copy) = decoded else { assert false; return }
+    assert copy.version == 1 && copy.result == "incomplete" && copy.next == .review
+    assert copy.completed == 0 && copy.drifted == 0 && copy.hosts.is_empty() && copy.help is .None
+
+    let out = BudgetReply {}
+    assert budget_observe(mut out, "one", ServiceReply { result: "current", next: .done }, 0)
+    out.help = .Some("offline help")
+    let text = std.json.encode(out)
+    assert text.contains("help") && text.contains("offline help")
+    let decoded_help: Option<BudgetReply> = try std.json.decode(text)
+    let .Some(full) = decoded_help else { assert false; return }
+    assert full.help is .Some("offline help")
+    assert full.result == "current" && full.next == .done
+    assert full.completed == 1 && full.drifted == 0
+    assert full.hosts.len() == 1 && full.hosts[0].name == "one" && full.hosts[0].result == "current"
+}
