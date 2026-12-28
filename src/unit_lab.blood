@@ -38,9 +38,18 @@ priv fn unit_absent(unit: UnitLab) -> bool needs { std.sys.Process, std.sys.Stdi
         "--no-pager", unit.name.clone()])? == ""
 }
 
+priv fn check_unit_owner(unit: UnitLab) needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected, std.Malformed } {
+    let owner = unit_call(unit, "/usr/bin/systemctl", ["show", "--property=Description", "--value", unit.name.clone()])?
+    require(owner == "Setright lab ${unit.name}\n", "unexpected service owner")?
+}
+
 priv fn unit_stop(unit: UnitLab) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock }
     fails { std.sys.IoError, Rejected, std.Malformed } {
-    require(unit_call(unit, "/usr/bin/systemctl", ["stop", unit.name.clone()])? == "", "unexpected stop output")?
+    if !unit_absent(unit)? {
+        check_unit_owner(unit)?
+        require(unit_call(unit, "/usr/bin/systemctl", ["stop", unit.name.clone()])? == "", "unexpected stop output")?
+    }
     let end = std.sys.Clock.now() + 5_000_000_000
     while !unit_absent(unit)? {
         require(std.sys.Clock.now() < end, "unit still loaded")?
@@ -59,21 +68,21 @@ priv fn unit_publish(profile: WorkerProfile) needs { std.sys.Fs, std.os.Libc }
         worker_config(profile), "worker publication failed")?
 }
 
-priv fn exercise_unit(unit: UnitLab) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+priv fn exercise_unit(unit: UnitLab, lose_start: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     let first = worker_profile("${unit.a}", "1")?
     let second = worker_profile("${unit.b}", "4")?
     let a = worker_config(first)
     let b = worker_config(second)
-    std.sys.Fs.create_dir_mode(".lab/unit-root", 448)?
-    unit_publish(first)?
     let cwd = std.sys.Fs.resolve(".")?
     require(unit_absent(unit)?, "unit name in use")?
     require(unit_health(unit.a, unit.b, "refused\n", "refused\n", false)?, "occupied fixture port")?
+    defer unit_stop(unit)?
     let started = unit_call(unit, "/usr/bin/systemd-run", ["--quiet", "--collect", "--service-type=exec",
+        "--description=Setright lab ${unit.name}",
         "--unit=${unit.name}", "--working-directory=$cwd", "--property=RuntimeMaxSec=60s",
         "--property=TimeoutStopSec=3s", "--property=Restart=no", "$cwd/.lab/transient-worker"])?
-    defer unit_stop(unit)?
+    if lose_start { fail Rejected { reason: "planted lost start reply" } }
     require(started == "" && unit_health(unit.a, unit.b, a, "refused\n", true)?, "initial health")?
     let id = running_unit(unit)?
     require(resource_command(["resource", "apply", ".lab/unit-root"]).result == .current &&
@@ -82,6 +91,7 @@ priv fn exercise_unit(unit: UnitLab) needs { std.sys.Fs, std.os.Libc, std.sys.Pr
     require(!unit_health(unit.a, unit.b, "refused\n", b, false)? &&
         unit_health(unit.a, unit.b, a, "refused\n", false)? && running_unit(unit)? == id, "stale service escaped detection")?
     std.sys.Stdio.write_out("active invocation $id preserved on repeat; stale loaded configuration rejected\n")?
+    check_unit_owner(unit)?
     require(unit_call(unit, "/usr/bin/systemctl", ["restart", unit.name.clone()])? == "", "unexpected restart output")?
     require(unit_health(unit.a, unit.b, "refused\n", b, true)?, "restart health")?
     let next = running_unit(unit)?
@@ -102,7 +112,20 @@ pub fn unit_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malf
         require(token.len() == 16, "missing unit identity")?
         let (a, b) = unit_ports()?
         let unit = UnitLab { name: "setright-${std.enc.hex_str(token)}.service", runtime: "/run/user/$uid", a, b }
-        exercise_unit(unit) catch {
+        std.sys.Fs.create_dir_mode(".lab/unit-root", 448)?
+        unit_publish(worker_profile("$a", "1")?)?
+        let lost = false
+        exercise_unit(unit, true) catch {
+            Rejected { reason } => {
+                require(reason == "planted lost start reply", reason)?
+                lost = true
+            }
+            _ => ?
+        }
+        require(lost && unit_absent(unit)? && unit_health(a, b, "refused\n", "refused\n", false)?,
+            "lost start leaked a service")?
+        std.sys.Stdio.write_out("lost start confirmation: unit absent and ports closed\n")?
+        exercise_unit(unit, false) catch {
             Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
             _ => ?
         }
