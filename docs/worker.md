@@ -106,3 +106,13 @@ checks identical inputs in both directions and tests a 4 ms slowdown on Setright
 Ansible sensitivity at 4 ms is untested. Inspect `run.json`, `series.json` and
 `report.json`. Treat a failed control or noisy measurement as inconclusive.
 These runs exclude remote transport, updates and recovery time.
+
+## Check a transient systemd service
+
+The [systemd lab](../src/unit_lab.blood) requires a disposable GitHub-hosted
+Linux runner with a running user manager. It starts a transient user unit with
+a 60-second limit. It checks that an unchanged apply keeps the same invocation.
+Changing the file alone must leave the old configuration visible through TCP,
+even while the manager reports `active`. Only an explicit restart loads the
+new configuration. The lab checks both ports and unit removal at teardown.
+It does not install a unit or test recovery across a reboot.
