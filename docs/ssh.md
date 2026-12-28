@@ -160,7 +160,9 @@ The [runner](../src/deb_runner.blood) uses unprivileged `dpkg` under `deb/root`
 with a separate database. It checks the installed version and literal payload
 before reporting success. If the package is unpacked but unconfigured, both
 apply and remove return `incomplete` with `next: review` even when the
-payload matches. Leave the private root intact for inspection. The lab
+payload matches. The same stop applies to partial installation or configuration,
+outstanding triggers and packages marked for reinstallation.
+Leave the private root intact for inspection. The lab
 assumes one writer, a trusted home and the two locally built archives.
 Never substitute third-party packages. This fixture does not resolve
 dependencies, manage system packages or recover interrupted transactions.
