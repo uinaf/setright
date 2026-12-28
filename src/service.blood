@@ -10,7 +10,7 @@ priv fn service_usage(explicit: bool) -> ServiceReply {
     ServiceReply {
         result: if explicit { "help" } else { "invalid_input" },
         next: if explicit { .done } else { .help },
-        help: .Some("Disposable loopback fixture only. service install NAME | service check NAME PORT WORKERS | service apply NAME PORT WORKERS. PORT 1024-65535, WORKERS 1-64. Apply authorizes a restart. After a lost reply, use read-only check. Stop for review unless current.")
+        help: .Some("Disposable loopback fixture only. service install NAME | service check NAME PORT WORKERS | service apply NAME PORT WORKERS | service transition NAME OLD_PORT OLD_WORKERS NEW_PORT NEW_WORKERS. PORT 1024-65535, WORKERS 1-64. Apply authorizes a restart. Transition authorizes a guarded restart from a Verified old profile to a distinct new profile. A verified repeat returns current. After a lost reply, use read-only check. Stop for review unless current.")
     }
 }
 
@@ -20,6 +20,13 @@ pub fn service_agent.main() fails { std.sys.IoError, std.os.Errno, Rejected, std
         if args.len() == 3 && args[0] == "check" {
             let profile = worker_profile(args[1], args[2])?
             let result = check_worker("service", profile)?
+            return std.sys.Stdio.write_out("$result\n")?
+        }
+        if args.len() == 5 && args[0] == "transition" {
+            let from = worker_profile(args[1], args[2])?
+            let want = worker_profile(args[3], args[4])?
+            require(from != want, "expected distinct profiles")?
+            let result = transition_worker("service", from, want)?
             return std.sys.Stdio.write_out("$result\n")?
         }
         require(args.len() == 2, "expected port and count")?
@@ -69,7 +76,8 @@ priv fn service_command(args: Vec<str>) -> ServiceReply needs { std.sys.Fs, std.
     if args == ["--help"] { return service_usage(true) }
     let install = args.len() == 2 && args[0] == "install"
     let request = args.len() == 4 && (args[0] == "apply" || args[0] == "check")
-    if (!install && !request) || !batch_slot(args[1]) { return service_usage(false) }
+    let transition = args.len() == 6 && args[0] == "transition"
+    if (!install && !request && !transition) || !batch_slot(args[1]) { return service_usage(false) }
     let programs: Vec<str> = ["worker", "service-agent"]
     if install {
         let check = service_digests(programs)?
@@ -80,6 +88,20 @@ priv fn service_command(args: Vec<str>) -> ServiceReply needs { std.sys.Fs, std.
         if ssh(host, "chmod 700 .lab/worker .lab/service-agent")? != "" { fail Transport {} }
         return ServiceReply { result: "installed", next: .done }
     }
+    if transition {
+        let from = worker_profile(args[2], args[3]) catch {
+            Rejected { .. } => return service_usage(false)
+        }
+        let want = worker_profile(args[4], args[5]) catch {
+            Rejected { .. } => return service_usage(false)
+        }
+        if from == want { return service_usage(false) }
+        let check = service_digests(programs)?
+        let host = service_host(args[1])?
+        verify_service(host, check)?
+        let text = ssh(host, "exec .lab/service-agent transition ${from.port} ${from.workers} ${want.port} ${want.workers}")?
+        return activation_reply(text)?
+    }
     let profile = worker_profile(args[2], args[3]) catch {
         Rejected { .. } => return service_usage(false)
     }
@@ -88,6 +110,10 @@ priv fn service_command(args: Vec<str>) -> ServiceReply needs { std.sys.Fs, std.
     let host = service_host(args[1])?
     verify_service(host, check)?
     let text = ssh(host, "exec .lab/service-agent ${profile.port} ${profile.workers}")?
+    activation_reply(text)?
+}
+
+priv fn activation_reply(text: str) -> ServiceReply fails { Transport } {
     match text {
         "current\n" => ServiceReply { result: "current", next: .done }
         "applied\n" => ServiceReply { result: "applied", next: .done }
@@ -119,6 +145,29 @@ test "service inspection cannot acknowledge a change or extra output" {
     }
 }
 
+test "service activation decoding is shared by apply and transition" {
+    assert activation_reply("current\n")?.next == .done
+    assert activation_reply("applied\n")?.result == "applied"
+    for text in ["rolled_back\n", "restore_failed\n", "no_previous\n", "unconfirmed\n",
+        "changed_intent\n", "review\n"] {
+        assert activation_reply(text)?.next == .review
+    }
+    for text in ["", "applied", "current\nreview\n", "change_required\n"] {
+        let reply: Option<ServiceReply> = try activation_reply(text)
+        assert reply is .None
+    }
+}
+
+test "service usage documents guarded transitions" {
+    let reply = service_usage(true)
+    assert reply.result == "help" && reply.next == .done
+    let .Some(help) = reply.help else { assert false; return }
+    for term in ["transition NAME OLD_PORT OLD_WORKERS NEW_PORT NEW_WORKERS", "Verified", "distinct",
+        "guarded restart", "repeat returns current"] {
+        assert help.contains(term)
+    }
+}
+
 pub fn service.main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
         let reply = service_command(std.os.args()) catch {
@@ -140,5 +189,15 @@ test "service convergence is explicit and separate from file approvals" {
         assert service_command(["check", "one", "--plan", digest("test")])?.next == .help
         assert service_command(["check", "one", "18080", "1", "skip"])?.next == .help
         assert service_command(["check", "one", "18080"])?.next == .help
+        assert service_command(["transition", "one", "18080", "1", "18080", "1"])?.next == .help
+        assert service_command(["transition", "one", "80", "1", "19090", "4"])?.next == .help
+        assert service_command(["transition", "one", "18080", "0", "19090", "4"])?.next == .help
+        assert service_command(["transition", "one", "18080", "1", "65536", "4"])?.next == .help
+        assert service_command(["transition", "one", "18080", "1", "19090", "65"])?.next == .help
+        assert service_command(["transition", "one", "08080", "1", "19090", "4"])?.next == .help
+        assert service_command(["transition", "one", "18080", "1", "19090", "+4"])?.next == .help
+        assert service_command(["transition", "one", "18080", "1", "19090"])?.next == .help
+        assert service_command(["transition", "one", "18080", "1", "19090", "4", "skip"])?.next == .help
+        assert service_command(["transition", "../private-input", "18080", "1", "19090", "4"])?.next == .help
     }
 }

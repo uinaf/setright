@@ -178,6 +178,12 @@ fn check_worker(root: str, want: WorkerProfile) -> str
     let manager = open_root("$root/manager")?
     defer std.sys.close_quiet(move manager)
     let saved = checked_state(root)?
+    inspect_locked(root, saved, want)?
+}
+
+priv fn inspect_locked(root: str, saved: Option<WorkerState>, want: WorkerProfile) -> str
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     match service_inspection(saved, want) {
         .Review => return "review"
         .Change => return "change_required"
@@ -197,7 +203,26 @@ fn check_worker(root: str, want: WorkerProfile) -> str
     if worker_live_matches(want, state.retired, true)? { "current" } else { "change_required" }
 }
 
-fn reconcile_managed(req: WorkerRequest) -> str
+fn transition_worker(root: str, from: WorkerProfile, want: WorkerProfile) -> str
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    require(worker_valid(from) && worker_valid(want) && from != want, "expected distinct profiles")?
+    let req = WorkerRequest { root: root.clone(), want, fault: "normal", cut: "" }
+    provide { PipeManager } { reconcile_managed(req, .Some(from))? }
+}
+
+priv layer WorkerTransition(req: WorkerRequest, state: WorkerState): TransitionTarget
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, WorkerManager } {
+    fn confirm() -> bool fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        inspect_locked(req.root, .Some(state), state.target)? == "current"
+    }
+
+    fn advance() -> str fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        converge_locked(req, .Some(state))?
+    }
+}
+
+fn reconcile_managed(req: WorkerRequest, expected: Option<WorkerProfile> = .None) -> str
     needs { std.sys.Process, std.sys.Fs, std.os.Libc, WorkerManager }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     let control = "${req.root}-control"
@@ -208,6 +233,17 @@ fn reconcile_managed(req: WorkerRequest) -> str
     let manager = open_root("${req.root}/manager")?
     defer std.sys.close_quiet(move manager)
     let saved = checked_state(req.root)?
+    if expected is .Some(from) {
+        let .Some(state) = saved else { return "review" }
+        let change = Transition { from: worker_config(from), to: worker_config(req.want) }
+        return provide { WorkerTransition(req, state) } { transition_locked(change, worker_config(state.target))? }
+    }
+    converge_locked(req, saved)?
+}
+
+priv fn converge_locked(req: WorkerRequest, saved: Option<WorkerState>) -> str
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, WorkerManager }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     let s = WorkerState { phase: .Prepared, target: req.want, previous: .None }
     if saved is .Some(record) {
         match worker_plan(saved, req.want) {
