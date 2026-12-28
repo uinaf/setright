@@ -13,10 +13,17 @@ host keys. All publish SSH only on loopback. The targets need OpenSSH with
 SFTP, a shell, coreutils and a compatible Linux runtime. They need no Blood
 compiler. Use only disposable targets with a trusted home directory and one writer.
 
-The [experimental controller](../src/remote.blood) reads a loopback port from
-`.lab/NAME.port`, a pinned host key by alias from `.lab/known_hosts`, and an
-ephemeral client identity at `.lab/client`. The lab generates these inputs
-and prepares two private slots under `.lab/NAME`. Never supply fleet keys.
+Run from a trusted working directory. The operator creates `.operator` with
+mode `0700` alongside `.lab`. The [resolver](../src/operator.blood) looks up
+each selected alias in `.operator/NAME.port` and reads the host pins from
+`.operator/known_hosts`. Both files require mode `0600`. The lab uses only
+`tester@127.0.0.1` and a disposable identity at `/dev/shm/setright/client`.
+Never supply fleet keys.
+
+The project supplies logical names and resource declarations under `.lab`.
+Files there cannot add an endpoint. Only the operator may change the mapping
+or identity. This assumes a trusted controller and working directory; it
+does not isolate processes running as the same user.
 
 Before connecting, the controllers check the local port file (up to 64 bytes),
 pin file (64 KiB) and required programs (16 MiB each). Each must be a nonempty
