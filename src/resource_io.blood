@@ -106,7 +106,14 @@ priv fn reconcile_resource(dir: str, request: ResourceRequest, mut report: PlanR
     report.phase = .target
     report.target = resource_name(want)
     let path = "$dir/${report.target}"
-    let view = resource_view(dir, want, mode)?
+    let view = resource_view(dir, want, mode) catch {
+        std.sys.IoError { kind: .Denied, .. } => {
+            report.cause = if request is .Plan || request is .Approved(_) { denied_resource(dir, report, mode) }
+                else { .io_error }
+            return
+        }
+        _ => ?
+    }
     let have = view.entry
     report.observed = match have.state {
         .Missing => "missing"
@@ -244,6 +251,7 @@ fn resource_command(args: Vec<str>) -> ReportData needs { std.sys.Fs, std.os.Lib
         report.help = "setright resource check ROOT | resource apply ROOT. Dedicated private 0700 ROOT, 0600 desired.json: {\"kind\":\"file\",\"name\":\"config\",\"text\":\"hello\"} or {\"kind\":\"directory\",\"name\":\"cache\"}. After lost output check again. Stop on review."
         report.help.push(" These v1 commands use the latest declaration. For approval (v2): resource plan ROOT | resource apply ROOT --plan FINGERPRINT. A fingerprint detects drift only. After lost output plan again. Stop if current; otherwise approve a fresh plan before applying.")
         report.help.push(" For a relative link to a private sibling file: {\"kind\":\"symlink\",\"name\":\"current\",\"target\":\"release\"}. Preserve pending entries for review.")
+        report.help.push(" Files accept \"mode\":\"0400\" or \"mode\":\"0600\". Omit mode to require 0600. A mode change replaces the file.")
         return move report
     }
     if args.len() != 3 || (args[1] != "check" && args[1] != "apply") || args[2].len() == 0 || args[2].len() > 1024 {
@@ -254,7 +262,7 @@ fn resource_command(args: Vec<str>) -> ReportData needs { std.sys.Fs, std.os.Lib
     legacy_reply(run_resource(args[2], if args[1] == "apply" { .Apply } else { .Check }))
 }
 
-priv fn denied_resource(dir: str, report: PlanReply) -> PlanCause needs { std.sys.Fs, std.os.Libc } {
+priv fn denied_resource(dir: str, report: PlanReply, mode: FileMode) -> PlanCause needs { std.sys.Fs, std.os.Libc } {
     let path = match report.phase {
         .root => dir.clone(),
         .declaration => "$dir/desired.json",
@@ -265,10 +273,25 @@ priv fn denied_resource(dir: str, report: PlanReply) -> PlanCause needs { std.sy
     if owner is .Some(stat) && std.os.current_euid() != .Some(std.sys.stat_uid(stat)) { return .wrong_owner }
     let entry: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
     if entry is .Some(st) {
+        if st.kind == .File && mode != .Strict && (st.mode & 4095u16) == 256u16 { return .io_error }
         let expected = if st.kind == .Dir { 448u16 } else { 384u16 }
         if (st.mode & 4095u16) != expected { return .wrong_mode }
     }
     return .io_error
+}
+
+test "access denied on a managed read-only file does not imply mode drift" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = ".lab/denied-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.sys.Fs.remove_tree(dir)?
+        let report = PlanReply { target: "config" }
+        publish_resource("$dir/config", .WriteFile("x"), mut report, .ReadOnly)?
+        report.phase = .target
+        assert denied_resource(dir, report, .Strict) == .wrong_mode
+        assert denied_resource(dir, report, .ReadOnly) == .io_error
+        assert denied_resource(dir, report, .ReadWrite) == .io_error
+    }
 }
 
 fn run_resource(dir: str, request: ResourceRequest) -> PlanReply needs { std.sys.Fs, std.os.Libc } {
@@ -279,7 +302,7 @@ fn run_resource(dir: str, request: ResourceRequest) -> PlanReply needs { std.sys
                 report.cause = .busy
                 report.next = .plan
             } else if kind == .Denied && (request is .Plan || request is .Approved(_)) {
-                report.cause = denied_resource(dir, report)
+                report.cause = denied_resource(dir, report, .Strict)
             } else { report.cause = .io_error }
         }
         std.os.Errno { .. } => { report.cause = .metadata_error }
