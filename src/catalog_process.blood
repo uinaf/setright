@@ -1,0 +1,59 @@
+namespace lab
+
+fn catalog_call(root: str, action: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, Rejected, std.Malformed } {
+    require(action == "reload" || action == "skip" || action == "reject" ||
+        action == "read" || action == "stop", "unknown catalog action")?
+    let lock = std.sys.Fs.open("$root/attempts", .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let previous = std.sys.Fs.read_text("$root/request")?
+    require(std.sys.Fs.read_text("$root/reply")?.starts_with("$previous "), "catalog request pending")?
+    let start = std.sys.Clock.now()
+    let token = "$action ${std.sys.Process.pid()}-$start"
+    std.sys.Fs.write_atomic("$root/request", token)?
+    while std.sys.Clock.now() - start < 3_000_000_000 {
+        let answer = std.sys.Fs.read_text("$root/reply")?
+        if answer == "$token ok" { return "ok" }
+        if answer == "$token failed" { return "failed" }
+        if answer == "$token empty" { return "empty" }
+        if answer == "$token north" { return "north" }
+        if answer == "$token south" { return "south" }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail Rejected { reason: "catalog reply deadline" }
+}
+
+pub fn catalog_process.main() fails { std.sys.IoError, Rejected, std.Malformed } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let start = std.sys.Clock.now()
+        let args = std.os.args()
+        require(args.len() == 1, "catalog-process ROOT")?
+        let root = args[0].clone()
+        let loaded = "empty"
+        let last = "idle"
+        std.sys.Fs.write_atomic("$root/request", last)?
+        std.sys.Fs.write_atomic("$root/reply", "$last ok")?
+        std.sys.Stdio.write_out("R")?
+        while std.sys.Clock.now() - start < 30_000_000_000 {
+            let token = std.sys.Fs.read_text("$root/request")?
+            if token == last { std.sys.Clock.sleep(std.time.millis(2)); continue }
+            last = token.clone()
+            if token.starts_with("reload ") || token.starts_with("skip ") || token.starts_with("reject ") {
+                let attempts = std.sys.Fs.open("$root/attempts", .Append)?
+                defer std.sys.Fs.close(move attempts)?
+                std.sys.Fs.write_all(attempts, b"r")?
+            }
+            if token.starts_with("reload ") {
+                loaded = std.sys.Fs.read_text("$root/catalog.txt")?
+                require(loaded == "north" || loaded == "south", "invalid catalog")?
+            }
+            let result = if token.starts_with("read ") { loaded.clone() }
+                else if token.starts_with("reject ") { "failed" } else { "ok" }
+            std.sys.Fs.write_atomic("$root/reply", "$token $result")?
+            if token.starts_with("stop ") { return }
+        }
+        fail Rejected { reason: "catalog lifetime exceeded" }
+    }
+}

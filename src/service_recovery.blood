@@ -1,0 +1,72 @@
+namespace lab
+
+@derive(Copy, Eq, std.Json)
+enum ServicePhase { Prepared, Starting, Restoring, Returning, Verified, Review }
+
+@derive(Copy, Eq, std.Json)
+enum ServiceFailure { None, Activation, Verification }
+
+@derive(Copy, Eq, std.Json)
+enum ServiceRecovery { None, NoPrevious, RolledBack, RestoreFailed }
+
+@derive(Copy, Eq)
+enum ServicePlan { Begin, Inspect, Publish, Restore, Changed, Unconfirmed, Blocked }
+
+fn service_plan(saved: Option<ServicePhase>, same: bool) -> ServicePlan {
+    let .Some(phase) = saved else { return .Begin }
+    match phase {
+        .Verified => if same { .Inspect } else { .Begin }
+        .Prepared => if same { .Publish } else { .Changed }
+        .Restoring => .Restore
+        .Starting | .Returning => .Unconfirmed
+        .Review => .Blocked
+    }
+}
+
+// The adapter holds the lock and binds the target and saved generation.
+// A negative acknowledgement is final; an error leaves the action outstanding.
+service ServiceTarget {
+    fn record(phase: ServicePhase, cause: ServiceFailure, recovery: ServiceRecovery)
+        fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed }
+    fn publish(previous: bool) fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed }
+    fn activate(previous: bool) -> bool fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed }
+    fn healthy(previous: bool, inspecting: bool) -> bool fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed }
+}
+
+priv fn restore_service(previous: bool, cause: ServiceFailure) -> str needs { ServiceTarget }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    if cause == .None { return "review" }
+    if !previous {
+        ServiceTarget.record(.Review, cause, .NoPrevious)?
+        return "no_previous"
+    }
+    ServiceTarget.publish(true)?
+    ServiceTarget.record(.Returning, cause, .None)?
+    let ok = ServiceTarget.activate(true)? && ServiceTarget.healthy(true, false)?
+    ServiceTarget.record(.Review, cause, if ok { .RolledBack } else { .RestoreFailed })?
+    if ok { "rolled_back" } else { "restore_failed" }
+}
+
+fn service_locked(plan: ServicePlan, previous: bool, cause: ServiceFailure) -> str needs { ServiceTarget }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    match plan {
+        .Unconfirmed => return "unconfirmed"
+        .Blocked => return "review"
+        .Changed => return "changed_intent"
+        .Restore => return restore_service(previous, cause)?
+        .Inspect | .Begin | .Publish => {}
+    }
+    if cause != .None { return "review" }
+    if plan == .Inspect && ServiceTarget.healthy(false, true)? { return "current" }
+    if plan != .Publish { ServiceTarget.record(.Prepared, .None, .None)? }
+    ServiceTarget.publish(false)?
+    ServiceTarget.record(.Starting, .None, .None)?
+    let failure = if !ServiceTarget.activate(false)? { ServiceFailure.Activation }
+        else if !ServiceTarget.healthy(false, false)? { ServiceFailure.Verification }
+        else {
+            ServiceTarget.record(.Verified, .None, .None)?
+            return "applied"
+        }
+    ServiceTarget.record(.Restoring, failure, .None)?
+    restore_service(previous, failure)?
+}
