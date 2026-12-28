@@ -153,6 +153,40 @@ point. Both runs must reject the old approval and leave the third host alone
 until a fresh plan is approved. This tests process death on a local filesystem.
 It gives no power-loss guarantee.
 
+## Distribute a native runner over SSH
+
+The [SSH lab](.github/workflows/verify.yml) runs on a disposable Ubuntu 24.04
+runner. It starts [two Linux containers](.github/ssh/Dockerfile) with separate
+host keys. Both publish SSH only on loopback. The targets need OpenSSH with
+SFTP, a shell, coreutils and a compatible Linux runtime. They need no Blood
+compiler. Use only disposable targets with a trusted home directory and one writer.
+
+The [experimental controller](src/remote.blood) reads a loopback port from
+`.lab/NAME.port`, a pinned host key by alias from `.lab/known_hosts`, and an
+ephemeral client identity at `.lab/client`. The lab generates these inputs
+and prepares two private slots under `.lab/NAME`. Never supply fleet keys.
+Inside that fixture the commands are:
+
+```sh
+.lab/remote install one
+.lab/remote plan one
+.lab/remote apply one --plan "$FINGERPRINT"
+```
+
+Install creates `setright` in the `tester` account's home, copies `.lab/batch`
+and the two declarations, then compares SHA-256 digests. Use a fresh target for
+each install. Plan reads the remote declarations. Inspect them before approving.
+Apply binds the alias, port, host key file, runner digest and remote batch plan.
+The digest check assumes a trusted target between verification and execution.
+Each SSH or SCP call has a 15-second deadline and an 8 KiB limit per stream.
+Check the JSON even on exit 0. On `incomplete` or `review`, stop and inspect:
+a local timeout cannot confirm that remote work stopped.
+
+The [independent judge](examples/src/ssh_lab.blood) reads files through Docker.
+It checks isolation, ownership, permissions, unchanged repeat applies and
+refusal of a wrong host key, stale plan, foreign approval or modified runner.
+This lab measures neither network latency nor fleet throughput.
+
 ## Agent commands
 
 Build with `blood --db .lab/store build agent.main -o .lab/setright`.

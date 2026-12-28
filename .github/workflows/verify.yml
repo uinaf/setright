@@ -7,6 +7,54 @@ on:
 permissions:
   contents: read
 jobs:
+  ssh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build native Linux controller, runner and judge
+        shell: bash
+        run: |
+          mkdir -p .lab/compiler
+          curl -fsSL --proto '=https' --retry 2 -o .lab/compiler.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
+          echo 'e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  .lab/compiler.tar.gz' | sha256sum -c -
+          tar xzf .lab/compiler.tar.gz -C .lab/compiler
+          export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
+          blood --version
+          clang --version
+          ld.lld --version
+          blood --db .lab/store build batch.main -o .lab/batch
+          blood --db .lab/store build remote.main -o .lab/remote
+          (cd examples && blood --db ../.lab/example-store build ssh_lab.main -o ../.lab/ssh-lab)
+          docker build -t setright-ssh .github/ssh
+      - name: Start two disposable SSH servers with independent host keys
+        shell: bash
+        run: |
+          mkdir -m 700 /dev/shm/setright
+          ssh-keygen -q -t ed25519 -N '' -f /dev/shm/setright/client
+          ln -s /dev/shm/setright/client .lab/client
+          docker network create setright-lab
+          for host in one two; do
+            ssh-keygen -q -t ed25519 -N '' -f "/dev/shm/setright/$host"
+            docker run -d --name "setright-$host" --network setright-lab -p 127.0.0.1::22 \
+              -v "/dev/shm/setright/$host:/host_key:ro" -v /dev/shm/setright/client.pub:/client.pub:ro setright-ssh
+            docker port "setright-$host" 22/tcp | cut -d: -f2 > ".lab/$host.port"
+            echo "$host $(cat "/dev/shm/setright/$host.pub")" >> .lab/known_hosts
+          done
+          cp .lab/one.port .lab/wrong.port
+          echo "wrong $(cat /dev/shm/setright/two.pub)" >> .lab/known_hosts
+      - name: Distribute and verify through independent channels
+        run: .lab/ssh-lab
+      - name: Destroy SSH fixtures
+        if: always()
+        run: |
+          rm -f .lab/client
+          rm -rf /dev/shm/setright
+          docker rm -f setright-one setright-two
+          if docker network inspect setright-lab >/dev/null 2>&1; then docker network rm setright-lab; fi
+          test -z "$(docker ps -aq --filter name=setright-)"
   lab:
     strategy:
       fail-fast: false
@@ -196,10 +244,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
   verify:
-    needs: lab
+    needs: [lab, ssh]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - env:
           RESULT: ${{ needs.lab.result }}
-        run: test "$RESULT" = success
+          SSH_RESULT: ${{ needs.ssh.result }}
+        run: test "$RESULT" = success && test "$SSH_RESULT" = success
