@@ -51,7 +51,8 @@ or a path outside the root stops the change. File and directory declarations
 still refuse to replace a symlink.
 
 Use the same commands as for files. A plan binds both destinations and their
-contents. Changing a timestamp on either file or the link invalidates approval.
+contents. A change to the modification time or status change time of either
+file or the link invalidates approval. Access time is excluded.
 `create_symlink` creates the link. `replace_symlink` stages a link
 named `pending` and renames it over the old link. If `pending` remains, stop
 and preserve the root for review. After a lost reply, check again or obtain a
