@@ -239,6 +239,10 @@ Host names must be unique. Each selected host needs all the declared slots.
 `missing_declaration` at the inventory root means `inventory.json` is missing.
 Keep `inventory.json` private (`0600`, at most
 4,096 bytes) inside a `0700` root. Use one controller and stable parents.
+Before returning a plan and before each host in an apply, the controller
+checks that the root still matches the locked directory and the inventory
+bytes still match the preview. An inventory edit requires a fresh plan.
+If the root was replaced, stop for review.
 
 Read `result` and `next` even on exit 0. The controller checks all selected
 hosts before applying in order. A later refusal leaves completed work in place.
@@ -294,5 +298,8 @@ point. The lab repeats both trials with `--limit 2`. The first host has
 already changed when the second host stops. Each trial must reject the old
 approval and leave the third host alone until a fresh plan is approved.
 Recovery preserves the first host and the second host's cache.
+The archive trial kills the same controller after `beacon` creates `blobs/objects`.
+It checks that fresh approval publishes only `pages/index.html` and leaves
+the excluded host untouched.
 This tests process death on a local filesystem.
 It gives no power-loss guarantee.
