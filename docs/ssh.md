@@ -238,9 +238,28 @@ apply and remove return `incomplete` with `next: review` even when the
 payload matches. The same stop applies to partial installation or configuration,
 outstanding triggers and packages marked for reinstallation.
 Leave the private root intact for inspection. The lab
-assumes one writer, a trusted home and the two locally built archives.
+assumes one writer, a trusted home and locally built archives.
 Never substitute third-party packages. This fixture does not resolve
 dependencies, manage system packages or recover interrupted transactions.
+
+The [pair trial](../examples/src/deb_pair_lab.blood) uses a fresh `node3`.
+`setright-addon` requires exactly version 1 of `setright-demo`.
+
+```sh
+.lab/deb pair-setup node3
+.lab/deb pair-apply node3 "$DEMO_SHA256" "$ADDON_SHA256"
+.lab/deb pair-remove node3
+```
+
+Use the digests of `.lab/v1.deb` and `.lab/addon.deb` in that order.
+Apply checks both archives before installing the demo, then the add-on.
+Removal purges the add-on first. Each step checks the entire private package
+list and both payloads. A verified demo alone lets either command finish
+its remaining step. Keep unfinished installations for review. Setup marks
+the root for one command family. Use a fresh fixture for older unmarked roots.
+SSH stops waiting after 15 seconds. A runner may still hold the lock and
+change packages after `incomplete`. Confirm it has stopped and inspect the
+private database and payloads before retrying.
 
 ## Compare SSH role behavior
 

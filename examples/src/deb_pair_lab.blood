@@ -1,0 +1,162 @@
+namespace example
+
+priv fn addon_archive() -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let dir = ".lab/addon"
+    for path in [dir.clone(), "$dir/DEBIAN", "$dir/usr", "$dir/usr/share", "$dir/usr/share/setright-addon"] {
+        std.sys.Fs.create_dir_mode(path, 493)?
+    }
+    std.sys.write_text("$dir/DEBIAN/control",
+        "Package: setright-addon\nVersion: 1\nArchitecture: all\nDepends: setright-demo (= 1)\nMaintainer: Lab <lab@example.invalid>\nDescription: Setright dependent fixture\n")?
+    std.sys.write_text("$dir/usr/share/setright-addon/version", "1\n")?
+    let _ = capture("/usr/bin/dpkg-deb", ["--build", "--root-owner-group", dir, ".lab/addon.deb"], "build addon")?
+    std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(".lab/addon.deb")?))
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum PairStage { Empty, Prefix, Both, Unpacked }
+
+priv fn pair_snapshot(stage: PairStage) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let root = "/home/tester/deb/root"
+    let db = "$root/var/lib/dpkg"
+    let demo = "setright-demo install ok installed 1 all\n"
+    let expected = match stage {
+        .Empty => ""
+        .Prefix => demo.clone()
+        .Both => "setright-addon install ok installed 1 all\n$demo"
+        .Unpacked => "setright-demo install ok unpacked 1 all\n"
+    }
+    let format = "--showformat=$${Package} $${Status} $${Version} $${Architecture}\\n"
+    expect(docker("node3", ["/usr/bin/dpkg-query", "--admindir=$db", "-W", format])? == expected,
+        "$stage: unexpected private database")?
+    let tree = docker("node3", ["/usr/bin/find", root.clone(), "-printf", "%p %y %m %u %D:%i %T@ %C@\\n"])?
+    for line in std.text.split(tree, "\n") {
+        if line != "" {
+            let fields = std.text.split(line, " ")
+            expect(fields.len() == 7 && fields[3] == "tester", "$stage: unexpected package owner")?
+        }
+    }
+    expect(tree.contains("$db/status f "), "$stage: missing private status")?
+    for name in ["setright-demo", "setright-addon"] {
+        let file = "$root/usr/share/$name/version"
+        if stage == .Both || (name == "setright-demo" && stage != .Empty) {
+            expect(tree.contains("$file f ") && docker("node3", ["/usr/bin/cat", file])? == "1\n",
+                "$stage: wrong $name payload")?
+        } else {
+            expect(!tree.contains("$file "), "$stage: unexpected $name payload")?
+        }
+    }
+    move tree
+}
+
+priv fn pair_order(log: str, expected: str) fails { Failed } {
+    let actions = ""
+    for line in std.text.split(log, "\n") {
+        let fields = std.text.split(line, " ")
+        if fields.len() >= 4 && (fields[2] == "install" || fields[2] == "configure" ||
+            fields[2] == "remove" || fields[2] == "upgrade") {
+            actions = "$actions${fields[2]} ${fields[3]}\n"
+        }
+    }
+    expect(actions == expected, "unexpected dpkg order: $actions")?
+}
+
+priv fn pair_log(expected: str) needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    pair_order(docker("node3", ["/usr/bin/cat", "deb/root/var/log/dpkg.log"])?, expected)?
+}
+
+priv fn stage_dependency(action: str) needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let root = "/home/tester/deb/root"
+    let _ = docker("node3", ["/usr/bin/dpkg", "--root=$root", "--admindir=$root/var/lib/dpkg",
+        "--log=$root/var/log/dpkg.log", "--force-not-root", action.clone(), "/home/tester/deb/v1.deb"])?
+}
+
+fn deb_pair_trial(first: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let addon = addon_archive()?
+    let apply: Vec<str> = ["pair-apply", "node3", first.clone(), addon.clone()]
+    let one = deb_snapshot("one", .Unpacked)?
+    let two = deb_snapshot("two", .Altered)?
+    let system = docker("one", ["sha256sum", "/var/lib/dpkg/status"])?
+    let peer = docker("two", ["sha256sum", "/var/lib/dpkg/status"])?
+    let third = docker("node3", ["sha256sum", "/var/lib/dpkg/status"])?
+    expect(docker("node3", ["/usr/bin/id", "-un"])? == "tester\n", "expected unprivileged node3")?
+    deb_command(["pair-setup", "node3"], "installed")?
+    let empty = pair_snapshot(.Empty)?
+    expect(docker("node3", ["sha256sum", "deb/v1.deb", "deb/addon.deb"])? ==
+        "$first  deb/v1.deb\n$addon  deb/addon.deb\n", "wrong staged archives")?
+    expect(docker("node3", ["/usr/bin/dpkg-deb", "-f", "deb/addon.deb", "Depends"])? ==
+        "setright-demo (= 1)\n", "wrong addon dependency")?
+    deb_command(["pair-apply", "node3", addon.clone(), addon.clone()], "digest_mismatch")?
+    expect(pair_snapshot(.Empty)? == empty, "wrong demo digest changed root")?
+    deb_command(["pair-apply", "node3", first.clone(), first.clone()], "digest_mismatch")?
+    expect(pair_snapshot(.Empty)? == empty, "wrong addon digest changed root")?
+    for file in ["deb/v1.deb", "deb/addon.deb"] {
+        let _ = docker("node3", ["mv", file.clone(), "deb/saved.deb"])?
+        let _ = docker("node3", ["truncate", "-s", "1", file.clone()])?
+        deb_command(apply, "digest_mismatch")?
+        expect(pair_snapshot(.Empty)? == empty, "corrupt $file changed root")?
+        let _ = docker("node3", ["mv", "deb/saved.deb", file.clone()])?
+    }
+
+    let demo = "install setright-demo:all\nconfigure setright-demo:all\n"
+    let both = "${demo}install setright-addon:all\nconfigure setright-addon:all\n"
+    let cycle = "${both}remove setright-addon:all\nremove setright-demo:all\n"
+    deb_command(apply, "applied")?
+    let installed = pair_snapshot(.Both)?
+    pair_log(both)?
+    deb_command(apply, "current")?
+    expect(pair_snapshot(.Both)? == installed, "repeat rewrote pair")?
+    deb_command(["pair-remove", "one"], "incomplete")?
+    unchanged_deb("one", .Unpacked, one)?
+    let _ = docker("node3", ["mv", "deb/addon.deb", "deb/saved.deb"])?
+    deb_command(["pair-remove", "node3"], "applied")?
+    let removed = pair_snapshot(.Empty)?
+    pair_log(cycle)?
+    deb_command(["pair-remove", "node3"], "current")?
+    let _ = docker("node3", ["mv", "deb/saved.deb", "deb/addon.deb"])?
+    expect(pair_snapshot(.Empty)? == removed, "repeat purge rewrote root")?
+
+    stage_dependency("--install")?
+    let prefix = pair_snapshot(.Prefix)?
+    pair_log("$cycle$demo")?
+    deb_command(["remove", "node3"], "incomplete")?
+    let _ = docker("node3", ["mv", "deb/addon.deb", "deb/v2.deb"])?
+    deb_command(["remove", "node3"], "incomplete")?
+    let _ = docker("node3", ["mv", "deb/v2.deb", "deb/addon.deb"])?
+    expect(pair_snapshot(.Prefix)? == prefix, "ordinary purge removed pair prefix")?
+    deb_command(apply, "applied")?
+    let _ = pair_snapshot(.Both)?
+    pair_log("$cycle$both")?
+    deb_command(["pair-remove", "node3"], "applied")?
+    let _ = pair_snapshot(.Empty)?
+    pair_log("$cycle$cycle")?
+
+    stage_dependency("--unpack")?
+    let partial = pair_snapshot(.Unpacked)?
+    deb_command(apply, "incomplete")?
+    expect(pair_snapshot(.Unpacked)? == partial, "apply changed unpacked dependency")?
+    deb_command(["pair-remove", "node3"], "incomplete")?
+    expect(pair_snapshot(.Unpacked)? == partial, "purge changed unpacked dependency")?
+    unchanged_deb("one", .Unpacked, one)?
+    unchanged_deb("two", .Altered, two)?
+    unchanged_system_deb(system, peer)?
+    expect(docker("node3", ["sha256sum", "/var/lib/dpkg/status"])? == third, "node3 system database changed")?
+    std.sys.Stdio.write_out("pair dependency, order, identity, isolation, corruption, prefix and interruption verified\n")?
+}
+
+test "pair witness rejects reversed package order" {
+    let demo = "2026-01-01 00:00:00 install setright-demo:all <none> 1\n"
+    let addon = "2026-01-01 00:00:00 install setright-addon:all <none> 1\n"
+    let expected = "install setright-demo:all\ninstall setright-addon:all\n"
+    pair_order("$demo$addon", expected)?
+    assert (try pair_order("$addon$demo", expected)) is .Err(_)
+    let remove_demo = "2026-01-01 00:00:01 remove setright-demo:all 1 <none>\n"
+    let remove_addon = "2026-01-01 00:00:01 remove setright-addon:all 1 <none>\n"
+    let purge = "remove setright-addon:all\nremove setright-demo:all\n"
+    pair_order("$remove_addon$remove_demo", purge)?
+    assert (try pair_order("$remove_demo$remove_addon", purge)) is .Err(_)
+}

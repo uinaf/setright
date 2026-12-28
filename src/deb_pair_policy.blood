@@ -1,0 +1,180 @@
+namespace lab
+
+@derive(Copy, Eq)
+enum PairState { Empty, Demo, Both, Drift, Incomplete }
+
+@derive(Copy, Eq)
+enum PairStep { InstallDemo, InstallAddon, PurgeAddon, PurgeDemo, Current, Drift, Incomplete }
+
+priv fn pair_payload_flags(payload: PayloadState) -> (bool, bool) {
+    match payload {
+        .Missing => (true, false),
+        .Exact { version } => (false, version == "1"),
+        _ => (false, false),
+    }
+}
+
+fn pair_state(query: str, demo: PayloadState, addon: PayloadState) -> PairState {
+    let (demo_missing, demo_one) = pair_payload_flags(demo)
+    let (addon_missing, addon_one) = pair_payload_flags(addon)
+    if query.contains("\r") { return .Incomplete }
+    let rows: Vec<str> = []
+    if query != "" {
+        if !query.ends_with("\n") { return .Incomplete }
+        let lines = std.text.split(query, "\n")
+        if lines.len() < 2 || lines[lines.len() - 1] != "" { return .Incomplete }
+        let last = lines.len() - 1
+        for i in 0u64..last {
+            let fields = std.text.split(lines[i], "|")
+            if fields.len() != 5 { return .Incomplete }
+            if fields[1] != "setright-demo" && fields[1] != "setright-addon" { return .Drift }
+            let status = std.text.split(fields[0], " ")
+            if status.len() != 3 { return .Incomplete }
+            if status[1] == "reinstreq" { return .Incomplete }
+            match status[2] {
+                "unpacked" | "half-installed" | "half-configured" | "triggers-awaited" | "triggers-pending" =>
+                    return .Incomplete,
+                _ => {}
+            }
+            if fields[0] != "install ok installed" { return .Drift }
+            if fields[1] == "setright-demo" {
+                if fields[2] != "1" || fields[3] != "all" || fields[4] != "" { return .Drift }
+                rows.push("setright-demo")
+            } else {
+                if fields[2] != "1" || fields[3] != "all" || fields[4] != "setright-demo (= 1)" {
+                    return .Drift
+                }
+                rows.push("setright-addon")
+            }
+        }
+    }
+    if rows.len() == 0 {
+        if demo_missing && addon_missing { return .Empty }
+        return .Drift
+    }
+    if rows.len() == 1 {
+        if rows[0] == "setright-demo" && demo_one && addon_missing { return .Demo }
+        return .Drift
+    }
+    if rows.len() == 2 {
+        if rows[0] == "setright-addon" && rows[1] == "setright-demo" && demo_one && addon_one {
+            return .Both
+        }
+        return .Drift
+    }
+    .Drift
+}
+
+fn pair_step(state: PairState, remove: bool) -> PairStep {
+    match state {
+        .Empty => if remove { .Current } else { .InstallDemo }
+        .Demo => if remove { .PurgeDemo } else { .InstallAddon }
+        .Both => if remove { .PurgeAddon } else { .Current }
+        .Drift => .Drift
+        .Incomplete => .Incomplete
+    }
+}
+
+test "pair steps follow install and purge order" {
+    assert pair_step(.Empty, false) == .InstallDemo
+    assert pair_step(.Demo, false) == .InstallAddon
+    assert pair_step(.Both, false) == .Current
+    assert pair_step(.Empty, true) == .Current
+    assert pair_step(.Demo, true) == .PurgeDemo
+    assert pair_step(.Both, true) == .PurgeAddon
+    assert pair_step(.Drift, false) == .Drift
+    assert pair_step(.Drift, true) == .Drift
+    assert pair_step(.Incomplete, false) == .Incomplete
+    assert pair_step(.Incomplete, true) == .Incomplete
+}
+
+test "pair state accepts only exact sorted installed pairs and verified payloads" {
+    let demo = "install ok installed|setright-demo|1|all|\n"
+    let addon = "install ok installed|setright-addon|1|all|setright-demo (= 1)\n"
+    let both = "${addon}${demo}"
+    assert pair_state("", PayloadState.Missing, PayloadState.Missing) == .Empty
+    assert pair_state(demo, PayloadState.Exact { version: "1" }, PayloadState.Missing) == .Demo
+    assert pair_state(both, PayloadState.Exact { version: "1" }, PayloadState.Exact { version: "1" }) == .Both
+    assert pair_state(addon, PayloadState.Missing, PayloadState.Missing) == .Drift
+    assert pair_state(addon, PayloadState.Exact { version: "1" }, PayloadState.Exact { version: "1" }) == .Drift
+    assert pair_state("${demo}${addon}", PayloadState.Exact { version: "1" },
+        PayloadState.Exact { version: "1" }) == .Drift
+    assert pair_state("${demo}${demo}", PayloadState.Exact { version: "1" }, PayloadState.Missing) == .Drift
+    assert pair_state("${both}${demo}", PayloadState.Exact { version: "1" },
+        PayloadState.Exact { version: "1" }) == .Drift
+}
+
+test "pair state rejects invalid and malformed queries" {
+    let demo = "install ok installed|setright-demo|1|all|\n"
+    let addon = "install ok installed|setright-addon|1|all|setright-demo (= 1)\n"
+    assert pair_state("garbage\n", PayloadState.Missing, PayloadState.Missing) == .Incomplete
+    assert pair_state("install ok installed|setright-demo|1|all|", PayloadState.Missing,
+        PayloadState.Missing) == .Incomplete
+    assert pair_state("${demo}\n", PayloadState.Missing, PayloadState.Missing) == .Incomplete
+    assert pair_state("install ok installed|setright-demo|1|all\r\n", PayloadState.Missing,
+        PayloadState.Missing) == .Incomplete
+    assert pair_state("install ok installed|setright-demo|1|\n", PayloadState.Missing,
+        PayloadState.Missing) == .Incomplete
+    assert pair_state("install ok installed|setright-demo|1|all|\ninstall ok unpacked|x|\n",
+        PayloadState.Missing, PayloadState.Missing) == .Incomplete
+    assert pair_state("install ok installed|setright-demo|1|all\n", PayloadState.Missing,
+        PayloadState.Missing) == .Incomplete
+    assert pair_state("${demo}${addon}", PayloadState.Missing, PayloadState.Missing) == .Drift
+    assert pair_state("deinstall ok config-files|setright-demo|1|all|\n", PayloadState.Missing,
+        PayloadState.Missing) == .Drift
+    assert pair_state("install ok installed|other|1|all|\n", PayloadState.Missing,
+        PayloadState.Missing) == .Drift
+    assert pair_state("install ok installed|setright-demo|2|all|\n", PayloadState.Missing,
+        PayloadState.Missing) == .Drift
+    assert pair_state("install ok installed|setright-demo|1|amd64|\n", PayloadState.Missing,
+        PayloadState.Missing) == .Drift
+    assert pair_state("install ok installed|setright-demo|1|all|setright-addon (= 1)\n",
+        PayloadState.Missing, PayloadState.Missing) == .Drift
+    assert pair_state("install ok installed|setright-addon|1|all|\n", PayloadState.Missing,
+        PayloadState.Missing) == .Drift
+    assert pair_state("install ok installed|setright-addon|1|all|setright-demo (= 2)\n",
+        PayloadState.Missing, PayloadState.Missing) == .Drift
+    assert pair_state("install ok installed|setright-addon|1|amd64|setright-demo (= 1)\n",
+        PayloadState.Missing, PayloadState.Missing) == .Drift
+}
+
+test "pair state blocks unfinished dpkg states for every payload" {
+    for state in ["unpacked", "half-installed", "half-configured", "triggers-awaited", "triggers-pending"] {
+        let query = "install ok $state|setright-demo|1|all|\n"
+        for payload in [PayloadState.Exact { version: "1" }, PayloadState.Missing, PayloadState.Changed] {
+            let result = pair_state(query, payload, PayloadState.Missing)
+            assert result == .Incomplete
+            assert pair_step(result, false) == .Incomplete
+            assert pair_step(result, true) == .Incomplete
+        }
+        let pair = "install ok $state|setright-addon|1|all|setright-demo (= 1)\n"
+        assert pair_state(pair, PayloadState.Missing, PayloadState.Missing) == .Incomplete
+    }
+    assert pair_state("purge reinstreq half-installed|setright-demo|1|all|\n", PayloadState.Missing,
+        PayloadState.Missing) == .Incomplete
+    assert pair_state("install reinstreq installed|setright-addon|1|all|setright-demo (= 1)\n",
+        PayloadState.Missing, PayloadState.Missing) == .Incomplete
+}
+
+test "pair state rejects payload drift against the exact package rows" {
+    let demo = "install ok installed|setright-demo|1|all|\n"
+    let addon = "install ok installed|setright-addon|1|all|setright-demo (= 1)\n"
+    let both = "${addon}${demo}"
+    assert pair_state("", PayloadState.Exact { version: "1" }, PayloadState.Missing) == .Drift
+    assert pair_state("", PayloadState.Missing, PayloadState.Exact { version: "1" }) == .Drift
+    assert pair_state("", PayloadState.Changed, PayloadState.Missing) == .Drift
+    assert pair_state(demo, PayloadState.Exact { version: "1" }, PayloadState.Changed) == .Drift
+    assert pair_state(demo, PayloadState.Exact { version: "1" },
+        PayloadState.Exact { version: "1" }) == .Drift
+    assert pair_state(demo, PayloadState.Missing, PayloadState.Missing) == .Drift
+    assert pair_state(demo, PayloadState.Changed, PayloadState.Missing) == .Drift
+    assert pair_state(demo, PayloadState.Exact { version: "2" }, PayloadState.Missing) == .Drift
+    assert pair_state(both, PayloadState.Exact { version: "1" }, PayloadState.Missing) == .Drift
+    assert pair_state(both, PayloadState.Missing, PayloadState.Exact { version: "1" }) == .Drift
+    assert pair_state(both, PayloadState.Changed, PayloadState.Exact { version: "1" }) == .Drift
+    assert pair_state(both, PayloadState.Exact { version: "1" }, PayloadState.Changed) == .Drift
+    assert pair_state(both, PayloadState.Exact { version: "2" },
+        PayloadState.Exact { version: "1" }) == .Drift
+    assert pair_state(both, PayloadState.Exact { version: "1" },
+        PayloadState.Exact { version: "2" }) == .Drift
+}
