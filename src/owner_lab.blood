@@ -1,0 +1,105 @@
+namespace lab
+
+// Only fixture preparation and independent observations run as container root.
+priv fn owner_exec(args: Vec<str>, admin: bool = false) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let cmd = std.sys.command("/usr/bin/docker")
+    let user = if admin { "0" } else { "tester" }
+    cmd.args = ["exec", "-u", user, "-w", "/home/tester", "setright-shoal"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.env = .Some([])
+    cmd.timeout_ns = 10_000_000_000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    if out.status != .Code(0) || out.truncated || out.timed_out || out.stderr.len() != 0 {
+        std.sys.Stdio.eprintln("${args[0]}: ${out.status} ${std.text.from_utf8(out.stderr)?}")
+        fail Rejected { reason: "unconfirmed owner trial command" }
+    }
+    std.text.from_utf8(out.stdout)?
+}
+
+priv fn owner_snapshot(root: str, phase: PlanPhase, raw: str) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let records = owner_exec(["find", root.clone(), "-printf", "%p %y %m %u %D:%i %T@ %C@\\n"], true)?
+    let dir = if phase == .root { "root" } else { "tester" }
+    let source = if phase == .declaration { "root" } else { "tester" }
+    let file = if phase == .target { "root" } else { "tester" }
+    require(records.split("\n").len() == 4 && records.starts_with("$root d 700 $dir ") &&
+        records.contains("\n$root/desired.json f 600 $source ") && records.contains("\n$root/worker.conf f 600 $file "),
+        "unexpected ownership, mode or residue")?
+    let hash = digest(raw)
+    let hashes = owner_exec(["sha256sum", "$root/desired.json", "$root/worker.conf"], true)?
+    require(hashes == "$hash  $root/desired.json\n$hash  $root/worker.conf\n", "fixture bytes changed")?
+    move records
+}
+
+priv fn owner_reply(args: Vec<str>) -> PlanReply needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let raw = owner_exec(args)?
+    let decoded: Option<PlanReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "invalid owner reply" } }
+    require(reply.version == 2 && reply.attempts == 0 && reply.published == .no, "unexpected publication")?
+    move reply
+}
+
+priv fn owner_refusal(reply: PlanReply, phase: PlanPhase) -> bool {
+    reply.result == .refused && reply.cause == .wrong_owner && reply.phase == phase &&
+        reply.next == .review && reply.fingerprint is .None
+}
+
+test "owner changes require review at the affected path" {
+    let reply = PlanReply { phase: .target, cause: .wrong_owner }
+    assert owner_refusal(reply, .target)
+    assert !owner_refusal(reply, .declaration)
+    reply.cause = .stale_plan
+    assert !owner_refusal(reply, .target)
+    reply.cause = .wrong_owner
+    reply.fingerprint = .Some("reusable")
+    assert !owner_refusal(reply, .target)
+}
+
+priv fn owner_trial(phase: PlanPhase, raw: str) needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let root = match phase {
+        .root => "owner-root",
+        .declaration => "owner-source",
+        .target => "owner-target",
+        _ => fail Rejected { reason: "unexpected path" }
+    }
+    let path = if phase == .root { root.clone() } else if phase == .target { "$root/worker.conf" }
+        else { "$root/desired.json" }
+    let _ = owner_exec(["mkdir", "-m", "700", root.clone()])?
+    // The declaration itself is harmless, deliberately incorrect target content.
+    for name in ["desired.json", "worker.conf"] {
+        let _ = owner_exec(["install", "-m", "600", "/tmp/owner.json", "$root/$name"])?
+    }
+    let plan: Vec<str> = ["/tmp/setright", "resource", "plan", root.clone()]
+    let before = owner_reply(plan)?
+    require(before.result == .change_required && before.action == .replace_file &&
+        before.target == "worker.conf" && before.next == .apply, "expected replace approval")?
+    let .Some(key) = before.fingerprint else { fail Rejected { reason: "missing approval" } }
+    let _ = owner_exec(["chown", "--no-dereference", "0", move path], true)?
+    let saved = owner_snapshot(root, phase, raw)?
+    require(owner_refusal(owner_reply(plan)?, phase), "wrong preview refusal")?
+    require(owner_snapshot(root, phase, raw)? == saved, "preview changed fixture")?
+    let applied = owner_reply(["/tmp/setright", "resource", "apply", root.clone(), "--plan", key.clone()])?
+    require(owner_refusal(applied, phase), "wrong approved refusal")?
+    require(owner_snapshot(root, phase, raw)? == saved, "approved apply changed fixture")?
+    std.sys.Stdio.write_out("$root: wrong_owner on plan and approved apply; bytes and identities unchanged\n")?
+}
+
+pub fn owner_lab.main() fails { std.sys.IoError, std.Malformed, Rejected } {
+    provide { std.sys.Host } {
+        require(std.os.linux() && std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
+            std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted"), "expected disposable Linux")?
+        require(owner_exec(["id", "-un"])? == "tester\n" && owner_exec(["id", "-u"])? != "0\n",
+            "expected unprivileged CLI")?
+        let raw = std.sys.Fs.read_text("examples/file/desired.json")?
+        let phases: Vec<PlanPhase> = [.target, .declaration, .root]
+        for phase in phases {
+            owner_trial(phase, raw) catch {
+                Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+                _ => ?
+            }
+        }
+    }
+}
