@@ -159,13 +159,19 @@ chmod 700 .lab/count-job .lab/copy-job
 ```
 
 The resource CLI plans and applies each unit file, then repeats the operation.
-The trial changes the timer on disk to check that stale activation fails.
-The hosted Linux workflow separately passes `--activate` to authorize starting
-the timers in a fresh trial. Before starting, the caller checks both unit files,
-the program digest and the job input against its in-memory snapshot. This assumes
-a trusted checkout and one writer. Each timer fires once. The trial checks the
-manager result and the job's receipt, then unloads the units and removes the
-runtime links. It never enables a schedule at login.
+On hosted Linux, `publish JOB` returns a unit name stem and fingerprint.
+The trusted workflow passes that result to `activate JOB APPROVAL` in a
+separate process. The fingerprint binds both unit files, their paths, the
+program digest, runtime directory and job input. The lab automates approval.
+It assumes a trusted checkout, user manager and one writer through job exit.
+
+The trial refuses a previous program fingerprint and changes to either
+unit file or input. It checks the timer trigger, manager result and job
+receipt. Separate controls change the input after linking, discard start
+confirmation before a 30-second timer fires and supply empty input to the
+counter to trigger a failure. Cleanup unloads the units and removes their
+runtime links. The trial covers one-shot jobs only. It never enables a
+schedule at login or tests recovery after controller death.
 
 ## Check a transient systemd service
 
