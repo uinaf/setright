@@ -3,7 +3,9 @@
 Start with the [macOS quickstart](README.md#try-a-file-and-a-directory) in a disposable checkout.
 Never use installed programs as fixtures or supply fleet credentials.
 Include the failing case, replay command and result in your pull request.
-Wait for green [checks](.github/workflows/verify.yml) and council review before merging.
+Before merging, wait for [CI](.github/workflows/verify.yml) and all other required checks to pass
+and for required reviewers to approve.
+Reserve council review for explicit requests, significant design decisions and agreed milestones.
 
 Run `blood --db .lab/store check`, `blood --db .lab/store lint` and `blood --db .lab/store test`.
 For `examples/`, run `blood --db ../.lab/example-store check` from that directory,
