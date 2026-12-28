@@ -107,7 +107,23 @@ priv fn refuse_tools(project: str, source: ToolSource, key: str)
     expect(refused && link_missing("$project/pending")?, "missed stale toolchain approval")?
 }
 
-priv fn toolchain_trial(base: str, path: str)
+priv struct LlvmPrerequisites { bin: str, clang: str, lld: str }
+
+priv fn project_build(base: str, name: str, llvm: Option<LlvmPrerequisites>, repair: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let phase = if repair { "repair" } else { name.clone() }
+    let bin = "$base/llvm-$phase"
+    let probes: Option<str> = if llvm is .Some(tools) {
+        stage_llvm_probes(bin, tools.bin)?
+        .Some(std.sys.Fs.resolve(bin)?)
+    } else { .None }
+    if repair { local_toolchain_rebuild("$base/$name", name, probes)? }
+    else { local_toolchain_build("$base/$name", name, probes)? }
+    if llvm is .Some(_) { verify_llvm_work(bin)? }
+}
+
+priv fn toolchain_trial(base: str, llvm: Option<LlvmPrerequisites>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
     let archive = ".lab/compiler.tar.gz"
@@ -137,7 +153,7 @@ priv fn toolchain_trial(base: str, path: str)
         let repeat = tool_approval(inspect_tools(project, source)?)
         expect(apply_tools(project, source, repeat)? == .Current &&
             std.sys.Fs.lstat("$project/tools/blood-0.0.24/blood")? == saved, "toolchain repeat rewrote compiler")?
-        local_toolchain_build(project, message, path)?
+        project_build(base, message, llvm, false)?
     }
     let peer = "$south/tools/blood-0.0.24/blood"
     let target = "$north/tools/blood-0.0.24/blood"
@@ -172,7 +188,7 @@ priv fn toolchain_trial(base: str, path: str)
     let repair = inspect_tools(north, source)?
     expect(tool_action(repair) == .Repair && apply_tools(north, source, tool_approval(repair))? == .Repair,
         "expected compiler repair")?
-    local_toolchain_rebuild(north, "north", path)?
+    project_build(base, "north", llvm, true)?
     expect(tool_action(inspect_tools(south, source)?) == .Current && std.sys.Fs.lstat(peer)? == saved &&
         workspace_products("$south/workspace")? == products, "peer toolchain or build changed")?
 }
@@ -185,14 +201,12 @@ priv fn probe_llvm(bin: str, tool: str, major: str)
     expect(llvm_banner(banner, tool, major), "expected Debian $tool major $major")?
 }
 
-priv struct LlvmPrerequisites { bin: str, clang: str, lld: str }
-
 priv fn debian_trial(base: str, llvm: LlvmPrerequisites)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
     probe_llvm(llvm.bin, "clang", llvm.clang)?
     probe_llvm(llvm.bin, "ld.lld", llvm.lld)?
-    toolchain_trial(base, "${llvm.bin}:/usr/bin:/bin")?
+    toolchain_trial(base, .Some(llvm.clone()))?
 }
 
 priv fn refuse_prerequisites(base: str, llvm: LlvmPrerequisites, expected: str)
@@ -213,7 +227,7 @@ priv fn project_trials(base: str, args: Vec<str>)
     fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
     if std.os.macos() {
         expect(args.is_empty(), "usage: .lab/toolchain-lab")?
-        return toolchain_trial(base, staged_build_path())?
+        return toolchain_trial(base, .None)?
     }
     expect(std.os.linux() && args.len() == 3 && args[0].starts_with("/") && !args[0].contains(":") &&
         llvm_major(args[1]) && llvm_major(args[2]), "usage: .lab/toolchain-lab LLVM_BIN CLANG_MAJOR LLD_MAJOR")?
@@ -247,6 +261,7 @@ pub fn toolchain_lab.main() fails { std.sys.IoError, std.Malformed, Failed, Inva
     provide { std.sys.Host, std.os.Libc } {
         let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown uid" } }
         expect(uid != 0, "expected unprivileged builder")?
+        if std.os.linux() && forward_llvm_probe(std.sys.Process.self_path()?, std.os.args())? { return }
         let base = ".lab/toolchain-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
         std.sys.Fs.create_dir_mode(base, 448)?
         let identity = directory(base)?
