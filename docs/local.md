@@ -142,6 +142,23 @@ and preserve the sandbox.
 
 ## Select hosts from a local inventory
 
+The project supplies `inventory.json`. List the hosts in rollout order and
+the resource slots in the order each selected host should apply them:
+
+```json
+{"hosts":[{"name":"east","group":"archive"}],"slots":["spool","retention","index"]}
+```
+
+Each slot reads `ROOT/HOST/SLOT/desired.json`. Use one to eight distinct
+slot names and one to six hosts. Select at most 18 host-slot pairs per
+request so the full progress report fits in 8192 bytes. Use a narrower
+selector for larger inventories. `--limit` controls changes after preflight.
+
+**Migration:** local inventories that contain only `hosts` now fail before
+any host is opened. For the worker example, add `"slots":["data","web"]`
+beside `hosts` and plan again. Changing slot order invalidates approval.
+SSH and service fixtures still use their own host-only inventories.
+
 The [inventory example](../examples/src/inventory.blood) prepares three private host
 directories. The [controller](../src/rollout.blood) runs the local role in process.
 The example resolves each field in [Blood](../examples/src/render.blood) before
@@ -155,7 +172,7 @@ Host `one` overrides that count with two. Host `three` overrides the port with
 Edit `inventory_spec` in the [inventory example](../examples/src/inventory.blood).
 For example, change the group on `three` to `green`. Rebuild and prepare a new
 sandbox. `three` now belongs to `green` and inherits two workers at port `9090`.
-Editing the generated `inventory.json` alone changes selection only.
+Editing the inventory changes selection or execution order without regenerating declarations.
 The automated checks expect the original values.
 
 To reuse the [worker renderer](../examples/src/worker_inventory.blood), pass a
@@ -190,9 +207,8 @@ actions. Set `FINGERPRINT` to the top-level plan fingerprint. Then run:
 `one` and `three` should be current. `two` should still need changes.
 Edit a host's `web/desired.json` to try an update. A plan covers the exact
 inventory bytes, selector and ordered plans for the selected hosts.
-Use one to six hosts in `{"hosts":[{"name":"one","group":"blue"}]}`.
 Names and groups follow the [slot rules](#try-a-role-on-two-local-hosts).
-Host names must be unique. Each host needs the two slots `data` and `web`.
+Host names must be unique. Each selected host needs all the declared slots.
 `missing_declaration` at the inventory root means `inventory.json` is missing.
 Keep `inventory.json` private (`0600`, at most
 4,096 bytes) inside a `0700` root. Use one controller and stable parents.
