@@ -215,6 +215,9 @@ blood --db .lab/store build rollout_cut.main -o .lab/rollout-cut
 
 The [fixture](../src/rollout_cut.blood) kills its own controller after creating
 the second host's cache. A separate run changes the configuration at the same
-point. Both runs must reject the old approval and leave the third host alone
-until a fresh plan is approved. This tests process death on a local filesystem.
+point. The lab repeats both trials with `--limit 2`. The first host has
+already changed when the second host stops. Each trial must reject the old
+approval and leave the third host alone until a fresh plan is approved.
+Recovery preserves the first host and the second host's cache.
+This tests process death on a local filesystem.
 It gives no power-loss guarantee.
