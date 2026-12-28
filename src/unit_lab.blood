@@ -70,7 +70,10 @@ priv fn unit_publish(profile: WorkerProfile) needs { std.sys.Fs, std.os.Libc }
         worker_config(profile), "worker publication failed")?
 }
 
-priv fn exercise_unit(unit: UnitLab, lose_start: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+@derive(Copy)
+priv enum UnitTrial { LostStart, Recovery, Rollback }
+
+priv fn exercise_unit(unit: UnitLab, trial: UnitTrial) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     let first = worker_profile("${unit.a}", "1")?
     let second = worker_profile("${unit.b}", "4")?
@@ -85,7 +88,7 @@ priv fn exercise_unit(unit: UnitLab, lose_start: bool) needs { std.sys.Fs, std.o
         "--unit=${unit.name}", "--working-directory=$cwd", "--property=RuntimeMaxSec=60s",
         "--property=TimeoutStopSec=3s", "--property=Restart=no", "--property=StartLimitBurst=6",
         "$cwd/.lab/transient-worker"])?
-    if lose_start { fail Rejected { reason: "planted lost start reply" } }
+    if trial is .LostStart { fail Rejected { reason: "planted lost start reply" } }
     require(started == "" && unit_health(unit.a, unit.b, a, "refused\n", true)?, "initial health")?
     let id = running_unit(unit)?
     require(resource_command(["resource", "apply", ".lab/unit-root"]).result == .current &&
@@ -106,7 +109,7 @@ priv fn exercise_unit(unit: UnitLab, lose_start: bool) needs { std.sys.Fs, std.o
     std.sys.write_text(".lab/unit-root/manager/unit.json", std.json.encode(unit))?
     let req = WorkerRequest { root: ".lab/unit-root", want: second, cut: "", fault: "normal" }
     worker_save(req, WorkerState { phase: .Verified, target: second, previous: .Some(first), retired: .Some(first) }, "initial")?
-    unit_recovery(unit)?
+    if trial is .Rollback { unit_rollback(unit)? } else { unit_recovery(unit)? }
 }
 
 priv fn hosted_runtime() -> str needs { std.sys.Env, std.os.Libc } fails { Rejected } {
@@ -171,7 +174,7 @@ pub fn unit_writer.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.M
         let args = std.os.args()
         require(args.len() == 2 && (args[0] == "a" || args[0] == "b") &&
             (args[1] == "none" || args[1] == "after-publish" || args[1] == "after-verified" ||
-            args[1] == "after-restart"), "invalid unit trial")?
+            args[1] == "after-restart" || args[1] == "after-restoring"), "invalid unit trial")?
         let raw = read_regular(".lab/unit-root/manager/unit.json", 512, .Record)?.to_str()?
         require(std.sys.Env.var("SETRIGHT_UNIT") == .Some(raw.clone()), "foreign lab state")?
         let decoded: Option<UnitLab> = try std.json.decode(raw)
@@ -187,6 +190,9 @@ pub fn unit_writer.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.M
 pub fn unit_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     provide { std.sys.Host, std.os.Libc } {
         let runtime = hosted_runtime()?
+        let args = std.os.args()
+        require(args.len() == 0 || (args.len() == 1 && args[0] == "rollback"), "invalid trial")?
+        let trial: UnitTrial = if args.len() == 0 { .Recovery } else { .Rollback }
         let token = std.sys.Random.bytes(16)?
         require(token.len() == 16, "missing unit identity")?
         let (a, b) = unit_ports()?
@@ -194,7 +200,7 @@ pub fn unit_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malf
         std.sys.Fs.create_dir_mode(".lab/unit-root", 448)?
         unit_publish(worker_profile("$a", "1")?)?
         let lost = false
-        exercise_unit(unit, true) catch {
+        exercise_unit(unit, .LostStart) catch {
             Rejected { reason } => {
                 require(reason == "planted lost start reply", reason)?
                 lost = true
@@ -204,7 +210,7 @@ pub fn unit_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malf
         require(lost && unit_absent(unit)? && unit_health(a, b, "refused\n", "refused\n", false)?,
             "lost start leaked a service")?
         std.sys.Stdio.write_out("lost start confirmation: unit absent and ports closed\n")?
-        exercise_unit(unit, false) catch {
+        exercise_unit(unit, trial) catch {
             Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
             _ => ?
         }
