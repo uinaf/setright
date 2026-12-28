@@ -1,0 +1,183 @@
+namespace example
+
+struct Study { base: str, phase: str, rival: str, revision: str, text: str }
+@derive(Copy)
+struct Reading { ns: u64, auth: u64, sessions: u64, delay: u64 }
+
+@derive(std.Json)
+struct Observation {
+    revision: str, phase: str, rival: str, series: str, index: u64, host: u64, baseline_first: bool,
+    baseline: str, candidate: str, baseline_ns: u64, candidate_ns: u64, delay_ns: u64,
+    baseline_auth: u64, candidate_auth: u64, baseline_sessions: u64, candidate_sessions: u64
+}
+
+priv fn startup(base: str, arm: str) needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let program = match arm {
+        "setright" => "$base/remote"
+        "pyinfra" => "$base/tools/bin/pyinfra"
+        _ => "$base/tools/bin/ansible-playbook"
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = ["--version"]
+    cmd.cwd = "$base/home"
+    cmd.env = .Some(["HOME=$base/home", "PATH=$base/tools/bin:/usr/bin:/bin", "LANG=C.UTF-8", "PYTHONNOUSERSITE=1"])
+    cmd.timeout_ns = 15000000000
+    let out = std.sys.run_bytes(cmd, 16384)?
+    let text = std.text.from_utf8(out.stdout)?
+    let valid = match arm {
+        "setright" => text == "setright-remote 1\n"
+        "pyinfra" => text == "pyinfra: v3.12.0\n"
+        _ => text.starts_with("ansible-playbook [core 2.21.7]")
+    }
+    expect(valid && out.status == .Code(0) && out.stderr.len() == 0 && !out.timed_out && !out.truncated,
+        "$arm: invalid version reply: $text")?
+}
+
+priv fn plant(slow: bool) -> u64 needs { std.sys.Clock } {
+    if !slow { return 0 }
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 4000000 {}
+    std.sys.Clock.now() - start
+}
+
+priv fn measure_role(study: Study, host: str, port: u64, arm: str, slow: bool) -> Reading
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let before = series_before(host, arm, study)?
+    let (a, s) = ssh_counts(host)?
+    let changes = match study.phase { "create" => 2u64, "repeat" => 0u64, _ => 1u64 }
+    let start = std.sys.Clock.now()
+    let delay = plant(slow)
+    if arm == "setright" { setright_role(host, changes != 0)? }
+    else if arm == "pyinfra" { pyinfra(study.base, port, changes != 0)? }
+    else { ansible_role(study.base, port, arm, changes)? }
+    let elapsed = std.sys.Clock.now() - start
+    let (b, t) = ssh_counts(host)?
+    expect(b >= a && t > s, "$host: SSH counters missing")?
+    expect(matched_counts(arm, b - a, t - s), "$host $arm: unexpected SSH logins ${b - a}, sessions ${t - s}")?
+    series_after(host, arm, study, before)?
+    Reading { ns: elapsed, auth: b - a, sessions: t - s, delay }
+}
+
+priv fn matched_counts(arm: str, logins: u64, sessions: u64) -> bool {
+    match arm {
+        "ansible" => logins == 0 && sessions > 1
+        "mitogen" => logins == 1 && sessions == 1
+        "pyinfra" => logins == 1 && sessions > 1
+        "setright" => logins == 2 && sessions == 8
+        _ => false
+    }
+}
+
+test "series rejects reconnects and missing SSH sessions before recording a pair" {
+    assert matched_counts("ansible", 0, 6) && !matched_counts("ansible", 1, 6)
+    assert matched_counts("setright", 2, 8) && !matched_counts("setright", 6, 8)
+    assert matched_counts("mitogen", 1, 1) && !matched_counts("mitogen", 1, 2)
+    assert matched_counts("pyinfra", 1, 3) && !matched_counts("pyinfra", 1, 0)
+}
+
+priv fn run_side(study: Study, number: u64, arm: str, slow: bool) -> Reading
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    if study.phase == "startup" {
+        let start = std.sys.Clock.now()
+        let delay = plant(slow)
+        startup(study.base, arm)?
+        return Reading { ns: std.sys.Clock.now() - start, auth: 0, sessions: 0, delay }
+    }
+    let host = "node$number"
+    let port = role_port(host)?
+    if arm != "ansible" { return measure_role(study, host, port, arm, slow)? }
+    let cmd = std.sys.command("/usr/bin/ssh")
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    cmd.args = ["-F", "/dev/null", "-M", "-S", "/dev/shm/setright/ansible-$port", "-T",
+        "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "UserKnownHostsFile=${study.base}/hosts", "-o", "IdentitiesOnly=yes", "-i", "${study.base}/client",
+        "-p", "$port", "tester@127.0.0.1", "printf R; exec cat >/dev/null"]
+    let master = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    defer master.abort()
+    let ready = std.bytes.Bytes.with_capacity(1)
+    expect(master.read_stdout_within(mut ready, 15000000000)? == 1 && ready.to_str()? == "R", "master readiness")?
+    let result = measure_role(study, host, port, arm, slow)?
+    master.close_stdin()
+    expect(master.wait_within(5000000000)? == .Some(.Code(0)), "master shutdown")?
+    result
+}
+
+priv fn collect_pair(study: Study, series: str, i: u64) -> Observation
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let host = if study.phase == "startup" { 0u64 } else { 1 + i % 20 }
+    let ab = (i / 8 + i % 8) % 2 == 0
+    let a = if series.starts_with("rival_") || series == "measurement" { study.rival.clone() } else { "setright" }
+    let b = if series.starts_with("rival_") { study.rival.clone() } else { "setright" }
+    let first = run_side(study, host, if ab { a } else { b }, !ab && series == "slow")?
+    let second = run_side(study, host, if ab { b } else { a }, ab && series == "slow")?
+    let x = if ab { first } else { second }
+    let y = if ab { second } else { first }
+    Observation { revision: study.revision.clone(), phase: study.phase.clone(), rival: study.rival.clone(),
+        series: series.clone(), index: i, host, baseline_first: ab, baseline: a.clone(), candidate: b.clone(),
+        baseline_ns: x.ns, candidate_ns: y.ns, delay_ns: y.delay, baseline_auth: x.auth, candidate_auth: y.auth,
+        baseline_sessions: x.sessions, candidate_sessions: y.sessions }
+}
+
+priv fn run_study(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let phases: Vec<str> = ["startup", "create", "repeat", "repair", "recovery"]
+    let rivals: Vec<str> = ["ansible", "mitogen", "pyinfra"]
+    if args == ["smoke"] {
+        let base = std.sys.Fs.resolve(".lab")?
+        let text = role_payload(base)?
+        for i in 0u64..rivals.len() {
+            let host = "node${i + 1}"
+            series_setup(base, host, role_port(host)?, rivals[i], text)?
+            for phase in phases {
+                let study = Study { base: base.clone(), text: text.clone(), phase: phase.clone(),
+                    rival: rivals[i].clone(), revision: "smoke" }
+                let pair = collect_pair(study, "measurement", i)?
+                std.sys.Stdio.write_out("smoke ${std.json.encode(pair)}\n")?
+                let slow = collect_pair(study, "slow", i)?
+                expect(slow.delay_ns >= 4000000 && slow.delay_ns <= slow.candidate_ns, "slowdown missed")?
+            }
+        }
+        return
+    }
+    expect(args.len() == 3 && phases.contains(args[0]) && rivals.contains(args[1]) && args[2].len() == 40,
+        "expected phase, rival and revision")?
+    for i in 0u64..args[2].len() {
+        let c = args[2].byte(i)
+        expect((c >= 48 && c <= 57) || (c >= 97 && c <= 102), "invalid revision")?
+    }
+    let base = std.sys.Fs.resolve(".lab")?
+    let study = Study { base: base.clone(), text: role_payload(base)?, phase: args[0].clone(),
+        rival: args[1].clone(), revision: args[2].clone() }
+    expect(!std.sys.Fs.exists(".lab/series.jsonl")?, "existing evidence")?
+    if study.phase != "startup" {
+        for n in 1u64..21 {
+            let host = "node$n"
+            series_setup(base, host, role_port(host)?, study.rival, study.text)?
+        }
+    }
+    let file = std.sys.Fs.open(".lab/series.jsonl", .Append)?
+    defer std.sys.Fs.close(move file)?
+    for series in ["setright_calibration", "setright_identical", "slow", "rival_calibration", "rival_identical", "measurement"] {
+        for i in 0u64..240 {
+            let pair = collect_pair(study, series, i)?
+            let line = std.json.encode(pair)
+            std.sys.Fs.write_all(file, "$line\n")?
+            if i % 8 == 7 { std.sys.Stdio.write_out("$series: ${i + 1}/240 pairs\n")? }
+        }
+    }
+}
+
+pub fn ssh_series.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    provide { std.sys.Host } {
+        run_study(std.os.args()) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}

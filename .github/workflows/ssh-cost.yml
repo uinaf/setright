@@ -1,12 +1,26 @@
 name: SSH cost
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        required: true
+        default: diagnostic
+        options: [diagnostic, smoke, full]
 permissions:
   contents: read
 jobs:
   ssh-cost:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: ${{ fromJSON(inputs.mode == 'full' && '["startup","create","repeat","repair","recovery"]' || '["diagnostic"]') }}
+        rival: ${{ fromJSON(inputs.mode == 'full' && '["ansible","mitogen","pyinfra"]' || '["all"]') }}
+    timeout-minutes: 240
+    env:
+      PHASE: ${{ matrix.phase }}
+      RIVAL: ${{ matrix.rival }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -30,6 +44,8 @@ jobs:
           ld.lld --version
           blood --db .lab/store build batch.main -o .lab/batch
           blood --db .lab/store build remote.main -o .lab/remote
+          blood --db .lab/store build ssh_judge.main -o .lab/ssh-judge
+          (cd examples && blood --db ../.lab/example-store build ssh_series.main -o ../.lab/ssh-series)
           (cd examples && blood --db ../.lab/example-store build ssh_cost.main -o ../.lab/ssh-cost)
           python3.12 -m venv .lab/tools
           .lab/tools/bin/pip install --disable-pip-version-check ansible-core==2.21.7 mitogen==0.3.55 pyinfra==3.12.0
@@ -38,9 +54,12 @@ jobs:
           .lab/tools/bin/python --version
           .lab/tools/bin/pip freeze
           ssh -V
+          sha256sum .lab/remote .lab/batch .lab/ssh-series .lab/ssh-judge
+          if [[ "$PHASE" == startup ]]; then exit 0; fi
           docker build -t setright-ssh .github/ssh
           docker image inspect setright-ssh --format '{{.Id}}'
       - name: Start 20 disposable SSH servers with independent host keys
+        if: matrix.phase != 'startup'
         shell: bash
         run: |
           mkdir -m 700 /dev/shm/setright
@@ -59,10 +78,32 @@ jobs:
             echo "[127.0.0.1]:$(cat ".lab/$host.port") $(cat "/dev/shm/setright/$host.pub")" >> .lab/hosts
           done
       - name: Run two mirrored serial sweeps across 1, 5 and 20 targets
+        if: inputs.mode == 'diagnostic'
         timeout-minutes: 34
         run: .lab/ssh-cost
+      - name: Exercise matched fixtures and startup
+        if: inputs.mode == 'smoke'
+        run: .lab/ssh-series smoke
+      - name: Collect alternating raw pairs
+        if: inputs.mode == 'full'
+        timeout-minutes: 225
+        run: .lab/ssh-series "$PHASE" "$RIVAL" "$GITHUB_SHA"
+      - name: Check control sensitivity and replay samples
+        if: inputs.mode == 'full'
+        shell: bash
+        run: .lab/ssh-judge "$PHASE" "$RIVAL" "$GITHUB_SHA" | tee .lab/report.txt
+      - name: Save raw evidence even after interruption
+        if: always() && inputs.mode == 'full'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evidence-${{ matrix.phase }}-${{ matrix.rival }}
+          path: |
+            .lab/series.jsonl
+            .lab/report.txt
+          if-no-files-found: error
+          retention-days: 14
       - name: Destroy and verify SSH fixtures
-        if: always()
+        if: always() && matrix.phase != 'startup'
         shell: bash
         run: |
           status=0
