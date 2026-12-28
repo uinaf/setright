@@ -1,0 +1,38 @@
+# Enabled timer across user manager restarts
+
+Run this lab only through the GitHub-hosted Ubuntu coordinator for issue #229.
+It owns a fresh disposable account, proves that each restart replaced that
+account's user manager, collects evidence and verifies account cleanup.
+The fixture runs unprivileged in the account's home with one writer. It never
+starts a unit or restarts a manager.
+
+Stage `setright`, `cycle-job` and `persistent-timer` in `.lab` with mode 0700
+on the directory and binaries. The fixture expects `HOME` to match the working
+directory, `GITHUB_ACTIONS=true`, `RUNNER_ENVIRONMENT=github-hosted`, the
+standard user unit search path and a ready user bus at `/run/user/UID/bus`.
+It uses `/usr/bin/systemctl --user` and `/usr/bin/busctl --user`.
+
+1. `.lab/persistent-timer publish` plans and applies each fragment separately
+   with Setright. Stdout contains only the schedule fingerprint and a newline.
+   Retain that fingerprint as `KEY` for the three keyed commands.
+2. `.lab/persistent-timer enable KEY` rechecks the fragments, program and
+   input, links the service and enables the timer under `timers.target`.
+   Both units must remain inactive with zero receipts.
+3. After the coordinator replaces the manager, `.lab/persistent-timer verify KEY`
+   waits up to 15 seconds for the oneshot service to exit. It checks the enabled
+   dependency, loaded fragments, invocation IDs, monotonic trigger order and
+   successful exit. The only receipt must contain `1:schedule` followed by LF.
+4. `.lab/persistent-timer remove KEY` requires the separate verification record
+   for those same invocations, links and receipt. It stops both units, removes
+   the service link, disables the timer and checks for leftover links and loaded
+   units before deleting the fragments.
+5. After a second manager replacement, `.lab/persistent-timer absent` checks
+   absence and the unchanged receipt twice, 3.5 seconds apart. This exceeds
+   the two-second activation delay and 10 ms accuracy window.
+
+On failure, stop the sequence. Preserve `.lab/persistent-*`, the user unit
+links under `.config/systemd/user` and coordinator diagnostics before account
+cleanup. An interrupted command can leave partial state. The fixture assumes
+exclusive access; its local verification records do not authenticate a writer.
+The observation covers a bounded interval on one boot. It makes no claim about
+reboot, missed runs or `Persistent=yes` calendar timers.

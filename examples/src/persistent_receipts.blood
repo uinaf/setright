@@ -1,0 +1,61 @@
+namespace example
+
+fn persistent_receipts(work: str, count: u64) needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Failed } {
+    expect(count <= 1, "expected zero or one persistent receipt")?
+    let before = directory(work)?
+    check_owner(work, false)?
+    let entries = std.sys.Fs.list(work)?
+    expect(entries.len() == count + 1, "unexpected persistent job entry count")?
+    for entry in entries {
+        let receipt = entry.name == "receipt-1"
+        expect(entry.name == "input" || (count == 1 && receipt), "unexpected persistent job entry")?
+        let path = "$work/${entry.name}"
+        let stat = std.sys.Fs.lstat(path)?
+        expect(entry.kind == .File && stat.kind == .File && stat.nlink == 1 &&
+            stat.file_id() is .Some(_), "file metadata: $path")?
+        if receipt { expect((stat.mode & 4095u16) == 384u16, "receipt mode: $path")? }
+        check_owner(path, false)?
+        let expected = if receipt { "1:schedule\n" } else { "schedule\n" }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1024u64)?
+        expect(bytes == std.bytes.of_str(expected), "wrong bytes: $path")?
+        expect(std.sys.Fs.lstat(path)? == stat, "file changed: $path")?
+    }
+    expect(directory(work)? == before, "persistent job directory changed")?
+}
+
+priv fn persistent_receipt_control(extra: bool) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Failed } {
+    let work = ".persistent-receipts-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+    std.sys.Fs.create_dir_mode(work, 448)?
+    defer std.sys.Fs.remove_tree(work)?
+    std.sys.write_text("$work/input", "schedule\n")?
+    persistent_receipts(work, 0)?
+    timer_jobs_receipt(std.bytes.of_str("1:schedule\n").view_of(), "$work/receipt-1")?
+    persistent_receipts(work, 1)?
+    let wanted = if extra {
+        std.sys.write_text("$work/receipt-2", "2:schedule\n")?
+        "unexpected persistent job entry count"
+    } else {
+        std.sys.write_text("$work/receipt-1", "2:schedule\n")?
+        "wrong bytes: $work/receipt-1"
+    }
+    persistent_receipts(work, 1) catch {
+        Failed { reason } => return reason == wanted
+        _ => ?
+    }
+    false
+}
+
+test "persistent timer rejects a second receipt" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert persistent_receipt_control(true)?
+    }
+}
+
+test "persistent timer rejects the wrong first receipt value" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert persistent_receipt_control(false)?
+    }
+}
