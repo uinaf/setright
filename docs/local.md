@@ -171,12 +171,27 @@ Installing system tools and configuring a login account remain separate work.
 The [toolchain trial](../examples/src/toolchain_lab.blood) uses the same
 disposable checkout and `.lab/batch`. Keep the pinned Blood 0.0.24 archive
 at `.lab/compiler.tar.gz`. Only use the official macOS arm64 or Linux
-x86_64 archive. Run:
+x86_64 archive. Build the trial:
 
 ```sh
 (cd examples && blood --db ../.lab/example-store build toolchain_lab.main -o ../.lab/toolchain-lab)
-.lab/toolchain-lab
 ```
+
+On macOS, run `.lab/toolchain-lab`. On Debian, the operator supplies a
+trusted absolute LLVM binary directory and the expected Clang and LLD
+major versions. For the [offline Debian trial](../.github/workflows/workspace.yml):
+
+```sh
+.lab/toolchain-lab /usr/lib/llvm-16/bin 16 16
+```
+
+The lab runs `clang --version` and `ld.lld --version` from that directory
+before creating either project. It checks the first line of each Debian
+banner. It also tries a missing tool and a wrong major for each prerequisite
+and checks that the project directory stays empty. Both builds and the
+rebuild search the verified directory before `/usr/bin:/bin`. Keep the
+tools and directory stable throughout the run. The probes check reported
+versions only; the operator is responsible for the origin of those binaries.
 
 Each project gets `tools/blood-0.0.24`, a workspace and a private build
 home. The lab checks the archive digest before extraction and binds approval
