@@ -1,0 +1,57 @@
+namespace lab
+
+// This entry point is installed only in a disposable container. Its operator
+// owns the working directory, grant table and all declarations for the run.
+priv fn helper_plan(args: Vec<str>) -> PlanReply
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let preview = args.len() == 2 && args[0] == "plan"
+    let approved = args.len() == 4 && args[0] == "apply" && args[2] == "--plan" && hex64(args[3])
+    if !preview && !approved { return PlanReply { cause: .invalid_input, next: .help } }
+    let bytes = read_regular("grants.json", 8192, .Record)?
+    let mapping = bytes.to_str() catch { _ => fail Rejected { reason: "invalid grant encoding" } }
+    let .Some(grant) = checked_helper_grant(args[1], mapping)? else {
+        return PlanReply { cause: .invalid_input, next: .review }
+    }
+    let slot = open_root(grant.slot)?
+    defer std.sys.close_quiet(move slot)
+    let raw = resource_text("${grant.slot}/desired.json", .Record)?
+    let (want, mode) = resource_intent(raw)?
+    let .file { name, text, .. } = want else { fail Rejected { reason: "expected file grant" } }
+    require(mode == .Strict && name == grant.name && digest(text) == grant.sha256, "unapproved file")?
+    check_root(grant.slot, slot)?
+    let reply = run_resource(grant.slot, .Plan)
+    let .Some(inner) = reply.fingerprint else { return move reply }
+    require(reply.target == name && (reply.action == .none || reply.action == .create_file ||
+        reply.action == .replace_file), "unexpected resource plan")?
+    let binding: Vec<str> = ["operator-file-v1", grant.destination.clone(), digest(mapping), inner.clone()]
+    let key = digest(std.json.encode(binding))
+    if preview {
+        reply.fingerprint = .Some(move key)
+        return move reply
+    }
+    if args[3] != key { return PlanReply { cause: .stale_plan, phase: .approval, next: .plan } }
+    check_root(grant.slot, slot)?
+    // The existing resource engine rechecks the full observation under lock.
+    run_resource(grant.slot, .Approved(inner.clone()))
+}
+
+pub fn operator_helper.main() fails { std.sys.IoError, std.os.Errno, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        require(std.os.linux() && std.os.current_euid() == .Some(0) &&
+            std.sys.Fs.resolve(".")? == "/trial", "requires isolated helper fixture")?
+        let dir = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move dir)
+        require(file_owner(dir)? == 0 && (std.sys.Fs.stat_fd(dir)?.mode & 4095u16) == 448,
+            "expected private operator root")?
+        let reply = try {
+            std.sys.Fs.lock(dir, .ExclusiveNonBlocking)?
+            helper_plan(std.os.args())?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => PlanReply { cause: .busy, next: .plan }
+            Rejected { .. } => PlanReply { cause: .unsafe_state }
+            std.sys.IoError { .. } => PlanReply { cause: .io_error }
+            std.os.Errno { .. } => PlanReply { cause: .metadata_error }
+        }
+        std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
+    }
+}

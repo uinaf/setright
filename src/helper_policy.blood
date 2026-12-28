@@ -1,0 +1,110 @@
+namespace lab
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HelperRequest { destination: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+struct HelperGrant { destination: str, slot: str, name: str, sha256: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HelperMapping { grants: Vec<HelperGrant> }
+
+fn checked_helper_grant(request: str, mapping: str) -> Option<HelperGrant> fails { Rejected } {
+    if request.len() > 256 { return .None }
+    let requested: Option<HelperRequest> = try std.json.decode(request)
+    let .Some(want) = move requested else { return .None }
+    if !batch_slot(want.destination) { return .None }
+    require(mapping.len() <= 8192, "oversized grant table")?
+    let decoded: Option<HelperMapping> = try std.json.decode(mapping)
+    let .Some(table) = move decoded else { fail Rejected { reason: "invalid grant table" } }
+    require(!table.grants.is_empty() && table.grants.len() <= 16, "invalid grant count")?
+
+    let selected: Option<HelperGrant> = .None
+    for i in 0u64..table.grants.len() {
+        let grant = table.grants[i]
+        if !batch_slot(grant.destination) || !batch_slot(grant.slot) || !hex64(grant.sha256) {
+            fail Rejected { reason: "invalid operator grant" }
+        }
+        check_resource_name(grant.name)?
+        for j in 0u64..i {
+            let prior = table.grants[j]
+            require(prior.destination != grant.destination && prior.slot != grant.slot, "duplicate operator grant")?
+        }
+        if grant.destination == want.destination { selected = .Some(grant.clone()) }
+    }
+    move selected
+}
+
+priv fn helper_grant(request: str, mapping: str) -> Option<HelperGrant> {
+    checked_helper_grant(request, mapping) catch { Rejected { .. } => .None }
+}
+
+test "only the operator mapping selects the slot, file and digest" {
+    let request = r#"{"destination":"logical"}"#
+    let a = "a".repeat(64)
+    let b = "b".repeat(64)
+    let first = "{\"destination\":\"logical\",\"slot\":\"data\",\"name\":\"target.conf\",\"sha256\":\"$a\"}"
+    let other = "{\"destination\":\"other\",\"slot\":\"cache\",\"name\":\"target.conf\",\"sha256\":\"$a\"}"
+    let remapped = "{\"destination\":\"logical\",\"slot\":\"new_1\",\"name\":\"next.conf\",\"sha256\":\"$b\"}"
+    assert helper_grant(request, "{\"grants\":[$first,$other]}") == .Some(HelperGrant {
+        destination: "logical", slot: "data", name: "target.conf", sha256: a.clone() })
+    assert helper_grant(request, "{\"grants\":[$other,$remapped]}") == .Some(HelperGrant {
+        destination: "logical", slot: "new_1", name: "next.conf", sha256: b.clone() })
+    assert helper_grant(request, "{\"grants\":[$other]}") is .None
+}
+
+test "helper inputs require exactly the declared fields and one JSON document" {
+    let request = r#"{"destination":"logical"}"#
+    let hash = "a".repeat(64)
+    let grant = "{\"destination\":\"logical\",\"slot\":\"data\",\"name\":\"target.conf\",\"sha256\":\"$hash\"}"
+    let mapping = "{\"grants\":[$grant]}"
+    for bad in ["{}", "$request{}", "{\"destination\":1}", grant.clone(),
+        "{\"destination\":\"logical\",\"destination\":\"logical\"}",
+        "{\"destination\":\"logical\",\"path\":\"target.conf\"}"] {
+        assert helper_grant(bad, mapping) is .None
+    }
+    for bad in ["{}", "$mapping{}", "{\"grants\":[]}", "{\"grants\":$grant}",
+        "{\"grants\":[$grant],\"grants\":[$grant]}", "{\"grants\":[$grant],\"extra\":true}"] {
+        assert helper_grant(request, bad) is .None
+    }
+}
+
+test "a matching helper grant cannot hide an invalid or ambiguous entry" {
+    let request = r#"{"destination":"logical"}"#
+    let hash = "a".repeat(64)
+    let grant = "{\"destination\":\"logical\",\"slot\":\"data\",\"name\":\"target.conf\",\"sha256\":\"$hash\"}"
+    let fields = "\"destination\":\"other\",\"slot\":\"cache\",\"name\":\"next.conf\""
+    for extra in [
+        "{\"destination\":\"logical\",\"slot\":\"cache\",\"name\":\"next.conf\",\"sha256\":\"$hash\"}",
+        "{\"destination\":\"other\",\"slot\":\"data\",\"name\":\"next.conf\",\"sha256\":\"$hash\"}",
+        "{\"destination\":\"../other\",\"slot\":\"cache\",\"name\":\"next.conf\",\"sha256\":\"$hash\"}",
+        "{\"destination\":\"other\",\"slot\":\"../cache\",\"name\":\"next.conf\",\"sha256\":\"$hash\"}",
+        "{\"destination\":\"other\",\"slot\":\"cache\",\"name\":\"journal\",\"sha256\":\"$hash\"}",
+        "{$fields}", "{$fields,\"sha256\":1}", "{$fields,\"sha256\":\"bad\"}",
+        "{$fields,\"sha256\":\"$hash\",\"slot\":\"cache\"}",
+        "{$fields,\"sha256\":\"$hash\",\"extra\":true}"
+    ] {
+        assert helper_grant(request, "{\"grants\":[$grant,$extra]}") is .None
+    }
+}
+
+test "helper grant count and raw input byte limits are inclusive" {
+    let request = r#"{"destination":"d0"}"#
+    let hash = "0".repeat(64)
+    let grants: Vec<HelperGrant> = []
+    for i in 0u64..17 {
+        grants.push(HelperGrant { destination: "d$i", slot: "s$i", name: "file", sha256: hash.clone() })
+        if i == 15 {
+            let mapping = std.json.encode(HelperMapping { grants: grants.clone() })
+            let public_text = "$request${std.text.repeat(" ", 256 - request.len())}"
+            let private_text = "$mapping${std.text.repeat(" ", 8192 - mapping.len())}"
+            assert helper_grant(public_text, private_text) is .Some(_)
+            assert helper_grant("$public_text ", mapping) is .None
+            assert helper_grant(request, "$private_text ") is .None
+        }
+    }
+    assert helper_grant(request, std.json.encode(HelperMapping { grants: move grants })) is .None
+}
