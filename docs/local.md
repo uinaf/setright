@@ -166,6 +166,27 @@ with networking disabled and only `.lab` writable in the checkout.
 This covers project setup with a staged compiler.
 Installing system tools and configuring a login account remain separate work.
 
+### Provision a compiler per project
+
+The [toolchain trial](../examples/src/toolchain_lab.blood) uses the same
+disposable checkout and `.lab/batch`. Keep the pinned Blood 0.0.24 archive
+at `.lab/compiler.tar.gz`. Only use the official macOS arm64 or Linux
+x86_64 archive. Run:
+
+```sh
+(cd examples && blood --db ../.lab/example-store build toolchain_lab.main -o ../.lab/toolchain-lab)
+.lab/toolchain-lab
+```
+
+Each project gets `tools/blood-0.0.24`, a workspace and a private build
+home. The lab checks the archive digest before extraction and binds approval
+to the project, tools directory, release and observed compiler bytes.
+It builds distinct programs, replaces one compiler with incorrect bytes
+and refuses the old approval. Fresh approval repairs that executable.
+Changes to supporting files require review. Keep the archive stable and
+use one writer. This trial leaves the system compiler and login account
+alone.
+
 ## Request a target-local input
 
 The [reference lab](../src/reference_lab.blood) uses synthetic values only.
