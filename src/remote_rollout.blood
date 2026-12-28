@@ -22,7 +22,8 @@ priv fn check_inventory(lock: std.os.Fd, plan: RolloutPlan) -> str needs { std.s
     if digest(raw) == plan.inventory { "none" } else { "stale_plan" }
 }
 
-priv fn fleet_run(root: str, selector: str, approval: Option<str>, limit: Option<u64> = .None) -> FleetReply
+priv fn fleet_run(root: str, selector: str, approval: Option<str>, limit: Option<u64> = .None,
+    revision: bool = false) -> FleetReply
     needs { std.sys.Fs, std.os.Libc, FleetRunner } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let lock = lock_root(root)?
     defer std.sys.close_quiet(move lock)
@@ -36,12 +37,13 @@ priv fn fleet_run(root: str, selector: str, approval: Option<str>, limit: Option
     let .Some(names) = select_hosts(raw, selector) else {
         return FleetReply { cause: "invalid_input", next: .help }
     }
-    let plan = RolloutPlan { schema: "setright.ssh.rollout.v1", root: root.clone(),
+    let schema = if revision { "setright.ssh.revisions.v1" } else { "setright.ssh.rollout.v1" }
+    let plan = RolloutPlan { schema: move schema, root: root.clone(),
         selector: selector.clone(), inventory: digest(raw) }
     let out = FleetReply {}
     let changed = false
     for name in names {
-        let preview = FleetRunner.run(["plan", name.clone()])
+        let preview = FleetRunner.run([if revision { "revision-plan" } else { "plan" }, name.clone()])
         let .Some(key) = fleet_preview(mut out, name, preview) else { return move out }
         plan.keys.push(move key)
         if preview.result == "change_required" { changed = true }
@@ -74,18 +76,22 @@ priv fn fleet_run(root: str, selector: str, approval: Option<str>, limit: Option
             out.next = .plan
             return move out
         }
-        let reply = FleetRunner.run(["apply", names[i].clone(), "--plan", plan.keys[i].clone()])
-        if !fleet_progress(mut out, i, reply) { return move out }
+        let operation = if revision { "revision-apply" } else { "apply" }
+        let reply = FleetRunner.run([move operation, names[i].clone(), "--plan", plan.keys[i].clone()])
+        if !fleet_progress(mut out, i, reply, revision) { return move out }
         if reply.result == "applied" { applied += 1 }
     }
     out.result = if applied > 0 { "applied" } else { "current" }
-    out.next = .done
+    out.next = if revision && applied > 0 { .plan } else { .done }
     move out
 }
 
 priv fn fleet_command(args: Vec<str>, root: str = ".lab/fleet") -> FleetReply needs { std.sys.Fs, std.os.Libc, FleetRunner } {
-    let .Some(options) = rollout_options(args, 1) else { return FleetReply { cause: "invalid_input", next: .help } }
-    fleet_run(root, args[1], options.approval, options.limit) catch {
+    let revision = !args.is_empty() && (args[0] == "revision-plan" || args[0] == "revision-apply")
+    let normalized = args.clone()
+    if revision { normalized[0] = if args[0] == "revision-plan" { "plan" } else { "apply" } }
+    let .Some(options) = rollout_options(normalized, 1) else { return FleetReply { cause: "invalid_input", next: .help } }
+    fleet_run(root, args[1], options.approval, options.limit, revision) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock { return FleetReply { cause: "busy", next: .plan } }
             if kind == .NotFound { return FleetReply { cause: "missing_root", next: .help } }
@@ -105,7 +111,9 @@ pub fn remote_rollout.main() fails { std.sys.IoError } {
 
 priv layer RolloutFault(fault: str): FleetRunner needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random } {
     fn run(args: Vec<str>) -> RemoteReply {
-        if args[0] != "apply" || args[1] != "node2" { return remote_reply(args) }
+        let revision = fault == "revision-lost"
+        let operation = if revision { "revision-apply" } else { "apply" }
+        if args[0] != operation || args[1] != "node2" { return remote_reply(args) }
         if fault == "drift" {
             let cmd = std.sys.command("/usr/bin/docker")
             cmd.args = ["exec", "-u", "tester", "-w", "/home/tester", "setright-node2",
@@ -121,7 +129,7 @@ priv layer RolloutFault(fault: str): FleetRunner needs { std.sys.Fs, std.os.Libc
             return remote_reply(args)
         }
         let reply = remote_reply(args)
-        if reply.result != "applied" || reply.next != .done || reply.cause != "none" {
+        if reply.result != "applied" || reply.next != (if revision { .plan } else { .done }) || reply.cause != "none" {
             return RemoteReply { result: "incomplete", cause: "fixture_error" }
         }
         if fault == "kill" {
@@ -136,10 +144,11 @@ priv layer RolloutFault(fault: str): FleetRunner needs { std.sys.Fs, std.os.Libc
 pub fn remote_rollout_cut.main() fails { std.sys.IoError, Rejected } {
     provide { std.sys.Host, std.os.Libc } {
         let args = std.os.args()
-        require(args.len() == 2 && (args[0] == "kill" || args[0] == "lost" || args[0] == "drift") &&
+        require(args.len() == 2 && (args[0] == "kill" || args[0] == "lost" || args[0] == "drift" || args[0] == "revision-lost") &&
             hex64(args[1]), "expected fault and fixture approval")?
         let reply = provide { RolloutFault(args[0]) } {
-            fleet_command(["apply", "all", "--plan", args[1].clone()])
+            let op = if args[0] == "revision-lost" { "revision-apply" } else { "apply" }
+            fleet_command([move op, "all", "--plan", args[1].clone()])
         }
         std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
     }
@@ -147,11 +156,18 @@ pub fn remote_rollout_cut.main() fails { std.sys.IoError, Rejected } {
 
 priv layer LostReply: FleetRunner {
     fn run(args: Vec<str>) -> RemoteReply {
-        if args[0] == "plan" {
+        if args[0] == "plan" || args[0] == "revision-plan" {
             return RemoteReply { result: "change_required", next: .apply, fingerprint: .Some(digest(args[1])) }
         }
         if args[3] != digest(args[1]) { return RemoteReply { cause: "wrong_approval" } }
-        if args[1] == "one" { return RemoteReply { result: "applied", next: .done } }
+        if args[1] == "one" {
+            if args[0] == "revision-apply" {
+                let evidence = PlanReply { target: "desired.json", observed: "file", action: .replace_file,
+                    phase: .verify, result: .applied, published: .yes, next: .plan }
+                return RemoteReply { result: "applied", next: .plan, revision: .Some(move evidence) }
+            }
+            return RemoteReply { result: "applied", next: .done }
+        }
         RemoteReply { result: "incomplete", cause: "transport" }
     }
 }
@@ -188,6 +204,21 @@ test "SSH rollout stops at a lost second reply and never returns a reusable appr
         let plan = fleet_run(root, "all", .None)?
         assert plan.result == "change_required" && plan.hosts.len() == 3
         let .Some(key) = plan.fingerprint else { assert false; return }
+        let revisions = fleet_command(["revision-plan", "all"], root)
+        assert revisions.result == "change_required" && revisions.hosts.len() == 3
+        let .Some(revision) = revisions.fingerprint else { assert false; return }
+        assert revision != key
+        let invalid: Vec<Vec<str>> = [["apply", "all", "--plan", revision.clone()],
+            ["revision-apply", "all", "--plan", key.clone()],
+            ["revision-apply", "all", "--limit", "1", "--plan", revision.clone()]]
+        for args in invalid {
+            let refused = fleet_command(args, root)
+            assert refused.cause == "stale_plan" && refused.completed == 0 && !refused.hosts[0].attempted
+        }
+        let lost = fleet_command(["revision-apply", "all", "--plan", revision], root)
+        assert lost.result == "incomplete" && lost.cause == "transport" && lost.next == .review
+        assert lost.completed == 1 && lost.fingerprint is .None
+        assert lost.hosts[0].attempted && lost.hosts[1].attempted && !lost.hosts[2].attempted
         let other = fleet_run(root, "group:g", .Some(key.clone()))?
         assert other.cause == "stale_plan" && !other.hosts[0].attempted
         let reply = fleet_run(root, "all", .Some(key.clone()))?

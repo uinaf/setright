@@ -100,6 +100,19 @@ apply attempt. On `busy`, plan again after the other controller stops.
 Earlier changes remain in place. Inspect uncertain outcomes
 before planning again. Installation and service restarts need separate commands.
 
+To deliver edited declarations, use the same selector and limit with
+`revision-plan` and `revision-apply`. Each selected host needs its own
+`.lab/NAME/web/desired.json`. For example:
+
+```sh
+.lab/remote-rollout revision-plan all --limit 1
+.lab/remote-rollout revision-apply all --limit 1 --plan "$REVISION"
+```
+
+Review each plan before setting `REVISION`. Repeat until the declaration plan
+returns `current`. Even the last change returns `next: plan`. The live files
+stay unchanged until you separately approve an ordinary rollout.
+
 ## Recover a supervised worker over SSH
 
 The [service lab](../src/service_lab.blood) uses two disposable SSH
