@@ -80,11 +80,12 @@ fingerprint.
 
 ### Resource limits
 
-Use a trusted root with no other writers. Files must be UTF-8 and `0600`, directories `0700`.
+Use a trusted root with no other writers. Use mode `0600` for files and `0700` for directories.
+Use UTF-8 for `desired.json` and managed text files. Link destinations can contain binary data.
 The declaration and target file each have a 65,536-byte limit. Use one direct child name
 of 1–128 lowercase ASCII letters, digits, dots, underscores or hyphens. No leading dot.
 Setright reserves `desired.json`, `cleanup-review`, `live`, `pending`, `journal` and release names.
-It refuses links, files with multiple hard links, unexpected owners, permission mismatches and
+Only a symlink declaration can manage a link. Setright refuses multiple hard links, unexpected owners, permission mismatches and
 type changes. It does not delete resources, preserve extended metadata or run probes.
 Use separate roots for resources and executable upgrades.
 

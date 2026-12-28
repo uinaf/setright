@@ -1,13 +1,20 @@
 namespace lab
 
+@derive(Copy, Eq, std.Json)
+struct LinkTimes { modified: i64, changed: i64 }
+
+priv fn link_times(stat: std.sys.Stat) -> LinkTimes {
+    LinkTimes { modified: stat.modified.ns, changed: stat.changed.ns }
+}
+
 @derive(Eq, std.Json)
-struct Sibling { name: str, identity: PlanIdentity, digest: str }
+struct Sibling { name: str, identity: PlanIdentity, times: LinkTimes, digest: str }
 
 @derive(Eq)
-struct ResourceView { entry: Observation, siblings: Vec<Sibling> = [] }
+struct ResourceView { entry: Observation, times: Option<LinkTimes> = .None, siblings: Vec<Sibling> = [] }
 
 @derive(std.Json)
-struct LinkApproval { plan: PlanBinding, siblings: Vec<Sibling> }
+struct LinkApproval { plan: PlanBinding, times: Option<LinkTimes>, siblings: Vec<Sibling> }
 
 priv fn sibling(root: str, name: str) -> Sibling
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
@@ -15,14 +22,18 @@ priv fn sibling(root: str, name: str) -> Sibling
     let .Some(stat) = resource_entry(path)? else { fail Rejected { reason: "dangling link" } }
     check_entry(stat)?
     require(stat.kind == .File, "resource kind mismatch")?
+    require(std.os.current_euid() == .Some(std.sys.stat_uid(std.os.lstat_bytes(path)?)), "unexpected file owner")?
+    require((stat.mode & 4095u16) == 384u16, "unexpected file permissions")?
     let bytes = read_regular(path, 65536, .Content)?
     require(std.sys.Fs.lstat(path)? == stat, "changed sibling")?
-    Sibling { name: name.clone(), identity: plan_identity(stat)?, digest: digest(bytes.view_of()) }
+    Sibling { name: name.clone(), identity: plan_identity(stat)?, times: link_times(stat), digest: digest(bytes.view_of()) }
 }
 
-priv fn link_observation(dir: std.os.DirFd, name: str) -> Observation
+priv fn link_observation(dir: std.os.DirFd, name: str) -> ResourceView
     needs { std.os.Libc } fails { std.os.Errno, Rejected } {
-    let .Some(stat) = link_stat(dir, name)? else { return Observation { identity: .None, state: .Missing } }
+    let .Some(stat) = link_stat(dir, name)? else {
+        return ResourceView { entry: Observation { identity: .None, state: .Missing } }
+    }
     require(stat.kind == .Symlink, "resource kind mismatch")?
     let buf: [u8; 129] = [0u8; 129]
     let n = std.os.readlinkat(dir, name, mut buf)?
@@ -30,7 +41,8 @@ priv fn link_observation(dir: std.os.DirFd, name: str) -> Observation
     let target = std.bytes.to_str(buf[0..n]) catch { _ => fail Rejected { reason: "invalid link" } }
     check_resource_name(target)?
     require(target != name, "self link")?
-    Observation { identity: .Some(plan_identity(stat)?), state: .Symlink(move target) }
+    ResourceView { entry: Observation { identity: .Some(plan_identity(stat)?), state: .Symlink(move target) },
+        times: .Some(link_times(stat)) }
 }
 
 fn resource_view(root: str, want: Resource) -> ResourceView
@@ -40,10 +52,10 @@ fn resource_view(root: str, want: Resource) -> ResourceView
     }
     let dir = std.os.DirFd.open_dir_nofollow(root)?
     defer std.os.DirFd.close_quiet(move dir)
-    let entry = link_observation(dir, name)?
-    let siblings: Vec<Sibling> = [sibling(root, target)?]
-    if entry.state is .Symlink(old) && old != target { siblings.push(sibling(root, old)?) }
-    ResourceView { entry: move entry, siblings: move siblings }
+    let view = link_observation(dir, name)?
+    view.siblings.push(sibling(root, target)?)
+    if view.entry.state is .Symlink(old) && old != target { view.siblings.push(sibling(root, old)?) }
+    move view
 }
 
 fn publish_link(root: str, locked: std.os.Fd, raw: str, want: Resource, before: ResourceView, mut report: PlanReply)
@@ -61,7 +73,7 @@ fn publish_link(root: str, locked: std.os.Fd, raw: str, want: Resource, before: 
     std.os.symlinkat(target, dir, stage)?
     if created { report.published = .yes }
     let staged = link_observation(dir, stage)?
-    require(staged.state == .Symlink(target.clone()), "unexpected staging link")?
+    require(staged.entry.state == .Symlink(target.clone()), "unexpected staging link")?
     if !created {
         check_root(root, locked)?
         require(resource_text("$root/desired.json", .Record)? == raw && resource_view(root, want)? == before &&
@@ -74,7 +86,7 @@ fn publish_link(root: str, locked: std.os.Fd, raw: str, want: Resource, before: 
     check_root(root, locked)?
     std.os.sync_dir(root)?
     check_resource_root(root)?
-    require(link_observation(dir, name)? == staged && resource_text("$root/desired.json", .Record)? == raw,
+    require(link_observation(dir, name)?.entry == staged.entry && resource_text("$root/desired.json", .Record)? == raw,
         "symlink verification failed")?
     for file in before.siblings { require(sibling(root, file.name)? == file, "sibling changed")? }
     report.result = .applied
