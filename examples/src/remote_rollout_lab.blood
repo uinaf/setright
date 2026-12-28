@@ -6,30 +6,33 @@ struct RemoteHostReply { name: str, attempted: bool, result: str, cause: str }
 @derive(std.Json)
 struct RemoteRolloutReply {
     version: u64, result: str, cause: str, next: str, fingerprint: Option<str>,
-    completed: u64, hosts: Vec<RemoteHostReply>
+    completed: u64, hosts: Vec<RemoteHostReply>, stopped_batch: Option<BatchReply> = .None
 }
 
 @derive(Copy, Eq, std.Show)
-enum FleetPhase { Preview, Stale, Publish, Cut, Lost, Verify, Repeat }
+enum FleetPhase { Preview, Stale, Publish, Stop, Cut, Lost, Verify, Repeat }
 
 priv fn judge_fleet(reply: RemoteRolloutReply, selection: Selection, phase: FleetPhase) -> str fails { Failed } {
     let (result, cause, next) = match phase {
         .Preview => ("change_required", "none", "apply")
         .Stale => ("refused", "stale_plan", "plan")
         .Publish => ("applied", "none", "done")
+        .Stop => ("applied", "none", "plan")
         .Cut => ("incomplete", "stale_plan", "plan")
         .Lost => ("incomplete", "transport", "review")
         .Verify | .Repeat => ("current", "none", "done")
     }
     let applied = phase == .Publish || phase == .Repeat
     let interrupted = phase == .Cut || phase == .Lost
-    let count = if applied { selection.names.len() } else if interrupted { 1u64 } else { 0u64 }
+    let count = if applied { selection.names.len() } else if interrupted { 1u64 }
+        else if phase == .Stop { selection.names.len() - selection.changes.len() + 1 } else { 0u64 }
     expect(reply.version == 1 && reply.result == result && reply.cause == cause && reply.next == next &&
-        reply.completed == count && reply.hosts.len() == selection.names.len(), "$phase: wrong rollout progress")?
+        reply.completed == count && reply.hosts.len() == selection.names.len() && reply.stopped_batch is .None,
+        "$phase: wrong rollout progress")?
     for i in 0u64..reply.hosts.len() {
         let host = reply.hosts[i]
-        let attempted = applied || (interrupted && i <= 1)
         let failed = interrupted && i == 1
+        let attempted = i < count || failed
         let expected = if failed && phase == .Lost { "incomplete" } else if failed { "refused" }
             else if !selection.changes.contains(host.name) { "current" }
             else if attempted { "applied" } else { "change_required" }
@@ -79,14 +82,39 @@ test "late drift must report only the first host complete and leave the third un
     assert retry is .None
 }
 
-priv fn fleet_command(selection: Selection, phase: FleetPhase, key: str) -> str
+test "a limited second wave verifies the current prefix and stops before node3" {
+    let pending = Selection { selector: "all", names: ["node1", "node2", "node3"], changes: ["node2", "node3"] }
+    let reply = RemoteRolloutReply {
+        version: 1, result: "applied", cause: "none", next: "plan", fingerprint: .None, completed: 2,
+        hosts: [
+            RemoteHostReply { name: "node1", attempted: true, result: "current", cause: "none" },
+            RemoteHostReply { name: "node2", attempted: true, result: "applied", cause: "none" },
+            RemoteHostReply { name: "node3", attempted: false, result: "change_required", cause: "none" }
+        ]
+    }
+    assert judge_fleet(reply, pending, .Stop)? == ""
+    reply.hosts[0].attempted = false
+    let skipped: Option<str> = try judge_fleet(reply, pending, .Stop)
+    assert skipped is .None
+    reply.hosts[0].attempted = true
+    reply.completed = 1
+    let undercount: Option<str> = try judge_fleet(reply, pending, .Stop)
+    assert undercount is .None
+    reply.completed = 2
+    reply.hosts[2].attempted = true
+    let continued: Option<str> = try judge_fleet(reply, pending, .Stop)
+    assert continued is .None
+}
+
+priv fn fleet_command(selection: Selection, phase: FleetPhase, key: str, limit: str = "") -> str
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
     let selector = selection.selector
     let cut = phase == .Cut || phase == .Lost
     let program = if cut { ".lab/remote-rollout-cut" } else { ".lab/remote-rollout" }
     let args: Vec<str> = if cut { [if phase == .Cut { "drift" } else { "lost" }, key.clone()] }
-        else if key == "" { ["plan", selector.clone()] }
-        else { ["apply", selector.clone(), "--plan", key.clone()] }
+        else { [if key == "" { "plan" } else { "apply" }, selector.clone()] }
+    if limit != "" { args.push("--limit"); args.push(limit.clone()) }
+    if !cut && key != "" { args.push("--plan"); args.push(key.clone()) }
     let text = capture(program, args, "$selector $phase")?
     let decoded: Option<RemoteRolloutReply> = try std.json.decode(text)
     let .Some(reply) = move decoded else { fail Failed { reason: "$selector $phase: invalid reply" } }
@@ -152,7 +180,7 @@ priv fn verify_fleet() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     let repair = fleet_command(all, .Preview, "")?
     expect(fleet_disk(role, digest, planted)? == before, "repair plan changed disk")?
     let _ = fleet_command(all, .Cut, repair)?
-    let interrupted = (good.clone(), move drift, stale.clone())
+    let interrupted = (good.clone(), drift.clone(), stale.clone())
     let partial = fleet_disk(role, digest, interrupted)?
     expect(partial[2] == before[2], "late failure changed node3")?
     let pending = Selection { selector: "all", names: names.clone(), changes: ["node2", "node3"] }
@@ -193,6 +221,56 @@ priv fn verify_fleet() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
         expect(done[0] == stopped[0] && done[1] == stopped[1], "$fault: rewrote completed hosts")?
         std.sys.Stdio.write_out("$fault: verified two publications, third untouched until fresh approval\n")?
     }
+    verify_waves(role, digest, all, good, stale, drift)?
+}
+
+priv fn verify_waves(role: Role, digest: str, all: Selection, good: str, stale: str, drift: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    for host in all.names {
+        let _ = docker(host, ["sed", "-i", "s/8080/9090/", "setright/web/worker.conf"])?
+    }
+    let planted = (stale.clone(), stale.clone(), stale.clone())
+    let before = fleet_disk(role, digest, planted)?
+    let original = fleet_command(all, .Preview, "", "1")?
+    expect(fleet_disk(role, digest, planted)? == before, "limited plan changed disk")?
+    for limit in ["2", ""] {
+        let _ = fleet_command(all, .Stale, original, limit)?
+        expect(fleet_disk(role, digest, planted)? == before, "limit mismatch changed disk")?
+    }
+    let _ = docker("node3", ["sed", "-i", "s/9090/7070/", "setright/web/worker.conf"])?
+    let configs = (stale.clone(), stale.clone(), drift.clone())
+    let saved = fleet_disk(role, digest, configs)?
+    expect(saved[0] == before[0] && saved[1] == before[1], "drift escaped node3")?
+    let _ = fleet_command(all, .Stale, original, "1")?
+    expect(fleet_disk(role, digest, configs)? == saved, "missed drift beyond limit")?
+
+    let previous = original.clone()
+    for i in 0u64..all.names.len() {
+        let pending = Selection { selector: "all", names: all.names.clone() }
+        for j in i..all.names.len() { pending.changes.push(all.names[j].clone()) }
+        if i > 0 {
+            let _ = fleet_command(pending, .Stale, previous, "1")?
+            expect(fleet_disk(role, digest, configs)? == saved, "stale wave retry changed disk")?
+        }
+        let key = fleet_command(pending, .Preview, "", "1")?
+        expect(key != previous && fleet_disk(role, digest, configs)? == saved, "unsafe wave plan")?
+        let phase: FleetPhase = if i == 2 { .Publish } else { .Stop }
+        let _ = fleet_command(pending, phase, key, "1")?
+        configs = (good.clone(), if i >= 1 { good.clone() } else { stale.clone() },
+            if i == 2 { good.clone() } else { drift.clone() })
+        let after = fleet_disk(role, digest, configs)?
+        for j in 0u64..all.names.len() {
+            expect((after[j] != saved[j]) == (i == j), "unexpected disk change for ${all.names[j]} at wave ${i + 1}")?
+        }
+        saved = move after
+        previous = move key
+    }
+    let current = Selection { selector: "all", names: all.names.clone() }
+    let noop = fleet_command(current, .Verify, "", "1")?
+    expect(fleet_disk(role, digest, configs)? == saved, "current wave plan changed disk")?
+    let _ = fleet_command(current, .Repeat, noop, "1")?
+    expect(fleet_disk(role, digest, configs)? == saved, "current wave rewrote disk")?
+    std.sys.Stdio.write_out("limit 1: verified approval binding, node3 drift, three ordered waves and current no-op\n")?
 }
 
 pub fn remote_rollout_lab.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {

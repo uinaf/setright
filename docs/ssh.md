@@ -54,6 +54,20 @@ or `group:NAME`:
 .lab/remote-rollout apply group:web --plan "$FINGERPRINT"
 ```
 
+To change at most one host per approval, review the result of the first
+command and set `FINGERPRINT` before the second:
+
+```sh
+.lab/remote-rollout plan all --limit 1
+.lab/remote-rollout apply all --limit 1 --plan "$FINGERPRINT"
+```
+
+Use the same limit from 1 to 6 for plan and apply. Both commands contact all
+selected hosts during preflight. A matching host counts toward `completed`
+without using the limit. `applied` with `next: plan` means changes remain.
+Inspect the result and get a fresh approval for the next wave. Stop on
+`review` even when earlier hosts succeeded.
+
 The [controller](../src/remote_rollout.blood) preflights every selected host
 before applying any change. Approval covers the exact inventory bytes,
 selector and ordered SSH plans. Each host rechecks its plan before writing.
