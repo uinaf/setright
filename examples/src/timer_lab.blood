@@ -1,0 +1,128 @@
+namespace example
+
+priv struct PublishedSchedule {
+    service: RuntimeUnit, timer: RuntimeUnit, work: str, executable: str,
+    service_text: str, timer_text: str, input: str, image: str, delay: u64
+}
+
+priv fn job_image(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    let stat = std.sys.Fs.lstat(path)?
+    expect(stat.kind == .File && stat.nlink == 1 && stat.len > 0 && stat.len <= 16777216 &&
+        (stat.mode & 4095u16) == 448u16 && std.sys.Fs.resolve(path)? == path, "unsafe job program")?
+    std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(path)?))
+}
+
+priv fn scheduled_unit(runtime: str, dir: str, file: File) -> RuntimeUnit
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let name = file.name
+    let saved = publish_unit_file(dir, name, file.text, false)?
+    expect(publish_unit_file(dir, name, file.text, true)? == saved, "schedule repeat changed file")?
+    RuntimeUnit { name: name.clone(), runtime: runtime.clone(), fragment: std.sys.Fs.resolve("$dir/$name")?,
+        link: "$runtime/systemd/user/$name" }
+}
+
+priv fn publish_schedule(root: str, stem: str, runtime: str, plan: TimerPlan, input: str) -> PublishedSchedule
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cwd = std.sys.Fs.resolve(".")?
+    check_unit_paths(cwd, root, "$stem.service")?
+    let executable = "$cwd/.lab/${plan.program}"
+    let image = job_image(executable)?
+    let work = "$cwd/$root/work"
+    std.sys.Fs.create_dir_mode(work, 448)?
+    expect(std.sys.Fs.resolve(work)? == work, "unexpected job directory")?
+    std.sys.write_text("$work/input", input)?
+    let service_text = "[Service]\nType=oneshot\nRemainAfterExit=yes\nTimeoutStartSec=5s\nWorkingDirectory=$work\nExecStart=\"$executable\"\n"
+    let timer_text = "[Timer]\nOnActiveSec=${plan.delay_seconds}s\nAccuracySec=10ms\nUnit=$stem.service\n"
+    let service = scheduled_unit(runtime, "$root/job", File { kind: "file", name: "$stem.service", text: service_text.clone() })?
+    let timer = scheduled_unit(runtime, "$root/schedule", File { kind: "file", name: "$stem.timer", text: timer_text.clone() })?
+    PublishedSchedule { service: move service, timer: move timer, work: move work, executable: move executable,
+        service_text: move service_text, timer_text: move timer_text, input: input.clone(), image: move image,
+        delay: plan.delay_seconds }
+}
+
+// The trusted caller holds this snapshot separately from resource plan keys.
+priv fn confirm_schedule(saved: PublishedSchedule)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let _ = read_file(saved.service.fragment, saved.service_text)?
+    let _ = read_file(saved.timer.fragment, saved.timer_text)?
+    let _ = directory(saved.work)?
+    let _ = read_file("${saved.work}/input", saved.input)?
+    expect(job_image(saved.executable)? == saved.image, "job program changed")?
+    expect(std.sys.Fs.list(saved.work)?.len() == 1, "unexpected job output before activation")?
+}
+
+priv fn run_schedule(saved: PublishedSchedule, expected: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    confirm_schedule(saved)?
+    let job = saved.service
+    let timer = saved.timer
+    for unit in [job.clone(), timer.clone()] {
+        expect(link_missing(unit.link)? && unloaded(unit)?, "schedule name occupied")?
+    }
+    defer unlink_unit(job)?
+    let _ = manager(job, ["--runtime", "--quiet", "link", job.fragment.clone()])?
+    owned_fragment(job)?
+    defer unlink_unit(timer)?
+    let _ = manager(timer, ["--runtime", "--quiet", "link", timer.fragment.clone()])?
+    owned_fragment(timer)?
+    owned_fragment(job)?
+    confirm_schedule(saved)?
+    let _ = manager(timer, ["start", timer.name.clone()])?
+    let end = std.sys.Clock.now() + (saved.delay + 10) * 1_000_000_000
+    while manager(job, ["show", "--property=SubState", "--value", job.name.clone()])? != "exited\n" {
+        expect(std.sys.Clock.now() < end, "scheduled job did not finish")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let trigger = manager(timer, ["show", "--property=LastTriggerUSecMonotonic", "--value", timer.name.clone()])?
+    expect(trigger != "" && trigger != "\n" && trigger != "0\n" && trigger != "n/a\n", "timer never fired")?
+    expect(manager(job, ["show", "--property=Result", "--value", job.name.clone()])? == "success\n",
+        "scheduled job failed")?
+    let _ = read_file("${saved.work}/receipt", expected)?
+    let _ = read_file("${saved.work}/input", saved.input)?
+    expect(std.sys.Fs.list(saved.work)?.len() == 2, "unexpected scheduled job residue")?
+}
+
+pub fn timer_lab.main() fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        let activate = args == ["--activate"]
+        expect(activate || args == ["offline"], "expected offline or --activate")?
+        if activate {
+            expect(std.os.linux() && std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
+                std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted"), "requires hosted Linux")?
+        }
+        let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown uid" } }
+        expect(uid != 0, "expected unprivileged user")?
+        let grants: Vec<TimerGrant> = [TimerGrant { job: "inventory", program: "count-job" },
+            TimerGrant { job: "archive", program: "copy-job" }]
+        for request in [r#"{"job":"inventory","delay_seconds":1}"#, r#"{"job":"archive","delay_seconds":2}"#] {
+            let .Some(plan) = timer_plan(request, grants) else { fail Failed { reason: "job refused" } }
+            let stem = "setright-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+            let root = ".lab/timer-$stem"
+            std.sys.Stdio.eprintln("schedule evidence on failure: $root")
+            std.sys.Fs.create_dir_mode(root, 448)?
+            let saved = publish_schedule(root, stem, "/run/user/$uid", plan, "harbor\n")?
+            confirm_schedule(saved)?
+            std.sys.write_text(saved.timer.fragment, "[Timer]\nOnActiveSec=50s\n")?
+            let refused = false
+            confirm_schedule(saved) catch {
+                Failed { reason } => refused = reason == "wrong bytes: ${saved.timer.fragment}"
+                _ => ?
+            }
+            expect(refused, "stale activation accepted or unexpected refusal")?
+            std.sys.write_text(saved.timer.fragment, saved.timer_text)?
+            confirm_schedule(saved)?
+            if activate {
+                let expected = if plan.job == "inventory" { "7\n" } else { "harbor\n" }
+                run_schedule(saved, expected)?
+                for unit in [saved.timer.clone(), saved.service.clone()] {
+                    expect(link_missing(unit.link)? && unloaded(unit)?, "schedule leaked a unit")?
+                }
+            }
+            std.sys.Fs.remove_tree(root)?
+            std.sys.Stdio.write_out("${plan.job}: repeated publication, stale activation refused, triggered=$activate, cleanup verified\n")?
+        }
+    }
+}

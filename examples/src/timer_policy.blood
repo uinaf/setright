@@ -1,0 +1,112 @@
+namespace example
+
+struct TimerGrant { job: str, program: str }
+struct TimerPlan { job: str, program: str, delay_seconds: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TimerRequest { job: str, delay_seconds: u64 }
+
+priv fn timer_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if c >= 97 && c <= 122 { continue }
+        if i == 0 || !(c == 45 || (c >= 48 && c <= 57)) { return false }
+    }
+    true
+}
+
+fn timer_plan(request: str, grants: Vec<TimerGrant>) -> Option<TimerPlan> {
+    if request.len() > 1024 || grants.is_empty() || grants.len() > 16 { return .None }
+    let decoded: Option<TimerRequest> = try std.json.decode(request)
+    let .Some(want) = move decoded else { return .None }
+    if !timer_name(want.job) || want.delay_seconds < 1 || want.delay_seconds > 60 { return .None }
+
+    let jobs: Vec<str> = []
+    let plan: Option<TimerPlan> = .None
+    for grant in grants {
+        if !timer_name(grant.job) || !timer_name(grant.program) || jobs.contains(grant.job) { return .None }
+        jobs.push(grant.job.clone())
+        if grant.job == want.job {
+            plan = .Some(TimerPlan {
+                job: grant.job.clone(), program: grant.program.clone(), delay_seconds: want.delay_seconds
+            })
+        }
+    }
+    move plan
+}
+
+test "only the operator can remap a timer job" {
+    let request = r#"{"job":"clean-1","delay_seconds":2}"#
+    let first = timer_plan(request, [TimerGrant { job: "clean-1", program: "worker-a" }])
+    assert first is .Some(a) && a.job == "clean-1" && a.program == "worker-a" && a.delay_seconds == 2
+    let second = timer_plan(request, [TimerGrant { job: "clean-1", program: "worker-b" }])
+    assert second is .Some(b) && b.program == "worker-b"
+    assert timer_plan(request, [TimerGrant { job: "other", program: "clean-1" }]) is .None
+}
+
+test "timer requests require exactly one job and one integer delay" {
+    let grants: Vec<TimerGrant> = [TimerGrant { job: "a", program: "x" }]
+    for bad in [
+        "{", r#"{"job":"a","delay_seconds":2}{}"#,
+        r#"{"job":"a"}"#, r#"{"delay_seconds":2}"#,
+        r#"{"job":"a","delay_seconds":2,"program":"x"}"#,
+        r#"{"job":"a","job":"a","delay_seconds":2}"#,
+        r#"{"job":"a","delay_seconds":2,"delay_seconds":2}"#,
+        r#"{"job":"a","delay_seconds":"2"}"#,
+        r#"{"job":"a","delay_seconds":1.5}"#,
+        r#"{"job":"a","delay_seconds":-1}"#,
+        r#"{"job":"a","delay_seconds":0}"#,
+        r#"{"job":"a","delay_seconds":61}"#
+    ] {
+        assert timer_plan(bad, grants) is .None
+    }
+}
+
+test "timer delay and request size limits are inclusive" {
+    let grants: Vec<TimerGrant> = [TimerGrant { job: "a", program: "x" }]
+    let request = r#"{"delay_seconds":1,"job":"a"}"#
+    let padding = std.text.repeat(" ", 1024u64 - request.len())
+    assert timer_plan("$request$padding", grants) is .Some(low) && low.delay_seconds == 1
+    assert timer_plan("$request$padding ", grants) is .None
+    assert timer_plan(r#"{"job":"a","delay_seconds":60}"#, grants) is .Some(high) && high.delay_seconds == 60
+}
+
+test "duplicate jobs anywhere invalidate timer grants" {
+    let request = r#"{"job":"a","delay_seconds":2}"#
+    let grants: Vec<TimerGrant> = [TimerGrant { job: "a", program: "x" }, TimerGrant { job: "b", program: "x" }]
+    assert timer_plan(request, grants) is .Some(_)
+    grants.push(TimerGrant { job: "b", program: "y" })
+    assert timer_plan(request, grants) is .None
+    assert timer_plan(request, [
+        TimerGrant { job: "a", program: "x" }, TimerGrant { job: "a", program: "x" }
+    ]) is .None
+}
+
+test "all timer jobs and program basenames follow the same ASCII limits" {
+    let request = r#"{"job":"a","delay_seconds":2}"#
+    let longest = "abcdefghijklmnopqrstuvwxyz012345"
+    let grants: Vec<TimerGrant> = [TimerGrant { job: longest.clone(), program: longest.clone() }]
+    assert timer_plan("{\"job\":\"$longest\",\"delay_seconds\":2}", grants) is .Some(_)
+    for bad in ["", "-a", "0a", "aB", "a_b", "a.b", "aé", "../x", "/x", "x/y", "x y", "${longest}6"] {
+        assert timer_plan(request, [
+            TimerGrant { job: "a", program: "x" }, TimerGrant { job: bad.clone(), program: "y" }
+        ]) is .None
+        assert timer_plan(request, [
+            TimerGrant { job: "a", program: "x" }, TimerGrant { job: "b", program: bad.clone() }
+        ]) is .None
+    }
+}
+
+test "timer plans require one to sixteen grants" {
+    let request = r#"{"job":"a0","delay_seconds":2}"#
+    let grants: Vec<TimerGrant> = []
+    assert timer_plan(request, grants) is .None
+    for i in 0u64..16 {
+        grants.push(TimerGrant { job: "a$i", program: "x$i" })
+    }
+    assert timer_plan(request, grants) is .Some(plan) && plan.program == "x0"
+    grants.push(TimerGrant { job: "a16", program: "x16" })
+    assert timer_plan(request, grants) is .None
+}

@@ -140,6 +140,33 @@ build `.lab/setright` and run:
 .lab/exporter-unit offline
 ```
 
+## Schedule a disposable job
+
+The [timer planner](../examples/src/timer_policy.blood) accepts a logical job
+and a delay of 1–60 seconds, for example `{"job":"inventory","delay_seconds":1}`.
+Only the operator supplies the program name. The [trial](../examples/src/timer_lab.blood)
+maps `inventory` to a byte counter and `archive` to a file copier.
+
+From a disposable checkout with `.lab/setright` built, verify publication
+without contacting a service manager:
+
+```sh
+(cd examples && blood --db ../.lab/example-store build count_job.main -o ../.lab/count-job)
+(cd examples && blood --db ../.lab/example-store build copy_job.main -o ../.lab/copy-job)
+(cd examples && blood --db ../.lab/example-store build timer_lab.main -o ../.lab/timer-lab)
+chmod 700 .lab/count-job .lab/copy-job
+.lab/timer-lab offline
+```
+
+The resource CLI plans and applies each unit file, then repeats the operation.
+The trial changes the timer on disk to check that stale activation fails.
+The hosted Linux workflow separately passes `--activate` to authorize starting
+the timers in a fresh trial. Before starting, the caller checks both unit files,
+the program digest and the job input against its in-memory snapshot. This assumes
+a trusted checkout and one writer. Each timer fires once. The trial checks the
+manager result and the job's receipt, then unloads the units and removes the
+runtime links. It never enables a schedule at login.
+
 ## Check a transient systemd service
 
 The [systemd lab](../src/unit_lab.blood) requires a disposable GitHub-hosted
