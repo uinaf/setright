@@ -23,14 +23,15 @@ priv fn check_inventory(lock: std.os.Fd, plan: RolloutPlan) -> str needs { std.s
 }
 
 @derive(Copy, Eq)
-priv enum FleetOperation { Resources, Revisions, Audit }
+priv enum FleetOperation { Resources, Revisions, Audit, Facts }
 
-priv fn audit_hosts(lock: std.os.Fd, plan: RolloutPlan, names: Vec<str>) -> FleetReply
+priv fn observe_hosts(lock: std.os.Fd, plan: RolloutPlan, names: Vec<str>, facts: bool) -> FleetReply
     needs { std.sys.Fs, std.os.Libc, FleetRunner } {
-    let out = FleetReply { result: "current", next: .done }
+    let out = FleetReply { result: if facts { "observed" } else { "current" }, next: .done }
     for name in names {
-        let reply = FleetRunner.run(["audit", name.clone()])
-        if !fleet_observe(mut out, name, reply) { return move out }
+        let reply = FleetRunner.run([if facts { "facts" } else { "audit" }, name.clone()])
+        let confirmed = if facts { fleet_facts(mut out, name, reply) } else { fleet_observe(mut out, name, reply) }
+        if !confirmed { return move out }
         let cause = check_inventory(lock, plan)
         if cause != "none" {
             fleet_stop(mut out, cause, if cause == "stale_plan" { .plan } else { .review }, false)
@@ -59,7 +60,7 @@ priv fn fleet_run(root: str, selector: str, approval: Option<str>, limit: Option
     let schema = if revision { "setright.ssh.revisions.v1" } else { "setright.ssh.rollout.v1" }
     let plan = RolloutPlan { schema: move schema, root: root.clone(),
         selector: selector.clone(), inventory: digest(raw) }
-    if operation == .Audit { return audit_hosts(lock, plan, names) }
+    if operation == .Audit || operation == .Facts { return observe_hosts(lock, plan, names, operation == .Facts) }
     let out = FleetReply {}
     let changed = false
     for name in names {
@@ -109,9 +110,10 @@ priv fn fleet_run(root: str, selector: str, approval: Option<str>, limit: Option
 priv fn fleet_command(args: Vec<str>, root: str = ".lab/fleet") -> FleetReply needs { std.sys.Fs, std.os.Libc, FleetRunner } {
     if args.len() == 1 && args[0] == "--help" { return FleetReply { result: "help", next: .done } }
     let audit = args.len() == 2 && args[0] == "audit"
+    let facts = args.len() == 2 && args[0] == "facts"
     let revision = !args.is_empty() && (args[0] == "revision-plan" || args[0] == "revision-apply")
     let normalized = args.clone()
-    if audit { normalized[0] = "plan" }
+    if audit || facts { normalized[0] = "plan" }
     if revision { normalized[0] = if args[0] == "revision-plan" { "plan" } else { "apply" } }
     let .Some(options) = rollout_options(normalized, 1) else { return FleetReply { cause: "invalid_input", next: .help } }
     if args[1] != "all" {
@@ -120,7 +122,8 @@ priv fn fleet_command(args: Vec<str>, root: str = ".lab/fleet") -> FleetReply ne
             return FleetReply { cause: "invalid_input", next: .help }
         }
     }
-    let op = if audit { FleetOperation.Audit } else if revision { FleetOperation.Revisions } else { FleetOperation.Resources }
+    let op = if facts { FleetOperation.Facts } else if audit { FleetOperation.Audit }
+        else if revision { FleetOperation.Revisions } else { FleetOperation.Resources }
     fleet_run(root, args[1], options.approval, options.limit, op) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock { return FleetReply { cause: "busy", next: .plan } }
@@ -136,7 +139,7 @@ pub fn remote_rollout.main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc, PinnedRunner } {
         let reply = fleet_command(std.os.args())
         if reply.result == "help" || reply.next == .help {
-            reply.help = .Some("Disposable loopback fixture only. remote-rollout audit SELECTOR | remote-rollout plan SELECTOR [--limit N] | remote-rollout apply SELECTOR [--limit N] --plan HEX | remote-rollout revision-plan SELECTOR [--limit N] | remote-rollout revision-apply SELECTOR [--limit N] --plan HEX. Use all, host:NAME or group:NAME from .lab/fleet/inventory.json. Keep the same limit (1-6 changed hosts) for apply. Approve live files separately after revisions. Audit and replan after lost output. Stop on review.")
+            reply.help = .Some("Disposable loopback fixture only. remote-rollout facts SELECTOR | remote-rollout audit SELECTOR | remote-rollout plan SELECTOR [--limit N] | remote-rollout apply SELECTOR [--limit N] --plan HEX | remote-rollout revision-plan SELECTOR [--limit N] | remote-rollout revision-apply SELECTOR [--limit N] --plan HEX. Use all, host:NAME or group:NAME from .lab/fleet/inventory.json. Check facts before installation: this runner requires Linux x86_64. Keep the same limit (1-6 changed hosts) for apply. Approve live files separately after revisions. Audit and replan after lost output. Stop on review.")
         }
         std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
     }
@@ -189,10 +192,11 @@ pub fn remote_rollout_cut.main() fails { std.sys.IoError, Rejected } {
 
 priv layer ChangedInventory(path: str): FleetRunner needs { std.sys.Fs } {
     fn run(args: Vec<str>) -> RemoteReply {
-        if args != ["audit", "one"] { return RemoteReply { cause: "unexpected_contact" } }
+        if args != ["audit", "one"] && args != ["facts", "one"] { return RemoteReply { cause: "unexpected_contact" } }
         std.sys.write_text(path, "{\"hosts\":[]}") catch {
             std.sys.IoError { .. } => return RemoteReply { cause: "fixture_error" }
         }
+        if args[0] == "facts" { return platform_reply("Linux x86_64\n", false) }
         RemoteReply { result: "current", next: .done,
             audit: .Some(DriftReport { declaration: .current, resources: .current }) }
     }
@@ -210,11 +214,21 @@ test "fleet audit stops before the next host when inventory changes during obser
         assert reply.result == "incomplete" && reply.cause == "stale_plan" && reply.next == .plan
         assert reply.completed == 1 && reply.hosts.len() == 1 && reply.fingerprint is .None
         assert reply.hosts[0].audit is .Some(report) && report.resources == .current
+        std.sys.write_text(path, "{\"hosts\":[{\"name\":\"one\",\"group\":\"g\"},{\"name\":\"two\",\"group\":\"g\"}]}")?
+        let facts = provide { ChangedInventory(path) } { fleet_command(["facts", "all"], root) }
+        assert facts.result == "incomplete" && facts.cause == "stale_plan" && facts.next == .plan
+        assert facts.completed == 1 && facts.hosts.len() == 1 && facts.fingerprint is .None
+        assert facts.hosts[0].facts is .Some(platform) && platform.system == .Linux
     }
 }
 
 priv layer LostReply: FleetRunner {
     fn run(args: Vec<str>) -> RemoteReply {
+        if args[0] == "facts" {
+            if args[1] == "one" { return platform_reply("Darwin arm64\n", false) }
+            if args[1] == "two" { return platform_reply("Linux x86_64\n", false) }
+            return RemoteReply { result: "incomplete", cause: "transport" }
+        }
         if args[0] == "audit" {
             if args[1] == "one" {
                 return RemoteReply { result: "change_required", next: .plan,
@@ -275,6 +289,16 @@ test "SSH rollout stops at a lost second reply and never returns a reusable appr
         assert audit.hosts[1].audit is .Some(report) && report.declaration == .current && report.resources == .unknown
         assert fleet_command(["audit", "all", "--limit", "1"], root).cause == "invalid_input"
         assert fleet_command(["audit", "all", "--plan", digest("test")], root).cause == "invalid_input"
+        let facts = fleet_command(["facts", "group:g"], root)
+        assert facts.result == "incomplete" && facts.cause == "transport" && facts.next == .review
+        assert facts.completed == 2 && facts.hosts.len() == 3 && facts.fingerprint is .None
+        let supported = fleet_command(["facts", "host:two"], root)
+        assert supported.result == "observed" && supported.completed == 1 && supported.next == .done
+        let incompatible = fleet_command(["facts", "host:one"], root)
+        assert incompatible.result == "refused" && incompatible.cause == "unsupported_platform" &&
+            incompatible.next == .help && incompatible.completed == 1
+        assert fleet_command(["facts", "all", "--limit", "1"], root).cause == "invalid_input"
+        assert fleet_command(["facts", "all", "--plan", digest("test")], root).cause == "invalid_input"
         let plan = fleet_run(root, "all", .None)?
         assert plan.result == "change_required" && plan.hosts.len() == 3
         let .Some(key) = plan.fingerprint else { assert false; return }
