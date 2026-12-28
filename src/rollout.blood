@@ -25,6 +25,32 @@ struct RolloutPlan {
 @derive(std.Json)
 struct WaveApproval { plan: RolloutPlan, limit: u64 }
 
+struct RolloutOptions { approval: Option<str>, limit: Option<u64> }
+
+fn rollout_key(plan: RolloutPlan, limit: Option<u64>) -> str {
+    if limit is .Some(n) { digest(std.json.encode(WaveApproval { plan: plan.clone(), limit: n })) }
+    else { digest(std.json.encode(plan)) }
+}
+
+fn rollout_options(args: Vec<str>, selector: u64) -> Option<RolloutOptions> {
+    if args.len() <= selector { return .None }
+    let end = selector + 1
+    let limit: Option<u64> = .None
+    if args.len() >= end + 2 && args[end] == "--limit" {
+        let text = args[end + 1]
+        if text.len() != 1 || text.byte(0) < 49 || text.byte(0) > 54 { return .None }
+        limit = .Some(text.byte(0).to_u64() - 48)
+        end += 2
+    }
+    if args.len() == end && args[0] == "plan" {
+        return .Some(RolloutOptions { approval: .None, limit })
+    }
+    if args.len() == end + 2 && args[0] == "apply" && args[end] == "--plan" && hex64(args[end + 1]) {
+        return .Some(RolloutOptions { approval: .Some(args[end + 1].clone()), limit })
+    }
+    .None
+}
+
 fn select_hosts(raw: str, selector: str) -> Option<Vec<str>> {
     let decoded: Option<Inventory> = try std.json.decode(raw)
     let .Some(inv) = move decoded else { return .None }
@@ -118,8 +144,7 @@ priv fn rollout(root: str, selector: str, approval: Option<str>, limit: Option<u
         let .Some(fp) = move key else { return move out }
         plan.keys.push(move fp)
     }
-    let key = if limit is .Some(n) { digest(std.json.encode(WaveApproval { plan: plan.clone(), limit: n })) }
-        else { digest(std.json.encode(plan)) }
+    let key = rollout_key(plan, limit)
     if approval is .Some(expected) {
         if expected != key { rollout_stop(mut out, .stale_plan, .plan); return move out }
         publish_hosts(plan, mut out, limit)
@@ -137,17 +162,8 @@ fn rollout_command(args: Vec<str>) -> Rollout needs { std.sys.Fs, std.os.Libc } 
     if args.len() < 3 || args[1].is_empty() || args[1].starts_with("-") || args[1].len() > 950 {
         return move invalid
     }
-    let limit: Option<u64> = .None
-    if args.len() >= 5 && args[3] == "--limit" {
-        let text = args[4]
-        if text.len() != 1 || text.byte(0) < 49 || text.byte(0) > 54 { return move invalid }
-        limit = .Some(text.byte(0).to_u64() - 48)
-    }
-    let end = if limit is .Some(_) { 5u64 } else { 3u64 }
-    let plan = args.len() == end && args[0] == "plan"
-    let apply = args.len() == end + 2 && args[0] == "apply" && args[end] == "--plan" && hex64(args[end + 1])
-    if !plan && !apply { return move invalid }
-    rollout(args[1], args[2], if apply { .Some(args[end + 1].clone()) } else { .None }, limit) catch {
+    let .Some(options) = rollout_options(args, 2) else { return move invalid }
+    rollout(args[1], args[2], options.approval, options.limit) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock { return Rollout { cause: .busy, next: .plan } }
             if kind == .NotFound { return Rollout { cause: .missing_root, next: .help } }

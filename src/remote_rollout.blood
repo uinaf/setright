@@ -22,7 +22,7 @@ priv fn check_inventory(lock: std.os.Fd, plan: RolloutPlan) -> str needs { std.s
     if digest(raw) == plan.inventory { "none" } else { "stale_plan" }
 }
 
-priv fn fleet_run(root: str, selector: str, approval: Option<str>) -> FleetReply
+priv fn fleet_run(root: str, selector: str, approval: Option<str>, limit: Option<u64> = .None) -> FleetReply
     needs { std.sys.Fs, std.os.Libc, FleetRunner } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let lock = lock_root(root)?
     defer std.sys.close_quiet(move lock)
@@ -46,7 +46,7 @@ priv fn fleet_run(root: str, selector: str, approval: Option<str>) -> FleetReply
         plan.keys.push(move key)
         if preview.result == "change_required" { changed = true }
     }
-    let token = digest(std.json.encode(plan))
+    let token = rollout_key(plan, limit)
     let .Some(expected) = approval else {
         let cause = check_inventory(lock, plan)
         if cause != "none" {
@@ -62,27 +62,30 @@ priv fn fleet_run(root: str, selector: str, approval: Option<str>) -> FleetReply
         fleet_stop(mut out, "stale_plan", .plan, false)
         return move out
     }
-    let applied = false
+    let applied = 0u64
     for i in 0u64..names.len() {
         let cause = check_inventory(lock, plan)
         if cause != "none" {
             fleet_stop(mut out, cause, if cause == "stale_plan" { .plan } else { .review }, false)
             return move out
         }
+        if limit == .Some(applied) && out.hosts[i].result == "change_required" {
+            out.result = "applied"
+            out.next = .plan
+            return move out
+        }
         let reply = FleetRunner.run(["apply", names[i].clone(), "--plan", plan.keys[i].clone()])
         if !fleet_progress(mut out, i, reply) { return move out }
-        if reply.result == "applied" { applied = true }
+        if reply.result == "applied" { applied += 1 }
     }
-    out.result = if applied { "applied" } else { "current" }
+    out.result = if applied > 0 { "applied" } else { "current" }
     out.next = .done
     move out
 }
 
 priv fn fleet_command(args: Vec<str>, root: str = ".lab/fleet") -> FleetReply needs { std.sys.Fs, std.os.Libc, FleetRunner } {
-    let plan = args.len() == 2 && args[0] == "plan"
-    let apply = args.len() == 4 && args[0] == "apply" && args[2] == "--plan" && hex64(args[3])
-    if !plan && !apply { return FleetReply { cause: "invalid_input", next: .help } }
-    fleet_run(root, args[1], if apply { .Some(args[3].clone()) } else { .None }) catch {
+    let .Some(options) = rollout_options(args, 1) else { return FleetReply { cause: "invalid_input", next: .help } }
+    fleet_run(root, args[1], options.approval, options.limit) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock { return FleetReply { cause: "busy", next: .plan } }
             if kind == .NotFound { return FleetReply { cause: "missing_root", next: .help } }
@@ -192,5 +195,24 @@ test "SSH rollout stops at a lost second reply and never returns a reusable appr
         assert reply.completed == 1 && reply.fingerprint is .None
         assert reply.hosts[0].attempted && reply.hosts[1].attempted && !reply.hosts[2].attempted
         assert fleet_command(["apply", "all", "--plan", "bad"]).next == .help
+        let preview = fleet_command(["plan", "all", "--limit", "1"], root)
+        assert preview.result == "change_required" && preview.hosts.len() == 3
+        let .Some(one) = preview.fingerprint else { assert false; return }
+        assert one != key
+        let mismatched: Vec<Vec<str>> = [["apply", "all", "--limit", "2", "--plan", one.clone()],
+            ["apply", "all", "--limit", "1", "--plan", key.clone()], ["apply", "all", "--plan", one.clone()]]
+        for args in mismatched {
+            let stale = fleet_command(args, root)
+            assert stale.cause == "stale_plan" && stale.completed == 0 && !stale.hosts[0].attempted
+        }
+        let first = fleet_command(["apply", "all", "--limit", "1", "--plan", one.clone()], root)
+        assert first.result == "applied" && first.completed == 1 && first.next == .plan
+        assert first.fingerprint is .None && !first.hosts[1].attempted && !first.hosts[2].attempted
+        let pair = fleet_command(["plan", "all", "--limit", "2"], root)
+        let .Some(two) = pair.fingerprint else { assert false; return }
+        let stopped = fleet_command(["apply", "all", "--limit", "2", "--plan", two.clone()], root)
+        assert stopped.result == "incomplete" && stopped.next == .review && stopped.cause == "transport"
+        assert stopped.completed == 1 && stopped.hosts[1].attempted && !stopped.hosts[2].attempted
+        assert stopped.fingerprint is .None
     }
 }
