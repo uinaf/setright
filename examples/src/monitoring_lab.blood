@@ -50,6 +50,67 @@ priv fn exercise_monitoring(base: str)
     std.sys.write_text("$root/desired.json", monitoring(monitor_hosts(false, false, 9100))?)?
     step(root, .Publish, "file")?
     verify_targets(root, "[]")?
+
+    exercise_discovery(base)?
+}
+
+priv fn discovery_inventory(group: str, blue_enabled: bool, last_port: u64) -> WorkerInventory {
+    WorkerInventory {
+        defaults: Profile { port: 8080, workers: 2 },
+        groups: [
+            WorkerGroup { name: "blue", monitor: MonitorSettings { port: .Some(9200), enabled: .Some(blue_enabled) } },
+            WorkerGroup { name: "green" }
+        ],
+        hosts: [
+            WorkerHost { name: "two", group: "blue" },
+            WorkerHost { name: "one", group: group.clone(), monitor: MonitorSettings { port: .Some(last_port) } }
+        ]
+    }
+}
+
+priv fn exercise_discovery(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let defaults = MonitorDefaults { port: 9300, enabled: true }
+    let invalid = "$base/invalid-inventory"
+    let rejected = try {
+        let _ = prepare_discovery(invalid, discovery_inventory("blue", false, 65536), defaults)?
+        false
+    } catch {
+        InvalidProfile {} => true
+        _ => ?
+    }
+    expect(rejected && !std.sys.Fs.exists(invalid)?, "invalid last exporter created an inventory root")?
+
+    let root = "$base/inventory"
+    let path = "$root/targets.json"
+    let initial = prepare_discovery(root, discovery_inventory("blue", true, 9100), defaults)?
+    expect(initial.workers.selection ==
+        "{\"hosts\":[{\"name\":\"two\",\"group\":\"blue\"},{\"name\":\"one\",\"group\":\"blue\"}]}",
+        "wrong initial worker selection")?
+    let two = "{\"targets\":[\"127.0.0.1:9200\"],\"labels\":{\"instance\":\"two\",\"group\":\"blue\"}}"
+    let one = "{\"targets\":[\"127.0.0.1:9100\"],\"labels\":{\"instance\":\"one\",\"group\":\"blue\"}}"
+    step(root, .Preview, "missing")?
+    expect(!std.sys.Fs.exists(path)?, "preview created inventory targets")?
+    step(root, .Publish, "missing")?
+    verify_targets(root, "[$two,$one]")?
+
+    let moved = render_discovery(discovery_inventory("green", false, 9100), defaults)?
+    let selection = "{\"hosts\":[{\"name\":\"two\",\"group\":\"blue\"},{\"name\":\"one\",\"group\":\"green\"}]}"
+    expect(moved.workers.selection == selection, "wrong worker selection after group move")?
+    std.sys.write_text("$root/desired.json", moved.declaration)?
+    step(root, .Preview, "file")?
+    let _ = read_file(path, "[$two,$one]")?
+    step(root, .LoseOutput, "file")?
+    verify_targets(root, "[{\"targets\":[\"127.0.0.1:9100\"],\"labels\":{\"instance\":\"one\",\"group\":\"green\"}}]")?
+
+    let disabled = render_discovery(discovery_inventory("green", false, 9100),
+        MonitorDefaults { port: 9300, enabled: false })?
+    expect(disabled.workers.selection == selection, "disabled exporters changed worker selection")?
+    std.sys.write_text("$root/desired.json", disabled.declaration)?
+    step(root, .Publish, "file")?
+    verify_targets(root, "[]")?
+    std.sys.Stdio.eprintln("inventory discovery: one moved blue -> green on 9100; all disabled; worker selection retained")
 }
 
 pub fn monitoring_lab.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
