@@ -286,5 +286,8 @@ point. The lab repeats both trials with `--limit 2`. The first host has
 already changed when the second host stops. Each trial must reject the old
 approval and leave the third host alone until a fresh plan is approved.
 Recovery preserves the first host and the second host's cache.
+The archive trial kills the same controller after `beacon` creates `blobs/objects`.
+It checks that fresh approval publishes only `pages/index.html` and leaves
+the excluded host untouched.
 This tests process death on a local filesystem.
 It gives no power-loss guarantee.
