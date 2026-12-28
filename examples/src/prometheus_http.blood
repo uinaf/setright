@@ -1,0 +1,114 @@
+namespace example
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PromLabels {
+    @std.Json(rename: "__name__") name: str, job: str, instance: str
+}
+
+@derive(std.Json)
+priv struct PromSample { metric: PromLabels, value: Vec<std.json.Value> }
+
+@derive(std.Json)
+priv struct PromData { @std.Json(rename: "resultType") kind: str, result: Vec<PromSample> }
+
+@derive(std.Json)
+priv struct PromQuery { status: str, data: PromData }
+
+priv fn collected(body: str, exporter: u16, job: str, jobs: u64) -> bool fails { Failed } {
+    let decoded: Option<PromQuery> = try std.json.decode(body)
+    let .Some(reply) = move decoded else { fail Failed { reason: "invalid Prometheus query response" } }
+    expect(reply.status == "success" && reply.data.kind == "vector", "expected instant vector")?
+    if reply.data.result.len() != 1 { return false }
+    let sample = reply.data.result[0]
+    sample.metric.name == "setright_jobs" && sample.metric.instance == "127.0.0.1:$exporter" &&
+        sample.metric.job == job && sample.value.len() == 2 && sample.value[0] is .Number { .. } &&
+        sample.value[1] == (std.json.Value.Str { value: "$jobs" })
+}
+
+priv fn prom_response(raw: str) -> (str, str) fails { Failed } {
+    let parts = raw.split("\r\n\r\n")
+    expect(parts.len() == 2, "invalid Prometheus HTTP response")?
+    let headers = parts[0].split("\r\n")
+    let length = false
+    for header in headers {
+        expect(!header.starts_with("Transfer-Encoding:") && !header.starts_with("Content-Encoding:"),
+            "unexpected Prometheus encoding")?
+        if header.starts_with("Content-Length:") {
+            expect(!length && header == "Content-Length: ${parts[1].len()}", "wrong Prometheus response length")?
+            length = true
+        }
+    }
+    (headers[0].clone(), parts[1].clone())
+}
+
+priv fn prom_request(port: u16, request: str) -> (str, str)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Failed } {
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    let timeout = std.os.Timespec { sec: 3i64, nsec: 0i64 }
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout))?
+    defer std.sys.Net.close_quiet(move socket)
+    let wire = std.bytes.Bytes.with_capacity(192)
+    wire.push_str("$request HTTP/1.0\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    std.sys.Net.set_nonblocking(socket, true)?
+    std.sys.Net.send(socket, wire.view_of())?
+    let response = std.bytes.Bytes.with_capacity(16_385)
+    while std.sys.Clock.now() < deadline {
+        let count = std.sys.Net.recv_upto(socket, mut response, 16_385 - response.len()) catch {
+            e => {
+                if e.kind != .WouldBlock { fail e }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        expect(response.len() <= 16_384, "oversized Prometheus response")?
+        if count == 0 { return prom_response(response.to_str()?)? }
+    }
+    fail Failed { reason: "Prometheus HTTP deadline" }
+}
+
+fn prom_observe(port: u16, exporter: u16, job: str, jobs: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let (status, body) = prom_request(port, "GET /api/v1/query?query=setright_jobs&lookback_delta=3s")?
+        if status == "HTTP/1.0 200 OK" {
+            if collected(body, exporter, job, jobs)? {
+                std.sys.Stdio.write_out("Prometheus :$port collected $job 127.0.0.1:$exporter setright_jobs $jobs\n")?
+                return
+            }
+        } else {
+            expect(status == "HTTP/1.0 503 Service Unavailable", "Prometheus query: $status")?
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    fail Failed { reason: "missing fresh sample: $job setright_jobs $jobs" }
+}
+
+@derive(Copy, Eq)
+enum PromReload { Stale, Reloaded, InvalidTimeout }
+
+fn prom_post_reload(port: u16) -> PromReload
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Failed } {
+    let (status, body) = prom_request(port, "POST /-/reload")?
+    if status == "HTTP/1.0 200 OK" && body == "" { return .Reloaded }
+    if status == "HTTP/1.0 500 Internal Server Error" && body.starts_with("failed to reload config:") &&
+        body.contains("global scrape timeout greater than scrape interval") {
+        return .InvalidTimeout
+    }
+    fail Failed { reason: "unexpected Prometheus reload response: $status $body" }
+}
+
+test "Prometheus requires a single collected value from the expected exporter and job" {
+    let start = "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":["
+    let row = "{\"metric\":{\"__name__\":\"setright_jobs\",\"instance\":\"127.0.0.1:9201\",\"job\":\"after\"},\"value\":[123.45,\"31\"]}"
+    let body = "$start$row]}}"
+    assert collected(body, 9201, "after", 31)?
+    assert !collected(body, 9202, "after", 31)?
+    assert !collected(body, 9201, "before", 31)?
+    assert !collected(body, 9201, "after", 17)?
+    assert !collected("$start$row,$row]}}", 9201, "after", 31)?
+    assert !collected("$start]}}", 9201, "after", 31)?
+    let truncated: Option<(str, str)> = try prom_response("HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\n{}")
+    assert truncated is .None
+}
