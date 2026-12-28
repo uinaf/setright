@@ -95,6 +95,46 @@ Use a single controller and trusted, stable parent directories. Keep declaration
 free of secrets. This experiment runs locally, does not start the configured service
 and cannot roll back a whole host. The stable CLI remains separate.
 
+## Select hosts from a local inventory
+
+The [inventory example](examples/src/inventory.blood) prepares three private host
+directories. The [controller](src/rollout.blood) runs the local role in process.
+Try the checks, then keep a fresh sandbox for your own changes:
+
+```sh
+mkdir -p .lab
+blood --db .lab/store build rollout.main -o .lab/rollout
+(cd examples && blood --db ../.lab/example-store build inventory.main -o ../.lab/inventory)
+.lab/inventory
+ROOT=$(.lab/inventory prepare)
+cat "$ROOT/inventory.json"
+.lab/rollout plan "$ROOT" group:blue
+```
+
+Review the selected hosts, their `data` and `web` declarations and the planned
+actions. Set `FINGERPRINT` to the top-level plan fingerprint. Then run:
+
+```sh
+.lab/rollout apply "$ROOT" group:blue --plan "$FINGERPRINT"
+.lab/rollout plan "$ROOT" all
+.lab/rollout plan "$ROOT" host:two
+```
+
+`one` and `three` should be current. `two` should still need changes.
+Edit a host's `web/desired.json` to try an update. A plan covers the exact
+inventory bytes, selector and ordered plans for the selected hosts.
+Use one to six hosts in `{"hosts":[{"name":"one","group":"blue"}]}`.
+Names and groups follow the [slot rules](#try-a-role-on-two-local-hosts).
+Host names must be unique. Keep `inventory.json` private (`0600`, at most
+4,096 bytes) inside a `0700` root. Use one controller and stable parents.
+
+Read `result` and `next` even on exit 0. The controller checks all selected
+hosts before applying in order. A later refusal leaves completed work in place.
+`completed` counts verified hosts. For an attempted host, inspect `batch.steps`
+for partial writes. Unattempted hosts show only preflight data. Plan again after
+lost output. Stop and preserve the sandbox on `review`. This experiment manages
+files and directories only. It uses no network and starts no services.
+
 ## Agent commands
 
 Build with `blood --db .lab/store build agent.main -o .lab/setright`.
