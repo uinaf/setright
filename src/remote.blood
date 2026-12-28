@@ -228,8 +228,19 @@ priv fn owned_role(host: Endpoint, args: Vec<str>) -> RemoteReply
     move reply
 }
 
+priv fn finish_role(dir: str, reply: RemoteReply) -> RemoteReply needs { std.sys.Fs, std.os.Libc } {
+    let socket = "$dir/control"
+    let failed = RemoteReply { result: "incomplete", cause: "cleanup", batch: reply.batch.clone() }
+    let exists = std.sys.Fs.exists(socket) catch { std.sys.IoError { .. } => return move failed }
+    if exists {
+        std.sys.Fs.remove(socket) catch { std.sys.IoError { .. } => return move failed }
+    }
+    std.os.rmdir_bytes(dir) catch { std.os.Errno { .. } => return move failed }
+    reply.clone()
+}
+
 priv fn remote_command(args: Vec<str>) -> RemoteReply needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random }
-    fails { Transport, Rejected, std.sys.IoError, std.os.Errno, std.Malformed } {
+    fails { Transport, std.sys.IoError, std.os.Errno, std.Malformed } {
     let simple = args.len() == 2 && (args[0] == "install" || args[0] == "plan")
     let apply = args.len() == 4 && args[0] == "apply" && args[2] == "--plan" && hex64(args[3])
     if (!simple && !apply) || !batch_slot(args[1]) { return RemoteReply { cause: "invalid_input", next: .help } }
@@ -240,21 +251,37 @@ priv fn remote_command(args: Vec<str>) -> RemoteReply needs { std.sys.Fs, std.os
     if token.len() != 16 { fail Transport {} }
     let dir = ".lab/mux-${std.enc.hex_str(token)}"
     std.sys.Fs.create_dir_mode(dir, 448)?
-    defer std.os.rmdir_bytes(dir)?
     let socket = "$dir/control"
-    defer {
-        if std.sys.Fs.exists(socket)? { std.sys.Fs.remove(socket)? }
-    }
     let host = Endpoint { name: args[1].clone(), port: n, pins: digest(pins.view_of()),
         runner: digest(runner.view_of()), socket: socket.clone() }
-    owned_role(host, args)?
+    let reply = owned_role(host, args) catch {
+        Transport { host_key } => RemoteReply { result: "incomplete", cause: if host_key { "host_key" } else { "transport" } }
+        Rejected { .. } => RemoteReply { cause: "unsafe_state" }
+        std.sys.IoError { .. } => RemoteReply { result: "incomplete", cause: "io_error" }
+        std.os.Errno { .. } => RemoteReply { result: "incomplete", cause: "metadata_error" }
+    }
+    finish_role(dir, reply)
+}
+
+test "socket cleanup failure after publication requires review and retains batch evidence" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = ".lab/mux-test-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.os.rmdir_bytes(dir)?
+        std.sys.write_text("$dir/evidence", "published")?
+        defer std.sys.Fs.remove("$dir/evidence")?
+        let applied = BatchReply { result: .applied, completed: 2, next: .done, steps: [] }
+        let reply = finish_role(dir, RemoteReply { result: "applied", next: .done, batch: .Some(applied) })
+        assert reply.result == "incomplete" && reply.cause == "cleanup" && reply.next == .review
+        assert reply.batch is .Some(batch) && batch.completed == 2
+        assert std.sys.Fs.read_text("$dir/evidence")? == "published"
+    }
 }
 
 pub fn remote.main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
         let reply = remote_command(std.os.args()) catch {
             Transport { host_key } => RemoteReply { result: "incomplete", cause: if host_key { "host_key" } else { "transport" } }
-            Rejected { .. } => RemoteReply { cause: "unsafe_state" }
             std.sys.IoError { .. } => RemoteReply { cause: "io_error" }
             std.os.Errno { .. } => RemoteReply { cause: "metadata_error" }
             std.Malformed { .. } => RemoteReply { cause: "invalid_input", next: .help }
