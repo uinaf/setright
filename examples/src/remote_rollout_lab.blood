@@ -91,6 +91,35 @@ test "late drift must report only the first host complete and leave the third un
     assert retry is .None
 }
 
+test "a limited lost second reply reports one confirmed publication and no approval" {
+    let names: Vec<str> = ["node1", "node2", "node3"]
+    let all = Selection { selector: "all", names: names.clone(), changes: names.clone() }
+    let reply = RemoteRolloutReply {
+        version: 1, result: "incomplete", cause: "transport", next: "review", fingerprint: .None, completed: 1,
+        hosts: [
+            RemoteHostReply { name: "node1", attempted: true, result: "applied", cause: "none" },
+            RemoteHostReply { name: "node2", attempted: true, result: "incomplete", cause: "transport" },
+            RemoteHostReply { name: "node3", attempted: false, result: "change_required", cause: "none" }
+        ]
+    }
+    assert judge_fleet(reply, all, .Lost)? == ""
+    reply.completed = 2
+    let overcount: Option<str> = try judge_fleet(reply, all, .Lost)
+    assert overcount is .None
+    reply.completed = 1
+    reply.hosts[1].result = "applied"
+    let wrong_cut: Option<str> = try judge_fleet(reply, all, .Lost)
+    assert wrong_cut is .None
+    reply.hosts[1].result = "incomplete"
+    reply.hosts[2].attempted = true
+    let attempted_third: Option<str> = try judge_fleet(reply, all, .Lost)
+    assert attempted_third is .None
+    reply.hosts[2].attempted = false
+    reply.fingerprint = .Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    let leaked: Option<str> = try judge_fleet(reply, all, .Lost)
+    assert leaked is .None
+}
+
 test "a limited second wave verifies the current prefix and stops before node3" {
     let pending = Selection { selector: "all", names: ["node1", "node2", "node3"], changes: ["node2", "node3"] }
     let reply = RemoteRolloutReply {
@@ -294,36 +323,46 @@ priv fn verify_fleet() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     let final_disk = fleet_disk(role, digest, converged)?
     expect(final_disk[0] == partial[0], "recovery rewrote node1")?
     std.sys.Stdio.write_out("three hosts current; verified isolation, no-op identity and late drift recovery\n")?
-    for fault in ["kill", "lost"] {
-        for host in names {
-            let _ = docker(host, ["sed", "-i", "s/8080/9090/", "setright/web/worker.conf"])?
-        }
-        let prior = fleet_disk(role, digest, planted)?
-        let key = fleet_command(all, .Preview, "")?
-        if fault == "kill" {
-            let cmd = std.sys.command(".lab/remote-rollout-cut")
-            cmd.args = ["kill", key.clone()]
-            cmd.env = .Some([])
-            cmd.timeout_ns = 30000000000
-            let out = std.sys.run_bytes(cmd, 8192)?
-            expect(out.status == .Signal(9) && !out.timed_out && !out.truncated &&
-                out.stdout.len() == 0 && out.stderr.len() == 0, "expected SIGKILL without output")?
-        } else {
-            let _ = fleet_command(all, .Lost, key)?
-        }
-        let split = (good.clone(), good.clone(), stale.clone())
-        let stopped = fleet_disk(role, digest, split)?
-        expect(stopped[2] == prior[2], "$fault: touched third host")?
-        let _ = fleet_command(remaining, .Stale, key)?
-        let fresh_key = fleet_command(remaining, .Preview, "")?
-        expect(fresh_key != key && fleet_disk(role, digest, split)? == stopped, "$fault: unsafe replan")?
-        let _ = fleet_command(remaining, .Publish, fresh_key)?
-        let done = fleet_disk(role, digest, converged)?
-        expect(done[0] == stopped[0] && done[1] == stopped[1], "$fault: rewrote completed hosts")?
-        std.sys.Stdio.write_out("$fault: verified two publications, third untouched until fresh approval\n")?
-    }
+    verify_interruption(role, digest, all, remaining, good, stale, planted, "kill", "")?
+    verify_interruption(role, digest, all, remaining, good, stale, planted, "lost", "")?
+    verify_interruption(role, digest, all, remaining, good, stale, planted, "lost", "2")?
     let baseline = verify_waves(role, digest, all, good, stale, drift)?
     verify_revision_waves(role, digest, all, good, stale, baseline)?
+}
+
+priv fn verify_interruption(role: Role, digest: str, all: Selection, remaining: Selection,
+    good: str, stale: str, planted: (str, str, str), fault: str, limit: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let label = if limit == "" { fault.clone() } else { "$fault --limit $limit" }
+    for host in all.names {
+        let _ = docker(host, ["sed", "-i", "s/8080/9090/", "setright/web/worker.conf"])?
+    }
+    let prior = fleet_disk(role, digest, planted)?
+    let key = fleet_command(all, .Preview, "", limit)?
+    expect(fleet_disk(role, digest, planted)? == prior, "$label: plan changed disk")?
+    if fault == "kill" {
+        let cmd = std.sys.command(".lab/remote-rollout-cut")
+        cmd.args = ["kill", key.clone()]
+        cmd.env = .Some([])
+        cmd.timeout_ns = 30000000000
+        let out = std.sys.run_bytes(cmd, 8192)?
+        expect(out.status == .Signal(9) && !out.timed_out && !out.truncated &&
+            out.stdout.len() == 0 && out.stderr.len() == 0, "expected SIGKILL without output")?
+    } else {
+        let _ = fleet_command(all, .Lost, key, limit)?
+    }
+    let split = (good.clone(), good.clone(), stale.clone())
+    let stopped = fleet_disk(role, digest, split)?
+    expect(stopped[0] != prior[0] && stopped[1] != prior[1], "$label: expected two publications")?
+    expect(stopped[2] == prior[2], "$label: touched third host")?
+    let _ = fleet_command(remaining, .Stale, key, limit)?
+    expect(fleet_disk(role, digest, split)? == stopped, "$label: stale retry changed disk")?
+    let fresh_key = fleet_command(remaining, .Preview, "", limit)?
+    expect(fresh_key != key && fleet_disk(role, digest, split)? == stopped, "$label: unsafe replan")?
+    let _ = fleet_command(remaining, .Publish, fresh_key, limit)?
+    let done = fleet_disk(role, digest, (good.clone(), good.clone(), good.clone()))?
+    expect(done[0] == stopped[0] && done[1] == stopped[1], "$label: rewrote completed hosts")?
+    std.sys.Stdio.write_out("$label: verified two publications, third untouched until fresh approval\n")?
 }
 
 priv fn verify_waves(role: Role, digest: str, all: Selection, good: str, stale: str, drift: str) -> Vec<str>

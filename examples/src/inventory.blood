@@ -9,10 +9,28 @@ struct RolloutReply {
     completed: u64, hosts: Vec<HostReply>
 }
 
-struct Selection { selector: str, names: Vec<str>, changes: Vec<str> = [], existing_cache: str = "" }
+struct Selection {
+    selector: str, names: Vec<str>, changes: Vec<str> = [], existing_cache: str = "", limit: str = ""
+}
 
 @derive(Copy, Eq, std.Show)
 enum RolloutPhase { Invalid, Preview, Stale, Publish, Lost, Verify, Repeat }
+
+fn check_host(host: HostReply, name: str, attempted: bool, result: str, cache: str, config: str) fails { Failed } {
+    let partial = result == "incomplete"
+    let completed = if partial { 1u64 } else if attempted { 2u64 } else { 0u64 }
+    let next = if partial { "plan" } else if result == "change_required" { "apply" } else { "done" }
+    let b = host.batch
+    expect(host.name == name && host.attempted == attempted && b.version == 1 && b.result == result &&
+        b.next == next && b.cause == (if partial { "stale_plan" } else { "none" }) &&
+        b.fingerprint is .None && b.completed == completed && b.steps.len() == 2, "wrong batch: $name")?
+    let data = b.steps[0]
+    let web = b.steps[1]
+    expect(data.slot == "data" && data.target == "cache" && data.attempted == attempted &&
+        data.published == cache, "wrong publication: $name/data")?
+    expect(web.slot == "web" && web.target == "worker.conf" && web.attempted == attempted &&
+        web.published == config, "wrong publication: $name/web")?
+}
 
 fn check_rollout(reply: RolloutReply, selection: Selection, phase: RolloutPhase) -> str fails { Failed } {
     let (result, cause, next) = match phase {
@@ -29,20 +47,11 @@ fn check_rollout(reply: RolloutReply, selection: Selection, phase: RolloutPhase)
     expect(reply.hosts.len() == selection.names.len(), "wrong host count")?
     for i in 0u64..reply.hosts.len() {
         let host = reply.hosts[i]
-        expect(i < selection.names.len() && host.name == selection.names[i] && host.attempted == applied,
-            "unexpected host: ${host.name}")?
         let changed = selection.changes.contains(host.name)
         let expected = if !changed { "current" } else if applied { "applied" } else { "change_required" }
-        let b = host.batch
-        expect(b.version == 1 && b.result == expected && b.cause == "none" && b.fingerprint is .None &&
-            b.completed == (if applied { 2u64 } else { 0u64 }) && b.steps.len() == 2 &&
-            b.steps[0].slot == "data" && b.steps[0].target == "cache" &&
-            b.steps[1].slot == "web" && b.steps[1].target == "worker.conf", "wrong batch: ${host.name}")?
-        for step in b.steps {
-            let preserved = host.name == selection.existing_cache && step.slot == "data"
-            expect(step.attempted == applied && step.published == (if applied && changed && !preserved { "yes" } else { "no" }),
-                "wrong publication: ${host.name}/${step.slot}")?
-        }
+        let published = if applied && changed { "yes" } else { "no" }
+        let cache = if host.name == selection.existing_cache { "no" } else { published.clone() }
+        check_host(host, selection.names[i], applied, expected, cache, published)?
     }
     if reply.fingerprint is .Some(hex) {
         expect(plan && hex.len() == 64, "unexpected rollout fingerprint")?
@@ -56,12 +65,17 @@ fn check_rollout(reply: RolloutReply, selection: Selection, phase: RolloutPhase)
     ""
 }
 
+fn append_limit(mut args: Vec<str>, selection: Selection) {
+    if selection.limit != "" { args.push("--limit"); args.push(selection.limit.clone()) }
+}
+
 fn rollout(root: str, selection: Selection, phase: RolloutPhase, key: str) -> str
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
     let selector = selection.selector
     let cmd = std.sys.command(".lab/rollout")
-    cmd.args = if key == "" { ["plan", root.clone(), selector.clone()] }
-        else { ["apply", root.clone(), selector.clone(), "--plan", key.clone()] }
+    cmd.args = [if key == "" { "plan" } else { "apply" }, root.clone(), selector.clone()]
+    append_limit(mut cmd.args, selection)
+    if key != "" { cmd.args.push("--plan"); cmd.args.push(key.clone()) }
     cmd.env = .Some([])
     cmd.timeout_ns = 5000000000
     let out = std.sys.run_bytes(cmd, 8192)?

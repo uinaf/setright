@@ -155,6 +155,11 @@ without using the limit. `applied` with `next: plan` means changes remain.
 Inspect the result and get a fresh approval for the next wave. Stop on
 `review` even when earlier hosts succeeded.
 
+The lab discards the second apply reply in a wave with `--limit 2`.
+Only the first host counts toward `completed`, although two hosts changed
+on disk. The lab inspects all three before retrying the stale approval.
+Only a fresh plan can change the third host.
+
 The [controller](../src/remote_rollout.blood) preflights every selected host
 before applying any change. Approval covers the exact inventory bytes,
 selector and ordered SSH plans. Each host rechecks its plan before writing.
