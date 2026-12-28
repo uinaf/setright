@@ -220,12 +220,21 @@ priv fn owned_role(host: Endpoint, args: Vec<str>) -> RemoteReply
     }
     let reply = if args[0] == "install" { install_runner(host)? }
         else { remote_run(host, if args[0] == "apply" { .Some(args[3].clone()) } else { .None })? }
+    let clean = stop_master(mut master) catch { std.sys.IoError { .. } => false }
+    after_shutdown(reply, clean)
+}
+
+priv fn stop_master(mut master: std.sys.IoChild) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
     master.close_stdin()
-    if master.wait_within(3000000000)? != .Some(.Code(0)) { fail Transport {} }
+    if master.wait_within(3000000000)? != .Some(.Code(0)) { return false }
     let extra = std.bytes.Bytes.with_capacity(1)
-    if master.read_stdout_within(mut extra, 1000000000)? != 0 ||
-        master.read_stderr_within(mut extra, 1000000000)? != 0 { fail Transport {} }
-    move reply
+    master.read_stdout_within(mut extra, 1000000000)? == 0 &&
+        master.read_stderr_within(mut extra, 1000000000)? == 0
+}
+
+priv fn after_shutdown(reply: RemoteReply, clean: bool) -> RemoteReply {
+    if clean { return reply.clone() }
+    RemoteReply { result: "incomplete", cause: "transport", batch: reply.batch.clone() }
 }
 
 priv fn finish_role(dir: str, reply: RemoteReply) -> RemoteReply needs { std.sys.Fs, std.os.Libc } {
@@ -261,6 +270,16 @@ priv fn remote_command(args: Vec<str>) -> RemoteReply needs { std.sys.Fs, std.os
         std.os.Errno { .. } => RemoteReply { result: "incomplete", cause: "metadata_error" }
     }
     finish_role(dir, reply)
+}
+
+test "master shutdown failure retains publication but cannot issue approval" {
+    let applied = BatchReply { result: .applied, completed: 2, next: .done, steps: [] }
+    let reply = after_shutdown(RemoteReply { result: "applied", next: .done, batch: .Some(applied) }, false)
+    assert reply.result == "incomplete" && reply.cause == "transport" && reply.next == .review
+    assert reply.batch is .Some(batch) && batch.result == .applied && batch.completed == 2
+    let plan = RemoteReply { result: "change_required", next: .apply, fingerprint: .Some(digest("plan")) }
+    assert after_shutdown(plan, false).fingerprint is .None
+    assert after_shutdown(plan, true).fingerprint is .Some(_)
 }
 
 test "socket cleanup failure after publication requires review and retains batch evidence" {
