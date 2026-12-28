@@ -125,7 +125,9 @@ Edit a host's `web/desired.json` to try an update. A plan covers the exact
 inventory bytes, selector and ordered plans for the selected hosts.
 Use one to six hosts in `{"hosts":[{"name":"one","group":"blue"}]}`.
 Names and groups follow the [slot rules](#try-a-role-on-two-local-hosts).
-Host names must be unique. Keep `inventory.json` private (`0600`, at most
+Host names must be unique. Each host needs the two slots `data` and `web`.
+`missing_declaration` at the inventory root means `inventory.json` is missing.
+Keep `inventory.json` private (`0600`, at most
 4,096 bytes) inside a `0700` root. Use one controller and stable parents.
 
 Read `result` and `next` even on exit 0. The controller checks all selected

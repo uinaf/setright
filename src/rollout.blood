@@ -89,7 +89,13 @@ priv fn rollout(root: str, selector: str, approval: Option<str>) -> Rollout
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let lock = lock_root(root)?
     defer std.sys.close_quiet(move lock)
-    let raw = inventory_text(root)?
+    let raw = inventory_text(root) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return Rollout { cause: .missing_declaration, next: .help } }
+            return Rollout { cause: .io_error }
+        }
+        e => fail e
+    }
     let .Some(names) = select_hosts(raw, selector) else { return Rollout { cause: .invalid_input, next: .help } }
     let plan = RolloutPlan { root: root.clone(), selector: selector.clone(), inventory: digest(raw) }
     let out = Rollout {}
@@ -126,10 +132,16 @@ priv fn rollout_command(args: Vec<str>) -> Rollout needs { std.sys.Fs, std.os.Li
     rollout(args[1], args[2], if apply { .Some(args[4].clone()) } else { .None }) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock { return Rollout { cause: .busy, next: .plan } }
+            if kind == .NotFound { return Rollout { cause: .missing_root, next: .help } }
             Rollout { cause: .io_error }
         }
         std.os.Errno { .. } => Rollout { cause: .metadata_error }
-        Rejected { .. } => Rollout { cause: .unsafe_state }
+        Rejected { reason } => Rollout { cause: match reason {
+            "unexpected file permissions" => .wrong_mode
+            "noncanonical root" => .noncanonical_root
+            "unexpected root owner" | "unexpected file owner" => .wrong_owner
+            _ => .unsafe_state
+        } }
     }
 }
 
@@ -172,6 +184,10 @@ test "rollout rejects stale inventory and stops at a changed host after earlier 
         defer std.sys.Fs.remove_tree(root)?
         let raw = "{\"hosts\":[{\"name\":\"a\",\"group\":\"g\"},{\"name\":\"b\",\"group\":\"g\"},{\"name\":\"c\",\"group\":\"g\"}]}"
         let path = "$root/inventory.json"
+        assert rollout_command(["plan", "$root/missing", "all"]).cause == .missing_root
+        assert rollout_command(["plan", root.clone(), "all"]).cause == .missing_declaration
+        assert rollout_command(["apply", root.clone(), "all"]).cause == .invalid_input
+        assert rollout_command(["apply", root.clone(), "all", "--plan", "bad"]).cause == .invalid_input
         std.sys.write_text(path, raw)?
         let plan = RolloutPlan { root: root.clone(), selector: "all", inventory: digest(raw) }
         for name in ["a", "b", "c"] {
