@@ -22,7 +22,11 @@ fn deb_archive(version: str) -> str needs { std.sys.Fs, std.sys.Process }
 fn deb_reply(text: str, result: str, label: str) fails { Failed } {
     let decoded: Option<DebReply> = try std.json.decode(text)
     let .Some(reply) = move decoded else { fail Failed { reason: "$label: invalid package reply" } }
-    let next = if result == "digest_mismatch" || result == "drift" { "review" } else { "done" }
+    let next = if result == "digest_mismatch" || result == "drift" || result == "incomplete" {
+        "review"
+    } else {
+        "done"
+    }
     expect(reply.version == 1 && reply.result == result && reply.next == next,
         "$label: expected $result $next; got ${reply.result} ${reply.next}")?
 }
@@ -35,13 +39,14 @@ fn deb_command(args: Vec<str>, result: str) needs { std.sys.Process, std.sys.Std
 }
 
 @derive(Copy, Eq)
-enum DebState { Absent, First, Second, Altered }
+enum DebState { Absent, First, Second, Unpacked, Altered }
 
 fn deb_bytes(host: str, state: DebState, database: str, payload: str) fails { Failed } {
     let (record, bytes) = match state {
         .Absent => ("", "")
         .First => ("setright-demo install ok installed 1 all\n", "1\n")
         .Second => ("setright-demo install ok installed 2 all\n", "2\n")
+        .Unpacked => ("setright-demo install ok unpacked 1 all\n", "1\n")
         .Altered => ("setright-demo install ok installed 1 all\n", "2\n")
     }
     expect(database == record, "$host: wrong dpkg state")?
@@ -57,6 +62,10 @@ fn deb_snapshot(host: str, state: DebState) -> str needs { std.sys.Process }
     let present = false
     let status = false
     for line in std.text.split(records, "\n") {
+        if line != "" {
+            let fields = std.text.split(line, " ")
+            expect(fields.len() == 7 && fields[3] == "tester", "$host: unexpected package owner")?
+        }
         if line.starts_with("$db/status f ") { status = true }
         if line.starts_with("$file ") {
             expect(line.starts_with("$file f "), "$host: unexpected package file type")?
@@ -74,6 +83,12 @@ fn deb_snapshot(host: str, state: DebState) -> str needs { std.sys.Process }
 fn unchanged_deb(host: str, state: DebState, saved: str) needs { std.sys.Process }
     fails { std.sys.IoError, std.Malformed, Failed } {
     expect(deb_snapshot(host, state)? == saved, "$host: unexpected package rewrite")?
+}
+
+fn unchanged_system_deb(system: str, peer: str) needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(system == docker("one", ["sha256sum", "/var/lib/dpkg/status"])? &&
+        peer == docker("two", ["sha256sum", "/var/lib/dpkg/status"])?, "system package database changed")?
 }
 
 fn deb_trial() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
@@ -118,12 +133,31 @@ fn deb_trial() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     unchanged_deb("two", .First, other)?
     let _ = docker("two", ["/usr/bin/sed", "-i", "s/^1$$/2/", "deb/root/usr/share/setright-demo/version"])?
     let altered = deb_snapshot("two", .Altered)?
-    deb_command(["apply", "two", "1", first], "drift")?
+    deb_command(["apply", "two", "1", first.clone()], "drift")?
     unchanged_deb("two", .Altered, altered)?
     unchanged_deb("one", .Absent, removed)?
-    expect(system == docker("one", ["sha256sum", "/var/lib/dpkg/status"])? &&
-        peer == docker("two", ["sha256sum", "/var/lib/dpkg/status"])?, "system package database changed")?
-    std.sys.Stdio.write_out("dpkg state, payload, repeat identity, isolation and drift preservation verified\n")?
+    unchanged_system_deb(system, peer)?
+
+    expect(docker("one", ["/usr/bin/id", "-un"])? == "tester\n", "package staging must run as tester")?
+    let _ = docker("one", [
+        "/usr/bin/dpkg",
+        "--root=/home/tester/deb/root",
+        "--admindir=/home/tester/deb/root/var/lib/dpkg",
+        "--log=/home/tester/deb/root/var/log/dpkg.log",
+        "--force-not-root",
+        "--unpack",
+        "/home/tester/deb/v1.deb"
+    ])?
+    let unpacked = deb_snapshot("one", .Unpacked)?
+    deb_command(["apply", "one", "1", first], "incomplete")?
+    unchanged_deb("one", .Unpacked, unpacked)?
+    unchanged_deb("two", .Altered, altered)?
+    unchanged_system_deb(system, peer)?
+    deb_command(["remove", "one"], "incomplete")?
+    unchanged_deb("one", .Unpacked, unpacked)?
+    unchanged_deb("two", .Altered, altered)?
+    unchanged_system_deb(system, peer)?
+    std.sys.Stdio.write_out("dpkg state, payload, repeat identity, isolation, drift and unpacked preservation verified\n")?
 }
 
 pub fn deb_lab.main() fails { std.sys.IoError, std.Malformed, Failed } {
@@ -140,13 +174,22 @@ pub fn deb_lab.main() fails { std.sys.IoError, std.Malformed, Failed } {
 
 test "package witness rejects database-only success and false review replies" {
     let record = "setright-demo install ok installed 1 all\n"
+    let unpacked = "setright-demo install ok unpacked 1 all\n"
     deb_bytes("two", .First, record, "1\n")?
     deb_bytes("two", .Altered, record, "2\n")?
+    deb_bytes("one", .Unpacked, unpacked, "1\n")?
     assert (try deb_bytes("two", .First, record, "2\n")) is .Err(_)
     assert (try deb_bytes("two", .First, "", "1\n")) is .Err(_)
+    assert (try deb_bytes("one", .Unpacked, record, "1\n")) is .Err(_)
+    assert (try deb_bytes("one", .Unpacked, unpacked, "2\n")) is .Err(_)
+    assert (try deb_bytes("one", .First, unpacked, "1\n")) is .Err(_)
     let current = "{\"version\":1,\"result\":\"current\",\"next\":\"done\"}"
     deb_reply(current, "current", "repeat")?
     assert (try deb_reply(current, "drift", "two")) is .Err(_)
+    let incomplete = "{\"version\":1,\"result\":\"incomplete\",\"next\":\"review\"}"
+    deb_reply(incomplete, "incomplete", "partial")?
+    let done = "{\"version\":1,\"result\":\"incomplete\",\"next\":\"done\"}"
+    assert (try deb_reply(done, "incomplete", "partial")) is .Err(_)
     let mismatch = "{\"version\":1,\"result\":\"digest_mismatch\",\"next\":\"done\"}"
     assert (try deb_reply(mismatch, "digest_mismatch", "one")) is .Err(_)
 }
