@@ -93,6 +93,11 @@ priv fn worker_matches(root: str, p: WorkerProfile, old: Option<WorkerProfile>, 
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     if worker_read("$root/desired.json")? != worker_declaration(p) ||
         resource_command(["resource", "check", root.clone()]).result != .current { return false }
+    worker_live_matches(p, old, inspecting)?
+}
+
+priv fn worker_live_matches(p: WorkerProfile, old: Option<WorkerProfile>, inspecting: bool) -> bool
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected, std.Malformed } {
     if !worker_observe(p.port, worker_config(p), inspecting)? { return false }
     if old is .Some(prior) && prior.port != p.port { return worker_observe(prior.port, "refused\n", inspecting)? }
     true
@@ -155,6 +160,39 @@ fn reconcile_worker(req: WorkerRequest) -> str
     provide { PipeManager } { reconcile_managed(req)? }
 }
 
+priv fn checked_state(root: str) -> Option<WorkerState> needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    for entry in std.sys.Fs.list("$root-control")? {
+        require(entry.name == "state" && std.sys.Fs.lstat("$root-control/state")?.kind == .File, "control residue")?
+    }
+    worker_load(root)?
+}
+
+fn check_worker(root: str, want: WorkerProfile) -> str
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let lock = lock_root("$root-control")?
+    defer std.sys.close_quiet(move lock)
+    let dir = open_root(root)?
+    defer std.sys.close_quiet(move dir)
+    let manager = open_root("$root/manager")?
+    defer std.sys.close_quiet(move manager)
+    let saved = checked_state(root)?
+    match service_inspection(saved, want) {
+        .Review => return "review"
+        .Change => return "change_required"
+        .Observe => {}
+    }
+    let .Some(state) = saved else { return "review" }
+    let declaration = read_regular("$root/desired.json", 65536, .Record)?.to_str()?
+    if declaration != worker_declaration(want) { return "change_required" }
+    let disk = run_resource(root, .Check)
+    if disk.cause != .none { return "review" }
+    if disk.result == .change_required { return "change_required" }
+    if disk.result != .current { return "review" }
+    if worker_live_matches(want, state.retired, true)? { "current" } else { "change_required" }
+}
+
 fn reconcile_managed(req: WorkerRequest) -> str
     needs { std.sys.Process, std.sys.Fs, std.os.Libc, WorkerManager }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
@@ -165,10 +203,7 @@ fn reconcile_managed(req: WorkerRequest) -> str
     defer std.sys.close_quiet(move root)
     let manager = open_root("${req.root}/manager")?
     defer std.sys.close_quiet(move manager)
-    for entry in std.sys.Fs.list(control)? {
-        require(entry.name == "state" && std.sys.Fs.lstat("$control/state")?.kind == .File, "control residue")?
-    }
-    let saved = worker_load(req.root)?
+    let saved = checked_state(req.root)?
     let s = WorkerState { phase: .Prepared, target: req.want, previous: .None }
     if saved is .Some(record) {
         match worker_plan(saved, req.want) {

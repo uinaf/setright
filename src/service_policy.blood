@@ -1,0 +1,137 @@
+namespace lab
+
+@derive(Copy, Eq)
+enum ServiceInspection { Observe, Change, Review }
+
+fn service_inspection(saved: Option<WorkerState>, want: WorkerProfile) -> ServiceInspection {
+    let .Some(s) = saved else { return .Review }
+    if !worker_valid(s.target) || !worker_valid(want) || s.phase != .Verified ||
+        s.cause != .None || s.recovery != .None {
+        return .Review
+    }
+    match s.previous {
+        .None => if s.retired is .Some(_) { return .Review }
+        .Some(previous) => {
+            if !worker_valid(previous) { return .Review }
+            match s.retired {
+                .None => if previous.port != s.target.port { return .Review }
+                .Some(retired) => {
+                    if !worker_valid(retired) || retired.port == s.target.port ||
+                        (previous.port != s.target.port && retired != previous) {
+                        return .Review
+                    }
+                }
+            }
+        }
+    }
+    if s.target == want { return .Observe }
+    .Change
+}
+
+test "service inspection observes only valid verified matching target" {
+    let a = WorkerProfile { port: 18080, workers: 1 }
+    let b = WorkerProfile { port: 19090, workers: 4 }
+    let c = WorkerProfile { port: 20000, workers: 2 }
+    let initial = WorkerState { phase: .Verified, target: a, previous: .None }
+    assert service_inspection(.Some(initial), a) == .Observe
+    assert service_inspection(.Some(initial), b) == .Change
+    let upgraded = WorkerState { phase: .Verified, target: b, previous: .Some(a), retired: .Some(a) }
+    assert service_inspection(.Some(upgraded), b) == .Observe
+    assert service_inspection(.Some(upgraded), a) == .Change
+    let repaired = WorkerState { phase: .Verified, target: b, previous: .Some(b), retired: .Some(a) }
+    assert service_inspection(.Some(repaired), b) == .Observe
+    assert service_inspection(.Some(repaired), c) == .Change
+    assert service_inspection(.None, a) == .Review
+}
+
+test "service inspection rejects every non-verified phase" {
+    let a = WorkerProfile { port: 18080, workers: 1 }
+    let b = WorkerProfile { port: 19090, workers: 4 }
+    for phase in [WorkerPhase.Prepared, .Starting, .Restoring, .Returning, .Review] {
+        let state = WorkerState { phase, target: a, previous: .None }
+        for want in [a, b] {
+            assert service_inspection(.Some(state), want) == .Review
+        }
+    }
+    let failure = WorkerState { phase: .Review, target: b, previous: .Some(a), retired: .Some(a),
+        cause: .Activation, recovery: .RolledBack }
+    assert service_inspection(.Some(failure), a) == .Review
+    assert service_inspection(.Some(failure), b) == .Review
+    let no_previous = WorkerState { phase: .Review, target: a, previous: .None,
+        cause: .Verification, recovery: .NoPrevious }
+    assert service_inspection(.Some(no_previous), a) == .Review
+}
+
+test "service inspection requires verified metadata without failure or recovery" {
+    let a = WorkerProfile { port: 18080, workers: 1 }
+    let b = WorkerProfile { port: 19090, workers: 4 }
+    for cause in [WorkerFailure.Activation, .Verification] {
+        let state = WorkerState { phase: .Verified, target: b, previous: .Some(a), retired: .Some(a), cause }
+        assert service_inspection(.Some(state), b) == .Review
+        assert service_inspection(.Some(state), a) == .Review
+    }
+    for recovery in [WorkerRecovery.NoPrevious, .RolledBack, .RestoreFailed] {
+        let state = WorkerState { phase: .Verified, target: b, previous: .Some(a), retired: .Some(a), recovery }
+        assert service_inspection(.Some(state), b) == .Review
+        assert service_inspection(.Some(state), a) == .Review
+    }
+    let invalid_want = WorkerProfile { port: 80, workers: 1 }
+    let good = WorkerState { phase: .Verified, target: b, previous: .Some(a), retired: .Some(a) }
+    assert service_inspection(.Some(good), invalid_want) == .Review
+}
+
+test "service inspection carries retired history across same port changed count" {
+    let port = 18080
+    let a = WorkerProfile { port, workers: 1 }
+    let b = WorkerProfile { port, workers: 4 }
+    let c = WorkerProfile { port, workers: 8 }
+    let old = WorkerProfile { port: 19090, workers: 2 }
+    let first_same_port = WorkerState { phase: .Verified, target: b, previous: .Some(a) }
+    assert service_inspection(.Some(first_same_port), b) == .Observe
+    assert service_inspection(.Some(first_same_port), a) == .Change
+    assert service_inspection(.Some(first_same_port), c) == .Change
+    let inherited_retired = WorkerState { phase: .Verified, target: b, previous: .Some(a), retired: .Some(old) }
+    assert service_inspection(.Some(inherited_retired), b) == .Observe
+    assert service_inspection(.Some(inherited_retired), a) == .Change
+    assert service_inspection(.Some(inherited_retired), old) == .Change
+    let repaired = WorkerState { phase: .Verified, target: b, previous: .Some(b), retired: .Some(old) }
+    assert service_inspection(.Some(repaired), b) == .Observe
+    assert service_inspection(.Some(repaired), a) == .Change
+    let retired_same_port = WorkerState { phase: .Verified, target: b, previous: .Some(a), retired: .Some(a) }
+    assert service_inspection(.Some(retired_same_port), b) == .Review
+    assert service_inspection(.Some(retired_same_port), a) == .Review
+    let retired_target_port = WorkerState { phase: .Verified, target: b, previous: .Some(old), retired: .Some(b) }
+    assert service_inspection(.Some(retired_target_port), b) == .Review
+    let cross_port_no_retired = WorkerState { phase: .Verified, target: b, previous: .Some(old) }
+    assert service_inspection(.Some(cross_port_no_retired), b) == .Review
+    let wrong_retired = WorkerState { phase: .Verified, target: b, previous: .Some(a), retired: .Some(c) }
+    assert service_inspection(.Some(wrong_retired), b) == .Review
+}
+
+test "service inspection rejects contradictory profile metadata" {
+    let a = WorkerProfile { port: 18080, workers: 1 }
+    let b = WorkerProfile { port: 19090, workers: 4 }
+    let old = WorkerProfile { port: 20000, workers: 2 }
+    let bad_port = WorkerProfile { port: 80, workers: 1 }
+    let bad_count = WorkerProfile { port: 18080, workers: 65 }
+    for target in [bad_port, bad_count] {
+        let state = WorkerState { phase: .Verified, target, previous: .None }
+        assert service_inspection(.Some(state), a) == .Review
+    }
+    for previous in [bad_port, bad_count] {
+        let state = WorkerState { phase: .Verified, target: b, previous: .Some(previous) }
+        assert service_inspection(.Some(state), b) == .Review
+    }
+    for retired in [bad_port, bad_count] {
+        let state = WorkerState { phase: .Verified, target: b, previous: .Some(a), retired: .Some(retired) }
+        assert service_inspection(.Some(state), b) == .Review
+    }
+    let orphan_retired = WorkerState { phase: .Verified, target: b, previous: .None, retired: .Some(a) }
+    assert service_inspection(.Some(orphan_retired), b) == .Review
+    let missing_retired = WorkerState { phase: .Verified, target: b, previous: .Some(a) }
+    assert service_inspection(.Some(missing_retired), b) == .Review
+    let mismatched_retired = WorkerState { phase: .Verified, target: b, previous: .Some(a), retired: .Some(old) }
+    assert service_inspection(.Some(mismatched_retired), b) == .Review
+    let cross_port_same_target = WorkerState { phase: .Verified, target: b, previous: .Some(old), retired: .Some(a) }
+    assert service_inspection(.Some(cross_port_same_target), b) == .Review
+}

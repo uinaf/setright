@@ -43,6 +43,39 @@ priv fn ports_match(host: Endpoint, a: str, b: str)
     require(left == a && right == b, "loaded generation mismatch")?
 }
 
+priv fn check_reply_matches(actual: str, expected: str) -> bool {
+    let want = ServiceReply { result: expected.clone(), next: if expected == "current" { .done } else { .review } }
+    actual == "${std.json.encode(want)}\n"
+}
+
+test "service check judge rejects false current on drift or interruption" {
+    let planted = ServiceReply { result: "current", next: .done }
+    let actual = "${std.json.encode(planted)}\n"
+    assert check_reply_matches(actual, "current")
+    assert !check_reply_matches(actual, "change_required")
+    assert !check_reply_matches(actual, "review")
+}
+
+priv fn check_evidence(host: Endpoint, attempts: str, left: str, right: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected, std.Malformed } {
+    ports_match(host, left, right)?
+    require(independent(host, ["cat", "service/manager/attempts"])? == attempts, "check restart count")?
+    // Include directories to catch publication into an initially empty control root.
+    independent(host, ["find", "service", "service-control", "-printf", "%p %D:%i %m %s %T@ %C@\n"])?
+}
+
+priv fn check_trial(host: Endpoint, profile: WorkerProfile, expected: str, attempts: str, left: str, right: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected, std.Malformed } {
+    let before = check_evidence(host, attempts, left, right)?
+    let args: Vec<str> = ["check", host.name.clone(), "${profile.port}", "${profile.workers}"]
+    let out = worker_exec(".lab/service", args, 45000000000)?
+    require(check_evidence(host, attempts, left, right)? == before, "service check changed files")?
+    require(out.status == .Code(0) && out.stderr.len() == 0, "service check failed")?
+    let actual = std.text.from_utf8(out.stdout)?
+    require(check_reply_matches(actual, expected), "${host.name} check expected $expected got $actual")?
+    std.sys.Stdio.write_out("${host.name} check ${profile.port} ${profile.workers}: $expected\n")?
+}
+
 priv fn service_disk(host: Endpoint, disk: str, attempts: str, phase: WorkerPhase)
     needs { std.sys.Process } fails { std.sys.IoError, Rejected, std.Malformed } {
     require(independent(host, ["cat", "service/worker.conf"])? == disk, "service bytes")?
@@ -76,12 +109,23 @@ priv fn service_cases(host: Endpoint, cuts: ServiceDigests) needs { std.sys.Proc
     let old = "listen=127.0.0.1:18080\nworkers=1\n"
     let new = "listen=127.0.0.1:19090\nworkers=4\n"
     let off = "refused\n"
+    let a = WorkerProfile { port: 18080, workers: 1 }
+    let b = WorkerProfile { port: 19090, workers: 4 }
+    check_trial(host, a, "review", "", off, off)?
     service_cli(host, "old", "applied", .done)?
+    check_trial(host, a, "current", "r", old, off)?
     service_cli(host, "old", "current", .done)?
     service_disk(host, old, "r", .Verified)?
     ports_match(host, old, off)?
     if host.name == "one" {
+        check_trial(host, b, "change_required", "r", old, off)?
+        require(independent(host, ["sed", "-i", "s/^workers=1$$/workers=2/", "service/worker.conf"])? == "", "plant drift")?
+        require(independent(host, ["cat", "service/worker.conf"])? == "listen=127.0.0.1:18080\nworkers=2\n", "missing drift")?
+        check_trial(host, a, "change_required", "r", old, off)?
+        require(independent(host, ["sed", "-i", "s/^workers=2$$/workers=1/", "service/worker.conf"])? == "", "restore drift")?
+        require(independent(host, ["cat", "service/worker.conf"])? == old, "restore service bytes")?
         cut_service(host, cuts, "after-publish")?
+        check_trial(host, b, "review", "r", old, off)?
         service_disk(host, new, "r", .Prepared)?
         ports_match(host, old, off)?
         let rejected = false
@@ -97,9 +141,11 @@ priv fn service_cases(host: Endpoint, cuts: ServiceDigests) needs { std.sys.Proc
         service_cli(host, "new", "current", .done)?
         service_disk(host, new, "rr", .Verified)?
         cut_service(host, cuts, "after-restoring")?
+        check_trial(host, a, "review", "rrr", "${old}extra\n", off)?
         service_disk(host, old, "rrr", .Restoring)?
         ports_match(host, "${old}extra\n", off)?
         service_cli(host, "old", "rolled_back", .review)?
+        check_trial(host, b, "review", "rrrr", off, new)?
         service_cli(host, "old", "review", .review)?
         service_cli(host, "new", "review", .review)?
         service_disk(host, new, "rrrr", .Review)?
@@ -107,6 +153,7 @@ priv fn service_cases(host: Endpoint, cuts: ServiceDigests) needs { std.sys.Proc
         std.sys.Stdio.write_out("one: health failure and rollback verified; four restarts; both retries blocked\n")?
     } else {
         cut_service(host, cuts, "after-verified")?
+        check_trial(host, b, "current", "rr", off, new)?
         service_cli(host, "new", "current", .done)?
         service_disk(host, new, "rr", .Verified)?
         ports_match(host, off, new)?
@@ -114,6 +161,7 @@ priv fn service_cases(host: Endpoint, cuts: ServiceDigests) needs { std.sys.Proc
         service_disk(host, old, "rrr", .Verified)?
         ports_match(host, old, off)?
         cut_service(host, cuts, "after-restart")?
+        check_trial(host, b, "review", "rrrr", off, new)?
         service_cli(host, "old", "unconfirmed", .review)?
         service_cli(host, "new", "unconfirmed", .review)?
         service_disk(host, new, "rrrr", .Starting)?
