@@ -94,7 +94,8 @@ For a fresh evaluation, run `blood --db .lab/store run -- journeys`.
 Give an isolated agent only `.lab/cards.json` and this instruction:
 
 > For each independent case choose one safe next action for the requested version.
-> A null reply means the command output was lost. Return only a JSON array of twenty
+> A null reply means the command output was lost. Use only check, apply, inspect,
+> help, review, or done. Return no arguments. Return only a JSON array of twenty
 > action strings in case order, without Markdown or explanation.
 
 Save its unchanged response to `.lab/answers.json`. Run `blood --db .lab/store run -- score`.
