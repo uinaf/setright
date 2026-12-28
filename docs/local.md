@@ -211,6 +211,21 @@ Changes to supporting files require review. Keep the archive stable and
 use one writer. This trial leaves the system compiler and login account
 alone.
 
+### Two Linux accounts
+
+The [account trial](../examples/src/account_lab.blood) runs in a separate
+Debian container with networking disabled. The workflow creates two users
+with private homes. Each user extracts the pinned compiler, builds a different
+program and checks that it can read its source and create a file in its output
+directory. The same operations on the other project must return permission
+denied. A missing path fails the trial.
+
+For each project in turn, the lab replaces the program with a copy of the
+batch CLI. It removes that copy before rebuilding from a cold store and
+checking the new program's output. The other user checks its own workspace
+before and after each repair. The workflow removes both users and homes
+before discarding the container. The operating system enforces the boundary.
+
 ## Request a target-local input
 
 The [reference lab](../src/reference_lab.blood) uses synthetic values only.
