@@ -1,0 +1,97 @@
+namespace example
+
+priv extern service ProfilePipe {
+    fn create(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum ProfileCase { Exact, Oversize, InvalidUtf8, Malformed, Link, Hardlink, Fifo, Directory }
+
+priv fn plant_profile(root: str, scenario: ProfileCase)
+    needs { std.sys.Fs, std.os.Libc, ProfilePipe } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let path = "$root/profile.json"
+    let raw = "{\"port\":9090,\"workers\":4}"
+    match scenario {
+        .Exact | .Oversize => {
+            let size = if scenario == .Exact { 4096u64 } else { 4097u64 }
+            std.sys.write_text(path, "$raw${std.text.repeat(" ", size - raw.len())}")?
+        }
+        .InvalidUtf8 => std.sys.Fs.write(path, [255u8, 254u8])?
+        .Malformed => std.sys.write_text(path, "{\"port\":9090,\"workers\":do-not-print}")?
+        .Link => {
+            std.sys.write_text("$root/target", raw)?
+            std.sys.Fs.symlink("target", path)?
+        }
+        .Hardlink => {
+            std.sys.write_text("$root/target", raw)?
+            let parent = std.os.DirFd.open_dir_nofollow(root)?
+            defer std.os.DirFd.close_quiet(move parent)
+            parent.link_at_bytes("target", parent, "profile.json", 0)?
+        }
+        .Fifo => provide { std.mem.Arena } {
+            let _ = ProfilePipe.create(std.ffi.CStr.from_str(path)?, 384)?
+        }
+        .Directory => std.sys.Fs.create_dir_mode(path, 448)?
+    }
+}
+
+priv fn profile_refused(scenario: ProfileCase, stderr: [u8]) -> bool {
+    let message = if scenario == .Malformed {
+        "expected only integer port (1-65535) and workers (1-64)"
+    } else {
+        "check that the file exists and is a stable UTF-8 regular file, 1-4096 bytes, no links"
+    }
+    let error = match scenario {
+        .InvalidUtf8 => "std.Malformed"
+        .Link => "std.sys.IoError"
+        _ => "example.InvalidProfile"
+    }
+    stderr == std.bytes.of_str("profile.json: $message\nblood failure: $error\n")
+}
+
+pub fn profile_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc, ProfilePipe } {
+        let base = ".lab/profile-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        std.sys.Stdio.eprintln("evidence on failure: $base")
+        let renderer = std.sys.Fs.resolve(".lab/render")?
+        let declaration = "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:9090\\nworkers=4\\n\"}\n"
+        let passed = true
+        for scenario in [ProfileCase.Exact, .Oversize, .InvalidUtf8, .Malformed, .Link, .Hardlink, .Fifo, .Directory] {
+            let root = "$base/$scenario"
+            std.sys.Fs.create_dir_mode(root, 448)?
+            plant_profile(root, scenario)?
+            let cmd = std.sys.command(renderer)
+            cmd.cwd = std.sys.Fs.resolve(root)?
+            cmd.env = .Some([])
+            cmd.timeout_ns = 3000000000
+            let out = std.sys.run_bytes(cmd, 1024) catch {
+                e => {
+                    if e.kind != .TimedOut { fail e }
+                    std.sys.Stdio.eprintln("$scenario: renderer timed out")
+                    passed = false
+                    continue
+                }
+            }
+            let ok = if scenario == .Exact {
+                out.status == .Code(0) && out.stdout == std.bytes.of_str(declaration) && out.stderr.len() == 0
+            } else {
+                out.status == .Code(1) && out.stdout.len() == 0 && profile_refused(scenario, out.stderr)
+            }
+            let entries = if scenario == .Link || scenario == .Hardlink { 2u64 } else { 1u64 }
+            expect(std.sys.Fs.list(root)?.len() == entries, "$scenario: unexpected directory contents")?
+            if !ok || out.timed_out || out.truncated {
+                std.sys.Stdio.eprintln("$scenario: status=${out.status} timeout=${out.timed_out} truncated=${out.truncated} stdout_bytes=${out.stdout.len()} stderr_bytes=${out.stderr.len()}")
+                passed = false
+            }
+        }
+        let before = std.sys.Fs.lstat("$base/${ProfileCase.Exact}/profile.json")?
+        let other = std.sys.Fs.lstat("$base/${ProfileCase.Oversize}/profile.json")?
+        expect(!stable_profile(before, before.len - 1, before, before), "accepted a short read")?
+        expect(!stable_profile(before, before.len, other, before), "accepted changed file metadata")?
+        expect(!stable_profile(before, before.len, before, other), "accepted a changed path")?
+        expect(passed, "profile renderer contract")?
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.eprintln("profile: 4096 bytes rendered; oversize, invalid UTF-8, malformed, symlink, hardlink, FIFO and directory refused")
+    }
+}

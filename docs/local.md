@@ -4,7 +4,9 @@ Use the [macOS setup](../README.md#try-a-file-and-a-directory). Run commands fro
 the checkout root. Each simulated host is a private directory.
 
 The [renderer](../examples/src/render.blood) reads a [profile](../examples/profile.json)
-with two integers: `port` (1–65535) and `workers` (1–64). Preview the file declaration
+with two integers: `port` (1–65535) and `workers` (1–64). Use a regular UTF-8
+file of at most 4096 bytes, including whitespace. The renderer rejects symlinks,
+hard links and files that change during the read. Preview the file declaration
 with `(cd examples && blood --db ../.lab/example-store run render.main)`.
 The quickstart expects port 9090 and four workers. Use the sandbox below to try other values.
 
