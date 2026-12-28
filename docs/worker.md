@@ -140,6 +140,39 @@ build `.lab/setright` and run:
 .lab/exporter-unit offline
 ```
 
+## Schedule a disposable job
+
+The [timer planner](../examples/src/timer_policy.blood) accepts a logical job
+and a delay of 1–60 seconds, for example `{"job":"inventory","delay_seconds":1}`.
+Only the operator supplies the program name. The [trial](../examples/src/timer_lab.blood)
+maps `inventory` to a byte counter and `archive` to a file copier.
+
+From a disposable checkout with `.lab/setright` built, verify publication
+without contacting a service manager:
+
+```sh
+(cd examples && blood --db ../.lab/example-store build count_job.main -o ../.lab/count-job)
+(cd examples && blood --db ../.lab/example-store build copy_job.main -o ../.lab/copy-job)
+(cd examples && blood --db ../.lab/example-store build timer_lab.main -o ../.lab/timer-lab)
+chmod 700 .lab/count-job .lab/copy-job
+.lab/timer-lab offline
+```
+
+The resource CLI plans and applies each unit file, then repeats the operation.
+On hosted Linux, `publish JOB` returns a unit name stem and fingerprint.
+The trusted workflow passes that result to `activate JOB APPROVAL` in a
+separate process. The fingerprint binds both unit files, their paths, the
+program digest, runtime directory and job input. The lab automates approval.
+It assumes a trusted checkout, user manager and one writer through job exit.
+
+The trial refuses a previous program fingerprint and changes to either
+unit file or input. It checks the timer trigger, manager result and job
+receipt. Separate controls change the input after linking, discard start
+confirmation before a 30-second timer fires and supply empty input to the
+counter to trigger a failure. Cleanup unloads the units and removes their
+runtime links. The trial covers one-shot jobs only. It never enables a
+schedule at login or tests recovery after controller death.
+
 ## Check a transient systemd service
 
 The [systemd lab](../src/unit_lab.blood) requires a disposable GitHub-hosted
