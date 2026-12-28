@@ -1,0 +1,176 @@
+namespace example
+
+@derive(std.Json)
+struct SweepSample { round: u64, host: u64, arm: str, phase: str, ns: u64, auth: u64, sessions: u64 }
+
+priv fn sweep_arm(arm: str) -> bool {
+    arm == "setright" || arm == "ansible" || arm == "mitogen" || arm == "pyinfra"
+}
+
+priv fn summarize_sweeps(samples: Vec<SweepSample>) -> Vec<str> fails { Failed } {
+    if samples.len() != 500 {
+        fail Failed { reason: "expected 500 sweep samples, got ${samples.len()}" }
+    }
+    for i in 0u64..samples.len() {
+        let round = samples[i].round
+        let host = samples[i].host
+        let arm = samples[i].arm
+        let phase = samples[i].phase
+        if round != 1 && round != 2 { fail Failed { reason: "invalid round $round" } }
+        if host < 1 || host > 20 { fail Failed { reason: "invalid host $host" } }
+        if !sweep_arm(arm) { fail Failed { reason: "invalid arm $arm" } }
+        let regular = phase == "create" || phase == "repeat" || phase == "repair"
+        let install = phase == "install"
+        if !regular && !install { fail Failed { reason: "invalid phase $phase" } }
+        if install && (round != 1 || arm != "setright") {
+            fail Failed { reason: "unexpected install sample" }
+        }
+        if samples[i].ns == 0 || samples[i].ns > 120_000_000_000 {
+            fail Failed { reason: "invalid ns ${samples[i].ns}" }
+        }
+        if samples[i].sessions == 0 {
+            fail Failed { reason: "invalid sessions" }
+        }
+    }
+    for i in 0u64..samples.len() {
+        for j in i + 1..samples.len() {
+            if samples[i].round == samples[j].round && samples[i].host == samples[j].host &&
+                samples[i].arm == samples[j].arm && samples[i].phase == samples[j].phase {
+                fail Failed { reason: "duplicate sweep sample" }
+            }
+        }
+    }
+    let lines: Vec<str> = []
+    for arm in ["setright", "ansible", "mitogen", "pyinfra"] {
+        for phase in ["create", "repeat", "repair", "install"] {
+            if phase == "install" && arm != "setright" { continue }
+            for round in [1u64, 2] {
+                if phase == "install" && round != 1 { continue }
+                for prefix in [1u64, 5, 20] {
+                    let ns = 0u64
+                    let auth = 0u64
+                    let sessions = 0u64
+                    for i in 0u64..samples.len() {
+                        if samples[i].round == round && samples[i].host <= prefix &&
+                            samples[i].arm == arm && samples[i].phase == phase {
+                            ns += samples[i].ns
+                            auth += samples[i].auth
+                            sessions += samples[i].sessions
+                        }
+                    }
+                    lines.push("diagnostic only arm=$arm phase=$phase round=$round hosts=$prefix ns=$ns auth=$auth sessions=$sessions")
+                }
+            }
+        }
+    }
+    move lines
+}
+
+priv fn sweep_samples(install_ns: u64, install_auth: u64, standard_ns: u64, standard_auth: u64) -> Vec<SweepSample> {
+    let samples: Vec<SweepSample> = []
+    for round in [1u64, 2] {
+        for arm in ["setright", "ansible", "mitogen", "pyinfra"] {
+            for phase in ["create", "repeat", "repair"] {
+                for host in 1u64..21 {
+                    samples.push(SweepSample {
+                        round, host, arm: arm.clone(), phase: phase.clone(),
+                        ns: standard_ns, auth: standard_auth, sessions: 1
+                    })
+                }
+            }
+        }
+    }
+    for host in 1u64..21 {
+        samples.push(SweepSample {
+            round: 1, host, arm: "setright", phase: "install",
+            ns: install_ns, auth: install_auth, sessions: 1
+        })
+    }
+    move samples
+}
+
+test "sweeps report diagnostic prefix totals without a verdict" {
+    let lines = summarize_sweeps(sweep_samples(500, 0, 1000, 2))?
+    assert lines.len() == 75
+    assert lines[0] == "diagnostic only arm=setright phase=create round=1 hosts=1 ns=1000 auth=2 sessions=1"
+    assert lines[1] == "diagnostic only arm=setright phase=create round=1 hosts=5 ns=5000 auth=10 sessions=5"
+    assert lines[2] == "diagnostic only arm=setright phase=create round=1 hosts=20 ns=20000 auth=40 sessions=20"
+    let install = "diagnostic only arm=setright phase=install round=1 hosts=20 ns=10000 auth=0 sessions=20"
+    let found = false
+    for line in lines {
+        assert line.starts_with("diagnostic only ")
+        assert !line.contains("verdict") && !line.contains("winner")
+        if line == install { found = true }
+    }
+    assert found
+    let bounded = sweep_samples(120_000_000_000, 0, 1, 0)
+    assert summarize_sweeps(bounded)?.len() == 75
+}
+
+test "sweeps reject missing samples" {
+    let samples = sweep_samples(500, 0, 1000, 2)
+    let _ = samples.pop()?
+    let .Err(err) = try summarize_sweeps(samples) else { assert false; return }
+    assert err.reason.contains("expected 500 sweep samples")
+}
+
+test "sweeps reject duplicate samples" {
+    let samples = sweep_samples(500, 0, 1000, 2)
+    samples[1].host = 1
+    let .Err(err) = try summarize_sweeps(samples) else { assert false; return }
+    assert err.reason == "duplicate sweep sample"
+}
+
+test "sweeps reject zero durations and sessions but allow zero authentications" {
+    let zero_ns = sweep_samples(500, 0, 0, 2)
+    let .Err(ns_err) = try summarize_sweeps(zero_ns) else { assert false; return }
+    assert ns_err.reason == "invalid ns 0"
+    let zero_sessions = sweep_samples(500, 0, 1000, 2)
+    zero_sessions[0].sessions = 0
+    let .Err(session_err) = try summarize_sweeps(zero_sessions) else { assert false; return }
+    assert session_err.reason == "invalid sessions"
+    let zero_auth = sweep_samples(500, 0, 1000, 0)
+    assert summarize_sweeps(zero_auth)?.len() == 75
+}
+
+test "sweeps reject invalid domains and bounds" {
+    let bad_round = sweep_samples(500, 0, 1000, 2)
+    bad_round[0].round = 3
+    let .Err(round_err) = try summarize_sweeps(bad_round) else { assert false; return }
+    assert round_err.reason == "invalid round 3"
+
+    let bad_host = sweep_samples(500, 0, 1000, 2)
+    bad_host[0].host = 0
+    let .Err(host_err) = try summarize_sweeps(bad_host) else { assert false; return }
+    assert host_err.reason == "invalid host 0"
+
+    let bad_host_high = sweep_samples(500, 0, 1000, 2)
+    bad_host_high[0].host = 21
+    let .Err(host_high_err) = try summarize_sweeps(bad_host_high) else { assert false; return }
+    assert host_high_err.reason == "invalid host 21"
+
+    let bad_arm = sweep_samples(500, 0, 1000, 2)
+    bad_arm[0].arm = "manual"
+    let .Err(arm_err) = try summarize_sweeps(bad_arm) else { assert false; return }
+    assert arm_err.reason == "invalid arm manual"
+
+    let bad_phase = sweep_samples(500, 0, 1000, 2)
+    bad_phase[0].phase = "update"
+    let .Err(phase_err) = try summarize_sweeps(bad_phase) else { assert false; return }
+    assert phase_err.reason == "invalid phase update"
+
+    let bad_install_arm = sweep_samples(500, 0, 1000, 2)
+    bad_install_arm[480].arm = "ansible"
+    let .Err(install_arm_err) = try summarize_sweeps(bad_install_arm) else { assert false; return }
+    assert install_arm_err.reason == "unexpected install sample"
+
+    let bad_install_round = sweep_samples(500, 0, 1000, 2)
+    bad_install_round[480].round = 2
+    let .Err(install_round_err) = try summarize_sweeps(bad_install_round) else { assert false; return }
+    assert install_round_err.reason == "unexpected install sample"
+
+    let bad_ns = sweep_samples(500, 0, 1000, 2)
+    bad_ns[0].ns = 120_000_000_001
+    let .Err(ns_err) = try summarize_sweeps(bad_ns) else { assert false; return }
+    assert ns_err.reason == "invalid ns 120000000001"
+}
