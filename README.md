@@ -187,6 +187,23 @@ It checks isolation, ownership, permissions, unchanged repeat applies and
 refusal of a wrong host key, stale plan, foreign approval or modified runner.
 This lab measures neither network latency nor fleet throughput.
 
+## Recover a supervised worker over SSH
+
+The [service lab](src/service_lab.blood) uses the same two disposable SSH
+targets. It keeps a supervisor open through a dedicated SSH session. Closing
+its input stops the worker. The [service controller](src/service.blood)
+installs into fresh private directories and checks both executables before
+each apply. Inside this fixture, `.lab/service apply one 18080 1` explicitly
+authorizes configuration and restart. File approvals cannot start a service.
+
+The [TCP witness](worker/src/witness.blood) runs through Docker and reads
+the worker's loaded configuration. The lab compares both ports, disk bytes
+and numbered restart receipts after each interruption. A retry can finish
+publication or restoration. An unconfirmed restart requires review, even
+when the port responds. A verified rollback also blocks further changes.
+Inspect the evidence before discarding the fixture. This experiment assumes
+one writer and a trusted target. It does not manage systemd or launchd.
+
 ## Agent commands
 
 Build with `blood --db .lab/store build agent.main -o .lab/setright`.

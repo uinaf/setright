@@ -1,0 +1,58 @@
+namespace worker
+
+fn witness.port(args: Vec<str>) -> u16 fails { Rejected } {
+    if args.len() != 1 { fail Rejected { reason: "expected one port" } }
+    let parsed: Option<u64> = try std.num.parse_u64(args[0])
+    let .Some(n) = parsed else { fail Rejected { reason: "invalid port" } }
+    if n < 1024 || n > 65535 || args[0] != "$n" {
+        fail Rejected { reason: "expected unprivileged decimal port" }
+    }
+    n.to_u16()
+}
+
+fn witness.read(port: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected } {
+    let deadline = std.sys.Clock.now() + 500_000_000
+    let timeout = std.os.Timespec { sec: 0i64, nsec: 500_000_000i64 }
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout)) catch {
+        e => {
+            if e.kind != (.Other { code: std.os.ECONNREFUSED }) { fail e }
+            return std.sys.Stdio.write_out("refused\n")?
+        }
+    }
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    let bytes = std.bytes.Bytes.with_capacity(129)
+    while std.sys.Clock.now() < deadline {
+        let count = std.sys.Net.recv_upto(socket, mut bytes, 129 - bytes.len()) catch {
+            e => {
+                if e.kind != .WouldBlock { fail e }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        if bytes.len() > 128 { fail Rejected { reason: "response exceeds 128 bytes" } }
+        if count == 0 {
+            let refused: [u8] = "refused\n"
+            if bytes.view_of() == refused { fail Rejected { reason: "ambiguous response" } }
+            return std.sys.Stdio.write_out(bytes.view_of())?
+        }
+    }
+    fail Rejected { reason: "response deadline exceeded" }
+}
+
+pub fn witness.main() fails { std.sys.IoError, Rejected } {
+    provide { std.sys.Host } {
+        witness.read(witness.port(std.os.args())?)?
+    }
+}
+
+test "witness accepts one unprivileged decimal port" {
+    assert witness.port(["1024"])? == 1024
+    assert witness.port(["65535"])? == 65535
+    let invalid: Vec<Vec<str>> = [[], ["1024", "1025"], ["1023"], ["65536"], ["+1024"], ["01024"], ["1024\n"]]
+    for args in invalid {
+        let parsed: Option<u16> = try witness.port(args)
+        assert parsed is .None
+    }
+}
