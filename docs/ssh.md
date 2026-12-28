@@ -8,7 +8,7 @@ before you prepare the fixture. Malformed arguments also return usage.
 ## Distribute a native runner over SSH
 
 The [SSH lab](../.github/workflows/verify.yml) runs on a disposable Ubuntu 24.04
-runner. It starts [six Linux containers](../.github/ssh/Dockerfile) with separate
+runner. It starts [seven Linux containers](../.github/ssh/Dockerfile) with separate
 host keys. All publish SSH only on loopback. The targets need OpenSSH with
 SFTP, a shell, coreutils and a compatible Linux runtime. They need no Blood
 compiler. Use only disposable targets with a trusted home directory and one writer.
@@ -61,6 +61,13 @@ Its interruption trial kills the controller after the remote runner confirms
 publication but before the caller receives a reply. The lab audits the result
 and checks that a fresh plan leaves disk unchanged. This cut happens after the
 SSH session closes. It does not simulate a network partition.
+
+A [separate trial](../examples/src/ssh_runner_lab.blood) kills the runner
+inside an active SSH command, just after the first file rename. Only `shoal`
+gets the [test runner](../src/ssh_runner_cut.blood). The controller reports
+`incomplete` and asks for review. The lab checks the partial result through
+Docker, rejects the stale approval and creates only the missing directory
+with fresh approval. This checks process death, not power loss.
 
 Install creates `setright` in the `tester` account's home, copies `.lab/batch`
 and each slot's declaration, then compares SHA-256 digests. Use a fresh target for
