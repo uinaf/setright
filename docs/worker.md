@@ -205,8 +205,14 @@ receipts. It stops the timer while leaving the job available, waits past
 the next interval and checks both receipts again. If the stop confirmation
 misses the third deadline, the trial fails as inconclusive. A third receipt
 after a confirmed stop fails the cancellation check.
-The trial never enables a schedule at login or tests recovery
-after controller death.
+
+For `survive`, the controller kills itself with `SIGKILL` after starting a
+five-second timer. The parent must observe a waiting timer and no receipt
+after the child dies. It checks the trigger time and receipt, then tries a
+cleanup approval for a different invocation. Both units must remain active
+until the parent supplies approval for the observed invocation. The parent
+checks that cleanup preserves the receipt. This covers a disposable user
+manager in one login session. Login enablement and reboot remain untested.
 
 ## Check a transient systemd service
 
