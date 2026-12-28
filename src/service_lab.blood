@@ -1,0 +1,174 @@
+namespace lab
+
+pub fn service_cut.main() fails { std.sys.IoError, Rejected } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        require(args.len() == 1, "expected crash point")?
+        let cut = args[0]
+        let rollback = cut == "after-restoring"
+        require(rollback || cut == "after-publish" || cut == "after-restart" || cut == "after-verified", "invalid cut")?
+        let out = worker_exec(".lab/worker-writer", ["service", if rollback { "18080" } else { "19090" },
+            if rollback { "1" } else { "4" }, if rollback { "verify" } else { "normal" }, cut.clone()], 12000000000)?
+        require(out.status == .Signal(9) && out.stdout.len() == 0 && out.stderr.len() == 0, "expected writer death")?
+        std.sys.Stdio.write_out("SIGKILL $cut\n")?
+    }
+}
+
+priv fn service_cli(host: Endpoint, action: str, expected: str, next: PlanNext)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected, std.Malformed } {
+    let args: Vec<str> = if action == "install" { ["install", host.name.clone()] }
+        else if action == "old" { ["apply", host.name.clone(), "18080", "1"] }
+        else { ["apply", host.name.clone(), "19090", "4"] }
+    let out = worker_exec(".lab/service", args, 45000000000)?
+    require(out.status == .Code(0) && out.stderr.len() == 0, "service command failed")?
+    let actual = std.text.from_utf8(out.stdout)?
+    let want = ServiceReply { result: expected.clone(), next }
+    require(actual == "${std.json.encode(want)}\n", "${host.name} $action expected $expected got $actual")?
+    std.sys.Stdio.write_out("${host.name} $action: $expected\n")?
+}
+
+priv fn independent(host: Endpoint, args: Vec<str>) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected, std.Malformed } {
+    let argv: Vec<str> = ["exec", "-u", "tester", "-w", "/home/tester", "setright-${host.name}"]
+    for arg in args { argv.push(arg.clone()) }
+    let out = worker_exec("/usr/bin/docker", argv, 5000000000)?
+    require(out.status == .Code(0) && out.stderr.len() == 0, "docker observation failed: ${args[0]}")?
+    std.text.from_utf8(out.stdout)?
+}
+
+priv fn ports_match(host: Endpoint, a: str, b: str)
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected, std.Malformed } {
+    let left = independent(host, ["/tmp/witness", "18080"])?
+    let right = independent(host, ["/tmp/witness", "19090"])?
+    require(left == a && right == b, "loaded generation mismatch")?
+}
+
+priv fn service_disk(host: Endpoint, disk: str, attempts: str, phase: WorkerPhase)
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected, std.Malformed } {
+    require(independent(host, ["cat", "service/worker.conf"])? == disk, "service bytes")?
+    require(independent(host, ["cat", "service/manager/attempts"])? == attempts, "unexpected restart count")?
+    let last = ""
+    for i in 0u64..attempts.len() {
+        let receipt = independent(host, ["cat", "service/manager/receipt-$i"])?
+        let action = if host.name == "one" && i == 2 { "verify " } else { "restart " }
+        require(receipt.starts_with(action) && receipt != last, "unexpected restart receipt")?
+        last = receipt.clone()
+    }
+    require(independent(host, ["cat", "service/manager/request"])? == last &&
+        independent(host, ["cat", "service/manager/reply"])? == "$last ok", "missing restart acknowledgement")?
+    let raw = independent(host, ["cat", "service-control/state"])?
+    let decoded: Option<WorkerState> = try std.json.decode(raw)
+    let .Some(s) = decoded else { fail Rejected { reason: "invalid state" } }
+    require(s.phase == phase, "unexpected service phase")?
+    if phase == .Restoring || phase == .Review { require(s.cause == .Verification, "expected health failure")? }
+    if phase == .Review { require(s.recovery == .RolledBack, "missing rollback record")? }
+}
+
+priv fn cut_service(host: Endpoint, point: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Rejected, Transport } {
+    verify_service(host, ["worker", "worker-writer", "service-cut"])?
+    require(ssh(host, "exec .lab/service-cut $point")? == "SIGKILL $point\n", "missing kill evidence")?
+    std.sys.Stdio.write_out("${host.name}: SIGKILL $point\n")?
+}
+
+priv fn service_cases(host: Endpoint) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected, std.Malformed, Transport } {
+    let old = "listen=127.0.0.1:18080\nworkers=1\n"
+    let new = "listen=127.0.0.1:19090\nworkers=4\n"
+    let off = "refused\n"
+    service_cli(host, "old", "applied", .done)?
+    service_cli(host, "old", "current", .done)?
+    service_disk(host, old, "r", .Verified)?
+    ports_match(host, old, off)?
+    if host.name == "one" {
+        cut_service(host, "after-publish")?
+        service_disk(host, new, "r", .Prepared)?
+        ports_match(host, old, off)?
+        let rejected = false
+        ports_match(host, off, new) catch {
+            Rejected { reason } => { require(reason == "loaded generation mismatch", reason)?; rejected = true }
+            _ => ?
+        }
+        require(rejected, "stale worker passed verification")?
+        std.sys.Stdio.write_out("one: stale consumer rejected despite current disk\n")?
+        service_cli(host, "new", "applied", .done)?
+        service_disk(host, new, "rr", .Verified)?
+        ports_match(host, off, new)?
+        service_cli(host, "new", "current", .done)?
+        service_disk(host, new, "rr", .Verified)?
+        cut_service(host, "after-restoring")?
+        service_disk(host, old, "rrr", .Restoring)?
+        ports_match(host, "${old}extra\n", off)?
+        service_cli(host, "old", "rolled_back", .review)?
+        service_cli(host, "old", "review", .review)?
+        service_cli(host, "new", "review", .review)?
+        service_disk(host, new, "rrrr", .Review)?
+        ports_match(host, off, new)?
+        std.sys.Stdio.write_out("one: health failure and rollback verified; four restarts; both retries blocked\n")?
+    } else {
+        cut_service(host, "after-verified")?
+        service_cli(host, "new", "current", .done)?
+        service_disk(host, new, "rr", .Verified)?
+        ports_match(host, off, new)?
+        service_cli(host, "old", "applied", .done)?
+        service_disk(host, old, "rrr", .Verified)?
+        ports_match(host, old, off)?
+        cut_service(host, "after-restart")?
+        service_cli(host, "old", "unconfirmed", .review)?
+        service_cli(host, "new", "unconfirmed", .review)?
+        service_disk(host, new, "rrrr", .Starting)?
+        ports_match(host, off, new)?
+        std.sys.Stdio.write_out("two: lost verified reply needed no restart; unconfirmed restart blocked both retries\n")?
+    }
+}
+
+priv fn service_trial(host: Endpoint) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected, std.Malformed, Transport } {
+    service_cli(host, "install", "installed", .done)?
+    for program in ["worker-writer", "service-cut"] { upload(host, ".lab/$program", ".lab/$program")? }
+    require(ssh(host, "chmod 700 .lab/worker-writer .lab/service-cut")? == "", "cut permissions")?
+    verify_service(host, ["worker", "service-agent"])?
+    ports_match(host, "refused\n", "refused\n")?
+    let cmd = std.sys.command("/usr/bin/ssh")
+    cmd.args = remote_args(host)
+    cmd.args.push("tester@127.0.0.1")
+    cmd.args.push("exec .lab/worker supervise service")
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    let manager = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    errdefer manager.abort()
+    let ready = std.bytes.Bytes.with_capacity(1)
+    require(manager.read_stdout_within(mut ready, 15000000000)? == 1 && ready.to_str()? == "R", "SSH supervisor readiness")?
+    service_cases(host)?
+    manager.close_stdin()
+    require(manager.wait_within(5000000000)? == .Some(.Code(0)), "SSH supervisor exit")?
+    move manager
+}
+
+priv fn service_check(name: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected, std.Malformed, Transport } {
+    let host = service_host(name)?
+    let manager = service_trial(host)?
+    require(manager.wait()? == .Code(0), "manager exit")?
+    ports_match(host, "refused\n", "refused\n")?
+    std.sys.Stdio.write_out("$name: supervisor exited; both ports refused\n")?
+}
+
+pub fn service_lab.main() fails { std.sys.IoError, Rejected, std.Malformed, Transport } {
+    provide { std.sys.Host } {
+        for name in ["one", "two"] {
+            service_check(name) catch {
+                Rejected { reason } => {
+                    std.sys.Stdio.eprintln("$name: $reason")
+                    fail Rejected { reason }
+                }
+                _ => ?
+            }
+        }
+        let first = service_host("one")?
+        service_disk(first, "listen=127.0.0.1:19090\nworkers=4\n", "rrrr", .Review)?
+        ports_match(first, "refused\n", "refused\n")?
+        std.sys.Stdio.write_out("one: rollback evidence intact after second host trial\n")?
+    }
+}

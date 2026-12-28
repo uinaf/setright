@@ -1,0 +1,86 @@
+namespace lab
+
+@derive(std.Json)
+struct ServiceReply { version: u64 = 1, result: str, next: PlanNext = .review }
+
+pub fn service_agent.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        require(args.len() == 2, "expected port and count")?
+        let profile = worker_profile(args[0], args[1])?
+        let result = reconcile_worker(WorkerRequest { root: "service", want: profile, fault: "normal", cut: "" })?
+        std.sys.Stdio.write_out("$result\n")?
+    }
+}
+
+fn service_host(name: str) -> Endpoint needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let .Some(port) = ssh_port(name)? else { fail Rejected { reason: "invalid endpoint" } }
+    Endpoint { name: name.clone(), port, runner: "", pins: "" }
+}
+
+fn verify_service(host: Endpoint, programs: Vec<str>) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Transport, Rejected } {
+    let command = "sha256sum"
+    let expected = ""
+    for file in programs {
+        require(batch_slot(file), "invalid program name")?
+        let path = ".lab/$file"
+        let bytes = std.sys.Fs.read(path)?
+        command.push(" $path")
+        expected.push("${digest(bytes.view_of())}  $path\n")
+    }
+    require(ssh(host, command)? == expected, "service runner mismatch")?
+}
+
+priv fn service_command(args: Vec<str>) -> ServiceReply needs { std.sys.Fs, std.sys.Process }
+    fails { Transport, Rejected, std.sys.IoError, std.Malformed } {
+    let install = args.len() == 2 && args[0] == "install"
+    let apply = args.len() == 4 && args[0] == "apply"
+    if (!install && !apply) || !batch_slot(args[1]) { return ServiceReply { result: "invalid_input", next: .help } }
+    let programs: Vec<str> = ["worker", "service-agent"]
+    if install {
+        let host = service_host(args[1])?
+        require(ssh(host, "mkdir -m 700 .lab service service-control")? == "", "service setup")?
+        for program in programs { upload(host, ".lab/$program", ".lab/$program")? }
+        verify_service(host, programs)?
+        require(ssh(host, "chmod 700 .lab/worker .lab/service-agent")? == "", "service permissions")?
+        return ServiceReply { result: "installed", next: .done }
+    }
+    let profile = worker_profile(args[2], args[3]) catch {
+        Rejected { .. } => return ServiceReply { result: "invalid_input", next: .help }
+    }
+    let host = service_host(args[1])?
+    verify_service(host, programs)?
+    let text = ssh(host, "exec .lab/service-agent ${profile.port} ${profile.workers}")?
+    match text {
+        "current\n" => ServiceReply { result: "current", next: .done }
+        "applied\n" => ServiceReply { result: "applied", next: .done }
+        "rolled_back\n" => ServiceReply { result: "rolled_back" }
+        "restore_failed\n" => ServiceReply { result: "restore_failed" }
+        "no_previous\n" => ServiceReply { result: "no_previous" }
+        "unconfirmed\n" => ServiceReply { result: "unconfirmed" }
+        "changed_intent\n" => ServiceReply { result: "changed_intent" }
+        "review\n" => ServiceReply { result: "review" }
+        _ => fail Transport {}
+    }
+}
+
+pub fn service.main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let reply = service_command(std.os.args()) catch {
+            Transport { .. } => ServiceReply { result: "incomplete" }
+            Rejected { .. } => ServiceReply { result: "refused" }
+            std.sys.IoError { .. } => ServiceReply { result: "io_error" }
+            std.Malformed { .. } => ServiceReply { result: "invalid_input", next: .help }
+        }
+        std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
+    }
+}
+
+test "service convergence is explicit and separate from file approvals" {
+    provide { std.sys.Host } {
+        assert service_command(["apply", "one", "--plan", digest("test")])?.next == .help
+        assert service_command(["install", "one;two"])?.next == .help
+        assert service_command(["apply", "one", "18080", "1", "skip"])?.next == .help
+    }
+}
