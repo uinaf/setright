@@ -13,6 +13,20 @@ blood --db .lab/store build worker_lab.main -o .lab/worker-lab
 .lab/worker-lab smoke > .lab/smoke.jsonl
 ```
 
+The [recovery policy](../src/service_recovery.blood) also drives a
+[catalog reload](../src/catalog_lab.blood). The catalog keeps its region in
+memory and answers a separate read request. The lab compares that answer
+with the file, saved progress and reload count. It checks a stale response,
+failed restoration and an acknowledgement discarded after reload.
+
+```sh
+blood --db .lab/store build catalog_process.main -o .lab/catalog-process
+blood --db .lab/store run catalog_lab.main
+```
+
+On failure, preserve the printed `.lab/catalog-*` directory. A `Starting` or
+`Returning` record blocks both generations until an operator reviews it.
+
 Read `interrupt` and `lost` in `.lab/smoke.jsonl`. After the writer dies, disk contains
 the new port but the worker still reports `workers=1` on the old port. A new writer
 reads the pending change, restarts the worker and loses its reply. The next run must

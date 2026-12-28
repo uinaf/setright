@@ -48,6 +48,12 @@ priv fn worker_write(req: WorkerRequest, path: str, text: str, label: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     worker_cut(req, "before-$label")?
+    durable_text(path, text)?
+    worker_cut(req, "after-$label")?
+    require(worker_read(path)? == text, "worker write mismatch")?
+}
+
+fn durable_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let staged = std.sys.AtomicFile.create(path, 384)?
     let bytes = std.bytes.of_str(text)
     let error: Option<std.sys.IoError> = try {
@@ -59,8 +65,6 @@ priv fn worker_write(req: WorkerRequest, path: str, text: str, label: str)
         .None => {}
     }
     std.sys.AtomicFile.commit_durable(move staged, .Stable)?
-    worker_cut(req, "after-$label")?
-    require(worker_read(path)? == text, "worker write mismatch")?
 }
 
 fn worker_save(req: WorkerRequest, s: WorkerState, label: str)
@@ -133,25 +137,41 @@ priv fn worker_restart(req: WorkerRequest, restoring: bool) -> bool
     out.status == .Code(0) && answer == "$token ok" && out.stdout.len() == 0 && out.stderr.len() == 0
 }
 
-priv fn worker_restore(req: WorkerRequest, state: WorkerState) -> str
-    needs { std.sys.Process, std.sys.Fs, std.os.Libc, WorkerManager }
-    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
-    let s = state
-    let .Some(old) = s.previous else {
-        s.phase = .Review
-        s.recovery = .NoPrevious
-        worker_save(req, s, "review")?
-        return "no_previous"
+priv layer SupervisedWorker(req: WorkerRequest, state: WorkerState): ServiceTarget
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, WorkerManager } {
+    fn record(phase: ServicePhase, cause: ServiceFailure, recovery: ServiceRecovery)
+        fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        let s = state
+        s.phase = phase
+        s.cause = cause
+        s.recovery = recovery
+        let label = match phase {
+            .Prepared => "intent"
+            .Starting => "starting"
+            .Verified => "verified"
+            .Restoring => "restoring"
+            .Returning => "returning"
+            .Review => "review"
+        }
+        worker_save(req, s, label)?
     }
-    worker_publish(req, old, "restore-")?
-    s.phase = .Returning
-    worker_save(req, s, "returning")?
-    let other: Option<WorkerProfile> = if old.port == s.target.port { s.retired } else { .Some(s.target) }
-    let restored = WorkerManager.restart(req, .Some(old))? && worker_matches(req.root, old, other, false)?
-    s.phase = .Review
-    s.recovery = if restored { .RolledBack } else { .RestoreFailed }
-    worker_save(req, s, "review")?
-    if restored { "rolled_back" } else { "restore_failed" }
+
+    fn publish(previous: bool) fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        if !previous { return worker_publish(req, state.target, "")? }
+        let .Some(old) = state.previous else { fail Rejected { reason: "missing previous profile" } }
+        worker_publish(req, old, "restore-")?
+    }
+
+    fn activate(previous: bool) -> bool fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        WorkerManager.restart(req, if previous { state.previous } else { .None })?
+    }
+
+    fn healthy(previous: bool, inspecting: bool) -> bool fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        if !previous { return worker_matches(req.root, state.target, state.retired, inspecting)? }
+        let .Some(old) = state.previous else { fail Rejected { reason: "missing previous profile" } }
+        let other: Option<WorkerProfile> = if old.port == state.target.port { state.retired } else { .Some(state.target) }
+        worker_matches(req.root, old, other, inspecting)?
+    }
 }
 
 fn reconcile_worker(req: WorkerRequest) -> str
@@ -245,38 +265,17 @@ priv fn converge_locked(req: WorkerRequest, saved: Option<WorkerState>) -> str
     needs { std.sys.Process, std.sys.Fs, std.os.Libc, WorkerManager }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     let s = WorkerState { phase: .Prepared, target: req.want, previous: .None }
+    let plan = worker_plan(saved, req.want)
     if saved is .Some(record) {
-        match worker_plan(saved, req.want) {
-            .Unconfirmed => return "unconfirmed"
-            .Blocked => return "review"
-            .Changed => return "changed_intent"
-            .Restore => return worker_restore(req, record)?
-            .Publish => s = record
-            .Inspect => {
-                if worker_matches(req.root, req.want, record.retired, true)? { return "current" }
-                s.previous = .Some(record.target)
-                s.retired = record.retired
-            }
-            .Begin => {
-                s.previous = .Some(record.target)
-                s.retired = if record.target.port == req.want.port { record.retired } else { s.previous }
-            }
-        }
+        if record.phase == .Verified {
+            if record.cause != .None || record.recovery != .None { return "review" }
+            s.previous = .Some(record.target)
+            s.retired = if record.target.port == req.want.port { record.retired } else { s.previous }
+        } else { s = record }
     }
-    if saved != .Some(s) { worker_save(req, s, "intent")? }
-    worker_publish(req, req.want, "")?
-    s.phase = .Starting
-    worker_save(req, s, "starting")?
-    if !WorkerManager.restart(req, .None)? { s.cause = .Activation }
-    else if !worker_matches(req.root, s.target, s.retired, false)? { s.cause = .Verification }
-    else {
-        s.phase = .Verified
-        worker_save(req, s, "verified")?
-        return "applied"
+    provide { SupervisedWorker(req, s) } {
+        service_locked(plan, s.previous is .Some(_), s.cause)?
     }
-    s.phase = .Restoring
-    worker_save(req, s, "restoring")?
-    worker_restore(req, s)?
 }
 
 pub fn worker_writer.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {

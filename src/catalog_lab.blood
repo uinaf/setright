@@ -1,0 +1,145 @@
+namespace lab
+
+@derive(std.Json, Eq)
+priv struct CatalogState {
+    phase: ServicePhase, target: str, previous: str,
+    cause: ServiceFailure = .None, recovery: ServiceRecovery = .None
+}
+
+priv fn catalog_state(root: str) -> Option<CatalogState>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let file = "$root/progress"
+    if resource_entry(file)? is .None { return .None }
+    let raw = resource_text(file, .Record)?
+    let decoded: Option<CatalogState> = try std.json.decode(raw)
+    let .Some(s) = move decoded else { fail Rejected { reason: "bad catalog record" } }
+    require(std.json.encode(s) == raw && (s.target == "north" || s.target == "south") &&
+        (s.previous == "" || s.previous == "north" || s.previous == "south"), "invalid catalog state")?
+    .Some(move s)
+}
+
+priv layer Catalog(root: str, state: CatalogState, fault: str): ServiceTarget
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    fn record(phase: ServicePhase, cause: ServiceFailure, recovery: ServiceRecovery)
+        fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        let next = CatalogState { phase, target: state.target.clone(), previous: state.previous.clone(), cause, recovery }
+        durable_text("$root/progress", std.json.encode(next))?
+        require(catalog_state(root)? == .Some(next), "catalog progress mismatch")?
+    }
+
+    fn publish(previous: bool) fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        durable_text("$root/catalog.txt", if previous { state.previous } else { state.target })?
+    }
+
+    fn activate(previous: bool) -> bool fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        let action = if previous && fault == "restore" { "reject" }
+            else if !previous && fault == "stale" { "skip" } else { "reload" }
+        let answer = catalog_call(root, action)?
+        if fault == "lost" { fail Rejected { reason: "discarded acknowledgement" } }
+        require(answer == "ok" || answer == "failed", "unexpected reload reply")?
+        answer == "ok"
+    }
+
+    fn healthy(previous: bool, inspecting: bool) -> bool fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+        let expected = if previous { state.previous } else { state.target }
+        let loaded = catalog_call(root, "read")?
+        resource_text("$root/catalog.txt", .Record)? == expected && loaded == expected &&
+            (inspecting || previous || fault != "restore")
+    }
+}
+
+priv fn load_catalog(root: str, want: str, fault: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let lock = lock_root(root)?
+    defer std.sys.close_quiet(move lock)
+    let saved = catalog_state(root)?
+    let state = CatalogState { phase: .Prepared, target: want.clone(), previous: "" }
+    let plan = service_plan(.None, false)
+    if saved is .Some(s) {
+        plan = service_plan(.Some(s.phase), s.target == want)
+        if s.phase == .Verified {
+            require(s.cause == .None && s.recovery == .None, "inconsistent verified catalog")?
+            state.previous = s.target.clone()
+        } else { state = s.clone() }
+    }
+    provide { Catalog(root, state, fault) } {
+        service_locked(plan, state.previous != "", state.cause)?
+    }
+}
+
+priv fn catalog_trial(root: str, fault: str) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.write_text("$root/attempts", "")?
+    let cmd = std.sys.command(".lab/catalog-process")
+    cmd.args = [root.clone()]
+    cmd.env = .Some([])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    errdefer child.abort()
+    let ready = std.bytes.Bytes.with_capacity(1)
+    require(child.read_stdout_within(mut ready, 2_000_000_000)? == 1 && ready.to_str()? == "R", "catalog readiness")?
+    require(load_catalog(root, "north", "")? == "applied", "initial catalog")?
+    let before = std.sys.Fs.lstat("$root/progress")?
+    require(load_catalog(root, "north", "")? == "current" && std.sys.Fs.lstat("$root/progress")? == before &&
+        std.sys.Fs.read_text("$root/attempts")? == "r", "repeat reloaded catalog")?
+    let result = load_catalog(root, "south", fault) catch {
+        Rejected { reason } => {
+            require(fault == "lost" && reason == "discarded acknowledgement", reason)?
+            "lost"
+        }
+        _ => ?
+    }
+    let expected = CatalogState { phase: .Verified, target: "south", previous: "north" }
+    let attempts = "rr"
+    let disk = "south"
+    let loaded = "south"
+    match fault {
+        "lost" => {
+            require(result == "lost", "expected lost acknowledgement")?
+            expected.phase = .Starting
+        }
+        "stale" | "restore" => {
+            let stale = fault == "stale"
+            require(result == (if stale { "rolled_back" } else { "restore_failed" }), "catalog rollback verdict")?
+            expected.phase = .Review
+            expected.cause = .Verification
+            expected.recovery = if stale { .RolledBack } else { .RestoreFailed }
+            attempts = "rrr"
+            disk = "north"
+            if stale { loaded = "north" }
+        }
+        _ => require(result == "applied", "catalog reload failed")?
+    }
+    let progress = std.sys.Fs.lstat("$root/progress")?
+    let file = std.sys.Fs.lstat("$root/catalog.txt")?
+    if fault != "" {
+        for request in ["north", "south"] {
+            let stop = if fault == "lost" { "unconfirmed" } else { "review" }
+            require(load_catalog(root, request, "")? == stop, "catalog retry not blocked")?
+        }
+    }
+    require(catalog_state(root)? == .Some(expected) && std.sys.Fs.lstat("$root/progress")? == progress &&
+        std.sys.Fs.lstat("$root/catalog.txt")? == file && std.sys.Fs.read_text("$root/catalog.txt")? == disk &&
+        catalog_call(root, "read")? == loaded && std.sys.Fs.read_text("$root/attempts")? == attempts,
+        "catalog disk, loaded data, receipt or progress mismatch")?
+    require(catalog_call(root, "stop")? == "ok", "catalog stop")?
+    require(child.wait_within(2_000_000_000)? == .Some(.Code(0)), "catalog exit")?
+    move child
+}
+
+pub fn catalog_lab.main() fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        for fault in ["", "stale", "restore", "lost"] {
+            let root = ".lab/catalog-${std.sys.Process.pid()}-$fault"
+            std.sys.Stdio.eprintln("catalog evidence on failure: $root")
+            let child = catalog_trial(root, fault)?
+            require(child.wait()? == .Code(0), "catalog reap")?
+            std.sys.Fs.remove_tree(root)?
+        }
+        std.sys.Stdio.write_out("catalog reload, no-op, stale acknowledgement, failed restoration and lost reply verified\n")?
+    }
+}
