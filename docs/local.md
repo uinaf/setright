@@ -69,6 +69,13 @@ separately. A malformed file can pass file verification while the collector
 reports `node_textfile_scrape_error 1`. The trial repairs the file, checks
 the new sample and confirms the listener closed.
 
+The [switch trial](../examples/src/exporter_switch.blood) stages two pinned
+node_exporter releases in a separate private root. It activates 1.12.1,
+discards the apply reply for 1.13.1, inspects the result and switches back
+to 1.12.1. Each time, the lab checks the link, binary bytes and version,
+then starts a fresh process through `live` and scrapes the sample.
+Switching the link leaves any already running process alone.
+
 ## Try a role on two local hosts
 
 The [role example](../examples/src/role.blood) uses two disposable directories as hosts.

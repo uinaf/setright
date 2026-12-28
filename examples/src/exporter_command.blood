@@ -1,0 +1,112 @@
+namespace example
+
+@derive(Copy, Eq, std.Show)
+enum ExporterStep { Preview, Apply, Discard, Inspect, Repeat }
+
+@derive(std.Json)
+priv struct ExporterCommandReply {
+    version: u64, result: str, next: str, cause: str, attempts: u64, observed: str
+}
+
+priv fn exporter_command_expected(step: ExporterStep) -> (str, str, u64) {
+    match step {
+        .Preview => ("change_required", "apply", 0u64)
+        .Apply | .Discard => ("applied", "done", 2u64)
+        .Inspect => ("verified", "check", 0u64)
+        .Repeat => ("current", "done", 0u64)
+    }
+}
+
+priv fn judge_exporter_command(reply: ExporterCommandReply, observed: str, step: ExporterStep)
+    fails { Failed } {
+    let (result, next, attempts) = exporter_command_expected(step)
+    expect(reply.version == 1 && reply.result == result && reply.next == next &&
+        reply.cause == "none" && reply.attempts == attempts && reply.observed == observed,
+        "$step: expected $result cause=none next=$next attempts=$attempts observed=$observed")?
+}
+
+priv fn exporter_command_reply(raw: str, observed: str, step: ExporterStep)
+    -> ExporterCommandReply fails { Failed } {
+    let decoded: Option<ExporterCommandReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Failed { reason: "$step: invalid executable reply" } }
+    judge_exporter_command(reply, observed, step)?
+    move reply
+}
+
+fn exporter_command(root: str, target: str, observed: str, step: ExporterStep)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command(".lab/setright")
+    if step == .Inspect {
+        cmd.args = ["inspect", root.clone()]
+    } else if step == .Preview {
+        cmd.args = ["check", root.clone(), target.clone()]
+    } else {
+        cmd.args = ["apply", root.clone(), target.clone()]
+    }
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    if step == .Discard { cmd.stdout = .Null }
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0,
+        "$step: CLI transport status=${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr_bytes=${out.stderr.len()}")?
+    if step == .Discard {
+        expect(out.stdout.len() == 0, "$step: discarded reply exposed output")?
+        return
+    }
+    let text = std.text.from_utf8(out.stdout)?
+    let _ = exporter_command_reply(text, observed, step)?
+}
+
+test "exporter command rejects incorrect reply fields" {
+    let reply = ExporterCommandReply {
+        version: 1, result: "applied", next: "done", cause: "none", attempts: 2, observed: "v1"
+    }
+    assert exporter_command_reply(std.json.encode(reply), "v1", .Apply)?.result == "applied"
+    reply.version = 2
+    let bad_version: Option<ExporterCommandReply> = try exporter_command_reply(std.json.encode(reply), "v1", .Apply)
+    assert bad_version is .None
+    reply.version = 1
+    reply.result = "current"
+    let bad_result: Option<ExporterCommandReply> = try exporter_command_reply(std.json.encode(reply), "v1", .Apply)
+    assert bad_result is .None
+    reply.result = "applied"
+    reply.next = "inspect"
+    let bad_next: Option<ExporterCommandReply> = try exporter_command_reply(std.json.encode(reply), "v1", .Apply)
+    assert bad_next is .None
+    reply.next = "done"
+    reply.cause = "busy"
+    let bad_cause: Option<ExporterCommandReply> = try exporter_command_reply(std.json.encode(reply), "v1", .Apply)
+    assert bad_cause is .None
+    reply.cause = "none"
+    reply.attempts = 1
+    let bad_attempts: Option<ExporterCommandReply> = try exporter_command_reply(std.json.encode(reply), "v1", .Apply)
+    assert bad_attempts is .None
+    reply.attempts = 2
+    reply.observed = "v2"
+    let bad_observed: Option<ExporterCommandReply> = try exporter_command_reply(std.json.encode(reply), "v1", .Apply)
+    assert bad_observed is .None
+    reply.observed = "v1"
+    let bad_json: Option<ExporterCommandReply> = try exporter_command_reply("{\"version\":1}", "v1", .Apply)
+    assert bad_json is .None
+    let bad_step: Option<ExporterCommandReply> = try exporter_command_reply(std.json.encode(reply), "v1", .Repeat)
+    assert bad_step is .None
+}
+
+test "exporter command requires the reply for each operation" {
+    let preview = ExporterCommandReply {
+        version: 1, result: "change_required", next: "apply", cause: "none", attempts: 0, observed: ""
+    }
+    assert exporter_command_reply(std.json.encode(preview), "", .Preview)?.next == "apply"
+    let inspect = ExporterCommandReply {
+        version: 1, result: "verified", next: "check", cause: "none", attempts: 0, observed: "v2"
+    }
+    assert exporter_command_reply(std.json.encode(inspect), "v2", .Inspect)?.result == "verified"
+    let repeat = ExporterCommandReply {
+        version: 1, result: "current", next: "done", cause: "none", attempts: 0, observed: "v2"
+    }
+    assert exporter_command_reply(std.json.encode(repeat), "v2", .Repeat)?.next == "done"
+    let bad_attempts: Option<ExporterCommandReply> = try exporter_command_reply(std.json.encode(repeat), "v2", .Apply)
+    assert bad_attempts is .None
+    let bad_observed: Option<ExporterCommandReply> = try exporter_command_reply(std.json.encode(inspect), "v1", .Inspect)
+    assert bad_observed is .None
+}
