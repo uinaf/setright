@@ -1,0 +1,104 @@
+namespace lab
+
+@derive(Eq)
+struct ConfigureRequest { version: str, archive: str, scope: str, key: Option<str> }
+
+priv fn configure_record(record: str, pkg: DebPackage, payload: PayloadState) -> bool {
+    pkg.depends == "" && record == "install ok unpacked|${pkg.name}|${pkg.version}|${pkg.architecture}|\n" &&
+        payload == .Exact { version: pkg.version.clone() }
+}
+
+priv fn configure_file(path: str) -> str needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let stat = std.sys.Fs.lstat(path)?
+    require(stat.kind == .File && (stat.mode & 18u16) == 0, "unsafe package record")?
+    let hash = input_digest(path, 65536)?
+    require(std.sys.Fs.lstat(path)? == stat, "package record changed")?
+    "${std.json.encode(plan_identity(stat)?)}:${stat.modified.ns}:${stat.changed.ns}:$hash"
+}
+
+// This private root contains one package. Refuse scripts, triggers and other
+// package records before asking dpkg to finish configuration.
+priv fn configure_info(db: str, name: str) -> Vec<str>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    require(std.sys.Fs.list("$db/updates")?.is_empty(), "pending updates")?
+    require(std.sys.Fs.lstat("$db/triggers")?.kind == .Dir, "invalid trigger directory")?
+    for entry in std.sys.Fs.list("$db/triggers")? {
+        let stat = std.sys.Fs.lstat("$db/triggers/${entry.name}")?
+        require((entry.name == "Lock" || entry.name == "Unincorp") && stat.kind == .File &&
+            stat.nlink == 1 && stat.len == 0, "unexpected trigger state")?
+    }
+    let records: Vec<str> = []
+    let listed = false
+    for entry in std.sys.Fs.list("$db/info")? {
+        let file = entry.name
+        if file == "$name.list" { listed = true }
+        else { require(file == "format" || file == "$name.md5sums", "unexpected package control file")? }
+        let state = configure_file("$db/info/$file")?
+        records.push("$file:$state")
+    }
+    require(listed, "missing package file list")?
+    records.sort()
+    move records
+}
+
+fn configure_deb(paths: DebRoot, project: DebManifest, manifest: str, request: ConfigureRequest) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let root = paths.root
+    let db = "$root/var/lib/dpkg"
+    let index = if project.packages[0].version == request.version { 0u64 } else { 1u64 }
+    let pkg = project.packages[index]
+    if pkg.version != request.version { return "incomplete" }
+    if input_digest("${paths.cwd}/deb/${pkg.archive}")? != request.archive { return "digest_mismatch" }
+    if !archive_matches(paths.cwd, pkg) { return "incomplete" }
+    let info = configure_info(db, pkg.name)?
+    let status = configure_file("$db/status")?
+    let .Some(record) = dpkg_records(root) else { return "incomplete" }
+    if !configure_record(record, pkg, payload_state(root, project, index)?) { return "incomplete" }
+    let payload = configure_file("$root/${pkg.path}")?
+    let fields: Vec<str> = ["setright.deb.configure.v1", request.scope.clone(), root.clone(),
+        std.json.encode(plan_identity(std.sys.Fs.lstat(root)?)?), manifest.clone(), request.archive.clone(),
+        record.clone(), status.clone(), std.json.encode(info), payload.clone()]
+    let key = digest(std.json.encode(fields))
+    let .Some(approved) = request.key else { return "change_required $key" }
+    if key != approved { return "stale_plan" }
+    if !dpkg_change(root, .Configure, pkg.name) { return "incomplete" }
+    let _ = configure_info(db, pkg.name)?
+    if clean_version(dpkg_query(root, project), payload_state(root, project, index)?) != .Some(pkg.version.clone()) ||
+        configure_file("$root/${pkg.path}")? != payload { return "incomplete" }
+    "applied"
+}
+
+test "runner requires separate endpoint and approval digests for configuration" {
+    let sha = digest("archive")
+    let scope = digest("endpoint")
+    let key = digest("approval")
+    assert parse_deb_args(["configure-plan", "1", sha.clone(), scope.clone()]) is .Some(.Configure(_))
+    assert parse_deb_args(["configure", "1", sha.clone(), scope.clone(), key.clone()]) is .Some(.Configure(_))
+    assert parse_deb_args(["configure", "1", sha.clone(), scope.clone()]) is .None
+    assert parse_deb_args(["configure-plan", "1", sha.clone(), scope.clone(), key.clone()]) is .None
+    assert parse_deb_args(["configure", "01", sha.clone(), scope.clone(), key.clone()]) is .None
+    assert parse_deb_args(["configure", "1", "bad", scope.clone(), key.clone()]) is .None
+    assert parse_deb_args(["configure", "1", sha.clone(), "bad", key.clone()]) is .None
+    assert parse_deb_args(["configure", "1", sha.clone(), scope.clone(), "bad"]) is .None
+}
+
+test "configuration needs exactly one matching fully unpacked package" {
+    let pkg = DebPackage { name: "sample", version: "1", archive: "a.deb", path: "usr/share/sample",
+        depends: "", text: "data", architecture: "all" }
+    let exact = PayloadState.Exact { version: "1" }
+    let ok = "install ok unpacked|sample|1|all|\n"
+    assert configure_record(ok, pkg, exact)
+    assert !configure_record(ok, pkg, .Missing)
+    assert !configure_record(ok, pkg, .Changed)
+    assert !configure_record(ok, pkg, .Exact { version: "2" })
+    for bad in ["$ok$ok", "install ok unpacked|other|1|all|\n", "install ok unpacked|sample|2|all|\n",
+        "install ok unpacked|sample|1|amd64|\n", "install ok unpacked|sample|1|all|other\n",
+        "install reinstreq unpacked|sample|1|all|\n", "hold ok unpacked|sample|1|all|\n"] {
+        assert !configure_record(bad, pkg, exact)
+    }
+    for state in ["installed", "half-installed", "half-configured", "triggers-awaited", "triggers-pending"] {
+        assert !configure_record("install ok $state|sample|1|all|\n", pkg, exact)
+    }
+}
