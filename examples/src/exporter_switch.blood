@@ -1,0 +1,77 @@
+namespace example
+
+priv struct ExporterRelease { name: str, source: str, version: str }
+
+priv fn stage_exporter(root: str, release: ExporterRelease) needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let path = "$root/${release.name}"
+    let _ = std.sys.Fs.copy_file(release.source, path)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, 448)?
+}
+
+priv fn exporter_snapshot(root: str) -> Vec<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let saved: Vec<std.sys.Stat> = [std.sys.Fs.lstat(root)?]
+    for name in ["v1121", "v1131", "live", "journal"] {
+        if std.sys.Fs.exists("$root/$name")? { saved.push(std.sys.Fs.lstat("$root/$name")?) }
+    }
+    move saved
+}
+
+priv fn exporter_switch_trial(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let root = "$base/releases"
+    let metrics = "$base/metrics"
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.Fs.create_dir_mode(metrics, 448)?
+    publish_metric(metrics, "setright_jobs 7\n")?
+    let old = ExporterRelease { name: "v1121", source: ".lab/previous/node_exporter", version: "1.12.1" }
+    let new = ExporterRelease { name: "v1131", source: ".lab/node_exporter", version: "1.13.1" }
+    stage_exporter(root, old)?
+    stage_exporter(root, new)?
+    let observed = ""
+    for release in [old.clone(), new.clone(), old.clone()] {
+        let before = exporter_snapshot(root)?
+        exporter_command(root, release.name, observed, .Preview)?
+        expect(exporter_snapshot(root)? == before, "preview changed releases")?
+        let upgrade = release.name == new.name
+        exporter_command(root, release.name, observed, if upgrade { .Discard } else { .Apply })?
+        observed = release.name.clone()
+        let saved = exporter_snapshot(root)?
+        exporter_command(root, release.name, observed, .Inspect)?
+        expect(exporter_witness(root, release)?, "wrong active release")?
+        if upgrade {
+            let wrong = release.clone()
+            wrong.version = old.version.clone()
+            expect(!exporter_witness(root, wrong)?, "missed wrong version")?
+        }
+        exporter_command(root, release.name, observed, .Repeat)?
+        expect(exporter_snapshot(root)? == saved, "inspection or repeat changed releases")?
+        let child = start_textfile(metrics, "$root/live")?
+        defer child.abort()
+        let port = textfile_port(mut child)?
+        textfile_scrape(port, .Some(7))?
+        stop_textfile(mut child)?
+        scrape_closed(port)?
+        std.sys.Stdio.eprintln("node_exporter ${release.version}: live bytes, version, repeat and scrape verified; listener closed")
+    }
+}
+
+pub fn exporter_switch.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host } {
+        let base = ".lab/exporter-switch-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        let identity = directory(base)?
+        std.sys.Stdio.eprintln("exporter switch evidence on failure: $base")
+        exporter_switch_trial(base) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
+            _ => ?
+        }
+        expect(directory(base)?.file_id() == identity.file_id(), "replaced exporter fixture")?
+        std.sys.Fs.remove_tree(base)?
+        expect(!std.sys.Fs.exists(base)?, "exporter switch cleanup")?
+        std.sys.Stdio.write_out("exporter switch: 1.12.1 -> 1.13.1 after discarded reply -> 1.12.1; fixture removed\n")?
+    }
+}
