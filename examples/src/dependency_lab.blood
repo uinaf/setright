@@ -1,0 +1,153 @@
+namespace example
+
+@derive(std.Json)
+priv struct DependencyStep {
+    slot: str, target: str, action: str, result: str, cause: str, attempted: bool, published: str
+}
+
+@derive(std.Json)
+priv struct DependencyReply {
+    version: u64, result: str, cause: str, next: str, fingerprint: Option<str>,
+    completed: u64, steps: Vec<DependencyStep>
+}
+
+priv fn dependency_batch(root: str, slots: Vec<str>, phase: Phase, key: str, edit: bool = false) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let plan = phase == .Preview || phase == .Verify
+    let args: Vec<str> = if plan { ["plan", root.clone()] } else { ["apply", root.clone(), "--plan", key.clone()] }
+    for slot in slots { args.push(slot.clone()) }
+    let text = capture(".lab/batch", args, "$root $phase")?
+    if phase == .Lost {
+        std.sys.Stdio.eprintln("$root apply: output discarded")
+        return ""
+    }
+    let decoded: Option<DependencyReply> = try std.json.decode(text)
+    let .Some(reply) = move decoded else { fail Failed { reason: "$phase: invalid batch reply" } }
+    std.sys.Stdio.eprintln("$root $phase: ${reply.result} cause=${reply.cause} next=${reply.next}")
+    let (result, cause, next) = match phase {
+        .Preview => ("change_required", "none", "apply")
+        .Stale => ("refused", "stale_plan", "plan")
+        .Publish | .Lost => ("applied", "none", "done")
+        .Verify | .Repeat => ("current", "none", "done")
+    }
+    let attempted = phase == .Publish || phase == .Repeat
+    expect(reply.version == 1 && reply.result == result && reply.cause == cause && reply.next == next &&
+        reply.steps.len() == 3 && reply.completed == (if attempted { 3u64 } else { 0u64 }),
+        "$phase: expected $result cause=$cause next=$next and three ordered steps")?
+    for i in 0u64..3u64 {
+        let step = reply.steps[i]
+        let slot = slots[i]
+        let target = match slot { "data" => "cache", "web" => "worker.conf", _ => "targets.json" }
+        let action = if phase == .Verify || phase == .Repeat { "none" }
+            else if edit { if slot == "discovery" { "replace_file" } else { "none" } }
+            else if slot == "data" { "create_directory" } else { "create_file" }
+        let status = if action == "none" { "current" }
+            else if phase == .Publish { "applied" } else { "change_required" }
+        let published = if phase == .Publish { "yes" } else { "no" }
+        expect(step.slot == slot && step.target == target && step.action == action && step.result == status &&
+            step.cause == "none" && step.attempted == attempted && step.published == published,
+            "$phase: expected $slot/$target $action $status published=$published at index $i")?
+    }
+    if reply.fingerprint is .Some(hex) {
+        expect(plan && hex.len() == 64, "$phase: unexpected fingerprint")?
+        for i in 0u64..hex.len() {
+            let c = hex.byte(i)
+            expect((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8), "$phase: invalid fingerprint")?
+        }
+        return hex.clone()
+    }
+    expect(!plan, "$phase: missing fingerprint")?
+    ""
+}
+
+priv fn dependency_disk(root: str, desired: str, live: str) -> Vec<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let worker_text = "listen=127.0.0.1:8080\nworkers=2\n"
+    let records: Vec<std.sys.Stat> = [directory(root)?]
+    expect(std.sys.Fs.list(root)?.len() == 3, "unexpected slots: $root")?
+    for slot in ["data", "web", "discovery"] {
+        let path = "$root/$slot"
+        let raw = match slot {
+            "data" => "{\"kind\":\"directory\",\"name\":\"cache\"}"
+            "web" => std.json.encode(File { kind: "file", name: "worker.conf", text: worker_text.clone() })
+            _ => std.json.encode(File { kind: "file", name: "targets.json", text: desired.clone() })
+        }
+        records.push(directory(path)?)
+        records.push(read_file("$path/desired.json", raw)?)
+        expect(std.sys.Fs.list(path)?.len() == (if live == "" { 1u64 } else { 2u64 }),
+            "unexpected entries: $path")?
+    }
+    if live != "" {
+        records.push(directory("$root/data/cache")?)
+        expect(std.sys.Fs.list("$root/data/cache")?.is_empty(), "unexpected cache contents")?
+        records.push(read_file("$root/web/worker.conf", worker_text)?)
+        records.push(read_file("$root/discovery/targets.json", live)?)
+    }
+    move records
+}
+
+priv fn dependency_hosts(enabled: bool, port: u64 = 9100) -> Vec<MonitorHost> {
+    [
+        MonitorHost { name: "two", group: "db", port: 9200 },
+        MonitorHost { name: "one", group: "web", port: port, enabled: enabled }
+    ]
+}
+
+priv fn exercise_dependencies(root: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let profile = Profile { port: 8080, workers: 2 }
+    let rejected = try {
+        let _ = prepare_monitored(root, profile, dependency_hosts(false, 65536))?
+        false
+    } catch {
+        InvalidProfile {} => true
+        _ => ?
+    }
+    expect(rejected && !std.sys.Fs.exists(root)?, "invalid disabled last host must fail before root creation")?
+    let slots = prepare_monitored(root, profile, dependency_hosts(true))?
+    expect(slots == ["data", "web", "discovery"], "expected dependency order: data -> web -> discovery")?
+    let two = "{\"targets\":[\"127.0.0.1:9200\"],\"labels\":{\"instance\":\"two\",\"group\":\"db\"}}"
+    let one = "{\"targets\":[\"127.0.0.1:9100\"],\"labels\":{\"instance\":\"one\",\"group\":\"web\"}}"
+    let both = "[$two,$one]"
+    let remaining = "[$two]"
+    let prepared = dependency_disk(root, both, "")?
+    let initial = dependency_batch(root, slots, .Preview, "")?
+    expect(dependency_disk(root, both, "")? == prepared, "preview changed prepared slots")?
+    let _ = dependency_batch(root, ["data", "discovery", "web"], .Stale, initial)?
+    expect(dependency_disk(root, both, "")? == prepared, "reordered approval changed disk")?
+    let _ = dependency_batch(root, slots, .Publish, initial)?
+    let published = dependency_disk(root, both, both)?
+    let cache = directory("$root/data/cache")?
+    let config = std.sys.Fs.lstat("$root/web/worker.conf")?
+    let old = dependency_batch(root, slots, .Verify, "")?
+    expect(dependency_disk(root, both, both)? == published, "verification changed published slots")?
+
+    std.sys.write_text("$root/discovery/desired.json", monitoring(dependency_hosts(false))?)?
+    let edited = dependency_disk(root, remaining, both)?
+    let _ = dependency_batch(root, slots, .Stale, old, true)?
+    expect(dependency_disk(root, remaining, both)? == edited, "obsolete approval changed disk")?
+    let fresh = dependency_batch(root, slots, .Preview, "", true)?
+    expect(fresh != old && dependency_disk(root, remaining, both)? == edited, "expected a fresh discovery-only plan")?
+    let _ = dependency_batch(root, slots, .Lost, fresh)?
+    let saved = dependency_disk(root, remaining, remaining)?
+    expect(directory("$root/data/cache")? == cache && std.sys.Fs.lstat("$root/web/worker.conf")? == config,
+        "discovery update changed cache or worker.conf")?
+    let current = dependency_batch(root, slots, .Verify, "")?
+    expect(dependency_disk(root, remaining, remaining)? == saved, "plan after lost reply changed disk")?
+    let _ = dependency_batch(root, slots, .Repeat, current)?
+    expect(dependency_disk(root, remaining, remaining)? == saved, "current batch rewrote disk")?
+}
+
+pub fn dependency_lab.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    provide { std.sys.Host } {
+        let root = ".lab/dependencies-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Stdio.eprintln("evidence on failure: $root")
+        exercise_dependencies(root) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
+            _ => ?
+        }
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Stdio.eprintln("data -> web -> discovery; reordered and stale approvals refused; targets only changed; lost reply verified; repeat unchanged")
+    }
+}
