@@ -30,12 +30,25 @@ priv fn consumes(consumer: Consumer, marker: str) -> bool
     }
 }
 
-priv fn refused_input(name: str) needs { std.sys.Fs, std.os.Libc } fails { Rejected } {
-    let result: Option<std.bytes.Bytes> = try service_input(name)
-    require(result is .None, "unexpected local input")?
+priv fn unreadable_input(name: str, link: bool = false) needs { std.sys.Fs, std.os.Libc }
+    fails { std.os.Errno, Rejected, std.Malformed } {
+    let _ = service_input(name) catch {
+        std.sys.IoError { kind, .. } => { require((kind != .NotFound) == link, "unexpected input error")?; return }
+        _ => ?
+    }
+    fail Rejected { reason: "unexpected local input" }
 }
 
-priv fn target_fixture(consumer: Consumer)
+priv fn expect_refusal(name: str, expected: str = "missing reference grant") needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    let _ = service_input(name) catch {
+        Rejected { reason } => { require(reason == expected, "wrong input refusal")?; return }
+        _ => ?
+    }
+    fail Rejected { reason: "unexpected grant" }
+}
+
+priv fn target_fixture(consumer: Consumer, scenario: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Random }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
     let entries = std.sys.Fs.list(".")?
@@ -47,55 +60,91 @@ priv fn target_fixture(consumer: Consumer)
     let grants = ".operator/grants.json"
     let queue = r#"{"service":"queue","reference":"primary","slot":"dispatch"}"#
     let report = r#"{"service":"report","reference":"primary","slot":"ledger"}"#
-    let mapping = "{\"grants\":[$queue,$report]}"
-    let (trusted, other, slot, peer, grant) = if consumer == .Queue {
-        ("queue", "report", "dispatch", "ledger", queue.clone())
-    } else { ("report", "queue", "ledger", "dispatch", report.clone()) }
+    let backup = r#"{"service":"queue","reference":"backup","slot":"reserve"}"#
+    let mapping = "{\"grants\":[$queue,$report,$backup]}"
+    let (trusted, other, slot, peer, grant) = match consumer {
+        .Queue => ("queue", "report", "dispatch", "ledger", queue.clone())
+        .Report => ("report", "queue", "ledger", "dispatch", report.clone())
+    }
     let path = ".operator/values/$slot"
     let first = std.enc.hex_str(std.sys.Random.bytes(32)?)
     let next = std.enc.hex_str(std.sys.Random.bytes(32)?)
     require(first.len() == 64 && next.len() == 64 && first != next, "fixture generation failed")?
     std.sys.write_text(path, target_value(consumer, first))?
     std.sys.write_text(".operator/values/$peer", "unrelated")?
-    refused_input(trusted)?
+    std.sys.write_text(".operator/values/reserve", target_value(consumer, next))?
+    if scenario != "primary" {
+        std.sys.write_text(grants, mapping)?
+        if scenario == "mismatch" {
+            let _ = consumes(consumer, first) catch {
+                Rejected { reason } => { require(reason == "missing reference grant", "wrong consumer refusal")?; return }
+                _ => ?
+            }
+            fail Rejected { reason: "consumer accepted another service's request" }
+        } else if scenario == "backup" {
+            require(consumes(consumer, next)? && !consumes(consumer, first)?, "second reference ignored")?
+        } else if scenario == "unknown" {
+            expect_refusal(trusted)?
+        } else if scenario == "mode" {
+            expect_refusal(trusted, "unexpected file permissions")?
+        } else {
+            expect_refusal(trusted, "invalid file")?
+        }
+        return
+    }
+    unreadable_input(trusted)?
     std.sys.write_text(grants, "{\"grants\":[]}")?
-    refused_input(trusted)?
+    expect_refusal(trusted)?
     std.sys.write_text(grants, "{\"grants\":[$grant,$grant]}")?
-    refused_input(trusted)?
+    expect_refusal(trusted)?
     std.sys.write_text(grants, "$mapping${std.text.repeat(" ", 8193 - mapping.len())}")?
-    refused_input(trusted)?
-    std.sys.write_text(grants, mapping)?
-    refused_input(other)?
+    expect_refusal(trusted, "invalid file")?
+    std.sys.write_text(grants, "$mapping${std.text.repeat(" ", 8192 - mapping.len())}")?
+    expect_refusal(other)?
     require(consumes(consumer, first)?, "initial consumption failed")?
+    // Both files remain present. Only the operator's grant changes.
+    let remap = "{\"service\":\"$trusted\",\"reference\":\"primary\",\"slot\":\"reserve\"}"
+    std.sys.write_text(grants, "{\"grants\":[$remap]}")?
+    require(consumes(consumer, next)? && !consumes(consumer, first)?, "slot remap ignored")?
+    std.sys.write_text(grants, mapping)?
+    require(consumes(consumer, first)?, "original grant not restored")?
     let before = std.sys.Fs.lstat(grants)?
     std.sys.write_text(".operator/values/new", target_value(consumer, next))?
     std.sys.Fs.rename(".operator/values/new", path)?
     require(!consumes(consumer, first)? && consumes(consumer, next)? &&
         std.sys.Fs.lstat(grants)? == before, "rotation failed")?
-    for file in [path.clone(), grants.clone(), ".operator/values", ".operator"] {
+    for file in [path.clone(), grants.clone(), ".operator/values", ".operator", "project"] {
         let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close(move fd)?
         let mode = (std.sys.Fs.stat_fd(fd)?.mode & 4095u16).to_u32()
         std.sys.set_file_mode(fd, mode | 32u32)?
-        refused_input(trusted)?
+        expect_refusal(trusted, if file == path || file == grants { "unexpected file permissions" }
+            else { "root must be a private directory" })?
         std.sys.set_file_mode(fd, mode)?
         require(consumes(consumer, next)?, "private mode restoration failed")?
     }
     std.sys.Fs.rename(path, ".operator/values/saved")?
-    refused_input(trusted)?
+    unreadable_input(trusted)?
     std.sys.Fs.symlink("saved", path)?
-    refused_input(trusted)?
+    unreadable_input(trusted, true)?
     std.sys.Fs.remove(path)?
+    if consumer == .Queue {
+        std.sys.Fs.write(path, [0u8, 255u8, 128u8])?
+        let opaque = service_input(trusted)?
+        require(std.bytes.Bytes.into_vec(move opaque) == [0u8, 255u8, 128u8], "opaque input changed")?
+    }
     std.sys.write_text(path, std.text.repeat("x", 4096))?
     require(service_input(trusted)?.len() == 4096, "maximum input refused")?
     std.sys.write_text(path, std.text.repeat("x", 4097))?
-    refused_input(trusted)?
+    expect_refusal(trusted, "invalid file")?
 }
 
 priv fn run_target(consumer: Consumer) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
-    require(std.os.args().is_empty(), "unexpected arguments")?
-    target_fixture(consumer)?
+    let args = std.os.args()
+    require(args.len() == 1 && (args[0] == "primary" || args[0] == "mismatch" || (consumer == .Queue &&
+        (args[0] == "backup" || args[0] == "oversize" || args[0] == "unknown" || args[0] == "mode"))), "unexpected arguments")?
+    target_fixture(consumer, args[0])?
     std.sys.Stdio.write_out("{\"version\":1,\"result\":\"verified\"}\n")?
 }
 

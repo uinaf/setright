@@ -172,7 +172,8 @@ The project supplies `project/request.json`:
 {"service":"queue","reference":"primary"}
 ```
 
-The trusted launcher selects the service independently. The target operator
+Each trusted target program supplies its own service name to `service_input`.
+Never derive that argument from the project request. The target operator
 maps each pair to a local slot in `.operator/grants.json`:
 
 ```json
@@ -183,9 +184,10 @@ maps each pair to a local slot in `.operator/grants.json`:
 ```
 
 The [policy](../src/reference_policy.blood) rejects the entire mapping if a
-pair repeats or any entry is invalid. Use 1–16 grants. Each name starts with
-a lowercase ASCII letter and contains up to 32 lowercase letters, digits or
-hyphens. The target reads only the granted `.operator/values/SLOT`.
+pair repeats or any entry is invalid. Use 1–16 grants. Multiple pairs may
+share a slot only through explicit grants. Names are 1–32 ASCII characters.
+Start with a lowercase letter and use lowercase letters, digits or hyphens.
+The target reads only the granted `.operator/values/SLOT`.
 Use owner-only directories (`0700`) and single-link files (`0600`). Limits
 are 1,024 bytes for the request, 8,192 for the mapping and 4,096 for the value.
 
@@ -198,8 +200,10 @@ blood --db .lab/store run reference_lab.main
 The [target fixtures](../src/reference_target.blood) generate and rotate
 their own inputs. The queue checks opaque bytes. The report service reads a
 structured profile. The controller checks a fixed result and an unchanged
-request. Values stay out of declarations, command arguments, environment,
-approval fingerprints and logs.
+request. Both programs reject requests naming the other service. The queue
+also requests `backup` in a separate trial. Remapping `primary` changes the
+consumed value while both files remain available. The trial has no approval
+step. It deletes synthetic values even on failure and never archives them.
 
 Use a disposable checkout with a trusted working directory and one writer.
 The processes share a user ID. This tests the data passed between them;
