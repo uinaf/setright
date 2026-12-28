@@ -1,18 +1,53 @@
 namespace lab
 
+@derive(Copy, Eq, std.Json)
+enum DebNext { help, review, configure, done }
+
 @derive(std.Json)
 struct DebReply {
-    version: u64 = 1, result: str, next: PlanNext = .review,
+    version: u64 = 1, result: str, next: DebNext = .review,
+    @std.Json(omit_empty) fingerprint: Option<str> = .None,
     @std.Json(omit_empty) help: Option<str> = .None
 }
 
 priv fn deb_action(args: Vec<str>) -> Option<str> {
     if args.len() < 2 || !batch_slot(args[1]) { return .None }
+    if args[0] == "configure-plan" {
+        if args.len() != 4 || !valid_deb_version(args[2]) || !hex64(args[3]) { return .None }
+        return .Some("configure-plan ${args[2]} ${args[3]}")
+    }
+    if args[0] == "configure" {
+        if args.len() != 5 || !valid_deb_version(args[2]) || !hex64(args[3]) || !hex64(args[4]) {
+            return .None
+        }
+        return .Some("configure ${args[2]} ${args[3]}")
+    }
     let request: Vec<str> = [args[0].clone()]
     for i in 2u64..args.len() { request.push(args[i].clone()) }
     if parse_deb_args(request) is .None { return .None }
     if request.len() == 1 { return .Some(args[0].clone()) }
     .Some("${args[0]} ${args[2]} ${args[3]}")
+}
+
+priv fn deb_configure_scope(host: Endpoint) -> str {
+    let port = "${host.port}"
+    let fields: Vec<str> = ["setright-deb-configure-v1", host.name.clone(), port,
+        host.runner.clone(), host.pins.clone()]
+    digest(std.json.encode(fields))
+}
+
+priv fn configure_remote(manifest: str, action: str, scope: str, key: Option<str>) -> str {
+    let command = "exec deb/deb-runner $manifest $action $scope"
+    if key is .Some(k) { return "$command $k" }
+    move command
+}
+
+priv fn configure_plan_fingerprint(text: str) -> Option<str> {
+    let lines = std.text.split(text, "\n")
+    if lines.len() != 2 || lines[1] != "" { return .None }
+    let fields = std.text.split(lines[0], " ")
+    if fields.len() != 2 || fields[0] != "change_required" || !hex64(fields[1]) { return .None }
+    .Some(fields[1].clone())
 }
 
 priv fn deb_result(action: str, text: str) -> DebReply fails { Transport } {
@@ -21,8 +56,18 @@ priv fn deb_result(action: str, text: str) -> DebReply fails { Transport } {
         if text != "installed\n" { fail Transport {} }
         return DebReply { result: "installed", next: .done }
     }
-    if (action == "apply" || action == "pair-apply") && text == "digest_mismatch\n" {
+    if (action == "apply" || action == "pair-apply" || action == "configure-plan" || action == "configure") &&
+        text == "digest_mismatch\n" {
         return DebReply { result: "digest_mismatch" }
+    }
+    if action == "configure-plan" {
+        let .Some(fingerprint) = configure_plan_fingerprint(text) else { fail Transport {} }
+        return DebReply { result: "change_required", next: .configure, fingerprint: .Some(move fingerprint) }
+    }
+    if action == "configure" {
+        if text == "applied\n" { return DebReply { result: "applied", next: .done } }
+        if text == "stale_plan\n" { return DebReply { result: "stale_plan", next: .review } }
+        fail Transport {}
     }
     match text {
         "current\n" => DebReply { result: "current", next: .done }
@@ -39,7 +84,7 @@ priv fn deb_command(args: Vec<str>) -> DebReply needs { std.sys.Process, std.sys
         return DebReply {
             result: if explicit { "help" } else { "invalid_input" },
             next: if explicit { .done } else { .help },
-            help: .Some("Disposable loopback fixture only. Use trusted script-free archives and separate private roots. deb setup NAME | deb apply NAME VERSION SHA256 | deb remove NAME | deb pair-setup NAME | deb pair-apply NAME BASE_SHA DEPENDENT_SHA | deb pair-remove NAME. Keep .lab/NAME.packages.json unchanged. Select VERSION or digest order from its two entries. Use 64 lowercase hex digits per digest. On incomplete, stop for review. Confirm the runner has exited and inspect dpkg state before retrying.")
+            help: .Some("Disposable loopback fixture only. Use trusted script-free archives and separate private roots. deb setup NAME | deb apply NAME VERSION SHA256 | deb remove NAME | deb pair-setup NAME | deb pair-apply NAME BASE_SHA DEPENDENT_SHA | deb pair-remove NAME. Keep .lab/NAME.packages.json unchanged. Select VERSION or digest order from its two entries. Use 64 lowercase hex digits per digest. On incomplete, stop for review. Confirm the runner has exited and inspect dpkg state before retrying. For one verified unpacked package only: deb configure-plan NAME VERSION SHA256 | deb configure NAME VERSION SHA256 KEY. Review the plan before using its fingerprint as KEY.")
         }
     }
     let file = "${args[1]}.packages.json"
@@ -49,7 +94,7 @@ priv fn deb_command(args: Vec<str>) -> DebReply needs { std.sys.Process, std.sys
     }
     let base = project.packages[0].archive.clone()
     let extra = project.packages[1].archive.clone()
-    if args[0] == "apply" {
+    if args[0] == "apply" || args[0] == "configure-plan" || args[0] == "configure" {
         let .Some(archive) = version_archive(project, args[2]) else {
             return DebReply { result: "invalid_input", next: .help }
         }
@@ -74,7 +119,12 @@ priv fn deb_command(args: Vec<str>) -> DebReply needs { std.sys.Process, std.sys
         if ssh(host, "chmod 700 deb/deb-runner")? != "" { fail Transport {} }
     }
     if ssh(host, "sha256sum deb/deb-runner")? != "$runner  deb/deb-runner\n" { fail Transport {} }
-    deb_result(args[0], ssh(host, "exec deb/deb-runner ${digest(raw)} $action")?)?
+    let manifest = digest(raw)
+    let remote = if args[0] == "configure-plan" || args[0] == "configure" {
+        let key: Option<str> = if args[0] == "configure" { .Some(args[4].clone()) } else { .None }
+        configure_remote(manifest, action, deb_configure_scope(host), key)
+    } else { "exec deb/deb-runner $manifest $action" }
+    deb_result(args[0], ssh(host, remote)?)?
 }
 
 pub fn deb.main() fails { std.sys.IoError } {
@@ -105,4 +155,100 @@ test "deb accepts only decimal package versions and action-specific replies" {
     assert (try deb_result("setup", "current\n")) is .Err(_)
     assert (try deb_result("remove", "installed\n")) is .Err(_)
     assert (try deb_result("apply", "current\nextra\n")) is .Err(_)
+}
+
+test "deb configure commands validate counts, versions, digests and approvals" {
+    let sha = digest("archive")
+    let key = digest("plan")
+    assert deb_action(["configure-plan", "one", "1", sha.clone()]) ==
+        .Some("configure-plan 1 $sha")
+    assert deb_action(["configure", "one", "1", sha.clone(), key.clone()]) ==
+        .Some("configure 1 $sha")
+    let bad: Vec<Vec<str>> = [
+        ["configure-plan", "one", "1"],
+        ["configure-plan", "one", "1", sha.clone(), key.clone()],
+        ["configure-plan", "one", "01", sha.clone()],
+        ["configure-plan", "one", "1", "bad"],
+        ["configure-plan", "../one", "1", sha.clone()],
+        ["configure", "one", "1", sha.clone()],
+        ["configure", "one", "1", sha.clone(), "bad"],
+        ["configure", "one", "1;id", sha.clone(), key.clone()],
+        ["configure", "one", "1", sha.clone(), key.clone(), "extra"],
+        ["configure", "../one", "1", sha.clone(), key.clone()]
+    ]
+    for args in bad {
+        assert deb_action(args) is .None
+    }
+    assert deb_action(["apply", "one", "1", sha.clone()]) == .Some("apply 1 $sha")
+    assert deb_action(["remove", "one"]) == .Some("remove")
+}
+
+test "deb configure scope binds the endpoint fields but not the SSH socket" {
+    let runner = digest("runner")
+    let pins = digest("pins")
+    let host = Endpoint { name: "one", port: 2222, runner: runner.clone(), pins: pins.clone() }
+    let scope = deb_configure_scope(host)
+    let fields: Vec<str> = ["setright-deb-configure-v1", "one", "2222", runner.clone(), pins.clone()]
+    let encoded = std.json.encode(fields)
+    assert encoded == "[\"setright-deb-configure-v1\",\"one\",\"2222\",\"$runner\",\"$pins\"]"
+    assert scope == digest(encoded)
+    host.socket = "private/socket"
+    assert deb_configure_scope(host) == scope
+    host.name = "two"
+    assert deb_configure_scope(host) != scope
+    host.name = "one"
+    host.port = 2223
+    assert deb_configure_scope(host) != scope
+    host.port = 2222
+    host.runner = digest("other-runner")
+    assert deb_configure_scope(host) != scope
+    host.runner = runner
+    host.pins = digest("other-pins")
+    assert deb_configure_scope(host) != scope
+}
+
+test "deb configure runner argv places the endpoint scope before the approval key" {
+    let manifest = digest("manifest")
+    let sha = digest("archive")
+    let scope = digest("scope")
+    let key = digest("plan")
+    assert configure_remote(manifest, "configure-plan 1 $sha", scope, .None) ==
+        "exec deb/deb-runner $manifest configure-plan 1 $sha $scope"
+    assert configure_remote(manifest, "configure 1 $sha", scope, .Some(key.clone())) ==
+        "exec deb/deb-runner $manifest configure 1 $sha $scope $key"
+}
+
+test "deb configure replies decode exact plans and reject other output" {
+    let hex = digest("change")
+    let plan = deb_result("configure-plan", "change_required $hex\n")?
+    assert plan.result == "change_required" && plan.next == .configure &&
+        plan.fingerprint == .Some(hex.clone())
+    assert std.json.encode(plan) ==
+        "{\"version\":1,\"result\":\"change_required\",\"next\":\"configure\",\"fingerprint\":\"$hex\"}"
+    for action in ["configure-plan", "configure"] {
+        for text in ["incomplete\n", "digest_mismatch\n"] {
+            let reply = deb_result(action, text)?
+            let result = if text == "incomplete\n" { "incomplete" } else { "digest_mismatch" }
+            assert reply.result == result && reply.next == .review && reply.fingerprint is .None
+            assert std.json.encode(reply) == "{\"version\":1,\"result\":\"$result\",\"next\":\"review\"}"
+        }
+    }
+    let applied = deb_result("configure", "applied\n")?
+    assert applied.result == "applied" && applied.next == .done && applied.fingerprint is .None
+    let stale = deb_result("configure", "stale_plan\n")?
+    assert stale.result == "stale_plan" && stale.next == .review && stale.fingerprint is .None
+    for text in ["applied\n", "stale_plan\n", "current\n", "drift\n", "installed\n",
+        "change_required\n", "change_required  $hex\n", "change_required $hex",
+        "change_required $hex\n\n", "change_required ${"A".repeat(64)}\n",
+        "change_required ${"a".repeat(63)}\n", "change_required ${"a".repeat(65)}\n"] {
+        assert (try deb_result("configure-plan", text)) is .Err(_)
+    }
+    for text in ["change_required $hex\n", "current\n", "drift\n", "installed\n",
+        "stale_plan\n\n", "applied \n"] {
+        assert (try deb_result("configure", text)) is .Err(_)
+    }
+    assert (try deb_result("apply", "stale_plan\n")) is .Err(_)
+    assert (try deb_result("apply", "change_required $hex\n")) is .Err(_)
+    assert deb_result("apply", "digest_mismatch\n")?.next == .review
+    assert deb_result("pair-apply", "digest_mismatch\n")?.next == .review
 }

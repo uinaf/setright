@@ -1,0 +1,141 @@
+namespace example
+
+@derive(std.Json)
+priv struct DebConfigurePlan { version: u64, result: str, next: str, fingerprint: str }
+
+priv fn configure_key(raw: str) -> str fails { Failed } {
+    let decoded: Option<DebConfigurePlan> = try std.json.decode(raw)
+    let .Some(plan) = move decoded else { fail Failed { reason: "invalid configure plan" } }
+    expect(raw == "${std.json.encode(plan)}\n" && plan.version == 1 &&
+        plan.result == "change_required" && plan.next == "configure", "unexpected configure plan: $raw")?
+    project_key(.Some(plan.fingerprint.clone()), "configure-plan")?
+}
+
+priv fn configure_plan(digest: str, saved: str) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let key = configure_key(capture(".lab/deb", ["configure-plan", "one", "1", digest.clone()], "configure-plan")?)?
+    unchanged_deb("one", .Unpacked, saved)?
+    move key
+}
+
+priv fn configure_review(digest: str, key: str, state: DebState, saved: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    for action in ["configure-plan", "configure"] {
+        let args: Vec<str> = [action.clone(), "one", "1", digest.clone()]
+        if action == "configure" { args.push(key.clone()) }
+        let raw = capture(".lab/deb", args, action)?
+        let expected = DebReply { version: 1, result: "incomplete", next: "review" }
+        expect(raw == "${std.json.encode(expected)}\n", "$action: expected review, got $raw")?
+        unchanged_deb("one", state, saved)?
+    }
+}
+
+priv fn configure_actions(log: str) -> str {
+    let actions = ""
+    for line in std.text.split(log, "\n") {
+        let fields = std.text.split(line, " ")
+        if fields.len() >= 4 && fields[2] != "status" && fields[2] != "startup" {
+            actions = "$actions${fields[2]} ${fields[3]}\n"
+        }
+    }
+    move actions
+}
+
+priv fn configure_log(before: str, after: str) fails { Failed } {
+    expect(after.starts_with(before), "dpkg log replaced")?
+    expect(configure_actions(after) == "${configure_actions(before)}configure setright-demo:all\n",
+        "expected only configure in dpkg log")?
+}
+
+fn deb_configure_trial(digest: str, unpacked: str) needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let db = "deb/root/var/lib/dpkg"
+    let status = "$db/status"
+    let script = "$db/info/setright-demo.postinst"
+    let pending = "$db/updates/0000"
+    let file = "deb/root/usr/share/setright-demo/version"
+    let log = "deb/root/var/log/dpkg.log"
+    let before = docker("one", ["cat", log.clone()])?
+    let identity: Vec<str> = ["stat", "-c", "%d:%i", file.clone()]
+    let original = docker("one", identity)?
+
+    let saved = unpacked.clone()
+    for extra in [script.clone(), pending.clone()] {
+        expect(!saved.contains("/home/tester/$extra "), "unexpected existing $extra")?
+        let key = configure_plan(digest, saved)?
+        if extra == script {
+            let _ = docker("one", ["touch", extra.clone()])?
+        } else {
+            let _ = docker("one", ["cp", status.clone(), extra.clone()])?
+        }
+        let planted = deb_snapshot("one", .Unpacked)?
+        expect(planted.contains("/home/tester/$extra f "), "missing planted $extra")?
+        configure_review(digest, key, .Unpacked, planted)?
+        let _ = docker("one", ["rm", extra.clone()])?
+        saved = deb_snapshot("one", .Unpacked)?
+    }
+
+    let list = "$db/info/setright-demo.list"
+    let intact = docker("one", ["cat", list.clone()])?
+    let listed = configure_plan(digest, saved)?
+    let _ = docker("one", ["mv", list.clone(), "deb/saved-list"])?
+    let _ = docker("one", ["cp", "deb/saved-list", list.clone()])?
+    let _ = docker("one", ["sed", "-i", "/^\\/usr\\/share\\/setright-demo\\/version$$/d", list.clone()])?
+    let truncated = docker("one", ["cat", list.clone()])?
+    expect(truncated != "" && truncated != intact && !truncated.contains("/usr/share/setright-demo/version"),
+        "missing file list control")?
+    configure_review(digest, listed, .Unpacked, deb_snapshot("one", .Unpacked)?)?
+    expect(docker("one", ["cat", list.clone()])? == truncated, "refusal changed file list")?
+    let _ = docker("one", ["mv", "-T", "deb/saved-list", list.clone()])?
+    let approved = configure_plan(digest, deb_snapshot("one", .Unpacked)?)?
+    let backup = "deb/configure-version"
+    let _ = docker("one", ["mkdir", backup.clone()])?
+    let _ = docker("one", ["mv", file.clone(), backup.clone()])?
+    let _ = docker("one", ["cp", "$backup/version", file.clone()])?
+    let _ = docker("one", ["sed", "-i", "s/^1$$/2/", file.clone()])?
+    configure_review(digest, approved, .UnpackedDrift, deb_snapshot("one", .UnpackedDrift)?)?
+    let _ = docker("one", ["mv", "-T", "$backup/version", file.clone()])?
+    let _ = docker("one", ["rmdir", backup])?
+
+    let restored = deb_snapshot("one", .Unpacked)?
+    let stale = configure_plan(digest, restored)?
+    let bytes = docker("one", ["cat", status.clone()])?
+    let _ = docker("one", ["touch", "-m", "-d", "@1000000000", status.clone()])?
+    let changed = deb_snapshot("one", .Unpacked)?
+    expect(changed != restored && docker("one", ["cat", status])? == bytes, "expected only status metadata drift")?
+    let raw = capture(".lab/deb", ["configure", "one", "1", digest.clone(), stale.clone()], "stale configure")?
+    let refused = DebReply { version: 1, result: "stale_plan", next: "review" }
+    expect(raw == "${std.json.encode(refused)}\n", "expected stale configure refusal: $raw")?
+    unchanged_deb("one", .Unpacked, changed)?
+
+    let fresh = configure_plan(digest, changed)?
+    expect(fresh != stale, "status change did not invalidate approval")?
+    let witness: Vec<str> = ["stat", "-c", "%d:%i %y %z", file]
+    let payload = docker("one", witness)?
+    expect(docker("one", identity)? == original, "original payload not restored")?
+    deb_command(["configure", "one", "1", digest.clone(), fresh.clone()], "applied")?
+    let installed = deb_snapshot("one", .First)?
+    expect(docker("one", ["cat", list])? == intact, "configure changed package file list")?
+    expect(docker("one", witness)? == payload, "configure rewrote payload")?
+    configure_log(before, docker("one", ["cat", log])?)?
+    configure_review(digest, fresh, .First, installed)?
+    deb_command(["apply", "one", "1", digest.clone()], "current")?
+    unchanged_deb("one", .First, installed)?
+    std.sys.Stdio.write_out("approved configure preserved unpacked payload and file list; scripts, journal, untracked payload, drift, stale approval and replay refused\n")?
+}
+
+test "configure witness rejects extra plan fields, invalid keys and reinstall" {
+    let key = std.text.repeat("a", 64)
+    let invalid = std.text.repeat("z", 64)
+    let prefix = "{\"version\":1,\"result\":\"change_required\",\"next\":\"configure\",\"fingerprint\":"
+    let wrong = "{\"version\":1,\"result\":\"change_required\",\"next\":\"apply\",\"fingerprint\":\"$key\"}\n"
+    assert (try configure_key(wrong)) is .Err(_)
+    assert configure_key("$prefix\"$key\"}\n")? == key
+    assert (try configure_key("$prefix\"$key\",\"extra\":1}\n")) is .Err(_)
+    assert (try configure_key("$prefix\"$invalid\"}\n")) is .Err(_)
+    let install = "2026-01-01 00:00:00 install setright-demo:all <none> 1\n"
+    let configure = "2026-01-01 00:00:01 configure setright-demo:all 1 <none>\n"
+    configure_log(install, "$install$configure")?
+    assert (try configure_log(install, "$install$install$configure")) is .Err(_)
+    assert (try configure_log(install, install)) is .Err(_)
+}

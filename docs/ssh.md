@@ -368,7 +368,35 @@ and removing all require review. The journal stays until container teardown.
 Leave the private root intact for inspection. The lab
 assumes one writer, a trusted home and locally built archives.
 Never substitute third-party packages. This fixture does not resolve
-dependencies, manage system packages or recover interrupted transactions.
+dependencies or manage system packages.
+
+### Finish configuration after inspection
+
+Only the single-package fixture supports this step. Confirm that the
+previous runner has exited. Inspect the private database, package files
+and payload. For exactly one trusted, script-free package in
+`install ok unpacked`, request a separate plan:
+
+```sh
+.lab/deb configure-plan one 1 "$SHA256"
+```
+
+Look for `change_required` with `next: configure`. Review the result
+before passing its fingerprint as `KEY`:
+
+```sh
+.lab/deb configure one 1 "$SHA256" "$KEY"
+```
+
+The [runner](../src/deb_configure.blood) rechecks the target binding,
+root identity, manifest, archive, status, control files and payload under
+the fixture lock. It runs `dpkg --no-triggers --configure` for that package
+alone and verifies installed status and unchanged payload. Ordinary apply
+and remove still stop on unpacked state. `stale_plan` returns `next: review`.
+Inspect the state again before requesting a new configuration plan.
+Unexpected scripts, pending updates and other partial states
+require review. The trial uses a completed `dpkg --unpack`; recovery from
+a killed `dpkg` process remains unproven.
 
 The [pair trial](../examples/src/deb_pair_lab.blood) uses a fresh `node3`.
 `setright-addon` requires exactly version 1 of `setright-demo`.
