@@ -1,0 +1,65 @@
+namespace lab
+
+@derive(std.Json)
+struct SshHelpReply { version: u64, result: str, cause: str, next: str, help: str }
+
+priv fn ssh_help_case(cwd: str, tool: str, args: Vec<str>, label: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let cmd = std.sys.command(std.sys.Fs.resolve(".lab/$tool")?)
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some([])
+    cmd.args = args.clone()
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    let name = "$tool $label"
+    require(std.sys.Fs.list(cwd)?.len() == 0, "$name wrote to the empty directory")?
+    require(out.status == .Code(0) && !out.truncated && out.stderr.len() == 0, "$name transport")?
+    let text = std.text.from_utf8(out.stdout)?
+    require(!text.contains("private-input"), "$name echoed input")?
+    let decoded: Option<SshHelpReply> = try std.json.decode(text)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "$name missing JSON help" } }
+    let explicit = args.len() == 1 && args[0] == "--help"
+    let result = if explicit { "help" } else { "refused" }
+    let cause = if explicit { "none" } else { "invalid_input" }
+    let next = if explicit { "done" } else { "help" }
+    require(reply.version == 1 && reply.result == result && reply.cause == cause && reply.next == next,
+        "$name expected $result $cause next=$next")?
+    for term in [" plan ", " apply ", "revision-plan", "revision-apply", "--plan HEX", "lost output", "review"] {
+        require(reply.help.contains(term), "$name missing $term")?
+    }
+    let terms: Vec<str> = if tool == "remote" { ["facts", "audit", "install"] }
+        else { ["all", "host:NAME", "group:NAME", "--limit N", "1-6"] }
+    for term in terms { require(reply.help.contains(term), "$name missing $term")? }
+}
+
+pub fn ssh_help_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = ".lab/ssh-help-${std.enc.hex_str(std.sys.Random.bytes(12)?)}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        let cwd = std.sys.Fs.resolve(base)?
+        let failures = 0u64
+        for tool in ["remote", "remote-rollout"] {
+            let target = if tool == "remote" { "one" } else { "all" }
+            for label in ["--help", "empty", "unknown", "bad approval", "bad target", "bad limit"] {
+                if label == "bad limit" && tool == "remote" { continue }
+                let args: Vec<str> = match label {
+                    "--help" => ["--help"]
+                    "empty" => []
+                    "unknown" => ["private-input"]
+                    "bad approval" => ["apply", target.clone(), "--plan", "private-input"]
+                    "bad target" => ["plan", "host:private-input/invalid"]
+                    _ => ["plan", "all", "--limit", "7"]
+                }
+                ssh_help_case(cwd, tool, args, label) catch {
+                    Rejected { reason } => { std.sys.Stdio.eprintln(reason); failures += 1 }
+                    _ => ?
+                }
+            }
+        }
+        require(std.sys.Fs.list(base)?.len() == 0, "inspect $base")?
+        std.sys.Fs.remove_tree(base)?
+        require(failures == 0, "$failures offline SSH help failures")?
+        std.sys.Stdio.eprintln("offline SSH help passed; empty directory removed")
+    }
+}
