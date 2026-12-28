@@ -1,0 +1,107 @@
+namespace lab
+
+priv fn linux_read_only(dir: str, op: str, expected: (str, str), observed: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let args: Vec<str> = [op.clone(), dir.clone()]
+    if op != "inspect" { args.push("v2") }
+    let disk = snapshot_plan_root(dir)?
+    let (result, cause) = expected
+    let reply = invoke(args, result, cause)?
+    require(reply.attempts == 0 && reply.observed == observed && snapshot_plan_root(dir)? == disk,
+        "$op $dir: unexpected observation, probe or disk change")?
+}
+
+priv fn linux_interruption(dir: str, stop: str, before: Witness)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let .Present(old) = artifact(dir, "v1")? else { fail Rejected { reason: "missing v1" } }
+    let .Present(target) = artifact(dir, "v2")? else { fail Rejected { reason: "missing v2" } }
+    require(old.digest != target.digest, "identical fixture releases")?
+    let killed = std.sys.run_bytes(writer(dir, stop)?, 1024)?
+    require(!killed.timed_out && !killed.truncated && killed.status == .Signal(9), "missed $stop")?
+    let published = stop == "activate-rename"
+    let expected: Journal = if published {
+        .Prepared { target: target.clone(), previous: .Some(old.clone()) }
+    } else {
+        .Activating { target: target.clone(), previous: .Some(old.clone()) }
+    }
+    let after = witness(dir)?
+    let history = if published { "2" } else { "22" }
+    require(before.old == after.old && before.next == after.next && after.pending is .None &&
+        journal_at(dir)? == expected && std.sys.Fs.read_link("$dir/live")? == "v2" &&
+        std.sys.Fs.read_text("$dir/receipts")? == history, "wrong evidence at $stop")?
+    if published {
+        linux_read_only(dir, "inspect", ("recovery_required", "none"), "v2")?
+        let restored = invoke(["apply", dir.clone(), "v2"], "recovered_not_applied", "none")?
+        require(restored.observed == "v2" && restored.attempts == 1 &&
+            journal_at(dir)? == .Verified(old.clone()), "wrong recovery after publication")?
+        verify_journey(dir, Journey { action: "check", receipts: "21" }, before)?
+    } else {
+        for op in ["inspect", "check", "apply"] {
+            linux_read_only(dir, op, ("refused", "probe_unconfirmed"), "v2")?
+        }
+    }
+}
+
+priv fn linux_foreign_machine(dir: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let path = "$dir/v2"
+    let image = std.sys.Fs.read(path)?
+    require(image.len() >= 64 && image[18] == 62 && image[19] == 0, "expected EM_X86_64")?
+    image[18] = 183 // EM_AARCH64, little endian
+    {
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_at(fd, 18, [183u8])?
+    }
+    require(std.sys.Fs.read(path)? == image && (std.sys.Fs.lstat(path)?.mode & 4095u16) == 448u16,
+        "invalid foreign machine control")?
+    for op in ["check", "apply"] {
+        linux_read_only(dir, op, ("refused", "unsafe_state"), "v1")?
+    }
+    require(std.sys.Fs.read_text("$dir/receipts")? == "" && std.sys.Fs.read_link("$dir/live")? == "v1",
+        "foreign executable probed or published")?
+}
+
+fn linux_switch_suite(root: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let help = invoke(["--help"], "help", "none")?
+    require(help.attempts == 0 && help.help.contains("x86_64 ELF"), "missing Linux executable help")?
+    for scenario in ["first", "switch", "reject", "rollback", "activate-rename", "activation-result", "foreign"] {
+        let dir = "$root/$scenario"
+        let mode = match scenario {
+            "reject" => "reject"
+            "rollback" | "activation-result" => "rollback"
+            _ => "pass"
+        }
+        stage(dir, mode, scenario != "first")?
+        let identity = std.sys.Fs.lstat(dir)?
+        let before = witness(dir)?
+        if scenario == "foreign" {
+            linux_foreign_machine(dir)?
+        } else if scenario == "activate-rename" || scenario == "activation-result" {
+            linux_interruption(dir, scenario, before)?
+        } else if mode == "pass" {
+            let observed = if scenario == "first" { "" } else { "v1" }
+            linux_read_only(dir, "check", ("change_required", "none"), observed)?
+            let applied = invoke(["apply", dir.clone(), "v2"], "applied", "none")?
+            require(applied.observed == observed && applied.attempts == 2, "wrong activation: $scenario")?
+            verify_journey(dir, Journey { action: "done", live: "v2", receipts: "22" }, before)?
+            linux_read_only(dir, "inspect", ("verified", "none"), "v2")?
+            linux_read_only(dir, "apply", ("current", "none"), "v2")?
+        } else {
+            let (result, history) = if mode == "reject" { ("candidate_rejected", "2") } else { ("rolled_back", "221") }
+            let reply = invoke(["apply", dir.clone(), "v2"], result, "exit_failure")?
+            require(reply.observed == "v1" && reply.attempts == history.len(), "wrong failure: $mode")?
+            if mode == "reject" { require(before.live == witness(dir)?.live, "rejection replaced live")? }
+            verify_journey(dir, Journey { mode: mode.clone(), action: "review", receipts: history.clone() }, before)?
+            linux_read_only(dir, "apply", (result.clone(), "exit_failure"), "v1")?
+        }
+        let receipts = std.sys.Fs.read_text("$dir/receipts")?
+        std.sys.Stdio.eprintln("$scenario receipts=$receipts")
+        finish_case(dir, identity)?
+    }
+}

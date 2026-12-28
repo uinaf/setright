@@ -3,7 +3,7 @@
 # Setright
 
 Setright is an experimental CLI that previews a change to one local file,
-directory or relative symlink, applies it and checks the result on disk. On Macs with Apple silicon,
+directory or relative symlink, applies it and checks the result on disk. On Apple silicon Macs and Linux x86_64,
 it can also switch between executable versions and recover interrupted upgrades.
 
 Suppose you change the port in `worker.conf` from `8080` to `9090` and lose
