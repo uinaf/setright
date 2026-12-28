@@ -66,8 +66,12 @@ when an override would hide them.
 The defaults are port `8080` and two workers. Group `blue` sets four workers.
 Host `one` overrides that count with two. Host `three` overrides the port with
 `9090` and inherits four workers. Host `two` uses the defaults in group `green`.
-Editing `inventory.json` changes selection only. To change the rendered settings,
-edit `inventory_roles` in the example, rebuild it and prepare a new sandbox.
+Editing `inventory.json` changes selection only. In the inventory example, edit
+`inventory_defaults` for defaults, `blue_worker` for the shared count, or
+`inventory_roles` for the override on `one`. For the port on `three`, change
+`prepare_inventory(root, 9090)` in the `prepare` branch of `inventory.main`.
+Rebuild the example and prepare a new sandbox. The automated checks expect the
+original values.
 
 Try the checks, then keep a fresh sandbox for your own changes:
 
