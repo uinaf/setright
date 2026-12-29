@@ -35,11 +35,12 @@ jobs:
           export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
           blood --db .lab/store build agent.main -o .lab/boot/setright
           cd examples
+          blood --db ../.lab/example-store build boot_wait.main -o ../.lab/boot-wait
           for entry in cycle_job persistent_timer boot_trial; do
             blood --db ../.lab/example-store build "$entry.main" -o "../.lab/boot/${entry//_/-}"
           done
           docker build -t setright-boot ../.lab/boot
-      - name: Boot the same isolated disk three times
+      - name: Check startup and calendar catch-up across six guest boots
         shell: bash
         run: |
           set -euo pipefail
@@ -64,11 +65,24 @@ jobs:
             exit "$status"
           }
           trap cleanup EXIT
-          for phase in arm verify absent; do
+          disk() {
+            docker exec "$vm" debugfs -R "$1" root.img
+          }
+          lab=/home/srguest/.lab
+          stamp=/home/srguest/.local/share/systemd/timers/stamp-setright-00000000000000000000000000000238.timer
+          calendar_disk() {
+            disk "ls -p $lab/calendar-work" > "$1.entries"
+            awk -F/ '$2 != 0 && $6 != "." && $6 != ".." {print $6}' "$1.entries" | sort > "$1.names"
+            disk "stat $stamp" > "$1.stamp"
+          }
+          resume=
+          for phase in arm verify absent catchup remove clean; do
+            instance=$phase
+            if [[ $phase == catchup ]]; then instance=catchup-$resume; fi
             docker exec "$vm" timeout -k 5 120 qemu-system-x86_64 \
-              -accel kvm -cpu host -m 1536 -smp 2 -nic none -display none -serial stdio -monitor none -no-reboot \
+              -accel kvm -rtc base=utc,clock=host -cpu host -m 1536 -smp 2 -nic none -display none -serial stdio -monitor none -no-reboot \
               -kernel kernel -initrd initrd -drive file=root.img,format=raw,if=virtio \
-              -append "root=/dev/vda rw console=ttyS0 quiet systemd.show_status=no systemd.wants=setright-boot@$phase.service" \
+              -append "root=/dev/vda rw console=ttyS0 quiet systemd.show_status=no systemd.wants=setright-boot@$instance.service" \
               2>&1 | tr -d '\r' | tee "$phase.log"
             grep -Ex "setright-boot $phase [0-9a-f-]{36}" "$phase.log" > "$phase.id"
             test "$(wc -l < "$phase.id")" -eq 1
@@ -77,9 +91,42 @@ jobs:
               docker exec "$vm" debugfs -R 'cat /home/srguest/.lab/persistent-work/receipt-1' root.img > "$phase.receipt"
               printf '1:schedule\n' | cmp - "$phase.receipt"
             fi
+            if [[ $phase == absent ]]; then
+              for field in armed deadline initial; do
+                disk "cat $lab/calendar-$field" > "$field"
+              done
+              test "$(grep -Fxc "Calendar armed=$(<armed) deadline=$(<deadline)000000 (realtime us); zero receipts" absent.log)" -eq 1
+              calendar_disk stopped
+              printf 'input\n' | cmp - stopped.names
+              grep -Eq '^Inode: [0-9]+ +Type: regular' stopped.stamp
+              "$GITHUB_WORKSPACE/.lab/boot-wait" "$(<armed)" "$(<deadline)" > resume 2> wait.log || { cat wait.log; exit 1; }
+              cat wait.log
+              resume=$(<resume)
+              [[ $resume =~ ^[1-9][0-9]{15}$ ]]
+              docker exec "$vm" e2fsck -fn root.img
+              calendar_disk ready
+              cmp stopped.stamp ready.stamp
+              cmp stopped.entries ready.entries
+            elif [[ $phase == catchup || $phase == remove || $phase == clean ]]; then
+              calendar_disk "$phase"
+              printf 'input\nreceipt-1\n' | cmp - "$phase.names"
+              disk "cat $lab/calendar-work/receipt-1" > "$phase.calendar"
+              printf '1:schedule\n' | cmp - "$phase.calendar"
+              if [[ $phase == catchup ]]; then
+                for field in observed verified result; do
+                  disk "cat $lab/calendar-$field" > "$field"
+                  test -s "$field"
+                done
+                grep -Eq '^Inode: [0-9]+ +Type: regular' catchup.stamp
+                ! cmp -s ready.stamp catchup.stamp || exit 1
+              else
+                test ! -s "$phase.stamp"
+                cmp catchup.calendar "$phase.calendar"
+              fi
+            fi
           done
-          test "$(awk '{print $3}' ./*.id | sort -u | wc -l)" -eq 3
-          echo 'Three distinct guest boot IDs; one unchanged receipt after removal'
+          test "$(awk '{print $3}' ./*.id | sort -u | wc -l)" -eq 6
+          echo 'Six distinct guest boot IDs; one calendar catch-up and no duplicate after restart'
       - name: Preserve serial logs and guest evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
