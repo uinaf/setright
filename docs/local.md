@@ -150,8 +150,10 @@ returned fingerprint and run:
 Expect `application/ui.ini` and `application/print.ini` alongside any
 unmanaged files. The declarations stay in `settings`. Use distinct direct
 filenames and [private modes](cli.md#private-file-modes). The same
-[resource limits](cli.md#resource-limits) apply. Keep executable journals
-and temporary publication residue out of the destination.
+[resource limits](cli.md#resource-limits) apply. Existing subdirectories
+named `pending`, `live` or `journal` can stay. Files or links at those names,
+any `cleanup-review` entry and temporary publication residue block the batch
+for review. Preserve them for inspection.
 
 After a lost reply, run the plan again. `current` means the files match.
 If only one file changed, review a fresh plan before publishing it. The
