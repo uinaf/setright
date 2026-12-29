@@ -1,14 +1,18 @@
 namespace example
 
 @derive(Copy, Eq, std.Show)
-enum ProjectState { Empty, Gallery, Both, Drift, GalleryPlanned, GalleryUpdated, QueuePlanned, Updated }
+enum ProjectState {
+    Empty, Gallery, Both, Drift, GalleryPlanned, GalleryUpdated, QueuePlanned, Updated,
+    WorkersStaged, LimitLowered, Corrected, Published
+}
 
 @derive(Copy, Eq)
-priv enum Publication { Both, Display, Jobs, Neither }
+priv enum Publication { Both, Display, Jobs, Limits, Neither }
 
 priv fn application(root: str, name: str, phase: RolloutPhase, key: str = "",
-    publish: Publication = .Neither) -> str needs { std.sys.Process }
-    fails { std.sys.IoError, std.Malformed, Failed } {
+    publish: Publication = .Neither) -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    if name == "queue" && key != "" { check_queue_publication(root)? }
     let args: Vec<str> = if key == "" { ["plan", "$root/$name", "all"] }
         else { ["apply", "$root/$name", "all", "--plan", key.clone()] }
     let reply = rollout_reply(args, "$name $phase")?
@@ -36,13 +40,86 @@ priv fn application(root: str, name: str, phase: RolloutPhase, key: str = "",
         let step = batch.steps[i]
         let (slot, target) = slots[i]
         let changed = publish == .Both || (publish == .Display && slot == "display") ||
-            (publish == .Jobs && slot == "jobs")
+            (publish == .Jobs && slot == "jobs") || (publish == .Limits && slot == "limits")
         expect(step.slot == slot && step.target == target && step.attempted == applied &&
             step.published == (if changed { "yes" } else { "no" }), "$name $phase: wrong step $slot")?
     }
     if key == "" { return project_key(reply.fingerprint, name)? }
     expect(reply.fingerprint is .None, "unexpected apply fingerprint")?
     ""
+}
+
+priv fn worker_only(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    // Plant the disk state between the first and second writes.
+    let worker = "$root/queue/one/jobs/worker.conf"
+    let limits = "$root/queue/one/limits/limits.json"
+    let peer = gallery_updated_disk(root)?
+    let old = application(root, "queue", .Verify)?
+    std.sys.Fs.remove(limits)?
+    std.sys.write_text(worker, "parallel=9")?
+    let wrong = read_file(worker, "parallel=9")?
+    let plan = application(root, "queue", .Preview)?
+    let rejected = try {
+        let _ = application(root, "queue", .Publish, plan, .Both)?
+        false
+    } catch {
+        InvalidProfile {} => true
+        _ => ?
+    }
+    expect(rejected && link_missing(limits)? && read_file(worker, "parallel=9")? == wrong,
+        "mismatched worker did not stop completion")?
+    std.sys.write_text(worker, "parallel=7")?
+    let saved = read_file(worker, "parallel=7")?
+    let fresh = application(root, "queue", .Preview)?
+    expect(fresh != old, "missing limit did not change approval")?
+    let _ = application(root, "queue", .Stale, old)?
+    let _ = application(root, "queue", .Publish, fresh, .Limits)?
+    expect(read_file(worker, "parallel=7")? == saved && gallery_updated_disk(root)? == peer,
+        "limit completion rewrote worker or gallery")?
+    let _ = application_disk(root, .Published)?
+    std.sys.Stdio.write_out("Mismatched worker refused; fresh plan completed missing limit without rewriting matching worker\n")?
+}
+
+priv fn changed_limit(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let peer = gallery_updated_disk(root)?
+    update_queue(root, 10)?
+    check_queue_publication(root)?
+    let _ = application_disk(root, .WorkersStaged)?
+    let old = application(root, "queue", .Preview)?
+    std.sys.write_text("$root/queue/one/limits/desired.json",
+        std.json.encode(File { kind: "file", name: "limits.json", text: "{\"max\":8}" }))?
+    let lowered = application_disk(root, .LimitLowered)?
+    // A generic file plan can describe an incompatible pair of settings.
+    let fresh = application(root, "queue", .Preview)?
+    expect(old != fresh, "limit change reused worker approval")?
+    for approval in [fresh.clone(), old.clone()] {
+        let refused = try {
+            let _ = application(root, "queue", .Publish, approval, .Both)?
+            false
+        } catch {
+            InvalidProfile {} => true
+            _ => ?
+        }
+        expect(refused && application_disk(root, .LimitLowered)? == lowered,
+            "incompatible queue settings reached publication")?
+    }
+    std.sys.Stdio.write_out("Queue rejected 10 workers after limit fell to 8, including with a fresh plan; live files unchanged\n")?
+
+    update_queue(root, 7)?
+    let corrected = application_disk(root, .Corrected)?
+    let _ = application(root, "queue", .Stale, old)?
+    let _ = application(root, "queue", .Stale, fresh)?
+    let approved = application(root, "queue", .Preview)?
+    expect(approved != old && approved != fresh && application_disk(root, .Corrected)? == corrected,
+        "correction did not require a new approval")?
+    let _ = application(root, "queue", .Publish, approved, .Both)?
+    let published = application_disk(root, .Published)?
+    let _ = application(root, "queue", .Repeat, application(root, "queue", .Verify)?)?
+    expect(gallery_updated_disk(root)? == peer && application_disk(root, .Published)? == published,
+        "queue publication changed gallery or repeat rewrote files")?
+    std.sys.Stdio.write_out("Both earlier approvals stale; published 7 workers and limit 8; gallery and repeat unchanged\n")?
 }
 
 priv fn validated_updates(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
@@ -138,6 +215,8 @@ priv fn isolated_projects(root: str) needs { std.sys.Fs, std.sys.Process, std.sy
     expect(queue_disk(root)? != saved, "missed identical-byte queue replacement")?
     std.sys.Stdio.write_out("Disk check detected an identical-byte replacement in the queue\n")?
     validated_updates(root)?
+    changed_limit(root)?
+    worker_only(root)?
 }
 
 pub fn project_rollout.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {

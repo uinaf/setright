@@ -9,13 +9,69 @@ fn gallery_config(columns: u64) -> str fails { InvalidProfile } {
     std.json.encode(File { kind: "file", name: "gallery.conf", text: "columns=$columns" })
 }
 
-fn queue_config(parallel: u64, limits: str) -> str fails { InvalidProfile } {
+priv fn check_parallel(parallel: u64, limits: str) fails { InvalidProfile } {
     let decoded: Option<QueueLimits> = try std.json.decode(limits)
     let .Some(limit) = move decoded else { fail InvalidProfile {} }
     if limit.max < 1 || limit.max > 64 || parallel < 1 || parallel > limit.max {
         fail InvalidProfile {}
     }
+}
+
+fn queue_config(parallel: u64, limits: str) -> str fails { InvalidProfile } {
+    check_parallel(parallel, limits)?
     file_declaration(.Worker, "parallel=$parallel")?
+}
+
+fn validate_queue(jobs: str, limits: str, installed: Option<str>) -> str fails { InvalidProfile } {
+    let worker: Option<File> = try std.json.decode(jobs)
+    let .Some(job) = move worker else { fail InvalidProfile {} }
+    let digits: Option<str> = try std.text.strip_prefix(job.text, "parallel=")
+    let .Some(value) = move digits else { fail InvalidProfile {} }
+    let parsed: Option<u64> = try std.num.parse_u64(value)
+    let .Some(parallel) = parsed else { fail InvalidProfile {} }
+
+    let proposed: Option<File> = try std.json.decode(limits)
+    let .Some(config) = move proposed else { fail InvalidProfile {} }
+    // Match the generated declarations exactly, including the canonical worker count.
+    let expected = std.json.encode(File { kind: "file", name: "limits.json", text: config.text.clone() })
+    if limits != expected || jobs != queue_config(parallel, config.text)? { fail InvalidProfile {} }
+    // Jobs publish first, so the old limit still applies during the switch.
+    if installed is .Some(live) {
+        if live != config.text { check_parallel(parallel, live)? }
+    }
+    job.text.clone()
+}
+
+test "queue workers must fit both limits until jobs and limits have published" {
+    let eight = r#"{"kind":"file","name":"limits.json","text":"{\"max\":8}"}"#
+    let twelve = r#"{"max":12}"#
+    let ten = queue_config(10, twelve)?
+    let jobs = queue_config(8, twelve)?
+    assert validate_queue(jobs, eight, .None)? == "parallel=8"
+    assert validate_queue(jobs, eight, .Some(twelve.clone()))? == "parallel=8"
+    let lower: Option<str> = try validate_queue(ten, eight, .Some(twelve.clone()))
+    assert lower is .None
+    for live in [r#"{"max":7}"#, "{"] {
+        let rejected: Option<str> = try validate_queue(jobs, eight, .Some(live.clone()))
+        assert rejected is .None
+    }
+}
+
+test "queue requires the generated jobs and limits declarations in slot order" {
+    let jobs = r#"{"kind":"file","name":"worker.conf","text":"parallel=3"}"#
+    let limits = r#"{"kind":"file","name":"limits.json","text":"{\"max\":8}"}"#
+    for (worker, config) in [
+        (limits.clone(), jobs.clone()), ("{", limits.clone()), (jobs.clone(), "{}"),
+        (r#"{"kind":"file","name":"worker.conf","text":"parallel=03"}"#, limits.clone()),
+        (r#"{"kind":"directory","name":"worker.conf","text":"parallel=3"}"#, limits.clone()),
+        (r#"{"kind":"file","name":"worker.conf","text":"parallel=3","extra":0}"#, limits.clone()),
+        (jobs.clone(), r#"{"kind":"file","name":"other","text":"{\"max\":8}"}"#),
+        (jobs.clone(), r#"{"kind":"file","kind":"file","name":"limits.json","text":"{\"max\":8}"}"#),
+        (jobs.clone(), r#"{"kind":"file","name":"limits.json","text":"{\"max\":8,\"max\":8}"}"#)
+    ] {
+        let rejected: Option<str> = try validate_queue(worker, config, .None)
+        assert rejected is .None
+    }
 }
 
 test "gallery accepts one through eight columns" {
