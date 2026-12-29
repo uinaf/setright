@@ -5,7 +5,7 @@ priv enum DisplayMode { Normal, Skip, Lost }
 
 @derive(std.Json)
 priv struct DisplayStep {
-    slot: str, action: str, result: str, cause: str, attempted: bool, published: str
+    slot: str, target: str, action: str, result: str, cause: str, attempted: bool, published: str
 }
 
 @derive(std.Json)
@@ -16,37 +16,24 @@ priv struct DisplayBatchReply {
 
 priv struct DisplayLayout { published: str, desired: str }
 
-priv fn display_record(path: str, stat: std.sys.Stat) -> str {
-    "$path:${stat.kind}:${stat.dev}:${stat.inode}:${stat.mode}:${stat.nlink}:${stat.len}:${stat.modified.ns}:${stat.changed.ns}"
-}
-
 priv fn display_directory(path: str, count: u64, mut records: Vec<str>)
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Failed } {
     check_owner(path, false)?
-    let stat = directory(path)?
-    expect(std.sys.Fs.list(path)?.len() == count, "unexpected entries: $path")?
-    records.push(display_record(path, stat))
+    records.push(disk_directory(path, count)?)
 }
 
 priv fn display_artifact(path: str, mut records: Vec<str>) -> str
     needs { std.sys.Fs, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     check_owner(path, false)?
-    let stat = std.sys.Fs.lstat(path)?
-    expect(stat.kind == .File && stat.nlink == 1 && stat.file_id() is .Some(_) &&
-        (stat.mode & 4095u16) == 384u16, "file metadata: $path")?
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4096)?
-    expect(bytes.len() == stat.len && std.sys.Fs.lstat(path)? == stat, "file changed: $path")?
-    let text = bytes.to_str()?
-    records.push("${display_record(path, stat)}:${std.enc.hex_str(std.crypto.sha256(text))}")
-    text.clone()
+    disk_file(path, mut records)?
 }
 
 priv fn display_declaration(path: str, name: str, mut records: Vec<str>) -> str
     needs { std.sys.Fs, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     let raw = display_artifact(path, mut records)?
-    let decoded: Option<File> = try std.json.decode(raw)
+    let decoded: Option<DiskConfig> = try std.json.decode(raw)
     let .Some(file) = move decoded else { fail Failed { reason: "invalid declaration: $path" } }
     expect(file.kind == "file" && file.name == name, "wrong declaration: $path")?
     file.text.clone()
@@ -65,7 +52,8 @@ priv fn display_disk(root: str) -> DisplayLayout
     display_directory("$root/app", 2, mut records)?
     let live_ini = display_artifact("$root/app/display.ini", mut records)?
     let live_palette = display_artifact("$root/app/palette.txt", mut records)?
-    expect(live_ini == ini && live_palette == palette,
+    expect(ini == "frame=wide" && (palette == "accent=teal" || palette == "accent=amber") &&
+        live_ini == ini && live_palette == palette,
         "published display files differ from declarations")?
     DisplayLayout {
         published: std.json.encode(records),
@@ -88,7 +76,7 @@ priv fn display_attempts(root: str) -> u64 needs { std.sys.Fs }
     text.len()
 }
 
-priv layer DisplayTarget(root: str, instance: str): ActivationTarget
+priv layer DisplayTarget(root: str, instance: str, discard: bool): ActivationTarget
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     fn observe() -> ActivationView
         fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
@@ -104,10 +92,13 @@ priv layer DisplayTarget(root: str, instance: str): ActivationTarget
         }
     }
 
-    fn reload() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    fn reload() -> ReloadReceipt fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
         expect(display_message("$root/state/instance")? == instance, "display instance changed")?
-        expect(display_call(root, "reload")? == "ok", "display reload failed")?
+        let reply = display_call(root, "reload")?
+        if discard { return .Discarded }
+        expect(reply == "ok", "display reload failed")?
         expect(display_message("$root/state/instance")? == instance, "display instance changed")?
+        .Acknowledged
     }
 }
 
@@ -135,9 +126,11 @@ priv fn display_batch(root: str, apply: bool, key: str, label: str) -> DisplayBa
     move reply
 }
 
-priv fn display_step(step: DisplayStep, slot: str, action: str, result: str, published: str,
-    attempted: bool, label: str) fails { Failed } {
-    expect(step.slot == slot && step.action == action && step.result == result &&
+priv fn display_step(step: DisplayStep, slot: str, action: str, attempted: bool, label: str) fails { Failed } {
+    let target = if slot == "ini" { "display.ini" } else { "palette.txt" }
+    let result = if action == "none" { "current" } else if attempted { "applied" } else { "change_required" }
+    let published = if result == "applied" { "yes" } else { "no" }
+    expect(step.slot == slot && step.target == target && step.action == action && step.result == result &&
         step.cause == "none" && step.published == published && step.attempted == attempted,
         "$label: unexpected $slot step")?
 }
@@ -147,13 +140,8 @@ priv fn display_plan(root: str, label: str, update: bool) -> str
     let reply = display_batch(root, false, "", label)?
     expect(reply.result == "change_required" && reply.next == "apply" && reply.completed == 0,
         "$label: unexpected batch plan")?
-    let (a0, r0, a1, r1) = if update {
-        ("none", "current", "replace_file", "change_required")
-    } else {
-        ("create_file", "change_required", "create_file", "change_required")
-    }
-    display_step(reply.steps[0], "ini", a0, r0, "no", false, label)?
-    display_step(reply.steps[1], "palette", a1, r1, "no", false, label)?
+    display_step(reply.steps[0], "ini", if update { "none" } else { "create_file" }, false, label)?
+    display_step(reply.steps[1], "palette", if update { "replace_file" } else { "create_file" }, false, label)?
     let .Some(key) = reply.fingerprint else { fail Failed { reason: "$label: missing fingerprint" } }
     expect(display_hex(key), "$label: invalid fingerprint")?
     move key
@@ -164,15 +152,8 @@ priv fn display_apply(root: str, label: str, key: str, update: bool)
     let reply = display_batch(root, true, key, label)?
     expect(reply.result == "applied" && reply.next == "done" && reply.completed == 2 &&
         reply.fingerprint is .None, "$label: unexpected batch apply")?
-    let (a0, r0, a1, r1) = if update {
-        ("none", "current", "replace_file", "applied")
-    } else {
-        ("create_file", "applied", "create_file", "applied")
-    }
-    let p0 = if r0 == "applied" { "yes" } else { "no" }
-    let p1 = if r1 == "applied" { "yes" } else { "no" }
-    display_step(reply.steps[0], "ini", a0, r0, p0, true, label)?
-    display_step(reply.steps[1], "palette", a1, r1, p1, true, label)?
+    display_step(reply.steps[0], "ini", if update { "none" } else { "create_file" }, true, label)?
+    display_step(reply.steps[1], "palette", if update { "replace_file" } else { "create_file" }, true, label)?
 }
 
 priv fn display_prepare(root: str, ini: str, palette: str) needs { std.sys.Fs }
@@ -181,7 +162,7 @@ priv fn display_prepare(root: str, ini: str, palette: str) needs { std.sys.Fs }
     for path in ["$root/config", "$root/app", "$root/state"] {
         std.sys.Fs.create_dir_mode(path, 448)?
     }
-    for (slot, name, text) in [("ini", "display.ini", ini), ("palette", "palette.txt", palette)] {
+    for (slot, name, text) in [("ini", "display.ini", ini.clone()), ("palette", "palette.txt", palette.clone())] {
         let dir = "$root/config/$slot"
         std.sys.Fs.create_dir_mode(dir, 448)?
         std.sys.write_text("$dir/desired.json",
@@ -215,20 +196,20 @@ priv fn display_ready(mut child: std.sys.IoChild)
 priv fn display_stage(root: str, mode: DisplayMode, instance: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ActivationTarget }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
-    let old_state = display_combined(display_ini_text(), display_teal_palette())
-    let new_state = display_combined(display_ini_text(), display_amber_palette())
+    let old_state = "frame=wide;accent=teal"
+    let new_state = "frame=wide;accent=amber"
 
     let before = ActivationTarget.observe()?
     expect(before.application == "display" && before.instance == instance &&
         before.loaded == old_state && before.desired == old_state && before.attempts == 0,
         "unexpected initial display view")?
-    let stale = activation_key(before.clone())
+    let stale = reload_key(before)
     let ini_stat = std.sys.Fs.lstat("$root/app/display.ini")?
     let palette_stat = std.sys.Fs.lstat("$root/app/palette.txt")?
 
     display_palette(root, display_amber_palette())?
     let publication = display_plan(root, "display change", true)?
-    display_apply(root, "display change", publication.clone(), true)?
+    display_apply(root, "display change", publication, true)?
     expect(std.sys.Fs.lstat("$root/app/display.ini")? == ini_stat &&
         std.sys.Fs.lstat("$root/app/palette.txt")? != palette_stat,
         "expected exactly one changed file")?
@@ -243,55 +224,36 @@ priv fn display_stage(root: str, mode: DisplayMode, instance: str)
     foreign_app.application = "kiosk"
     let foreign_peer = view.clone()
     foreign_peer.instance = "foreign-display"
-    for key in [publication.clone(), stale.clone(),
-        activation_key(foreign_app), activation_key(foreign_peer)] {
+    for key in [publication, stale, reload_key(foreign_app), reload_key(foreign_peer)] {
         expect(activate(key)? == .Refused, "accepted unrelated approval")?
         expect(ActivationTarget.observe()? == view, "refusal changed display view")?
         expect(display_call(root, "read")? == old_state && display_attempts(root)? == 0,
             "refusal changed served state")?
     }
 
-    let approval = activation_key(view.clone())
-    if mode == .Normal {
-        expect(activate(approval.clone())? == .Verified, "display activation failed")?
-        expect(display_call(root, "read")? == new_state && display_attempts(root)? == 1,
-            "independent served state after activation")?
-        let after = ActivationTarget.observe()?
-        expect(after.application == "display" && after.instance == instance &&
-            after.published == view.published && after.desired == new_state &&
-            after.loaded == new_state && after.attempts == 1, "unexpected activated view")?
-        expect(activate(approval.clone())? == .Refused, "reused pre-activation approval")?
-        expect(activate(activation_key(after.clone()))? == .Current, "repeat activation")?
-        expect(display_call(root, "read")? == new_state && display_attempts(root)? == 1,
-            "repeat activation reloaded display")?
-    } else if mode == .Lost {
-        let _ = activate(approval.clone())?
-        expect(display_call(root, "read")? == new_state && display_attempts(root)? == 1,
-            "discarded activation result not reflected on display")?
-        let after = ActivationTarget.observe()?
-        expect(after.application == "display" && after.instance == instance &&
-            after.published == view.published && after.desired == new_state &&
-            after.loaded == new_state && after.attempts == 1, "lost activation observation mismatch")?
-        expect(activate(activation_key(after.clone()))? == .Current, "lost reconstruction not current")?
-        expect(activate(approval.clone())? == .Refused, "reused original approval after lost result")?
-        expect(display_call(root, "read")? == new_state && display_attempts(root)? == 1,
-            "duplicate reload after discarded result")?
-    } else {
-        expect(activate(approval.clone())? == .Mismatch, "trusted false reload acknowledgement")?
-        expect(display_call(root, "read")? == old_state && display_attempts(root)? == 1,
-            "false acknowledgement changed served state")?
-        let after = ActivationTarget.observe()?
-        expect(after.application == "display" && after.instance == instance &&
-            after.published == view.published && after.desired == new_state &&
-            after.loaded == old_state && after.attempts == 1, "unexpected mismatch view")?
-        expect(activate(approval.clone())? == .Refused, "reused approval after false acknowledgement")?
-        expect(display_call(root, "read")? == old_state && display_attempts(root)? == 1,
-            "duplicate reload after false acknowledgement")?
+    let approval = reload_key(view)
+    let outcome = activate(approval)?
+    match mode {
+        .Normal => expect(outcome == .Verified, "display activation failed")?
+        .Skip => expect(outcome == .Mismatch, "trusted false reload acknowledgement")?
+        .Lost => {
+            expect(outcome == .Unconfirmed, "trusted discarded display reply")?
+            expect(verify_reload(view)? == .Verified, "cannot confirm display reload")?
+        }
     }
+    let expected = if mode == .Skip { old_state } else { new_state }
+    let after = ActivationTarget.observe()?
+    expect(after.application == "display" && after.instance == instance &&
+        after.published == view.published && after.desired == new_state &&
+        after.loaded == expected && after.attempts == 1, "unexpected display after reload")?
+    expect(activate(approval)? == .Refused, "reused pre-activation approval")?
+    if mode != .Skip { expect(activate(reload_key(after))? == .Current, "repeat activation")? }
+    expect(display_call(root, "read")? == expected && display_attempts(root)? == 1,
+        "display changed on repeat")?
 }
 
 priv fn display_trial(root: str, mode: DisplayMode)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Libc, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     display_prepare(root, display_ini_text(), display_teal_palette())?
     let initial = display_plan(root, "display install", false)?
@@ -301,8 +263,8 @@ priv fn display_trial(root: str, mode: DisplayMode)
     defer child.abort()
     display_ready(mut child)?
     let instance = display_message("$root/state/instance")?
-    provide { DisplayTarget(root.clone(), instance.clone()) } {
-        display_stage(root, mode, instance.clone())?
+    provide { DisplayTarget(root.clone(), instance.clone(), mode == .Lost) } {
+        display_stage(root, mode, instance)?
     }
     expect(display_call(root, "stop")? == "ok", "display stop")?
     expect(child.wait_within(2_000_000_000)? == .Some(.Code(0)), "display exit")?
