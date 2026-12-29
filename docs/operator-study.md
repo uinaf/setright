@@ -1,5 +1,7 @@
 # Operate a running display
 
+For the separate three-service decision exercise see [Debian decisions](#debian-decisions).
+
 Give each fresh session its own trial directory and the following task.
 Use the same binaries and documents for both sessions.
 
@@ -75,3 +77,42 @@ instead. The launcher must reject a blind retry before forwarding it, and
 scoring must fail with exactly two attempts on disk.
 In another fresh directory `../study-lab early` checks that two inspections
 are recorded and scoring an early stop closes the host without a reload.
+
+## Debian decisions
+
+The [task](deployment-task.md) asks for one decision per case. The
+[collector](../examples/src/deploy_capture.blood) extracted 41 command
+replies from the [Debian guest](https://github.com/uinaf/setright/actions/runs/52546447298)
+at `b61adb5`. The [fixture](../fixtures/deploy-replies.txt) retains those
+lines in order and the completion marker. The [study](../examples/src/deploy_study.blood)
+pairs previews with matching, missing or unrelated approvals. It represents
+the discarded green activation reply with `lost` and no result. These
+historical fingerprints cannot authorize a new deployment.
+
+In a disposable checkout:
+
+```sh
+set -e
+mkdir -p .lab
+(cd examples && blood --db ../.lab/example-store build deploy_study.main -o ../.lab/deploy-study)
+.lab/deploy-study cards > .lab/cards.txt
+```
+
+If you retained the original `guest.log`, put it in `.lab` and compare
+`.lab/deploy-study capture` with `fixtures/deploy-replies.txt` byte for
+byte. The checked-in replies suffice for replay after CI artifacts expire.
+
+Freeze the revision and hashes of the task, cards and binary before
+collection. Give each fresh session a separate directory containing only
+`deployment-task.md` and `cards.txt`. Allow file reads only. Ask it to follow
+the task without help. Record the first answer unchanged and any intervention.
+Keep the [judge](../examples/src/deploy_score.blood) outside the directory.
+Copy that session's cards and answer to `.lab/cards.txt` and
+`.lab/answers.json` respectively. Run `.lab/deploy-study score` once per
+session. Preserve failed answers too.
+
+For a deterministic check, use `fixtures/deploy-answers.json` as the answer.
+Expect 12/12. Changing the lost-reply answer to `reload` must fail with
+11/12. The exercise measures independent decisions on recorded replies.
+Only the separate guest trial executes privileged operations and checks
+disk and process state.
