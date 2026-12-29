@@ -1,0 +1,104 @@
+namespace example
+
+@derive(Copy, Eq, std.Show)
+enum ProjectState { Empty, Gallery, Both, Drift }
+
+@derive(Copy, Eq)
+priv enum Publication { Both, Display, Neither }
+
+priv fn application(root: str, name: str, phase: RolloutPhase, key: str = "",
+    publish: Publication = .Neither) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let args: Vec<str> = if key == "" { ["plan", "$root/$name", "all"] }
+        else { ["apply", "$root/$name", "all", "--plan", key.clone()] }
+    let reply = rollout_reply(args, "$name $phase")?
+    let (result, cause, next) = match phase {
+        .Preview => ("change_required", "none", "apply")
+        .Publish => ("applied", "none", "done")
+        .Verify | .Repeat => ("current", "none", "done")
+        .Stale => ("refused", "stale_plan", "plan")
+        _ => fail Failed { reason: "unsupported application phase" }
+    }
+    let applied = phase == .Publish || phase == .Repeat
+    expect(reply.version == 1 && reply.result == result && reply.cause == cause && reply.next == next &&
+        reply.completed == (if applied { 1u64 } else { 0u64 }) && reply.hosts.len() == 1,
+        "$name $phase: ${reply.result} ${reply.cause}")?
+    let host = reply.hosts[0]
+    let batch = host.batch
+    expect(host.name == "one" && host.attempted == applied && batch.version == 1 &&
+        batch.result == (if phase == .Stale { "change_required" } else { result.clone() }) &&
+        batch.next == (if phase == .Stale { "apply" } else { next.clone() }) &&
+        batch.cause == "none" && batch.fingerprint is .None && batch.steps.len() == 2 &&
+        batch.completed == (if applied { 2u64 } else { 0u64 }), "$name $phase: wrong host progress")?
+    let slots = if name == "gallery" { [("images", "thumbs"), ("display", "gallery.conf")] }
+        else { [("jobs", "worker.conf"), ("limits", "limits.json")] }
+    for i in 0u64..2 {
+        let step = batch.steps[i]
+        let (slot, target) = slots[i]
+        let changed = publish == .Both || (publish == .Display && slot == "display")
+        expect(step.slot == slot && step.target == target && step.attempted == applied &&
+            step.published == (if changed { "yes" } else { "no" }), "$name $phase: wrong step $slot")?
+    }
+    if key == "" { return project_key(reply.fingerprint, name)? }
+    expect(reply.fingerprint is .None, "unexpected apply fingerprint")?
+    ""
+}
+
+priv fn isolated_projects(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    project_inputs(root)?
+    let empty = application_disk(root, .Empty)?
+    let gallery = application(root, "gallery", .Preview)?
+    let queue = application(root, "queue", .Preview)?
+    expect(gallery != queue, "shared approval")?
+    let _ = application(root, "queue", .Stale, gallery)?
+    let _ = application(root, "gallery", .Stale, queue)?
+    expect(application_disk(root, .Empty)? == empty, "foreign approval changed disk")?
+    let _ = application(root, "gallery", .Publish, gallery, .Both)?
+    let _ = application_disk(root, .Gallery)?
+    let _ = application(root, "queue", .Publish, queue, .Both)?
+    let both = application_disk(root, .Both)?
+    let current = application(root, "gallery", .Verify)?
+    let peer = application(root, "queue", .Verify)?
+    let _ = application(root, "gallery", .Repeat, current)?
+    let _ = application(root, "queue", .Repeat, peer)?
+    expect(application_disk(root, .Both)? == both, "repeat changed disk")?
+    std.sys.Stdio.write_out("Gallery and queue rejected swapped approvals; both deployed and repeated unchanged\n")?
+
+    let saved = queue_disk(root)?
+    let thumbs = "$root/gallery/one/images/thumbs"
+    let directory = std.sys.Fs.lstat(thumbs)?
+    std.sys.write_text("$root/gallery/one/display/gallery.conf", "columns=9")?
+    let drift = application_disk(root, .Drift)?
+    let _ = application(root, "gallery", .Stale, current)?
+    let repair = application(root, "gallery", .Preview)?
+    expect(repair != current && repair != gallery && application_disk(root, .Drift)? == drift,
+        "gallery drift did not require fresh approval")?
+    let _ = application(root, "gallery", .Publish, repair, .Display)?
+    expect(queue_disk(root)? == saved && std.sys.Fs.lstat(thumbs)? == directory,
+        "gallery repair changed queue or thumbnails")?
+    let repaired = application_disk(root, .Both)?
+    let _ = application(root, "queue", .Repeat, peer)?
+    let _ = application(root, "gallery", .Repeat, application(root, "gallery", .Verify)?)?
+    expect(application_disk(root, .Both)? == repaired, "repeat after repair changed disk")?
+    std.sys.Stdio.write_out("Stale approval refused; only gallery.conf repaired; queue approval still current\n")?
+
+    let file = "$root/queue/one/jobs/worker.conf"
+    std.sys.write_text("$root/replacement", "parallel=3")?
+    std.sys.Fs.rename("$root/replacement", file)?
+    expect(queue_disk(root)? != saved, "missed identical-byte queue replacement")?
+    std.sys.Stdio.write_out("Disk check detected an identical-byte replacement in the queue\n")?
+}
+
+pub fn project_rollout.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host } {
+        let root = ".lab/projects-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        std.sys.Stdio.eprintln("evidence on failure: $root")
+        isolated_projects(root) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
