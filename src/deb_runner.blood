@@ -267,7 +267,26 @@ priv fn apply_deb(paths: DebRoot, project: DebManifest, version: str, expected: 
         .Drift => "drift"
         .Incomplete => "incomplete"
         .Install => {
-            if !dpkg_change(paths.root, .Install, archive) { return "incomplete" }
+            // Give dpkg the approved bytes. The caller's archive may have
+            // changed since the initial read, even if its name is unchanged.
+            let stage = "${paths.cwd}/deb/.install.deb"
+            {
+                let fd = std.sys.Fs.open(stage, .CreateNew)?
+                defer std.sys.Fs.close(move fd)?
+                std.sys.set_file_mode(fd, 384)?
+                std.sys.Fs.write_all(fd, bytes.view_of())?
+            }
+            let copy: Option<str> = try input_digest(stage)
+            let source: Option<str> = try input_digest(archive)
+            if copy != .Some(expected.clone()) || source is .None {
+                std.sys.Fs.remove(stage)?
+                return "incomplete"
+            }
+            if source != .Some(expected.clone()) {
+                std.sys.Fs.remove(stage)?
+                return "digest_mismatch"
+            }
+            if !dpkg_change(paths.root, .Install, stage) { return "incomplete" }
             let after = dpkg_query(paths.root, project)
             let after_payload = payload_state(paths.root, project, 0)?
             match after {
@@ -282,6 +301,7 @@ priv fn apply_deb(paths: DebRoot, project: DebManifest, version: str, expected: 
                 }
                 _ => return "incomplete"
             }
+            std.sys.Fs.remove(stage)?
             "applied"
         }
         .Remove => "incomplete"
@@ -315,7 +335,7 @@ priv fn remove_deb(root: str, project: DebManifest) -> str
     }
 }
 
-priv fn run_deb(args: Vec<str>) -> str
+fn run_deb(args: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Rejected } {
     if args.len() < 2 || args.len() > 6 || !hex64(args[0]) { return "incomplete" }
@@ -324,6 +344,8 @@ priv fn run_deb(args: Vec<str>) -> str
     let .Some(req) = parse_deb_args(request) else { return "incomplete" }
     let lock = lock_root("deb")?
     defer std.sys.close_quiet(move lock)
+    let pending = deb_entry("deb/.install.deb")? is .Some(_)
+    if pending && !(req is .Apply { .. } || req is .Remove) { return "incomplete" }
     let cwd = std.sys.Fs.resolve(".")?
     let pair = match req {
         .PairSetup | .PairRemove | .PairApply { .. } => true
@@ -357,6 +379,13 @@ priv fn run_deb(args: Vec<str>) -> str
     }
     let status = std.sys.Fs.lstat("$root/var/lib/dpkg/status")?
     if status.kind != .File || status.nlink != 1 || std.sys.Fs.list("$root/var/lib/dpkg/updates")?.len() != 0 {
+        return "incomplete"
+    }
+    if pending {
+        // Preserve the copy and report independently visible drift. Never
+        // authorize another operation from an unconfirmed installation.
+        let db = dpkg_query(root, project)
+        if plan_remove(db, payload_state(root, project, 0)?) == .Drift { return "drift" }
         return "incomplete"
     }
     match req {

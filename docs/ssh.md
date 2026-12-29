@@ -370,6 +370,22 @@ assumes one writer, a trusted home and locally built archives.
 Never substitute third-party packages. This fixture does not resolve
 dependencies or manage system packages.
 
+For a single-package installation, the runner writes the approved archive
+bytes to `deb/.install.deb` under the private lock. It verifies the copy and
+checks the source digest again before handing the copy to `dpkg`. A changed
+source returns `digest_mismatch`; a missing source returns `incomplete`.
+Both discard the unused copy. A leftover copy blocks further changes.
+Apply and removal still report `drift` when the installed files disagree
+with the database. Otherwise the runner returns `incomplete`. Preserve
+the copy with the private database and payload for review.
+
+The [offline staging trial](../examples/src/deb_stage_trial.blood) hands off
+version 2 while the runner stages version 1. It checks that the database,
+payload and system status remain unchanged. Restoring the approved input
+must allow installation and a repeat without rewrites. A planted leftover
+copy must survive refused apply and removal. This controlled handoff assumes
+one writer. It does not exercise interrupted `dpkg` or dependency pairs.
+
 ### Finish configuration after inspection
 
 Only the single-package fixture supports this step. Confirm that the

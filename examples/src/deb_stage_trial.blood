@@ -1,0 +1,67 @@
+namespace example
+
+priv fn stage_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown uid" } }
+    expect(std.os.linux() && uid != 0 && std.sys.Fs.resolve(".")? == "/trial/.lab/deb-stage",
+        "expected unprivileged workspace fixture")?
+    std.sys.Fs.create_dir_mode(".lab", 448)?
+    std.sys.Fs.create_dir_mode("deb", 448)?
+    let first = deb_archive("1")?
+    let second = deb_archive("2")?
+    expect(first != second, "expected two distinct archives")?
+    for name in ["v1.deb", "v2.deb"] {
+        let _ = capture("/usr/bin/cp", [".lab/$name", "deb/$name"], "stage $name")?
+    }
+    let manifest = example_packages(false)
+    std.sys.write_text("deb/packages.json", manifest)?
+    let key = std.enc.hex_str(std.crypto.sha256(manifest))
+    let runner = "../deb-runner"
+    let apply: Vec<str> = [key.clone(), "apply", "1", first.clone()]
+    expect(capture(runner, [key.clone(), "setup"], "setup")? == "installed\n", "private setup failed")?
+    let before = stage_disk(false)?
+    std.sys.write_text("before", before)?
+    let missing = capture("../deb-stage-lab", [key.clone(), first.clone(), "missing"], "missing revision")?
+    expect(missing == "incomplete\n" && stage_disk(false)? == before &&
+        link_missing("deb/v1.deb")? && link_missing("deb/.install.deb")?, "missing source left an unused copy")?
+    std.sys.Fs.rename("deb/held", "deb/v1.deb")?
+    std.sys.Stdio.write_out("Missing source refused; unused copy removed and private tree unchanged\n")?
+    let reply = capture("../deb-stage-lab", [key.clone(), first.clone(), "changed"], "changed revision")?
+    let after = stage_disk(false)?
+    std.sys.write_text("after", after)?
+    expect(reply == "digest_mismatch\n" && after == before, "changed input reached installation: $reply")?
+    expect(std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read("deb/v1.deb")?)) == second &&
+        link_missing("deb/v2.deb")? && link_missing("deb/.install.deb")?, "handoff not observed")?
+    std.sys.Stdio.write_out("Changed archive refused at handoff; private tree and system status unchanged\n")?
+
+    std.sys.Fs.rename("deb/v1.deb", "deb/v2.deb")?
+    std.sys.Fs.rename(".lab/v1.deb", "deb/v1.deb")?
+    expect(capture(runner, apply, "stable revision")? == "applied\n", "stable install failed")?
+    let installed = stage_disk(true)?
+    expect(installed.split("\n")[0] == before.split("\n")[0] && link_missing("deb/.install.deb")?,
+        "system status changed or stage remains")?
+    expect(capture(runner, apply, "repeat")? == "current\n" && stage_disk(true)? == installed,
+        "repeat changed private tree")?
+    std.sys.Stdio.write_out("Stable archive installed version 1; repeat preserved database and payload\n")?
+
+    let pending = "deb/.install.deb"
+    std.sys.Fs.rename(".lab/v2.deb", pending)?
+    let saved = std.sys.Fs.lstat(pending)?
+    let remove: Vec<str> = [key.clone(), "remove"]
+    for request in [move apply, move remove] {
+        expect(capture(runner, request, "pending stage")? == "incomplete\n" &&
+            stage_disk(true)? == installed && std.sys.Fs.lstat(pending)? == saved &&
+            std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(pending)?)) == second,
+            "pending copy or installed package changed")?
+    }
+    std.sys.Stdio.write_out("Planted pending copy preserved through refused apply and removal\n")?
+}
+
+pub fn deb_stage_trial.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        stage_trial() catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}
