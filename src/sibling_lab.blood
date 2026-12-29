@@ -1,0 +1,739 @@
+namespace lab
+
+@derive(std.Json)
+struct SiblingStep {
+    slot: str, target: str, action: str, phase: str, result: str, cause: str, published: str, attempted: bool
+}
+
+@derive(std.Json)
+struct SiblingReply {
+    version: u64, result: str, cause: str, next: str, fingerprint: Option<str>,
+    completed: u64, steps: Vec<SiblingStep>, help: str
+}
+
+fn sibling_alpha_web_spec() -> str {
+    "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:8080\\nworkers=4\\n\"}"
+}
+
+fn sibling_alpha_web_text() -> str {
+    "listen=127.0.0.1:8080\nworkers=4\n"
+}
+
+fn sibling_alpha_revised_spec() -> str {
+    "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:9090\\nworkers=4\\n\",\"mode\":\"0400\"}"
+}
+
+fn sibling_alpha_revised_text() -> str {
+    "listen=127.0.0.1:9090\nworkers=4\n"
+}
+
+fn sibling_retention_spec() -> str {
+    "{\"kind\":\"file\",\"name\":\"retention.txt\",\"text\":\"days=7\\n\"}"
+}
+
+fn sibling_retention_text() -> str {
+    "days=7\n"
+}
+
+fn sibling_beta_web_spec() -> str {
+    "{\"kind\":\"file\",\"name\":\"worker.conf\",\"text\":\"listen=127.0.0.1:7070\\nworkers=2\\n\"}"
+}
+
+fn sibling_beta_web_text() -> str {
+    "listen=127.0.0.1:7070\nworkers=2\n"
+}
+
+fn sibling_beta_data_spec() -> str {
+    "{\"kind\":\"file\",\"name\":\"retention.txt\",\"text\":\"days=30\\n\",\"mode\":\"0400\"}"
+}
+
+fn sibling_beta_data_text() -> str {
+    "days=30\n"
+}
+
+fn sibling_file_spec(name: str, text: str) -> str {
+    "{\"kind\":\"file\",\"name\":\"$name\",\"text\":\"$text\"}"
+}
+
+priv fn sibling_decode(text: str) -> SiblingReply fails { std.Malformed, Rejected } {
+    let decoded: Option<SiblingReply> = try std.json.decode(text)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "invalid sibling reply: $text" } }
+    require(reply.version == 1 && text == "${std.json.encode(reply)}\n", "sibling envelope: $text")?
+    move reply
+}
+
+priv fn sibling_cli(args: Vec<str>) -> SiblingReply
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let cmd = std.sys.command(".lab/batch")
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    require(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0,
+        "sibling transport")?
+    sibling_decode(std.text.from_utf8(out.stdout)?)?
+}
+
+priv fn sibling_lost(args: Vec<str>)
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let cmd = std.sys.command(".lab/batch")
+    cmd.args = args.clone()
+    cmd.stdout = .Null
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    require(out.status == .Code(0) && !out.timed_out && !out.truncated &&
+        out.stdout.len() == 0 && out.stderr.len() == 0, "discard sibling output")?
+}
+
+priv fn sibling_plan(host: str, dest: str, slots: Vec<str>) -> SiblingReply
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let args: Vec<str> = ["plan", host.clone(), "--into", dest.clone()]
+    for slot in slots { args.push(slot.clone()) }
+    sibling_cli(args)?
+}
+
+priv fn sibling_apply(host: str, dest: str, key: str, slots: Vec<str>) -> SiblingReply
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let args: Vec<str> = ["apply", host.clone(), "--plan", key.clone(), "--into", dest.clone()]
+    for slot in slots { args.push(slot.clone()) }
+    sibling_cli(args)?
+}
+
+priv fn sibling_apply_lost(host: str, dest: str, key: str, slots: Vec<str>)
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let args: Vec<str> = ["apply", host.clone(), "--plan", key.clone(), "--into", dest.clone()]
+    for slot in slots { args.push(slot.clone()) }
+    sibling_lost(args)?
+}
+
+priv fn sibling_names(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? { names.push(entry.name.clone()) }
+    names.sort()
+    let out = ""
+    for name in names { out.push("$name\n") }
+    move out
+}
+
+priv fn sibling_private_dir(path: str) -> std.sys.FileId
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let st = std.sys.Fs.lstat(path)?
+    require(st.kind == .Dir && (st.mode & 4095u16) == 448u16, "private dir $path")?
+    let .Some(id) = st.file_id() else { fail Rejected { reason: "missing dir identity $path" } }
+    require(std.os.current_euid() == .Some(std.sys.stat_uid(std.os.lstat_bytes(path)?)), "dir owner $path")?
+    move id
+}
+
+priv fn sibling_check_file(path: str, text: str, mode: u16) -> std.sys.FileId
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let st = std.sys.Fs.lstat(path)?
+    require(st.kind == .File && st.nlink == 1 && (st.mode & 4095u16) == mode, "file metadata $path")?
+    let .Some(id) = st.file_id() else { fail Rejected { reason: "missing file identity $path" } }
+    require(std.os.current_euid() == .Some(std.sys.stat_uid(std.os.lstat_bytes(path)?)), "file owner $path")?
+    require(judge_bytes(path, st)? == std.enc.hex_str(text), "file bytes $path")?
+    move id
+}
+
+priv fn sibling_write(path: str, text: str, mode: u32)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+    judge_mode(path, mode)?
+}
+
+priv fn sibling_slot(host: str, slot: str, spec: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dir = "$host/$slot"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    sibling_write("$dir/desired.json", spec, 384)?
+}
+
+priv fn sibling_dest(dest: str, note: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dest, 448)?
+    sibling_write("$dest/notes.txt", note, 384)?
+    sibling_write("$dest/readonly.txt", "private-readonly\n", 256)?
+    std.sys.Fs.create_dir_mode("$dest/assets", 448)?
+    sibling_write("$dest/assets/logo.txt", "logo\n", 384)?
+}
+
+priv fn sibling_unrelated_snapshot(dest: str) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let out = judge_disk("$dest/notes.txt")?
+    out.push(judge_disk("$dest/readonly.txt")?)
+    out.push(judge_disk("$dest/assets")?)
+    move out
+}
+
+priv fn sibling_pair(host: str, dest: str) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let out = judge_disk(host)?
+    out.push(judge_disk(dest)?)
+    move out
+}
+
+priv fn sibling_plan_two(reply: SiblingReply, t1: str, a1: str, r1: str,
+    t2: str, a2: str, r2: str, result: str, next: str, label: str) -> str fails { Rejected } {
+    require(reply.version == 1 && reply.help == "" && reply.result == result &&
+        reply.cause == "none" && reply.next == next && reply.completed == 0 &&
+        reply.steps.len() == 2, "$label plan")?
+    let step0 = reply.steps[0]
+    require(step0.slot == "web" && step0.target == t1 && step0.action == a1 &&
+        step0.phase == "approval" && step0.result == r1 && step0.cause == "none" &&
+        step0.published == "no" && !step0.attempted, "$label plan step web")?
+    let step1 = reply.steps[1]
+    require(step1.slot == "data" && step1.target == t2 && step1.action == a2 &&
+        step1.phase == "approval" && step1.result == r2 && step1.cause == "none" &&
+        step1.published == "no" && !step1.attempted, "$label plan step data")?
+    let fingerprint = reply.fingerprint.clone()
+    let .Some(fp) = fingerprint else { fail Rejected { reason: "$label missing key" } }
+    require(hex64(fp), "$label key")?
+    move fp
+}
+
+priv fn sibling_stale(reply: SiblingReply, steps_len: u64, label: str) fails { Rejected } {
+    require(reply.version == 1 && reply.help == "" && reply.result == "refused" &&
+        reply.cause == "stale_plan" && reply.next == "plan" && reply.completed == 0 &&
+        reply.steps.len() == steps_len, "$label expected stale_plan")?
+    require(reply.fingerprint is .None, "$label stale key")?
+    for i in 0u64..reply.steps.len() {
+        let step = reply.steps[i]
+        require((step.result == "current" || step.result == "change_required") &&
+            step.cause == "none" && step.published == "no" && !step.attempted,
+            "$label stale plan step acted")?
+    }
+}
+
+priv fn sibling_refused(reply: SiblingReply, label: str) fails { Rejected } {
+    require(reply.version == 1 && reply.result == "refused" && reply.cause != "none" &&
+        reply.cause != "stale_plan" && reply.completed == 0 &&
+        (reply.next == "help" || reply.next == "review"), "$label refused")?
+    require(reply.fingerprint is .None, "$label refusal key")?
+    for i in 0u64..reply.steps.len() {
+        let step = reply.steps[i]
+        require(step.published == "no" && !step.attempted, "$label refused step acted")?
+    }
+}
+
+priv fn sibling_refused_cause(reply: SiblingReply, cause: str, next: str, label: str) fails { Rejected } {
+    require(reply.version == 1 && reply.result == "refused" && reply.cause == cause &&
+        reply.next == next && reply.completed == 0, "$label expected $cause")?
+    require(reply.fingerprint is .None, "$label refusal key")?
+    for i in 0u64..reply.steps.len() {
+        let step = reply.steps[i]
+        require(step.published == "no" && !step.attempted, "$label refused step acted")?
+    }
+}
+
+priv fn sibling_projects(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let alpha = "$base/alpha"
+    let beta = "$base/beta"
+    for dir in [alpha.clone(), beta.clone()] {
+        std.sys.Fs.create_dir_mode(dir, 448)?
+    }
+    let ahost = "$alpha/host"
+    let adest = "$alpha/dest"
+    let bhost = "$beta/host"
+    let bdest = "$beta/dest"
+    std.sys.Fs.create_dir_mode(ahost, 448)?
+    sibling_slot(ahost, "web", sibling_alpha_web_spec())?
+    sibling_slot(ahost, "data", sibling_retention_spec())?
+    sibling_dest(adest, "alpha keeps notes\n")?
+    std.sys.Fs.create_dir_mode(bhost, 448)?
+    sibling_slot(bhost, "web", sibling_beta_web_spec())?
+    sibling_slot(bhost, "data", sibling_beta_data_spec())?
+    sibling_dest(bdest, "beta keeps notes\n")?
+    let ahost_id = sibling_private_dir(ahost)?
+    let adest_id = sibling_private_dir(adest)?
+    let bhost_id = sibling_private_dir(bhost)?
+    let bdest_id = sibling_private_dir(bdest)?
+    let alpha_host_snapshot = judge_disk(ahost)?
+    let alpha_before = sibling_pair(ahost, adest)?
+    let alpha_unrelated = sibling_unrelated_snapshot(adest)?
+    let beta_host_snapshot = judge_disk(bhost)?
+    let beta_unrelated = sibling_unrelated_snapshot(bdest)?
+    for project in [alpha.clone(), beta.clone()] {
+        require(sibling_names("$project")? == "dest\nhost\n", "project listing $project")?
+    }
+    require(sibling_names(ahost)? == "data\nweb\n" && sibling_names(bhost)? == "data\nweb\n",
+        "host listing")?
+
+    let reply_a = sibling_plan(ahost, adest, ["web", "data"])?
+    let key_a = sibling_plan_two(reply_a, "worker.conf", "create_file", "change_required",
+        "retention.txt", "create_file", "change_required", "change_required", "apply", "alpha plan")?
+    require(alpha_before == sibling_pair(ahost, adest)?, "alpha plan wrote")?
+
+    let beta_before = sibling_pair(bhost, bdest)?
+    let reply_b = sibling_plan(bhost, bdest, ["web", "data"])?
+    let key_b = sibling_plan_two(reply_b, "worker.conf", "create_file", "change_required",
+        "retention.txt", "create_file", "change_required", "change_required", "apply", "beta plan")?
+    require(key_a != key_b, "projects shared approval")?
+    require(beta_before == sibling_pair(bhost, bdest)?, "beta plan wrote")?
+
+    let alpha_foreign = sibling_apply(ahost, adest, key_b.clone(), ["web", "data"])?
+    sibling_stale(alpha_foreign, 2, "alpha foreign approval")?
+    require(alpha_before == sibling_pair(ahost, adest)?, "alpha foreign approval wrote")?
+    let beta_foreign = sibling_apply(bhost, bdest, key_a.clone(), ["web", "data"])?
+    sibling_stale(beta_foreign, 2, "beta foreign approval")?
+    require(beta_before == sibling_pair(bhost, bdest)?, "beta foreign approval wrote")?
+    let alpha_swapped = sibling_apply(ahost, adest, key_a.clone(), ["data", "web"])?
+    sibling_stale(alpha_swapped, 2, "alpha swapped slots")?
+    require(alpha_before == sibling_pair(ahost, adest)?, "alpha swapped approval wrote")?
+
+    let beta_apply = sibling_apply(bhost, bdest, key_b.clone(), ["web", "data"])?
+    require(beta_apply.version == 1 && beta_apply.help == "" && beta_apply.result == "applied" &&
+        beta_apply.cause == "none" && beta_apply.next == "done" && beta_apply.completed == 2 &&
+        beta_apply.steps.len() == 2, "beta apply reply")?
+    let bstep0 = beta_apply.steps[0]
+    require(bstep0.slot == "web" && bstep0.target == "worker.conf" && bstep0.action == "create_file" &&
+        bstep0.phase == "verify" && bstep0.result == "applied" && bstep0.cause == "none" &&
+        bstep0.published == "yes" && bstep0.attempted, "beta apply step web")?
+    let bstep1 = beta_apply.steps[1]
+    require(bstep1.slot == "data" && bstep1.target == "retention.txt" && bstep1.action == "create_file" &&
+        bstep1.phase == "verify" && bstep1.result == "applied" && bstep1.cause == "none" &&
+        bstep1.published == "yes" && bstep1.attempted, "beta apply step data")?
+    require(beta_apply.fingerprint is .None, "beta apply fingerprint")?
+    let bweb_id = sibling_check_file("$bdest/worker.conf", sibling_beta_web_text(), 384u16)?
+    let bdata_id = sibling_check_file("$bdest/retention.txt", sibling_beta_data_text(), 256u16)?
+    require(sibling_private_dir(bhost)? == bhost_id && sibling_private_dir(bdest)? == bdest_id,
+        "beta roots replaced")?
+    require(sibling_names(bdest)? == "assets\nnotes.txt\nreadonly.txt\nretention.txt\nworker.conf\n",
+        "beta published listing")?
+    require(beta_unrelated == sibling_unrelated_snapshot(bdest)?, "beta publish changed unrelated")?
+    require(beta_host_snapshot == judge_disk(bhost)?, "beta publish changed host")?
+    require(alpha_before == sibling_pair(ahost, adest)?, "beta publish changed alpha")?
+
+    let beta_current_before = sibling_pair(bhost, bdest)?
+    let beta_current_reply = sibling_plan(bhost, bdest, ["web", "data"])?
+    let beta_current_key = sibling_plan_two(beta_current_reply, "worker.conf", "none", "current",
+        "retention.txt", "none", "current", "current", "done", "beta current plan")?
+    require(beta_current_before == sibling_pair(bhost, bdest)?, "beta current plan wrote")?
+    let beta_current_apply = sibling_apply(bhost, bdest, beta_current_key, ["web", "data"])?
+    require(beta_current_apply.version == 1 && beta_current_apply.help == "" &&
+        beta_current_apply.result == "current" && beta_current_apply.cause == "none" &&
+        beta_current_apply.next == "done" && beta_current_apply.completed == 2 &&
+        beta_current_apply.steps.len() == 2, "beta current apply reply")?
+    let bc0 = beta_current_apply.steps[0]
+    require(bc0.slot == "web" && bc0.target == "worker.conf" && bc0.action == "none" &&
+        bc0.phase == "approval" && bc0.result == "current" && bc0.cause == "none" &&
+        bc0.published == "no" && bc0.attempted, "beta current step web")?
+    let bc1 = beta_current_apply.steps[1]
+    require(bc1.slot == "data" && bc1.target == "retention.txt" && bc1.action == "none" &&
+        bc1.phase == "approval" && bc1.result == "current" && bc1.cause == "none" &&
+        bc1.published == "no" && bc1.attempted, "beta current step data")?
+    require(beta_current_apply.fingerprint is .None, "beta current apply fingerprint")?
+    require(beta_current_before == sibling_pair(bhost, bdest)?, "beta current apply wrote")?
+    require(sibling_check_file("$bdest/worker.conf", sibling_beta_web_text(), 384u16)? == bweb_id &&
+        sibling_check_file("$bdest/retention.txt", sibling_beta_data_text(), 256u16)? == bdata_id,
+        "beta current apply rewrote")?
+    let beta_done = sibling_pair(bhost, bdest)?
+
+    let drift = "drift from sibling\n"
+    sibling_write("$adest/retention.txt", drift, 384)?
+    let alpha_drift = sibling_pair(ahost, adest)?
+    let alpha_stale = sibling_apply(ahost, adest, key_a.clone(), ["web", "data"])?
+    sibling_stale(alpha_stale, 2, "alpha stale second target")?
+    require(alpha_drift == sibling_pair(ahost, adest)?, "stale second target wrote")?
+    require(!std.sys.Fs.exists("$adest/worker.conf")?, "stale second target wrote first file")?
+    let drift_id = sibling_check_file("$adest/retention.txt", drift, 384u16)?
+    require(alpha_unrelated == sibling_unrelated_snapshot(adest)?, "stale second target changed unrelated")?
+    std.sys.Fs.remove("$adest/retention.txt")?
+
+    let alpha_fresh_before = sibling_pair(ahost, adest)?
+    let alpha_fresh_reply = sibling_plan(ahost, adest, ["web", "data"])?
+    let alpha_fresh_key = sibling_plan_two(alpha_fresh_reply, "worker.conf", "create_file", "change_required",
+        "retention.txt", "create_file", "change_required", "change_required", "apply", "alpha fresh plan")?
+    require(alpha_fresh_before == sibling_pair(ahost, adest)?, "alpha fresh plan wrote")?
+    sibling_apply_lost(ahost, adest, alpha_fresh_key.clone(), ["web", "data"])?
+    let aweb_id = sibling_check_file("$adest/worker.conf", sibling_alpha_web_text(), 384u16)?
+    let adata_id = sibling_check_file("$adest/retention.txt", sibling_retention_text(), 384u16)?
+    require(aweb_id != drift_id, "alpha file reused drift identity")?
+    require(sibling_private_dir(ahost)? == ahost_id && sibling_private_dir(adest)? == adest_id,
+        "alpha roots replaced")?
+    require(alpha_host_snapshot == judge_disk(ahost)?, "alpha publication changed host")?
+    require(alpha_unrelated == sibling_unrelated_snapshot(adest)?, "alpha publication changed unrelated")?
+    require(sibling_names(adest)? == "assets\nnotes.txt\nreadonly.txt\nretention.txt\nworker.conf\n",
+        "alpha published listing")?
+    require(beta_done == sibling_pair(bhost, bdest)?, "alpha publication changed beta")?
+
+    let alpha_current_before = sibling_pair(ahost, adest)?
+    let alpha_current_reply = sibling_plan(ahost, adest, ["web", "data"])?
+    let alpha_current_key = sibling_plan_two(alpha_current_reply, "worker.conf", "none", "current",
+        "retention.txt", "none", "current", "current", "done", "alpha current plan")?
+    require(alpha_current_before == sibling_pair(ahost, adest)?, "alpha current plan wrote")?
+    let alpha_current_apply = sibling_apply(ahost, adest, alpha_current_key, ["web", "data"])?
+    require(alpha_current_apply.version == 1 && alpha_current_apply.help == "" &&
+        alpha_current_apply.result == "current" && alpha_current_apply.cause == "none" &&
+        alpha_current_apply.next == "done" && alpha_current_apply.completed == 2 &&
+        alpha_current_apply.steps.len() == 2, "alpha current apply reply")?
+    let ac0 = alpha_current_apply.steps[0]
+    require(ac0.slot == "web" && ac0.target == "worker.conf" && ac0.action == "none" &&
+        ac0.phase == "approval" && ac0.result == "current" && ac0.cause == "none" &&
+        ac0.published == "no" && ac0.attempted, "alpha current step web")?
+    let ac1 = alpha_current_apply.steps[1]
+    require(ac1.slot == "data" && ac1.target == "retention.txt" && ac1.action == "none" &&
+        ac1.phase == "approval" && ac1.result == "current" && ac1.cause == "none" &&
+        ac1.published == "no" && ac1.attempted, "alpha current step data")?
+    require(alpha_current_apply.fingerprint is .None, "alpha current apply fingerprint")?
+    require(alpha_current_before == sibling_pair(ahost, adest)?, "alpha current apply wrote")?
+    require(sibling_check_file("$adest/worker.conf", sibling_alpha_web_text(), 384u16)? == aweb_id &&
+        sibling_check_file("$adest/retention.txt", sibling_retention_text(), 384u16)? == adata_id,
+        "alpha current apply rewrote")?
+
+    let alpha_old = sibling_apply(ahost, adest, alpha_fresh_key.clone(), ["web", "data"])?
+    sibling_stale(alpha_old, 2, "alpha spent create approval")?
+    require(alpha_current_before == sibling_pair(ahost, adest)?, "spent create approval wrote")?
+}
+
+priv fn sibling_revision(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let ahost = "$base/alpha/host"
+    let adest = "$base/alpha/dest"
+    let web = "$adest/worker.conf"
+    let data = "$adest/retention.txt"
+    let old_web = sibling_check_file(web, sibling_alpha_web_text(), 384u16)?
+    let old_data = sibling_check_file(data, sibling_retention_text(), 384u16)?
+    let dest_id = sibling_private_dir(adest)?
+    let host_id = sibling_private_dir(ahost)?
+    let unrelated = sibling_unrelated_snapshot(adest)?
+    sibling_write("$ahost/web/desired.json", sibling_alpha_revised_spec(), 384)?
+    let host_before = judge_disk(ahost)?
+    let dest_before = judge_disk(adest)?
+    let plan1 = sibling_plan(ahost, adest, ["web", "data"])?
+    let key1 = sibling_plan_two(plan1, "worker.conf", "replace_file", "change_required",
+        "retention.txt", "none", "current", "change_required", "apply", "alpha revision plan")?
+    require(host_before == judge_disk(ahost)? && dest_before == judge_disk(adest)?,
+        "revision plan wrote")?
+
+    std.sys.Fs.rename(data, "$base/alpha/data-saved")?
+    sibling_write(data, sibling_retention_text(), 384)?
+    let replacement = sibling_check_file(data, sibling_retention_text(), 384u16)?
+    require(replacement != old_data, "identical-byte replacement kept identity")?
+    require(sibling_check_file("$base/alpha/data-saved", sibling_retention_text(), 384u16)? == old_data,
+        "saved sibling identity")?
+    let during_replacement = judge_disk(adest)?
+    let stale = sibling_apply(ahost, adest, key1.clone(), ["web", "data"])?
+    sibling_stale(stale, 2, "identical-byte replacement")?
+    require(during_replacement == judge_disk(adest)?, "identical replacement approval wrote")?
+    require(host_before == judge_disk(ahost)?, "identical replacement approval changed host")?
+    require(sibling_check_file(web, sibling_alpha_web_text(), 384u16)? == old_web,
+        "stale replacement approval changed first target")?
+    require(sibling_private_dir(adest)? == dest_id && sibling_private_dir(ahost)? == host_id,
+        "replacement changed roots")?
+
+    let plan2 = sibling_plan(ahost, adest, ["web", "data"])?
+    let key2 = sibling_plan_two(plan2, "worker.conf", "replace_file", "change_required",
+        "retention.txt", "none", "current", "change_required", "apply", "alpha revised plan")?
+    require(key2 != key1, "identical replacement reused approval")?
+    require(during_replacement == judge_disk(adest)? && host_before == judge_disk(ahost)?,
+        "revised plan wrote")?
+    let apply2 = sibling_apply(ahost, adest, key2.clone(), ["web", "data"])?
+    require(apply2.version == 1 && apply2.help == "" && apply2.result == "applied" &&
+        apply2.cause == "none" && apply2.next == "done" && apply2.completed == 2 &&
+        apply2.steps.len() == 2, "revision apply reply")?
+    let r0 = apply2.steps[0]
+    require(r0.slot == "web" && r0.target == "worker.conf" && r0.action == "replace_file" &&
+        r0.phase == "verify" && r0.result == "applied" && r0.cause == "none" &&
+        r0.published == "yes" && r0.attempted, "revision apply step web")?
+    let r1 = apply2.steps[1]
+    require(r1.slot == "data" && r1.target == "retention.txt" && r1.action == "none" &&
+        r1.phase == "approval" && r1.result == "current" && r1.cause == "none" &&
+        r1.published == "no" && r1.attempted, "revision apply step data")?
+    require(apply2.fingerprint is .None, "revision apply fingerprint")?
+    let new_web = sibling_check_file(web, sibling_alpha_revised_text(), 256u16)?
+    require(new_web != old_web, "revision reused web identity")?
+    require(sibling_check_file(data, sibling_retention_text(), 384u16)? == replacement,
+        "revision rewrote current sibling")?
+    require(sibling_private_dir(adest)? == dest_id && sibling_private_dir(ahost)? == host_id,
+        "revision changed roots")?
+    require(unrelated == sibling_unrelated_snapshot(adest)?, "revision changed unrelated")?
+    require(host_before == judge_disk(ahost)?, "revision apply changed host")?
+    require(sibling_names(adest)? == "assets\nnotes.txt\nreadonly.txt\nretention.txt\nworker.conf\n",
+        "revision listing")?
+    let after_apply = judge_disk(adest)?
+
+    let spent = sibling_apply(ahost, adest, key2.clone(), ["web", "data"])?
+    sibling_stale(spent, 2, "spent revision approval")?
+    require(after_apply == judge_disk(adest)?, "spent revision approval wrote")?
+    let cur_plan = sibling_plan(ahost, adest, ["web", "data"])?
+    let cur_key = sibling_plan_two(cur_plan, "worker.conf", "none", "current",
+        "retention.txt", "none", "current", "current", "done", "revised current plan")?
+    require(after_apply == judge_disk(adest)?, "revised current plan wrote")?
+    let cur_apply = sibling_apply(ahost, adest, cur_key, ["web", "data"])?
+    require(cur_apply.version == 1 && cur_apply.help == "" && cur_apply.result == "current" &&
+        cur_apply.cause == "none" && cur_apply.next == "done" && cur_apply.completed == 2 &&
+        cur_apply.steps.len() == 2 && cur_apply.fingerprint is .None, "revised current apply reply")?
+    let c0 = cur_apply.steps[0]
+    let c1 = cur_apply.steps[1]
+    require(c0.slot == "web" && c0.target == "worker.conf" && c0.action == "none" &&
+        c0.phase == "approval" && c0.result == "current" && c0.cause == "none" &&
+        c0.published == "no" && c0.attempted, "revised current step web")?
+    require(c1.slot == "data" && c1.target == "retention.txt" && c1.action == "none" &&
+        c1.phase == "approval" && c1.result == "current" && c1.cause == "none" &&
+        c1.published == "no" && c1.attempted, "revised current step data")?
+    require(after_apply == judge_disk(adest)?, "revised current apply wrote")?
+    require(sibling_check_file(web, sibling_alpha_revised_text(), 256u16)? == new_web &&
+        sibling_check_file(data, sibling_retention_text(), 384u16)? == replacement,
+        "revised current apply rewrote")?
+}
+
+priv fn sibling_refusals(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let first = sibling_file_spec("worker.conf", "first\\n")
+    let other = sibling_file_spec("retention.txt", "days=1\\n")
+
+    let dup = "$base/duplicate"
+    std.sys.Fs.create_dir_mode(dup, 448)?
+    let dup_host = "$dup/host"
+    let dup_dest = "$dup/dest"
+    std.sys.Fs.create_dir_mode(dup_host, 448)?
+    sibling_slot(dup_host, "web", first)?
+    sibling_slot(dup_host, "data", sibling_file_spec("worker.conf", "second\\n"))?
+    sibling_dest(dup_dest, "duplicate note\n")?
+    let dup_before = sibling_pair(dup_host, dup_dest)?
+    let dup_plan = sibling_plan(dup_host, dup_dest, ["web", "data"])?
+    sibling_refused(dup_plan, "duplicate targets plan")?
+    let dup_apply = sibling_apply(dup_host, dup_dest, zero, ["web", "data"])?
+    sibling_refused(dup_apply, "duplicate targets apply")?
+    require(dup_before == sibling_pair(dup_host, dup_dest)?, "duplicate targets wrote")?
+
+    let kind = "$base/nonfile-directory"
+    std.sys.Fs.create_dir_mode(kind, 448)?
+    let kind_host = "$kind/host"
+    let kind_dest = "$kind/dest"
+    std.sys.Fs.create_dir_mode(kind_host, 448)?
+    sibling_slot(kind_host, "web", first)?
+    sibling_slot(kind_host, "data", "{\"kind\":\"directory\",\"name\":\"cache\"}")?
+    sibling_dest(kind_dest, "kind note\n")?
+    let kind_before = sibling_pair(kind_host, kind_dest)?
+    let kind_plan = sibling_plan(kind_host, kind_dest, ["web", "data"])?
+    sibling_refused(kind_plan, "non-file directory plan")?
+    let kind_apply = sibling_apply(kind_host, kind_dest, zero, ["web", "data"])?
+    sibling_refused(kind_apply, "non-file directory apply")?
+    require(kind_before == sibling_pair(kind_host, kind_dest)?, "non-file directory wrote")?
+    require(sibling_names(kind_dest)? == "assets\nnotes.txt\nreadonly.txt\n", "non-file directory listing")?
+
+    let link = "$base/nonfile-symlink"
+    std.sys.Fs.create_dir_mode(link, 448)?
+    let link_host = "$link/host"
+    let link_dest = "$link/dest"
+    std.sys.Fs.create_dir_mode(link_host, 448)?
+    sibling_slot(link_host, "web", first)?
+    sibling_slot(link_host, "data", "{\"kind\":\"symlink\",\"name\":\"current\",\"target\":\"release\"}")?
+    sibling_dest(link_dest, "link note\n")?
+    sibling_write("$link_dest/release", "release\n", 384)?
+    let link_before = sibling_pair(link_host, link_dest)?
+    let link_plan = sibling_plan(link_host, link_dest, ["web", "data"])?
+    sibling_refused(link_plan, "non-file symlink plan")?
+    let link_apply = sibling_apply(link_host, link_dest, zero, ["web", "data"])?
+    sibling_refused(link_apply, "non-file symlink apply")?
+    require(link_before == sibling_pair(link_host, link_dest)?, "non-file symlink wrote")?
+    require(sibling_names(link_dest)? == "assets\nnotes.txt\nreadonly.txt\nrelease\n", "non-file symlink listing")?
+
+    let tdir = "$base/target-directory"
+    std.sys.Fs.create_dir_mode(tdir, 448)?
+    let tdir_host = "$tdir/host"
+    let tdir_dest = "$tdir/dest"
+    std.sys.Fs.create_dir_mode(tdir_host, 448)?
+    sibling_slot(tdir_host, "web", first)?
+    sibling_slot(tdir_host, "data", other)?
+    sibling_dest(tdir_dest, "target directory note\n")?
+    std.sys.Fs.create_dir_mode("$tdir_dest/worker.conf", 448)?
+    sibling_write("$tdir_dest/worker.conf/hold.txt", "hold\n", 384)?
+    let tdir_before = sibling_pair(tdir_host, tdir_dest)?
+    let tdir_plan = sibling_plan(tdir_host, tdir_dest, ["web", "data"])?
+    sibling_refused_cause(tdir_plan, "kind_mismatch", "review", "target directory plan")?
+    let tdir_apply = sibling_apply(tdir_host, tdir_dest, zero, ["web", "data"])?
+    sibling_refused_cause(tdir_apply, "kind_mismatch", "review", "target directory apply")?
+    require(tdir_before == sibling_pair(tdir_host, tdir_dest)?, "target directory wrote")?
+    require(!std.sys.Fs.exists("$tdir_dest/retention.txt")?, "target directory published sibling")?
+
+    let tlink = "$base/target-symlink"
+    std.sys.Fs.create_dir_mode(tlink, 448)?
+    let tlink_host = "$tlink/host"
+    let tlink_dest = "$tlink/dest"
+    std.sys.Fs.create_dir_mode(tlink_host, 448)?
+    sibling_slot(tlink_host, "web", first)?
+    sibling_slot(tlink_host, "data", other)?
+    sibling_dest(tlink_dest, "target symlink note\n")?
+    std.sys.Fs.symlink("notes.txt", "$tlink_dest/worker.conf")?
+    let tlink_before = sibling_pair(tlink_host, tlink_dest)?
+    let tlink_plan = sibling_plan(tlink_host, tlink_dest, ["web", "data"])?
+    sibling_refused_cause(tlink_plan, "symlink", "review", "target symlink plan")?
+    let tlink_apply = sibling_apply(tlink_host, tlink_dest, zero, ["web", "data"])?
+    sibling_refused_cause(tlink_apply, "symlink", "review", "target symlink apply")?
+    require(tlink_before == sibling_pair(tlink_host, tlink_dest)?, "target symlink wrote")?
+    require(!std.sys.Fs.exists("$tlink_dest/retention.txt")?, "target symlink published sibling")?
+
+    let tmode = "$base/target-mode"
+    std.sys.Fs.create_dir_mode(tmode, 448)?
+    let tmode_host = "$tmode/host"
+    let tmode_dest = "$tmode/dest"
+    std.sys.Fs.create_dir_mode(tmode_host, 448)?
+    sibling_slot(tmode_host, "web", sibling_file_spec("worker.conf", "same\\n"))?
+    sibling_slot(tmode_host, "data", other)?
+    sibling_dest(tmode_dest, "target mode note\n")?
+    sibling_write("$tmode_dest/worker.conf", "same\n", 420)?
+    let tmode_before = sibling_pair(tmode_host, tmode_dest)?
+    let tmode_plan = sibling_plan(tmode_host, tmode_dest, ["web", "data"])?
+    sibling_refused_cause(tmode_plan, "wrong_mode", "review", "target mode plan")?
+    let tmode_apply = sibling_apply(tmode_host, tmode_dest, zero, ["web", "data"])?
+    sibling_refused_cause(tmode_apply, "wrong_mode", "review", "target mode apply")?
+    require(tmode_before == sibling_pair(tmode_host, tmode_dest)?, "target mode wrote")?
+
+    let missing = "$base/missing-dest"
+    std.sys.Fs.create_dir_mode(missing, 448)?
+    let missing_host = "$missing/host"
+    let missing_dest = "$missing/dest"
+    std.sys.Fs.create_dir_mode(missing_host, 448)?
+    sibling_slot(missing_host, "web", first)?
+    sibling_slot(missing_host, "data", other)?
+    let missing_before = judge_disk(missing_host)?
+    let missing_plan = sibling_plan(missing_host, missing_dest, ["web", "data"])?
+    sibling_refused_cause(missing_plan, "missing_root", "help", "missing dest plan")?
+    let missing_apply = sibling_apply(missing_host, missing_dest, zero, ["web", "data"])?
+    sibling_refused_cause(missing_apply, "missing_root", "help", "missing dest apply")?
+    require(missing_before == judge_disk(missing_host)? && !std.sys.Fs.exists(missing_dest)?,
+        "missing dest wrote")?
+
+    let public = "$base/public-dest"
+    std.sys.Fs.create_dir_mode(public, 448)?
+    let public_host = "$public/host"
+    let public_dest = "$public/dest"
+    std.sys.Fs.create_dir_mode(public_host, 448)?
+    sibling_slot(public_host, "web", first)?
+    sibling_slot(public_host, "data", other)?
+    std.sys.Fs.create_dir_mode(public_dest, 493)?
+    let public_before = sibling_pair(public_host, public_dest)?
+    let public_plan = sibling_plan(public_host, public_dest, ["web", "data"])?
+    sibling_refused_cause(public_plan, "wrong_mode", "review", "public dest plan")?
+    let public_apply = sibling_apply(public_host, public_dest, zero, ["web", "data"])?
+    sibling_refused_cause(public_apply, "wrong_mode", "review", "public dest apply")?
+    require(public_before == sibling_pair(public_host, public_dest)?, "public dest wrote")?
+
+    let df = "$base/file-dest"
+    std.sys.Fs.create_dir_mode(df, 448)?
+    let df_host = "$df/host"
+    let df_dest = "$df/dest"
+    std.sys.Fs.create_dir_mode(df_host, 448)?
+    sibling_slot(df_host, "web", first)?
+    sibling_slot(df_host, "data", other)?
+    sibling_write(df_dest, "not a directory\n", 384)?
+    let df_before = sibling_pair(df_host, df_dest)?
+    let df_plan = sibling_plan(df_host, df_dest, ["web", "data"])?
+    sibling_refused_cause(df_plan, "kind_mismatch", "review", "file dest plan")?
+    let df_apply = sibling_apply(df_host, df_dest, zero, ["web", "data"])?
+    sibling_refused_cause(df_apply, "kind_mismatch", "review", "file dest apply")?
+    require(df_before == sibling_pair(df_host, df_dest)?, "file dest wrote")?
+}
+
+priv fn sibling_directory_replace(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let dir = "$base/replace-directory"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let host = "$dir/host"
+    let dest = "$dir/dest"
+    let old_dest = "$dir/old-dest"
+    std.sys.Fs.create_dir_mode(host, 448)?
+    sibling_slot(host, "web", sibling_file_spec("worker.conf", "replace-dir\\n"))?
+    sibling_slot(host, "data", sibling_file_spec("retention.txt", "days=3\\n"))?
+    sibling_dest(dest, "replace dir note\n")?
+    let host_before = judge_disk(host)?
+    let plan1 = sibling_plan(host, dest, ["web", "data"])?
+    let key1 = sibling_plan_two(plan1, "worker.conf", "create_file", "change_required",
+        "retention.txt", "create_file", "change_required", "change_required", "apply", "replace dir plan")?
+    std.sys.Fs.rename(dest, old_dest)?
+    sibling_dest(dest, "replace dir note\n")?
+    let old_before = judge_disk(old_dest)?
+    let new_before = judge_disk(dest)?
+    let stale = sibling_apply(host, dest, key1.clone(), ["web", "data"])?
+    sibling_stale(stale, 2, "replaced directory approval")?
+    require(old_before == judge_disk(old_dest)? && new_before == judge_disk(dest)?,
+        "replaced directory approval wrote")?
+    require(!std.sys.Fs.exists("$old_dest/worker.conf")? && !std.sys.Fs.exists("$dest/worker.conf")?,
+        "replaced directory published")?
+    let plan2 = sibling_plan(host, dest, ["web", "data"])?
+    let key2 = sibling_plan_two(plan2, "worker.conf", "create_file", "change_required",
+        "retention.txt", "create_file", "change_required", "change_required", "apply", "new directory plan")?
+    require(key2 != key1, "replaced directory reused approval")?
+    let new_id = sibling_private_dir(dest)?
+    let apply2 = sibling_apply(host, dest, key2, ["web", "data"])?
+    require(apply2.version == 1 && apply2.help == "" && apply2.result == "applied" &&
+        apply2.cause == "none" && apply2.next == "done" && apply2.completed == 2 &&
+        apply2.steps.len() == 2 && apply2.fingerprint is .None, "new directory apply reply")?
+    let n0 = apply2.steps[0]
+    let n1 = apply2.steps[1]
+    require(n0.slot == "web" && n0.target == "worker.conf" && n0.action == "create_file" &&
+        n0.phase == "verify" && n0.result == "applied" && n0.published == "yes" && n0.attempted,
+        "new directory web step")?
+    require(n1.slot == "data" && n1.target == "retention.txt" && n1.action == "create_file" &&
+        n1.phase == "verify" && n1.result == "applied" && n1.published == "yes" && n1.attempted,
+        "new directory data step")?
+    let _ = sibling_check_file("$dest/worker.conf", "replace-dir\n", 384u16)?
+    let _ = sibling_check_file("$dest/retention.txt", "days=3\n", 384u16)?
+    require(sibling_private_dir(dest)? == new_id, "new directory replaced")?
+    require(sibling_names(dest)? == "assets\nnotes.txt\nreadonly.txt\nretention.txt\nworker.conf\n",
+        "new directory listing")?
+    require(old_before == judge_disk(old_dest)?, "new directory changed old dest")?
+    require(host_before == judge_disk(host)?, "new directory changed host")?
+}
+
+priv fn sibling_target_replace(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    let dir = "$base/replace-target"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let host = "$dir/host"
+    let dest = "$dir/dest"
+    std.sys.Fs.create_dir_mode(host, 448)?
+    sibling_slot(host, "web", sibling_file_spec("worker.conf", "target-dir\\n"))?
+    sibling_slot(host, "data", sibling_file_spec("retention.txt", "days=4\\n"))?
+    sibling_dest(dest, "replace target note\n")?
+    let plan = sibling_plan(host, dest, ["web", "data"])?
+    let key = sibling_plan_two(plan, "worker.conf", "create_file", "change_required",
+        "retention.txt", "create_file", "change_required", "change_required", "apply", "replace target plan")?
+    std.sys.Fs.create_dir_mode("$dest/worker.conf", 448)?
+    sibling_write("$dest/worker.conf/hold.txt", "hold\n", 384)?
+    let before = sibling_pair(host, dest)?
+    let refused = sibling_apply(host, dest, key.clone(), ["web", "data"])?
+    sibling_refused_cause(refused, "kind_mismatch", "review", "target directory replacement")?
+    let fresh = sibling_plan(host, dest, ["web", "data"])?
+    sibling_refused_cause(fresh, "kind_mismatch", "review", "target directory fresh plan")?
+    require(before == sibling_pair(host, dest)?, "target directory replacement wrote")?
+    require(!std.sys.Fs.exists("$dest/retention.txt")?, "target directory replacement published sibling")?
+    let kept = std.sys.Fs.lstat("$dest/worker.conf")?
+    require(kept.kind == .Dir && (kept.mode & 4095u16) == 448u16,
+        "target directory replacement changed directory")?
+    let _ = sibling_check_file("$dest/worker.conf/hold.txt", "hold\n", 384u16)?
+}
+
+pub fn sibling_lab.main()
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.sys.Fs.exists(".lab")? { std.sys.Fs.create_dir_mode(".lab", 448)? }
+        let base = ".lab/sibling-lab-${std.enc.hex_str(std.sys.Random.bytes(12)?)}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        std.sys.Stdio.eprintln("sibling fixtures: $base")
+        try {
+            sibling_projects(base)?
+            sibling_revision(base)?
+            sibling_refusals(base)?
+            sibling_directory_replace(base)?
+            sibling_target_replace(base)?
+        } catch {
+            Rejected { reason } => {
+                std.sys.Stdio.eprintln(reason)
+                fail Rejected { reason: reason.clone() }
+            }
+            _ => ?
+        }
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.eprintln("sibling batch passed; fixtures removed")
+    }
+}
