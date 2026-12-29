@@ -37,33 +37,44 @@ priv fn deploy_repair(grant: DeployGrant, value: str, approval: str) -> DeployRe
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     let slot = grant.slot.clone()
     let pending = "$slot/pending"
-    if link_missing(pending)? { return DeployReply { result: "incomplete" } }
-    // Derive the key from a fresh observation, never from a caller-supplied approval.
-    let before = deploy_observe(grant)?
-    let reload = deploy_decision(before, "activate", before.config)
-    let .Some(history) = repair_history(slot, reload) else { return DeployReply { result: "incomplete" } }
-    if link_missing(history.failure)? || !link_missing(history.intent)? || !link_missing(history.archive)? {
+    if link_missing(pending)? || !link_missing("${deploy_config_path(grant)}.pending")? {
         return DeployReply { result: "incomplete" }
     }
-    let identity = ""
-    for path in [pending.clone(), history.failure.clone()] {
-        let digest = deploy_file(path, 420, 8192)?
-        identity = "$identity$digest:${disk_record(path, std.sys.Fs.lstat(path)?)}\n"
-    }
+    // After replacement the live state no longer yields the failed reload key.
+    // Use the operator-owned pending record to locate it, then verify the full plan.
+    let pending_digest = deploy_file(pending, 420, 8192)?
     let original = std.sys.Fs.read_regular_bounded_nofollow(pending, 8192)?.to_str()?
+    let decoded: Option<DeployReply> = try std.json.decode(original)
+    let .Some(reload) = move decoded else { return DeployReply { result: "incomplete" } }
+    let before = deploy_observe(grant)?
+    let .Some(history) = repair_history(slot, reload) else { return DeployReply { result: "incomplete" } }
+    if link_missing(history.failure)? || !link_missing(history.archive)? {
+        return DeployReply { result: "incomplete" }
+    }
+    let failure_digest = deploy_file(history.failure, 420, 8192)?
+    let identity = "$pending_digest:${disk_record(pending, std.sys.Fs.lstat(pending)?)}\n"
+    identity.push("$failure_digest:${disk_record(history.failure, std.sys.Fs.lstat(history.failure)?)}\n")
     let observed = std.sys.Fs.read_regular_bounded_nofollow(history.failure, 8192)?.to_str()?
     let proof = ReloadEvidence { pending: move original, failure: move observed, identity: move identity }
-    let plan = deploy_repair_plan(before, value, proof)
+    let plan = if link_missing(history.intent)? {
+        deploy_repair_plan(before, value, proof)
+    } else {
+        let _ = deploy_file(history.intent, 420, 8192)?
+        let text = std.sys.Fs.read_regular_bounded_nofollow(history.intent, 8192)?.to_str()?
+        let record = disk_record(history.intent, std.sys.Fs.lstat(history.intent)?)
+        repair_recovery(before, value, proof, RepairIntent { text: move text, identity: move record })
+    }
     if approval == "" || plan.next != "apply" { return move plan }
     if approval != plan.fingerprint { return DeployReply { result: "stale_plan", next: "plan" } }
 
     // Keep pending in place until the replacement and live process are verified.
-    deploy_record(history.intent, std.json.encode(plan))?
-    deploy_publish(deploy_config_path(grant), "$value\n")?
+    if plan.action == "restore" { deploy_record(history.intent, std.json.encode(plan))? }
+    if plan.action != "finalize" { deploy_publish(deploy_config_path(grant), "$value\n")? }
     let after = deploy_observe(grant)?
-    expect(deploy_restored(before, after, value), "unverified configuration repair")?
+    expect(deploy_restored(before, after, value) && (plan.action != "finalize" || before.files == after.files),
+        "unverified configuration repair")?
     std.sys.Fs.rename(pending, history.archive)?
-    DeployReply { result: "verified", action: "restore", next: "done" }
+    DeployReply { result: "verified", action: plan.action.clone(), next: "done" }
 }
 
 priv fn deploy_restored(before: Deployment, after: Deployment, value: str) -> bool {

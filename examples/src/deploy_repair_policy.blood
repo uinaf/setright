@@ -2,6 +2,25 @@ namespace example
 
 priv struct ReloadEvidence { pending: str, failure: str, identity: str }
 
+priv struct RepairIntent { text: str, identity: str }
+
+// Reconstruct the original approval even when the live file has already changed.
+priv fn repair_recovery(current: Deployment, value: str, proof: ReloadEvidence, intent: RepairIntent) -> DeployReply {
+    let decoded: Option<Deployment> = try std.json.decode(proof.failure)
+    let .Some(before) = move decoded else { return DeployReply { result: "incomplete" } }
+    let original = deploy_repair_plan(before, value, proof)
+    if original.next != "apply" || intent.text != std.json.encode(original) || intent.identity.trim().is_empty() {
+        return DeployReply { result: "incomplete" }
+    }
+    let action = if std.json.encode(current) == proof.failure { "resume" }
+        else if deploy_restored(before, current, value) { "finalize" }
+        else { return DeployReply { result: "incomplete" } }
+    let fields: Vec<str> = ["deploy-recovery-v1", action.clone(), intent.text.clone(),
+        intent.identity.clone(), std.json.encode(current)]
+    DeployReply { result: "change_required", action, next: "apply",
+        fingerprint: std.enc.hex_str(std.crypto.sha256(std.json.encode(fields))) }
+}
+
 priv fn deploy_repair_plan(state: Deployment, value: str, evidence: ReloadEvidence) -> DeployReply {
     if evidence.identity.trim().is_empty() || value.is_empty() || state.config.is_empty() ||
         state.pid.trim().is_empty() || state.invocation.trim().is_empty() ||
@@ -109,4 +128,65 @@ test "deployment repair binds identity and separates restore approval from reloa
     assert first.action == "restore" && original.action == "reload"
     assert first.fingerprint != second.fingerprint
     assert first.fingerprint != original.fingerprint
+}
+
+test "repair recovery binds each approval to the observed stage and intent" {
+    let state = deploy_repair_example()
+    state.files = "binary\nunit\nfailed\n"
+    let proof = ReloadEvidence { pending: std.json.encode(deploy_decision(state, "activate", "red")),
+        failure: std.json.encode(state), identity: "pending and failure" }
+    let original = deploy_repair_plan(state, "green", proof)
+    let intent = RepairIntent { text: std.json.encode(original), identity: "intent" }
+    let resume = repair_recovery(state, "green", proof, intent)
+    assert resume.action == "resume" && resume.next == "apply" && resume.fingerprint != original.fingerprint
+    state.config = "green"
+    state.files = "binary\nunit\nrestored\n"
+    let finish = repair_recovery(state, "green", proof, intent)
+    assert finish.action == "finalize" && finish.next == "apply" &&
+        finish.fingerprint != resume.fingerprint && finish.fingerprint != original.fingerprint
+    state.files = "binary\nunit\nreplacement\n"
+    assert repair_recovery(state, "green", proof, intent).fingerprint != finish.fingerprint
+    intent.identity = "new intent"
+    state.files = "binary\nunit\nrestored\n"
+    assert repair_recovery(state, "green", proof, intent).fingerprint != finish.fingerprint
+}
+
+test "repair recovery requires complete evidence and the same running deployment" {
+    let state = deploy_repair_example()
+    state.files = "binary\nunit\nfailed\n"
+    let proof = ReloadEvidence { pending: std.json.encode(deploy_decision(state, "activate", "red")),
+        failure: std.json.encode(state), identity: "pending and failure" }
+    let original = deploy_repair_plan(state, "green", proof)
+    let intent = RepairIntent { text: std.json.encode(original), identity: "intent" }
+    for restored in [false, true] {
+        let current = state.clone()
+        if restored { current.config = "green"; current.files = "binary\nunit\nrestored\n" }
+        assert repair_recovery(current, "green", proof, intent).next == "apply"
+        assert deploy_repair_rejected(repair_recovery(current, "blue", proof, intent))
+        for text in ["", "{", "${intent.text} ", proof.pending.clone()] {
+            let bad = RepairIntent { text: text.clone(), identity: "intent" }
+            assert deploy_repair_rejected(repair_recovery(current, "green", proof, bad))
+        }
+        let changed = proof.clone()
+        changed.identity = "replaced"
+        assert deploy_repair_rejected(repair_recovery(current, "green", changed, intent))
+        changed = proof.clone()
+        changed.failure = "{"
+        assert deploy_repair_rejected(repair_recovery(current, "green", changed, intent))
+        changed = proof.clone()
+        changed.pending = intent.text.clone()
+        assert deploy_repair_rejected(repair_recovery(current, "green", changed, intent))
+        let other = current.clone()
+        other.files = "binary\nchanged\nrestored\n"
+        assert deploy_repair_rejected(repair_recovery(other, "green", proof, intent))
+        other = current.clone()
+        other.pid = "99"
+        assert deploy_repair_rejected(repair_recovery(other, "green", proof, intent))
+        other = current.clone()
+        other.served = "blue"
+        assert deploy_repair_rejected(repair_recovery(other, "green", proof, intent))
+        other = current.clone()
+        other.boot = "another"
+        assert deploy_repair_rejected(repair_recovery(other, "green", proof, intent))
+    }
 }

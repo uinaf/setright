@@ -1,0 +1,67 @@
+namespace example
+
+priv fn cut_blue_repair(stage: str, approval: str) needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, Failed } {
+    let cmd = std.sys.command("/trial/deploy-repair-cut")
+    cmd.args = [stage.clone(), approval.clone()]
+    cmd.cwd = "/trial"
+    cmd.env = .Some(["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = 20_000_000_000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Signal(9) &&
+        out.stdout.len() == 0 && out.stderr.len() == 0, "missed repair cut: $stage ${out.status}")?
+    std.sys.Stdio.write_out("repair SIGKILL $stage: no reply\n")?
+}
+
+priv fn interrupted_blue_repair(key: str, repair: str, held: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let intent = "demo/repair-intent-$key"
+    let archive = "demo/repaired-reload-$key"
+    let pending = std.sys.Fs.lstat("demo/pending")?
+    let failure = std.sys.Fs.lstat("demo/failed-reload-$key")?
+    cut_blue_repair("intent", repair)?
+    let recorded = std.sys.Fs.lstat(intent)?
+    expect(deployment_witness("red", "blue")? == held && link_missing(archive)? &&
+        link_missing("/etc/sr-demo.conf.pending")?, "intent cut changed deployment")?
+    let resume = deploy_trial_call(.Repair, "blue", "change_required", "resume")?
+    let _ = deploy_trial_call(.Repair, "blue", "stale_plan", "", .Some(repair.clone()))?
+    {
+        let path = "/etc/sr-demo.conf.pending"
+        deploy_record(path, "bl")?
+        let partial = std.sys.Fs.lstat(path)?
+        let _ = deploy_trial_call(.Repair, "blue", "incomplete")?
+        let _ = deploy_trial_call(.Repair, "blue", "incomplete", "", .Some(resume.clone()))?
+        expect(std.sys.Fs.lstat(path)? == partial &&
+            std.sys.Fs.read_regular_bounded_nofollow(path, 2)?.to_str()? == "bl", "changed partial repair")?
+        std.sys.Fs.remove(path)?
+    }
+    expect(deployment_witness("red", "blue")? == held && link_missing(archive)? &&
+        std.sys.Fs.lstat(intent)? == recorded, "stale resume changed evidence")?
+    cut_blue_repair("published", resume)?
+    let restored = deployment_witness("blue", "blue")?
+    std.sys.Stdio.write_out("repair-published $restored\n")?
+    let _ = deploy_trial_call(.Publish, "blue", "incomplete")?
+    let _ = deploy_trial_call(.Activate, "blue", "incomplete")?
+    let finish = deploy_trial_call(.Repair, "blue", "change_required", "finalize")?
+    {
+        deploy_record(archive, "occupied")?
+        let collision = std.sys.Fs.lstat(archive)?
+        let _ = deploy_trial_call(.Repair, "blue", "incomplete")?
+        let _ = deploy_trial_call(.Repair, "blue", "incomplete", "", .Some(finish.clone()))?
+        expect(std.sys.Fs.lstat(archive)? == collision &&
+            std.sys.Fs.read_regular_bounded_nofollow(archive, 8)?.to_str()? == "occupied", "overwrote repair history")?
+        std.sys.Fs.remove(archive)?
+    }
+    for stale in [repair.clone(), resume.clone()] {
+        let _ = deploy_trial_call(.Repair, "blue", "stale_plan", "", .Some(stale.clone()))?
+    }
+    expect(deployment_witness("blue", "blue")? == restored && link_missing(archive)? &&
+        std.sys.Fs.lstat("demo/pending")? == pending && std.sys.Fs.lstat(intent)? == recorded &&
+        std.sys.Fs.lstat("demo/failed-reload-$key")? == failure, "interruption lost repair evidence")?
+    let _ = deploy_trial_call(.Repair, "blue", "verified", "finalize", .Some(finish.clone()))?
+    let _ = deploy_trial_call(.Repair, "blue", "incomplete", "", .Some(finish))?
+    expect(deployment_witness("blue", "blue")? == restored && link_missing("demo/pending")? &&
+        std.sys.Fs.lstat(archive)?.file_id() == pending.file_id() && std.sys.Fs.lstat(intent)? == recorded &&
+        std.sys.Fs.lstat("demo/failed-reload-$key")? == failure, "finalization changed the restored deployment")?
+}
