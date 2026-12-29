@@ -122,6 +122,43 @@ Use a single controller and trusted, stable parent directories. Keep declaration
 free of secrets. This experiment runs locally, does not start the configured service
 and cannot roll back a whole host.
 
+## Publish files into one directory
+
+Use `batch --into` when an application reads several files from the same
+directory. The operator selects an existing `0700` directory outside the
+declaration tree. Use separate, checkout-relative paths with trusted parents
+and one writer. Try it with fresh directories in a disposable checkout:
+
+```sh
+blood --db .lab/store build batch.main -o .lab/batch
+mkdir -m 700 settings settings/ui settings/output application
+(umask 077
+ printf '%s\n' '{"kind":"file","name":"ui.ini","text":"theme=dark\n"}' > settings/ui/desired.json
+ printf '%s\n' '{"kind":"file","name":"print.ini","text":"paper=a4\n","mode":"0400"}' > settings/output/desired.json)
+.lab/batch plan settings --into application ui output
+```
+
+Review the destination, both declarations and the ordered `steps`. If the
+plan says `change_required` and you approve it, set `FINGERPRINT` to the
+returned fingerprint and run:
+
+```sh
+.lab/batch apply settings --plan "$FINGERPRINT" --into application ui output
+.lab/batch plan settings --into application ui output
+```
+
+Expect `application/ui.ini` and `application/print.ini` alongside any
+unmanaged files. The declarations stay in `settings`. Use distinct direct
+filenames and [private modes](cli.md#private-file-modes). The same
+[resource limits](cli.md#resource-limits) apply. Keep executable journals
+and temporary publication residue out of the destination.
+
+After a lost reply, run the plan again. `current` means the files match.
+If only one file changed, review a fresh plan before publishing it. The
+batch preflights every slot, then verifies each file separately. A failure
+after the first publication may leave that file in place. Stop on `review`.
+This local command does not reload an application.
+
 ## Order a worker and its monitoring file
 
 The [combined example](../examples/src/monitored.blood) declares discovery
