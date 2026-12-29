@@ -1,14 +1,25 @@
 namespace example
 
 @derive(Copy)
-priv struct BootDeadline { armed: u64, deadline: u64 }
+priv struct BootDeadline { armed: u64, deadline: u64, last: u64 }
+
+priv fn boot_epoch_us(raw: str) -> u64 fails { Failed } {
+    let seconds = calendar_number(raw)?
+    expect(seconds < 10_000_000_000, "calendar deadline out of range: $seconds")?
+    seconds * 1_000_000
+}
 
 priv fn boot_deadline(args: Vec<str>) -> BootDeadline fails { Failed } {
-    expect(args.len() == 2, "expected armed realtime microseconds and deadline epoch seconds")?
+    expect(args.len() == 2 || args.len() == 4,
+        "expected armed realtime microseconds and one or three deadlines in epoch seconds")?
     let armed = calendar_number(args[0])?
-    let seconds = calendar_number(args[1])?
-    expect(seconds < 10_000_000_000, "calendar deadline out of range: $seconds")?
-    BootDeadline { armed, deadline: seconds * 1_000_000 }
+    let deadline = boot_epoch_us(args[1])?
+    if args.len() == 2 { return BootDeadline { armed, deadline, last: deadline } }
+    let second = boot_epoch_us(args[2])?
+    let last = boot_epoch_us(args[3])?
+    expect(second == deadline + 3_000_000 && last == second + 3_000_000,
+        "calendar deadlines must be three seconds apart")?
+    BootDeadline { armed, deadline, last }
 }
 
 priv fn boot_delay_ms(armed: u64, stopped: u64, deadline: u64) -> u64 fails { Failed } {
@@ -27,6 +38,16 @@ priv fn boot_resume_valid(armed: u64, stopped: u64, deadline: u64, resume: u64,
     let elapsed_ns = end_ns - start_ns
     if elapsed_ns > real_ns { return elapsed_ns - real_ns <= 250_000_000 }
     real_ns - elapsed_ns <= 250_000_000
+}
+
+priv fn boot_plan_delay_ms(plan: BootDeadline, stopped: u64) -> u64 fails { Failed } {
+    let delay = boot_delay_ms(plan.armed, stopped, plan.deadline)?
+    delay + (plan.last - plan.deadline) / 1000
+}
+
+priv fn boot_plan_resume_valid(plan: BootDeadline, stopped: u64, resume: u64,
+    start_ns: u64, end_ns: u64) -> bool {
+    stopped < plan.deadline && boot_resume_valid(plan.armed, stopped, plan.last, resume, start_ns, end_ns)
 }
 
 priv fn stamp_word(word: str, offset: u64) -> u64 fails { Failed } {
@@ -85,12 +106,15 @@ priv fn wait_for_boot(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.s
     let stopped = calendar_now()?
     let start_ns = std.sys.Clock.now()
     std.sys.Stdio.eprintln("armed_us=${plan.armed} stopped_us=$stopped deadline_us=${plan.deadline} monotonic_start_ns=$start_ns")
-    let delay = boot_delay_ms(plan.armed, stopped, plan.deadline)?
+    if plan.last != plan.deadline {
+        std.sys.Stdio.eprintln("second_deadline_us=${plan.deadline + 3_000_000} third_deadline_us=${plan.last}")
+    }
+    let delay = boot_plan_delay_ms(plan, stopped)?
     std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
     let resume = calendar_now()?
     let end_ns = std.sys.Clock.now()
     std.sys.Stdio.eprintln("resume_us=$resume monotonic_end_ns=$end_ns")
-    expect(boot_resume_valid(plan.armed, stopped, plan.deadline, resume, start_ns, end_ns),
+    expect(boot_plan_resume_valid(plan, stopped, resume, start_ns, end_ns),
         "inconclusive: invalid calendar resume window or clock drift over 250 ms")?
     std.sys.Stdio.write_out("$resume\n")?
 }
@@ -104,16 +128,45 @@ pub fn boot_wait.main() fails { std.sys.IoError, std.Malformed, Failed } {
     }
 }
 
-test "boot wait accepts only two canonical calendar timestamps and bounds seconds before scaling" {
+test "single boot wait accepts only two canonical calendar timestamps and bounds seconds before scaling" {
     let valid: Option<BootDeadline> = try boot_deadline(["1000001", "9999999999"])
     let .Some(plan) = move valid else { assert false; return }
     assert plan.armed == 1_000_001 && plan.deadline == 9_999_999_999_000_000
+    assert plan.last == plan.deadline
     let cases: Vec<Vec<str>> = [["1"], ["1", "2", "3"], ["01", "2"], ["1", "02"], ["0", "2"],
         ["1", "0"], ["-1", "2"], ["1", "2\n"], ["1", "10000000000"], ["1", "18446744073709551615"]]
     for args in cases {
         let rejected: Option<BootDeadline> = try boot_deadline(args)
         assert rejected is .None
     }
+}
+
+test "three boot deadlines require canonical bounded seconds and two exact three second gaps" {
+    let plan = boot_deadline(["1", "9999999993", "9999999996", "9999999999"])?
+    assert plan.deadline == 9_999_999_993_000_000 && plan.last == 9_999_999_999_000_000
+    let cases: Vec<Vec<str>> = [["1", "10", "13", "16", "19"], ["01", "10", "13", "16"],
+        ["1", "010", "13", "16"], ["1", "10", "013", "16"], ["1", "10", "13", "16\n"],
+        ["1", "10", "12", "15"], ["1", "10", "14", "16"], ["1", "10", "13", "17"],
+        ["1", "10", "13", "13"], ["1", "9999999994", "9999999997", "10000000000"]]
+    for args in cases {
+        let rejected: Option<BootDeadline> = try boot_deadline(args)
+        assert rejected is .None
+    }
+}
+
+test "boot wait checks stop against the first deadline and waits through the third" {
+    let plan = boot_deadline(["1000000", "53", "56", "59"])?
+    let early: Option<u64> = try boot_plan_delay_ms(plan, 22_999_999)
+    let late: Option<u64> = try boot_plan_delay_ms(plan, 51_000_000)
+    assert early is .None && late is .None
+    let longest = boot_plan_delay_ms(plan, 23_000_000)?
+    let shortest = boot_plan_delay_ms(plan, 50_999_999)?
+    assert longest == 38000 && shortest == 10001
+    assert boot_plan_resume_valid(plan, 50_000_000, 61_000_000, 0, 11_250_000_000)
+    assert !boot_plan_resume_valid(plan, 50_000_000, 60_999_999, 0, 10_999_999_000)
+    assert !boot_plan_resume_valid(plan, 50_000_000, 61_000_001, 0, 11_000_001_000)
+    assert !boot_plan_resume_valid(plan, 50_000_000, 61_000_000, 0, 11_250_000_001)
+    assert !boot_plan_resume_valid(plan, 53_000_000, 61_000_000, 0, 8_000_000_000)
 }
 
 test "boot wait rounds up only inside the open two second and closed thirty second limits" {

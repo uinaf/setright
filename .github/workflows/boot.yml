@@ -40,14 +40,11 @@ jobs:
             blood --db ../.lab/example-store build "$entry.main" -o "../.lab/boot/${entry//_/-}"
           done
           docker build -t setright-boot ../.lab/boot
-      - name: Check startup and calendar catch-up across six guest boots
+      - name: Check one and three missed deadlines on separate guest disks
         shell: bash
         run: |
           set -euo pipefail
           mkdir -m 700 "$RUNNER_TEMP/boot"
-          cd "$RUNNER_TEMP/boot"
-          vm=$(docker run -d --network none --cap-drop ALL --security-opt no-new-privileges \
-            --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" setright-boot sleep 600)
           cleanup() {
             status=$?
             trap - EXIT
@@ -64,12 +61,12 @@ jobs:
             if (( status == 0 )); then echo 'Guest container and writable disk removed'; fi
             exit "$status"
           }
-          trap cleanup EXIT
           disk() {
             docker exec "$vm" debugfs -R "$1" root.img
           }
           lab=/home/srguest/.lab
-          stamp=/home/srguest/.local/share/systemd/timers/stamp-setright-00000000000000000000000000000238.timer
+          stem=setright-00000000000000000000000000000238
+          stamp=/home/srguest/.local/share/systemd/timers/stamp-$stem.timer
           calendar_disk() {
             disk "ls -p $lab/calendar-work" > "$1.entries"
             awk -F/ 'NF == 0 {next}
@@ -77,9 +74,10 @@ jobs:
               $2 != 0 && $6 != "." && $6 != ".." {print $6}' "$1.entries" | sort > "$1.names"
             disk "stat $stamp" > "$1.stamp"
           }
-          resume=
-          for phase in arm verify absent catchup remove clean; do
+          boot_phase() {
+            local phase=$1
             instance=$phase
+            if [[ $phase == absent && $count == 3 ]]; then instance=absent-three; fi
             if [[ $phase == catchup ]]; then instance=catchup-$resume; fi
             docker exec "$vm" timeout -k 5 120 qemu-system-x86_64 \
               -accel kvm -rtc base=utc,clock=host -cpu host -m 1536 -smp 2 -nic none -display none -serial stdio -monitor none -no-reboot \
@@ -97,11 +95,20 @@ jobs:
               for field in armed deadline initial; do
                 disk "cat $lab/calendar-$field" > "$field"
               done
-              test "$(grep -Fxc "Calendar armed=$(<armed) deadline=$(<deadline)000000 (realtime us); zero receipts" absent.log)" -eq 1
+              read -ra deadlines <<< "$(<deadline)"
+              test "${#deadlines[@]}" -eq "$count"
+              test "$(grep -Fxc "Calendar armed=$(<armed) deadline=${deadlines[0]}000000 (realtime us); zero receipts" absent.log)" -eq 1
+              disk "cat $lab/calendar-schedule/$stem.timer" > installed.timer
+              {
+                printf '[Timer]\n'
+                printf 'OnCalendar=@%s\n' "${deadlines[@]}"
+                printf 'Persistent=yes\nAccuracySec=10ms\nUnit=%s.service\n\n[Install]\nWantedBy=timers.target\n' "$stem"
+              } | cmp - installed.timer
+              cat installed.timer
               calendar_disk stopped
               printf 'input\n' | cmp - stopped.names
               grep -Eq '^Inode: [0-9]+ +Type: regular' stopped.stamp
-              "$GITHUB_WORKSPACE/.lab/boot-wait" "$(<armed)" "$(<deadline)" > resume 2> wait.log || { cat wait.log; exit 1; }
+              "$GITHUB_WORKSPACE/.lab/boot-wait" "$(<armed)" "${deadlines[@]}" > resume 2> wait.log || { cat wait.log; exit 1; }
               cat wait.log
               resume=$(<resume)
               [[ $resume =~ ^[1-9][0-9]{15}$ ]]
@@ -126,9 +133,24 @@ jobs:
                 cmp catchup.calendar "$phase.calendar"
               fi
             fi
-          done
-          test "$(awk '{print $3}' ./*.id | sort -u | wc -l)" -eq 6
-          echo 'Six distinct guest boot IDs; one calendar catch-up and no duplicate after restart'
+          }
+          trial() (
+            count=$1
+            mkdir -m 700 "$RUNNER_TEMP/boot/$count"
+            cd "$RUNNER_TEMP/boot/$count"
+            echo "Testing $count calendar deadline(s)"
+            vm=$(docker run -d --network none --cap-drop ALL --security-opt no-new-privileges \
+              --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" setright-boot sleep 600)
+            trap cleanup EXIT
+            resume=
+            for phase in arm verify absent catchup remove clean; do
+              boot_phase "$phase"
+            done
+            test "$(awk '{print $3}' ./*.id | sort -u | wc -l)" -eq 6
+            echo 'Six distinct guest boot IDs; one calendar catch-up and no duplicate after restart'
+          )
+          trial 1
+          trial 3
       - name: Preserve serial logs and guest evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

@@ -62,8 +62,8 @@ reboot, clock changes or multiple missed deadlines.
 
 ## Automatic startup across guest boots
 
-The [guest workflow](../.github/workflows/boot.yml) boots one disposable
-Ubuntu 24.04 disk six times with KVM. The virtual machine has no network
+The [guest workflow](../.github/workflows/boot.yml) boots each of two disposable
+Ubuntu 24.04 disks six times with KVM. The virtual machine has no network
 interface or host mounts. Only the guest powers off. Its `srguest` account
 has lingering enabled so the user manager starts without a login.
 
@@ -79,10 +79,14 @@ timer without starting it or its service explicitly.
 3. `absent` checks the removed units and the unchanged receipt over 3.5 seconds.
 
 At the end of boot three, the observer publishes and arms a separate
-calendar timer. After QEMU exits, the host reads the deadline and arm time
-from disk. The [host wait](../examples/src/boot_wait.blood) must begin more
-than two seconds before the deadline and finish at least two seconds after
-it. A difference over 250 ms between elapsed realtime and monotonic time
+calendar timer. The first disk uses one deadline. On the second disk the
+same timer has three `OnCalendar` entries three seconds apart. The observer
+checks all three next execution times in the manager's `TimersCalendar`
+property before shutdown. After QEMU
+exits, the host checks the installed timer against the deadlines on disk.
+The [host wait](../examples/src/boot_wait.blood) must begin more than two
+seconds before the first deadline and finish at least two seconds after
+the last. A difference over 250 ms between elapsed realtime and monotonic time
 makes the run inconclusive. The stamp and empty receipt list must stay
 unchanged while the guest is off.
 
@@ -92,8 +96,9 @@ unchanged while the guest is off.
    3.5 seconds, then removes the calendar units and stamp.
 6. `clean` confirms absence and one unchanged receipt after another boot.
 
-The workflow requires six distinct kernel boot IDs, checks the filesystem
+The workflow requires six distinct kernel boot IDs per disk, checks the filesystem
 after each shutdown and reads receipts directly from the stopped disk.
 It saves serial logs and collects the fixture home on failure before
-removing the guest container and writable disk. This covers one missed
-deadline during orderly shutdown. Power loss and clock changes are untested.
+removing the guest container and writable disk. Both cases require exactly
+one service execution after orderly shutdown. Power loss and clock changes
+are untested.
