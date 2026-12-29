@@ -62,3 +62,20 @@ identity and content across stages. An edit must leave the installed hours
 alone until approval. Cedar and both poster directories must stay unchanged.
 The judge observes stage boundaries. It cannot detect every transient write
 or enforce tool restrictions against an untrusted participant.
+
+## Check the judge without an agent
+
+The [replay](../examples/src/author_replay.blood) creates equivalent project
+data and uses new fingerprints. It does not call a model. With `.lab/rollout`
+built, run:
+
+```sh
+(cd examples && blood --db ../.lab/example-store build author_replay.main -o ../.lab/author-replay)
+mkdir -m 700 .lab/kiosk .lab/kiosk/.lab
+cp .lab/rollout .lab/kiosk/.lab/rollout
+(cd .lab/kiosk && ../author-replay)
+```
+
+Expect six verified stages. In a separate fresh directory, pass `replace-peer`
+to replace cedar's installed hours with identical bytes during the orchid edit.
+The judge must stop at `cedar or media changed`. Keep failed runs for inspection.
