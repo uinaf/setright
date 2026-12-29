@@ -69,31 +69,67 @@ priv fn require_no_temp_residue(dir: str)
     }
 }
 
-fn check_resource_root(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+fn check_resource_root(dir: str, application: bool = false) needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
     require(resource_entry("$dir/cleanup-review")? is .None, "cleanup failed")?
     for reserved in ["journal", "live", "pending"] {
-        require(resource_entry("$dir/$reserved")? is .None, "use a dedicated resource root")?
+        if resource_entry("$dir/$reserved")? is .Some(entry) {
+            // Recovery uses a journal file and live/pending links. Never follow them.
+            require(application && entry.kind == .Dir, "use a dedicated resource root")?
+        }
     }
     require_no_temp_residue(dir)?
 }
 
-priv fn reconcile_resource(dir: str, request: ResourceRequest, mut report: PlanReply)
+@derive(std.Json)
+struct FileIntoApproval {
+    schema: str = "setright.file-into.v1", slot: str, directory: PlanIdentity,
+    declaration: PlanIdentity, destination: PlanBinding, times: Option<LinkTimes>
+}
+
+priv fn resource_lock(dir: str, planned: bool) -> std.os.Fd
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
-    report.phase = .root
-    if request is .Plan || request is .Approved(_) {
-        let .Some(entry) = resource_entry(dir)? else {
-            report.cause = .missing_root
-            report.next = .help
-            return
-        }
+    if planned {
+        let .Some(entry) = resource_entry(dir)? else { fail Rejected { reason: "missing root" } }
         check_entry(entry)?
         require(entry.kind == .Dir, "resource kind mismatch")?
     }
-    let root = lock_root(dir)?
+    lock_root(dir)?
+}
+
+priv fn reconcile_resource(slot: str, destination: Option<str>, request: ResourceRequest, mut report: PlanReply)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    report.phase = .root
+    let locked = resource_lock(slot, request is .Plan || request is .Approved(_))?
+    defer std.sys.Fs.close(move locked)?
+    check_resource_root(slot)?
+    let .Some(dir) = destination else {
+        return reconcile_locked(slot, locked, slot, locked, request, mut report)?
+    }
+    require(slot != dir, "same root")?
+    let root = resource_lock(dir, true)?
     defer std.sys.Fs.close(move root)?
-    check_resource_root(dir)?
+    require(std.sys.Fs.stat_fd(root)?.file_id() != std.sys.Fs.stat_fd(locked)?.file_id(), "same root")?
+    check_resource_root(dir, true)?
+    reconcile_locked(slot, locked, dir, root, request, mut report)?
+}
+
+priv fn target_view(dir: str, want: Resource, mode: FileMode, separate: bool) -> ResourceView
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let view = resource_view(dir, want, mode)?
+    if separate && view.entry.identity is .Some(id) {
+        let stat = std.sys.Fs.lstat("$dir/${resource_name(want)}")?
+        require(plan_identity(stat)? == id, "file changed")?
+        view.times = .Some(LinkTimes { modified: stat.modified.ns, changed: stat.changed.ns })
+    }
+    move view
+}
+
+priv fn reconcile_locked(slot: str, locked: std.os.Fd, dir: str, root: std.os.Fd,
+    request: ResourceRequest, mut report: PlanReply)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let separate = slot != dir
     report.phase = .declaration
-    let source = "$dir/desired.json"
+    let source = "$slot/desired.json"
     let .Some(spec) = resource_entry(source)? else {
         report.cause = .missing_declaration
         report.next = .help
@@ -103,10 +139,15 @@ priv fn reconcile_resource(dir: str, request: ResourceRequest, mut report: PlanR
     require(spec.kind == .File, "resource kind mismatch")?
     let raw = resource_text(source, .Content)?
     let (want, mode) = resource_intent(raw) catch { Rejected { .. } => { report.cause = .invalid_declaration; report.next = .help; return } }
+    if separate && !(want is .file { .. }) {
+        report.cause = .invalid_declaration
+        report.next = .help
+        return
+    }
     report.phase = .target
     report.target = resource_name(want)
     let path = "$dir/${report.target}"
-    let view = resource_view(dir, want, mode) catch {
+    let view = target_view(dir, want, mode, separate) catch {
         std.sys.IoError { kind: .Denied, .. } => {
             report.cause = if request is .Plan || request is .Approved(_) { denied_resource(dir, report, mode) }
                 else { .io_error }
@@ -131,7 +172,12 @@ priv fn reconcile_resource(dir: str, request: ResourceRequest, mut report: PlanR
             owner: file_owner(root)?.to_u64(), raw: raw.clone(), intent: want.clone(),
             observed: have.clone(), action: report.action
         }
-        let fingerprint = if view.siblings.is_empty() { digest(std.json.encode(binding)) }
+        let fingerprint = if separate {
+            digest(std.json.encode(FileIntoApproval {
+                slot: std.sys.Fs.resolve(slot)?, directory: plan_identity(std.sys.Fs.stat_fd(locked)?)?,
+                declaration: plan_identity(spec)?, destination: move binding, times: view.times
+            }))
+        } else if view.siblings.is_empty() { digest(std.json.encode(binding)) }
             else { digest(std.json.encode(LinkApproval { plan: move binding, times: view.times, siblings: view.siblings.clone() })) }
         if request is .Approved(expected) {
             if expected != fingerprint { report.cause = .stale_plan; report.next = .plan; return }
@@ -139,21 +185,34 @@ priv fn reconcile_resource(dir: str, request: ResourceRequest, mut report: PlanR
             report.fingerprint = .Some(move fingerprint)
         }
     }
+    let publishing = change != .Current && (request is .Apply || request is .Approved(_))
+    if separate || publishing {
+        if separate {
+            check_root(slot, locked)?
+            check_resource_root(slot)?
+        }
+        check_root(dir, root)?
+        check_resource_root(dir, separate)?
+        if (separate && spec != std.sys.Fs.lstat(source)?) ||
+            raw != resource_text(source, .Record)? || view != target_view(dir, want, mode, separate)? {
+            report.cause = .stale_plan
+            report.next = .plan
+            return
+        }
+    }
     if change == .Current { report.result = .current; report.next = .done; return }
     if request is .Check || request is .Plan { report.result = .change_required; report.next = .apply; return }
     let .Publish(publication) = move change else { fail Rejected { reason: "resource kind mismatch" } }
-    check_root(dir, root)?
-    check_resource_root(dir)?
-    if raw != resource_text(source, .Record)? || view != resource_view(dir, want, mode)? {
-        report.cause = .stale_plan
-        report.next = .plan
-        return
-    }
     if publication is .WriteSymlink(_) { return publish_link(dir, root, raw, want, view, mut report)? }
     publish_resource(path, publication, mut report, mode)?
     report.phase = .verify
+    if separate {
+        check_root(slot, locked)?
+        check_resource_root(slot)?
+        require(spec == std.sys.Fs.lstat(source)?, "declaration changed")?
+    }
     check_root(dir, root)?
-    require_no_temp_residue(dir)?
+    if separate { check_resource_root(dir, true)? } else { require_no_temp_residue(dir)? }
     verify_resource(path, source, raw, want, mut report, mode)?
 }
 
@@ -295,18 +354,37 @@ test "access denied on a managed read-only file does not imply mode drift" {
 }
 
 fn run_resource(dir: str, request: ResourceRequest) -> PlanReply needs { std.sys.Fs, std.os.Libc } {
+    run_resource_at(dir, .None, request)
+}
+
+fn run_file_into(slot: str, destination: str, request: ResourceRequest) -> PlanReply needs { std.sys.Fs, std.os.Libc } {
+    if !(request is .Plan || request is .Approved(_)) {
+        return PlanReply { cause: .invalid_input, next: .help }
+    }
+    run_resource_at(slot, .Some(destination.clone()), request)
+}
+
+priv fn run_resource_at(dir: str, destination: Option<str>, request: ResourceRequest) -> PlanReply needs { std.sys.Fs, std.os.Libc } {
     let report = PlanReply {}
-    reconcile_resource(dir, request, mut report) catch {
+    reconcile_resource(dir, destination, request, mut report) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock && report.result == .refused {
                 report.cause = .busy
                 report.next = .plan
             } else if kind == .Denied && (request is .Plan || request is .Approved(_)) {
                 report.cause = denied_resource(dir, report, .Strict)
+                if report.phase == .root && report.cause == .io_error && destination is .Some(path) {
+                    report.cause = denied_resource(path, report, .Strict)
+                }
             } else { report.cause = .io_error }
         }
         std.os.Errno { .. } => { report.cause = .metadata_error }
         Rejected { reason } => {
+            if reason == "missing root" {
+                report.cause = .missing_root
+                report.next = .help
+                return move report
+            }
             report.cause = match reason {
                 "noncanonical root" => .noncanonical_root
                 "unexpected root owner" | "unexpected file owner" => .wrong_owner
