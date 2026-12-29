@@ -1,0 +1,60 @@
+namespace example
+
+priv fn stage_read(program: str, args: Vec<str>) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = 5_000_000_000
+    let out = std.sys.run_bytes(cmd, 65536)?
+    expect(out.spawn is .None && out.status == .Code(0) && !out.timed_out &&
+        !out.truncated && out.stderr.len() == 0,
+        "$program: ${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr_bytes=${out.stderr.len()}")?
+    std.text.from_utf8(out.stdout)?
+}
+
+fn stage_disk(installed: bool) -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let uid = stage_read("/usr/bin/id", ["-u"])?
+    expect(uid != "0\n", "package witness requires an unprivileged user")?
+    let root = "deb/root"
+    let db = "$root/var/lib/dpkg"
+    let file = "$root/usr/share/setright-demo/version"
+    expect(std.sys.Fs.lstat("deb")?.kind == .Dir, "expected private deb directory")?
+    // Ignore access times: the witness itself reads every regular file, including dpkg.log.
+    let tree = stage_read("/usr/bin/find", [root, "-printf", "%p %y %U %G %m %n %s %D:%i %T@ %C@\\n"])?
+    let records = std.text.split(tree, "\n")
+    records.sort()
+    let files: Vec<str> = []
+    let status = false
+    let present = false
+    for line in records {
+        if line == "" { continue }
+        let fields = std.text.split(line, " ")
+        expect(fields.len() == 10 && "${fields[2]}\n" == uid, "unexpected private entry: $line")?
+        expect(!fields[0].starts_with("$db/updates/"), "pending private dpkg update")?
+        if fields[1] == "d" {
+            expect(fields[0] != file, "package payload is a directory")?
+            continue
+        }
+        expect(fields[1] == "f" && fields[5] == "1", "unexpected private file: $line")?
+        if fields[0] == "$db/status" {
+            status = true
+            expect(installed || fields[6] == "0", "expected empty private status")?
+        }
+        if fields[0] == file {
+            present = true
+            expect(fields[4] == "644" || fields[4] == "600", "unexpected package payload mode")?
+        }
+        files.push(fields[0].clone())
+    }
+    expect(status && present == installed, "missing private status or unexpected payload presence")?
+    let format = "--showformat=$${Package} $${Status} $${Version} $${Architecture}\\n"
+    let admin = std.sys.Fs.resolve(db)?
+    let database = stage_read("/usr/bin/dpkg-query", ["--admindir=$admin", "-W", format])?
+    let payload = if present { stage_read("/usr/bin/cat", [file])? } else { "" }
+    deb_bytes("stage", if installed { DebState.First } else { DebState.Absent }, database, payload)?
+    let contents = stage_read("/usr/bin/sha256sum", files)?
+    let system = stage_read("/usr/bin/sha256sum", ["/var/lib/dpkg/status"])?
+    "$system${std.json.encode(records)}\n$contents"
+}

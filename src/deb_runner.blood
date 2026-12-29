@@ -267,7 +267,21 @@ priv fn apply_deb(paths: DebRoot, project: DebManifest, version: str, expected: 
         .Drift => "drift"
         .Incomplete => "incomplete"
         .Install => {
-            if !dpkg_change(paths.root, .Install, archive) { return "incomplete" }
+            // Give dpkg the approved bytes. The caller's archive may have
+            // changed since the initial read, even if its name is unchanged.
+            let stage = "${paths.cwd}/deb/.install.deb"
+            {
+                let fd = std.sys.Fs.open(stage, .CreateNew)?
+                defer std.sys.Fs.close(move fd)?
+                std.sys.set_file_mode(fd, 384)?
+                std.sys.Fs.write_all(fd, bytes.view_of())?
+            }
+            if input_digest(stage)? != expected { return "incomplete" }
+            if input_digest(archive)? != expected {
+                std.sys.Fs.remove(stage)?
+                return "digest_mismatch"
+            }
+            if !dpkg_change(paths.root, .Install, stage) { return "incomplete" }
             let after = dpkg_query(paths.root, project)
             let after_payload = payload_state(paths.root, project, 0)?
             match after {
@@ -282,6 +296,7 @@ priv fn apply_deb(paths: DebRoot, project: DebManifest, version: str, expected: 
                 }
                 _ => return "incomplete"
             }
+            std.sys.Fs.remove(stage)?
             "applied"
         }
         .Remove => "incomplete"
@@ -315,7 +330,7 @@ priv fn remove_deb(root: str, project: DebManifest) -> str
     }
 }
 
-priv fn run_deb(args: Vec<str>) -> str
+fn run_deb(args: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Rejected } {
     if args.len() < 2 || args.len() > 6 || !hex64(args[0]) { return "incomplete" }
@@ -324,6 +339,8 @@ priv fn run_deb(args: Vec<str>) -> str
     let .Some(req) = parse_deb_args(request) else { return "incomplete" }
     let lock = lock_root("deb")?
     defer std.sys.close_quiet(move lock)
+    // An unconfirmed install keeps its private copy for operator review.
+    if deb_entry("deb/.install.deb")? is .Some(_) { return "incomplete" }
     let cwd = std.sys.Fs.resolve(".")?
     let pair = match req {
         .PairSetup | .PairRemove | .PairApply { .. } => true
