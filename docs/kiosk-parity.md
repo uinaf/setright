@@ -45,3 +45,28 @@ failed roots with their `.lab` replies. To check the refusal judge, set
 `any_errors_fatal` to `false` in the play generator and rebuild in a fresh
 checkout. Cedar then publishes both resources despite orchid's failure.
 The judge must reject the recap.
+
+## Resume a partial rollout
+
+The [recovery trial](../examples/src/kiosk_resume.blood) starts with valid
+declarations. Setright pauses at `--limit 1` and refuses the original
+approval on retry. Ansible uses `serial: 1` and a deliberate failure before
+orchid's first write. This changes preflight to one host at a time for that
+play only. Neither exercise simulates process death or a network outage.
+
+At the pause, cedar must have both resources and orchid must still have
+only its declarations. Both tools then reconsider the whole group.
+Setright takes a fresh plan and Ansible runs the ordinary play. Only
+orchid may publish. Cedar must retain its file and directory identities
+and metadata. A final group apply must leave both hosts unchanged.
+
+With the same binaries and `tools` as above, use fresh directories:
+
+```sh
+set -e
+mkdir -m 700 .lab/wave .lab/wave/.lab .lab/serial .lab/serial/.lab
+cp .lab/rollout .lab/wave/.lab/
+(cd .lab/wave && ../kiosk-parity recover setright)
+(cd .lab/serial && ../kiosk-parity recover ansible "$tools")
+diff -r .lab/wave/kiosk .lab/serial/kiosk
+```

@@ -1,0 +1,79 @@
+namespace example
+
+priv fn kiosk_prefix(reply: RolloutReply, phase: str) fails { Failed } {
+    let stop = phase == "stop"
+    let resume = phase == "resume"
+    let result = if stop || resume { "applied" } else { "change_required" }
+    let next = if stop { "plan" } else if resume { "done" } else { "apply" }
+    let count = if stop { 1u64 } else if resume { 2u64 } else { 0u64 }
+    expect(reply.version == 1 && reply.result == result && reply.next == next && reply.cause == "none" &&
+        reply.completed == count && reply.hosts.len() == 2 && (reply.fingerprint is .None) == (count > 0),
+        "wrong group progress: $phase")?
+    for i in 0u64..2 {
+        let h = reply.hosts[i]
+        let attempted = i < count
+        let current = !stop && i == 0
+        let published = if attempted && !current { "yes" } else { "no" }
+        let status = if current { "current" } else if attempted { "applied" } else { "change_required" }
+        expect(h.name == (if i == 0 { "cedar" } else { "orchid" }) && h.attempted == attempted &&
+            h.batch.version == 1 && h.batch.result == status && h.batch.cause == "none" &&
+            h.batch.completed == (if attempted { 2u64 } else { 0u64 }) && h.batch.steps.len() == 2,
+            "wrong host progress: $phase")?
+        for j in 0u64..2 {
+            let step = h.batch.steps[j]
+            expect(step.attempted == attempted && step.published == published &&
+                step.slot == (if j == 0 { "media" } else { "notice" }) &&
+                step.target == (if j == 0 { "posters" } else { "hours.txt" }), "wrong publication: $phase")?
+        }
+    }
+}
+
+priv fn kiosk_wave(before: KioskDisk, stop: bool)
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let stage = if stop { "stop" } else { "resume" }
+    let args: Vec<str> = ["plan", "kiosk", "group:lobby"]
+    if stop { args.push("--limit"); args.push("1") }
+    let plan = rollout_reply(args, stage)?
+    std.sys.write_text(".lab/$stage.plan", std.json.encode(plan))?
+    if stop { kiosk_parity_progress(plan, "install", false)? }
+    else { kiosk_prefix(plan, "preview")? }
+    let key = project_key(plan.fingerprint, stage)?
+    let phase = if stop { KioskPhase.Draft } else { KioskPhase.CedarOnly }
+    expect(kiosk_disk(phase)? == before, "plan changed kiosk")?
+    args[0] = "apply"
+    args.push("--plan")
+    args.push(key)
+    let applied = rollout_reply(args, stage)?
+    std.sys.write_text(".lab/$stage.apply", std.json.encode(applied))?
+    kiosk_prefix(applied, stage)?
+    if stop {
+        let partial = kiosk_disk(.CedarOnly)?
+        let stale = rollout_reply(args, "stale")?
+        std.sys.write_text(".lab/stale.apply", std.json.encode(stale))?
+        expect(stale.version == 1 && stale.result == "refused" && stale.cause == "stale_plan" &&
+            stale.next == "plan" && stale.completed == 0 && stale.fingerprint is .None &&
+            stale.hosts.len() == 2 && !stale.hosts[0].attempted && !stale.hosts[1].attempted &&
+            kiosk_disk(.CedarOnly)? == partial, "stale wave touched partial rollout")?
+    }
+}
+
+fn kiosk_resume(tools: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    prepare_kiosk()?
+    let draft = kiosk_disk(.Draft)?
+    if tools == "" { kiosk_wave(draft, true)? } else { kiosk_ansible(tools, "stop")? }
+    let partial = kiosk_disk(.CedarOnly)?
+    expect(partial.inputs == draft.inputs && partial.declaration == draft.declaration &&
+        partial.stable.orchid_media == draft.stable.orchid_media && partial.notice == draft.notice,
+        "stop changed orchid or inputs")?
+    if tools == "" { kiosk_wave(partial, false)? } else { kiosk_ansible(tools, "resume")? }
+    let installed = kiosk_disk(.Installed)?
+    expect(installed.inputs == partial.inputs && installed.declaration == partial.declaration &&
+        installed.stable.cedar == partial.stable.cedar, "resume rewrote cedar or inputs")?
+    kiosk_run(tools, "repeat")?
+    expect(kiosk_disk(.Installed)? == installed, "repeat changed recovered kiosk")?
+    let name = if tools == "" { "Setright" } else { "Ansible" }
+    std.sys.Stdio.write_out("$name: cedar completed first; resumed only orchid; repeat unchanged\n")?
+}
