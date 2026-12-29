@@ -23,20 +23,65 @@ priv fn calendar_stamp(path: str) -> std.sys.Stat
     move stat
 }
 
+fn calendar_deadlines(raw: str) -> (u64, u64) fails { Failed } {
+    let fields = raw.split(" ")
+    expect(fields.len() == 1 || fields.len() == 3, "expected one or three deadlines")?
+    let first = calendar_number(fields[0])?
+    expect(first < 10_000_000_000, "calendar deadline out of range")?
+    if fields.len() == 1 { return (first, first) }
+    expect(first < 9_999_999_994 && raw == "$first ${first + 3} ${first + 6}", "unexpected deadline spacing")?
+    (first, first + 6)
+}
+
+test "calendar schedules require one instant or three distinct instants three seconds apart" {
+    let (first, last) = calendar_deadlines("100 103 106")?
+    assert first == 100 && last == 106
+    let (single, end) = calendar_deadlines("100")?
+    assert single == 100 && end == 100
+    for raw in ["100 103", "100 100 106", "100 103 105", "100 106 103", "100 103 106\n",
+        "9999999994 9999999997 10000000000"] {
+        let rejected: Option<(u64, u64)> = try calendar_deadlines(raw)
+        assert rejected is .None
+    }
+}
+
+// TimersCalendar reports (directive, normalized expression, next realtime us)
+// for each entry. The manager need not preserve declaration order.
+priv fn three_loaded(raw: str, first: u64) -> bool {
+    let fields = raw.split("\"")
+    if fields.len() != 13 || fields[0] != "a(sst) 3 " { return false }
+    for i in [1u64, 5u64, 9u64] {
+        if fields[i] != "OnCalendar" || fields[i + 1] != " " || fields[i + 2].is_empty() { return false }
+    }
+    for expected in [first, first + 3_000_000, first + 6_000_000] {
+        if fields[4] != " $expected " && fields[8] != " $expected " && fields[12] != " $expected\n" { return false }
+    }
+    true
+}
+
+test "loaded calendar entries must cover all three deadlines in any order" {
+    let prefix = r#"a(sst) 3 "OnCalendar" "c" 16000000 "OnCalendar" "a" 10000000 "OnCalendar" "b""#
+    assert three_loaded("$prefix 13000000\n", 10_000_000)
+    assert !three_loaded("$prefix 16000000\n", 10_000_000)
+    assert !three_loaded("$prefix 13000001\n", 10_000_000)
+    assert !three_loaded("a(sst) 0\n", 10_000_000)
+}
+
 priv fn calendar_trial(home: str, runtime: str, args: Vec<str>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc }
     fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
     let schedule = ".lab/calendar-deadline"
-    if args == ["calendar", "publish"] {
+    if args == ["calendar", "publish"] || args == ["calendar", "publish-three"] {
         expect(link_missing(schedule)?, "prior calendar schedule")?
         let seconds = calendar_now()? / 1_000_000 + 30
-        std.sys.write_text(schedule, "$seconds")?
-        return publish_pair(persistent_pair(home, runtime, seconds)?, "calendar")?
+        let three = args[1] == "publish-three"
+        let record = if three { "$seconds ${seconds + 3} ${seconds + 6}" } else { "$seconds" }
+        std.sys.write_text(schedule, record)?
+        return publish_pair(persistent_pair(home, runtime, seconds, three)?, "calendar")?
     }
-    let seconds = calendar_time(schedule)?
-    expect(seconds < 10_000_000_000, "calendar deadline out of range")?
+    let (seconds, last) = calendar_deadlines(std.sys.Fs.read_regular_bounded_nofollow(schedule, 32)?.to_str()?)?
     let deadline = seconds * 1_000_000
-    let pair = persistent_pair(home, runtime, seconds)?
+    let pair = persistent_pair(home, runtime, seconds, last != seconds)?
     let stamp = "$home/.local/share/systemd/timers/stamp-${pair.timer.name}"
     if args == ["calendar", "absent"] {
         pair_absent(pair, ".lab/calendar-removed")?
@@ -55,6 +100,11 @@ priv fn calendar_trial(home: str, runtime: str, args: Vec<str>)
         let timer = persistent_property(pair.timer, "SubState")?
         let service = persistent_property(pair.service, "ActiveState")?
         let next = unit_timestamp(pair.timer, "Timer", "NextElapseUSecRealtime", true)?
+        if last != seconds {
+            let loaded = unit_bus_property(pair.timer, "Timer", "TimersCalendar")?
+            std.sys.Stdio.eprintln("Loaded calendar entries: ${loaded.trim()}")
+            expect(three_loaded(loaded, deadline), "manager did not arm all three deadlines")?
+        }
         let armed = calendar_now()?
         expect(armed < deadline, "inconclusive: missed calendar arm window")?
         expect(persistent == "yes\n" && timer == "waiting\n" && service == "inactive\n",
@@ -70,6 +120,7 @@ priv fn calendar_trial(home: str, runtime: str, args: Vec<str>)
     }
     let armed = calendar_time(".lab/calendar-armed")?
     if args[1] == "wait" {
+        expect(last == seconds, "multiple deadlines require a powered-off guest")?
         let stopped = calendar_now()?
         expect(link_missing(".lab/calendar-resume")? && armed <= stopped && stopped + 2_000_000 < deadline &&
             deadline - stopped <= 30_000_000, "inconclusive: missed calendar stop window")?
@@ -84,6 +135,7 @@ priv fn calendar_trial(home: str, runtime: str, args: Vec<str>)
         return
     }
     let resume = calendar_time(".lab/calendar-resume")?
+    expect(resume >= last * 1_000_000 + 2_000_000, "inconclusive: resumed before final deadline margin")?
     let verified = ".lab/calendar-verified"
     if args[1] == "verify" {
         expect(link_missing(verified)?, "prior calendar verification")?
