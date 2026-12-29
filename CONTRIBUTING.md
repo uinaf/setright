@@ -50,6 +50,9 @@ Use `tar -cf` without `-h` to keep the links themselves.
 
 ## Agent journeys
 
+For a live two-host task, follow the [print project exercise](docs/unaided.md).
+It records commands as the agent works through real plan and apply replies.
+
 ### Resource changes
 
 After building the CLI, run `blood --db .lab/store run resource_journeys.main -- replay`.
