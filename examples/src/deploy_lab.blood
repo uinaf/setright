@@ -1,14 +1,18 @@
 namespace example
 
 @derive(Copy)
-priv enum DeployPhase { Publish, Activate, QueuePublish, QueueActivate }
+priv enum DeployPhase { Publish, Activate, QueuePublish, QueueActivate, StatusPublish, StatusActivate }
 
 priv fn deploy_trial_call(step: DeployPhase, value: str, result: str, action: str = "", key: Option<str> = .None)
     -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
-    let phase = match step { .Publish | .QueuePublish => "publish", .Activate | .QueueActivate => "activate" }
+    let phase = match step {
+        .Publish | .QueuePublish | .StatusPublish => "publish"
+        .Activate | .QueueActivate | .StatusActivate => "activate"
+    }
     let (slot, user) = match step {
         .Publish | .Activate => ("demo", "srguest")
         .QueuePublish | .QueueActivate => ("queue", "srqueue")
+        .StatusPublish | .StatusActivate => ("status", "srstatus")
     }
     let raw = if key is .Some(approval) {
         deploy_run("/trial/deploy-helper", [phase.clone(), slot.clone(), value.clone(), "--plan", approval.clone()])?
@@ -30,6 +34,44 @@ priv fn deploy_trial_call(step: DeployPhase, value: str, result: str, action: st
         reply.next == next && (if next == "apply" { display_hex(reply.fingerprint) }
         else { reply.fingerprint == "" }), "unexpected $phase $value reply; expected $result $action")?
     reply.fingerprint.clone()
+}
+
+priv fn status_trial(foreign: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let initial = "mode=normal"
+    let change = "mode=maintenance"
+    let install = deploy_trial_call(.StatusPublish, initial, "change_required", "install")?
+    let _ = deploy_trial_call(.StatusPublish, initial, "verified", "install", .Some(install))?
+    let start = deploy_trial_call(.StatusActivate, initial, "change_required", "start")?
+    let _ = deploy_trial_call(.StatusActivate, initial, "verified", "start", .Some(start))?
+    let ready = status_witness("normal", "ready")?
+    std.sys.Stdio.write_out("normal $ready\n")?
+    let pid = deployment_property("sr-status", "MainPID")?
+    let instance = deployment_property("sr-status", "InvocationID")?
+    let edit = deploy_trial_call(.StatusPublish, change, "change_required", "configure")?
+    let _ = deploy_trial_call(.StatusPublish, change, "verified", "configure", .Some(edit))?
+    let waiting = status_witness("maintenance", "ready")?
+    let restart = deploy_trial_call(.StatusActivate, change, "change_required", "restart")?
+    let _ = deploy_trial_call(.StatusActivate, change, "stale_plan", "", .Some(foreign.clone()))?
+    expect(status_witness("maintenance", "ready")? == waiting &&
+        deployment_property("sr-status", "InvocationID")? == instance, "early restart")?
+    let _ = deploy_trial_call(.StatusActivate, change, "verified", "restart", .Some(restart))?
+    let draining = status_witness("maintenance", "draining")?
+    expect(deployment_property("sr-status", "MainPID")? != pid &&
+        deployment_property("sr-status", "InvocationID")? != instance, "unchanged status process")?
+    let cmd = std.sys.command("/usr/sbin/runuser")
+    cmd.args = ["-u", "srstatus", "--", "/trial/deploy-probe", pid.trim().clone()]
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = 5_000_000_000
+    let stale = std.sys.run_bytes(cmd, 1024)?
+    expect(stale.status == .Code(1) && !stale.timed_out && !stale.truncated && stale.stdout.len() == 0 &&
+        std.text.from_utf8(stale.stderr)?.lines().contains("unexpected service PID or state"),
+        "health probe accepted old PID")?
+    std.sys.Stdio.write_out("status probe rejected prior PID $pid")?
+    let _ = deploy_trial_call(.StatusActivate, change, "current")?
+    expect(status_witness("maintenance", "draining")? == draining, "status repeat changed service")?
+    std.sys.Stdio.write_out("maintenance $draining\n")?
+    move draining
 }
 
 priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
@@ -78,6 +120,9 @@ priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.o
     let large = queue_witness(5)?
     std.sys.Stdio.write_out("queue-five $large\n")?
     expect(deployment_witness("green", "green")? == green, "queue update changed demo")?
+    let draining = status_trial(reload)?
+    expect(deployment_witness("green", "green")? == green && queue_witness(5)? == large,
+        "status deployment changed peers")?
     let change = deploy_trial_call(.Publish, "red", "change_required", "configure")?
     let _ = deploy_trial_call(.Publish, "red", "verified", "configure", .Some(change))?
     let held = deployment_witness("red", "green")?
@@ -91,6 +136,7 @@ priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.o
     let _ = deploy_trial_call(.QueuePublish, "workers=5", "current")?
     let _ = deploy_trial_call(.QueueActivate, "workers=5", "current")?
     expect(queue_witness(5)? == large && link_missing("queue/pending")?, "demo review affected queue")?
+    expect(status_witness("maintenance", "draining")? == draining, "demo review affected status")?
     std.sys.Stdio.write_out("red $held\nsetright-deploy verified\n")?
 }
 

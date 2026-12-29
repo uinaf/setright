@@ -3,7 +3,8 @@ namespace example
 @derive(std.Json)
 priv struct Deployment {
     boot: str, archive: str, program: str, unit: str, files: str = "",
-    grant: str, config: str = "", invocation: str = "", served: str = ""
+    grant: str, config: str = "", invocation: str = "", served: str = "",
+    activation: str, pid: str = "", destination: str = "", probe: str = ""
 }
 
 @derive(std.Json)
@@ -18,7 +19,7 @@ priv fn deploy_decision(state: Deployment, phase: str, value: str) -> DeployRepl
         else if state.config != value { action = "configure" }
     } else if phase == "activate" && state.config == value {
         if state.invocation == "" { action = "start" }
-        else if state.served != value { action = "reload" }
+        else if state.served != value { action = state.activation.clone() }
     } else { return DeployReply { result: "incomplete" } }
     if action == "" { return DeployReply { result: "current", next: "done" } }
     let fields: Vec<str> = ["deploy-v1", std.json.encode(state), phase.clone(), action.clone(), value.clone()]
@@ -78,8 +79,19 @@ priv fn deploy_observe(grant: DeployGrant) -> Deployment needs { std.sys.Fs, std
     expect(display_hex(program) && std.sys.Fs.read_regular_bounded_nofollow("$slot/package.sha256", 65)?.to_str()? ==
         "$archive\n", "unapproved deployment inputs")?
     let state = Deployment { boot: kernel_boot_id()?, archive: move archive, program: program.clone(),
-        unit: unit.clone(), grant: std.json.encode(grant) }
-    let config = "/etc/$name.conf"
+        unit: unit.clone(), grant: std.json.encode(grant), activation: grant.activation.clone() }
+    let config = deploy_config_path(grant)
+    if grant.layout == "settings" {
+        let path = "/etc/$name"
+        let stat = std.sys.Fs.lstat(path)?
+        expect(stat.kind == .Dir && stat.file_id() is .Some(_) && (stat.mode & 4095u16) == 493u16,
+            "unsafe settings directory")?
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        expect(std.sys.stat_uid(fd.fstat()?) == 0 && std.sys.Fs.stat_fd(fd)? == stat, "foreign settings directory")?
+        state.destination = "$path:${stat.dev}:${stat.inode}:${stat.inode_hi}"
+    }
+    if grant.probe == "loopback" { state.probe = deploy_file("/trial/deploy-probe", 493, 16777216)? }
     let fragment = "/etc/systemd/system/$name.service"
     let binary = "/usr/bin/$name"
     if link_missing(binary)? {
@@ -109,19 +121,26 @@ priv fn deploy_observe(grant: DeployGrant) -> Deployment needs { std.sys.Fs, std
     if active == "inactive" { return move state }
     expect(active == "active", "uncertain service state")?
     state.invocation = deploy_property(name, "InvocationID")?
+    state.pid = deploy_property(name, "MainPID")?
+    expect(exporter_main_pid("${state.pid}\n") is .Some(_), "missing service process")?
+    let (client, argument) = if grant.probe == "loopback" {
+        ("/trial/deploy-probe", state.pid.clone())
+    } else { (binary.clone(), "read") }
     let reply = if std.os.current_euid() == .Some(0u32) {
-        deploy_run("/usr/sbin/runuser", ["-u", grant.user.clone(), "--", binary, "read"], "/run/$name")?
-    } else { deploy_run(binary, ["read"], "/run/$name")? }
+        deploy_run("/usr/sbin/runuser", ["-u", grant.user.clone(), "--", client, argument], "/run/$name")?
+    } else { deploy_run(client, [argument], "/run/$name")? }
     for v in grant.values {
         if reply == "${v.served}\n" { state.served = v.config.clone() }
     }
     expect(!state.served.is_empty() && valid_unit_invocation("${state.invocation}\n") &&
+        deploy_property(name, "MainPID")? == state.pid &&
         deploy_property(name, "InvocationID")? == state.invocation, "unstable service")?
     move state
 }
 
 test "deployment approvals distinguish files, guest, process and served value" {
-    let state = Deployment { boot: "a", archive: "deb", program: "binary", unit: "unit", grant: "first" }
+    let state = Deployment { boot: "a", archive: "deb", program: "binary", unit: "unit", grant: "first",
+        activation: "reload" }
     let install = deploy_decision(state, "publish", "blue")
     assert install.action == "install" && deploy_decision(state, "activate", "blue").next == "review"
     state.grant = "second"
@@ -135,6 +154,13 @@ test "deployment approvals distinguish files, guest, process and served value" {
     state.served = "green"
     let reload = deploy_decision(state, "activate", "blue")
     assert reload.action == "reload" && reload.fingerprint != install.fingerprint
+    state.activation = "restart"
+    let restart = deploy_decision(state, "activate", "blue")
+    assert restart.action == "restart" && restart.fingerprint != reload.fingerprint
+    state.destination = "replacement"
+    assert deploy_decision(state, "activate", "blue").fingerprint != restart.fingerprint
+    state.destination = ""
+    state.activation = "reload"
     state.files = "copy"
     assert deploy_decision(state, "activate", "blue").fingerprint != reload.fingerprint
     state.files = ""
