@@ -68,7 +68,7 @@ jobs:
           test ! -e .lab/deb-pair-stage
           echo 'Dependency staging fixture removed'
           cd examples
-          for entry in deploy_lab deploy_plan deploy_helper deploy_probe; do
+          for entry in deploy_lab deploy_plan deploy_helper deploy_probe pair_agent pair_lab; do
             blood --db ../.lab/example-store build "$entry.main" -o "../.lab/deploy/${entry//_/-}"
           done
           blood --db ../.lab/example-store build deploy_service.main -o ../.lab/deploy/sr-demo
@@ -172,6 +172,125 @@ jobs:
         with:
           name: deploy-debian12-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/deploy/
+          if-no-files-found: ignore
+          retention-days: 1
+      - name: Roll out parcel rates over isolated SSH to two Debian guests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+          docker build --target pair -t setright-pair .lab/deploy
+          mkdir -m 700 "$RUNNER_TEMP/pair"
+          cd "$RUNNER_TEMP/pair"
+          vm=$(docker run -d --network none --cap-drop ALL --security-opt no-new-privileges \
+            --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" setright-pair sleep 300)
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            docker stop -t 2 "$vm" && docker rm "$vm" || status=1
+            remaining=$(docker ps -aq --filter "id=$vm") || status=1
+            test -z "$remaining" || status=1
+            if (( status == 0 )); then echo 'Both deployment disks and controller removed'; fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          test "$(docker inspect --format '{{len .Mounts}}' "$vm")" = 0
+          # Private keys stay inside the disposable container. Provision the pins
+          # from the offline image inputs, before either guest can answer.
+          docker exec -i "$vm" bash -euo pipefail <<'PREPARE'
+          umask 077
+          ssh-keygen -q -t ed25519 -N '' -f client
+          for host in north south; do
+            port=2221
+            if [[ $host == south ]]; then port=2222; fi
+            cp --sparse=always root.img "$host.img"
+            ssh-keygen -q -t ed25519 -N '' -f "$host.key"
+            printf '[127.0.0.1]:%s %s\n' "$port" "$(cat "$host.key.pub")" >> known_hosts
+            debugfs -w -f - "$host.img" <<DISK
+          write $host.key /trial/host_key
+          set_inode_field /trial/host_key uid 0
+          set_inode_field /trial/host_key gid 0
+          set_inode_field /trial/host_key mode 0100600
+          write client.pub /trial/authorized_keys
+          set_inode_field /trial/authorized_keys uid 0
+          set_inode_field /trial/authorized_keys gid 0
+          set_inode_field /trial/authorized_keys mode 0100644
+          DISK
+            debugfs -R 'cat /trial/host_key' "$host.img" | cmp - "$host.key"
+            debugfs -R 'cat /trial/authorized_keys' "$host.img" | cmp - client.pub
+            for spec in host_key:0600 authorized_keys:0644; do
+              stat=$(debugfs -R "stat /trial/${spec%:*}" "$host.img")
+              grep -Eq "Type: regular +Mode: +${spec#*:} " <<< "$stat"
+              grep -Eq '^User: +0 +Group: +0 ' <<< "$stat"
+            done
+          done
+          if cmp -s north.key.pub south.key.pub; then exit 1; fi
+          PREPARE
+          boot() {
+            docker exec "$vm" timeout -k 5 180 qemu-system-x86_64 \
+              -accel kvm -cpu host -m 1536 -smp 2 -display none -serial stdio -monitor none -no-reboot \
+              -nic "user,model=virtio-net-pci,restrict=on,hostfwd=tcp:127.0.0.1:$2-:22" \
+              -kernel kernel -initrd initrd -drive "file=$1.img,format=raw,if=virtio" \
+              -append "root=/dev/vda rw console=ttyS0 quiet systemd.show_status=no setright.deploy=disposable setright.pair=$1 systemd.wants=setright-pair.service" \
+              > "$1.serial" 2>&1
+          }
+          boot north 2221 &
+          north=$!
+          boot south 2222 &
+          south=$!
+          for host in north south; do
+            timeout 60 bash -ec 'until grep -q SETRIGHT_PAIR_READY "$1"; do kill -0 "$2"; sleep 1; done' \
+              "$0" "$host.serial" "${!host}"
+          done
+          docker exec "$vm" bash -ec 'mv known_hosts pins; sed "s/:2222 /:2221 /;1d" pins > known_hosts'
+          if docker exec "$vm" ./pair-lab > wrong-pin.log 2>&1; then exit 1; fi
+          grep -Fx 'north SSH host key refused' wrong-pin.log
+          docker exec "$vm" mv pins known_hosts
+          status=0
+          docker exec "$vm" ./pair-lab 2>&1 | tee controller.log || status=$?
+          wait "$north" || status=1
+          wait "$south" || status=1
+          for host in north south; do
+            docker exec "$vm" debugfs -R 'cat /trial/pair.log' "$host.img" > "$host.log" || status=1
+            docker exec "$vm" debugfs -R 'cat /trial/sshd.log' "$host.img" > "$host.sshd" || status=1
+          done
+          test "$status" = 0
+          grep -Fx 'pair verified' controller.log
+          (cd "$GITHUB_WORKSPACE/.lab/deploy" && sha256sum deploy-plan deploy-helper pair-agent sr-parcel) > build.sha256
+          for host in north south; do
+            docker exec "$vm" e2fsck -fn "$host.img"
+            disk() { docker exec "$vm" debugfs -R "cat $1" "$host.img"; }
+            disk /etc/sr-parcel/settings.ini > "$host.ini"
+            printf 'rate=11\n' | cmp - "$host.ini"
+            disk /etc/systemd/system/sr-parcel.service > "$host.service"
+            cmp "$host.service" "$GITHUB_WORKSPACE/.github/deploy/sr-parcel.service"
+            disk /var/log/dpkg.log > "$host.dpkg"
+            grep -F 'status installed sr-parcel:amd64 1' "$host.dpkg"
+            for file in /trial/deploy-{plan,helper} /trial/pair-agent /usr/bin/sr-parcel; do
+              sum=$(disk "$file" | sha256sum)
+              printf '%s  %s\n' "${sum%% *}" "${file##*/}"
+            done > "$host.sha256"
+            cmp build.sha256 "$host.sha256"
+            boot_id=$(grep -m1 "^$host identity " controller.log | cut -d' ' -f4)
+            [[ $boot_id =~ ^[0-9a-f-]{36}$ ]]
+            grep "^$host " controller.log > "$host.expected"
+            sed "s/^$host $boot_id /$host /" "$host.log" > "$host.actual"
+            verified='{"result":"verified","action":"restart","fingerprint":"","next":"done"}'
+            test "$(grep -Fc " $verified" "$host.actual")" = 1
+            if [[ $host == north ]]; then
+              # Recover the discarded reply only from the powered-off guest.
+              sed -i "s/ discarded$/ $verified/" "$host.expected"
+            fi
+            diff -u "$host.expected" "$host.actual"
+          done
+      - name: Preserve two-guest observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pair-debian12-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pair/
           if-no-files-found: ignore
           retention-days: 1
       - name: Approve offline prerequisites and build as two private Debian users

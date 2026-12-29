@@ -1,0 +1,223 @@
+namespace example
+
+priv enum PairAgentCall {
+    Identity,
+    Empty,
+    Plan { phase: str, value: str },
+    Apply { phase: str, value: str, key: str },
+    Witness { config: u64, loaded: u64 },
+    Finish
+}
+
+priv struct PairAgentRequest { host: str, text: str, call: PairAgentCall }
+
+priv fn pair_agent_rate(text: str) -> Option<u64> {
+    if text == "7" { return .Some(7) }
+    if text == "11" { return .Some(11) }
+    .None
+}
+
+priv fn pair_agent_call(fields: Vec<str>) -> Option<PairAgentCall> {
+    let op = fields[0].clone()
+    if fields.len() == 1 {
+        if op == "identity" { return .Some(.Identity) }
+        if op == "empty" { return .Some(.Empty) }
+        if op == "finish" { return .Some(.Finish) }
+        return .None
+    }
+    if op == "witness" {
+        if fields.len() != 3 { return .None }
+        let .Some(config) = pair_agent_rate(fields[1]) else { return .None }
+        let .Some(loaded) = pair_agent_rate(fields[2]) else { return .None }
+        return .Some(.Witness { config, loaded })
+    }
+    if (op != "publish" && op != "activate") || fields.len() > 3 ||
+        (fields[1] != "rate=7" && fields[1] != "rate=11") { return .None }
+    if fields.len() == 2 { return .Some(.Plan { phase: move op, value: fields[1].clone() }) }
+    if !display_hex(fields[2]) { return .None }
+    .Some(.Apply { phase: move op, value: fields[1].clone(), key: fields[2].clone() })
+}
+
+// Every field must equal a literal or be a fingerprint, so no caller text reaches a process or the log.
+priv fn pair_agent_decode(raw: str) -> Option<PairAgentRequest> {
+    if raw.len() > 128 { return .None }
+    let fields = std.text.split(raw, " ")
+    if fields.len() < 2 || (fields[0] != "north" && fields[0] != "south") { return .None }
+    let rest: Vec<str> = []
+    for i in 1u64..fields.len() { rest.push(fields[i].clone()) }
+    let .Some(call) = pair_agent_call(rest) else { return .None }
+    .Some(PairAgentRequest { host: fields[0].clone(), text: std.text.join(rest, " "), call: move call })
+}
+
+priv fn pair_agent_named(cmdline: str, host: str) -> bool {
+    let names = 0u64
+    let matched = false
+    for word in cmdline.trim().split(" ") {
+        if word.starts_with("setright.pair=") {
+            names = names + 1
+            matched = word == "setright.pair=$host"
+        }
+    }
+    names == 1 && matched
+}
+
+priv fn pair_agent_line(request: PairAgentRequest, boot: str, reply: str) -> str {
+    "${request.host} $boot ${request.text} $reply\n"
+}
+
+priv fn pair_agent_empty() needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    for path in ["/usr/bin/sr-parcel", "/etc/sr-parcel/settings.ini", "/etc/sr-parcel.conf",
+        "/etc/systemd/system/sr-parcel.service", "/var/lib/dpkg/info/sr-parcel.list", "parcel/pending"] {
+        expect(link_missing(path)?, "parcel present: $path")?
+    }
+    expect(deploy_property("sr-parcel", "LoadState")? == "not-found", "parcel unit loaded")?
+}
+
+priv fn pair_agent_reply(phase: str, raw: str) -> str fails { Failed } {
+    let reply = raw.trim().clone()
+    expect(raw == "$reply\n" && capture_reply(phase, reply), "invalid deployment reply")?
+    move reply
+}
+
+priv fn pair_agent_answer(request: PairAgentRequest, boot: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    match request.call {
+        .Identity => "${request.host} $boot"
+        .Empty => {
+            pair_agent_empty()?
+            "empty"
+        }
+        .Plan { phase, value } => pair_agent_reply(phase, deploy_run("/usr/sbin/runuser",
+            ["-u", "srparcel", "--", "/trial/deploy-plan", phase.clone(), "parcel", value.clone()])?)?
+        .Apply { phase, value, key } => pair_agent_reply(phase, deploy_run("/trial/deploy-helper",
+            [phase.clone(), "parcel", value.clone(), "--plan", key.clone()])?)?
+        .Witness { config, loaded } => parcel_witness(config, loaded)?
+        .Finish => {
+            // The delay lets sshd deliver this reply before the guest stops.
+            let _ = deploy_run("/usr/bin/systemd-run", ["--quiet", "--collect", "--unit=setright-pair-finish",
+                "--on-active=2s", "--timer-property=AccuracySec=100ms", "/usr/bin/systemctl", "poweroff"])?
+            "finished"
+        }
+    }
+}
+
+priv fn pair_agent() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let args = std.os.args()
+    expect(args.len() == 1, "expected one pair request")?
+    let .Some(request) = pair_agent_decode(args[0]) else { fail Failed { reason: "invalid pair request" } }
+    deploy_guard(0)?
+    expect(pair_agent_named(deploy_run("/usr/bin/cat", ["/proc/cmdline"])?, request.host),
+        "request names another guest")?
+    let log = std.sys.Fs.open("pair.log", .Append)?
+    defer std.sys.Fs.close(move log)?
+    let stat = std.sys.Fs.stat_fd(log)?
+    expect(stat.kind == .File && stat.nlink == 1 && std.sys.stat_uid(log.fstat()?) == 0, "unsafe pair log")?
+    // The deployment tools lock /trial themselves. This lock keeps one request per guest.
+    std.sys.Fs.lock(log, .ExclusiveNonBlocking)?
+    std.sys.set_file_mode(log, 384)?
+    let boot = kernel_boot_id()?
+    let cause = ""
+    let reply = pair_agent_answer(request, boot) catch {
+        Failed { reason } => { cause = reason.clone(); "failed" }
+        std.sys.IoError { kind, path, .. } => { cause = "I/O error $kind: $path"; "failed" }
+        std.os.Errno { code } => { cause = "metadata error $code"; "failed" }
+        std.Malformed { .. } => { cause = "malformed output"; "failed" }
+    }
+    // Record the outcome before replying. A lost reply still leaves its line on disk.
+    std.sys.Fs.write_all(log, std.bytes.of_str(pair_agent_line(request, boot, reply)).view_of())?
+    std.sys.Fs.sync(log, .Stable)?
+    expect(cause.is_empty(), cause)?
+    std.sys.Stdio.write_out("$reply\n")?
+}
+
+pub fn pair_agent.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        pair_agent() catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}
+
+priv fn pair_agent_shape(raw: str) -> str {
+    let .Some(request) = pair_agent_decode(raw) else { return "refused" }
+    let call = match request.call {
+        .Identity => "identity"
+        .Empty => "empty"
+        .Plan { phase, value } => "plan $phase $value"
+        .Apply { phase, value, key } => "apply $phase $value $key"
+        .Witness { config, loaded } => "witness config=$config loaded=$loaded"
+        .Finish => "finish"
+    }
+    "${request.host}: $call"
+}
+
+test "pair agent decodes each request for the named guest" {
+    let key = "0123456789abcdef".repeat(4)
+    for host in ["north", "south"] {
+        assert pair_agent_shape("$host identity") == "$host: identity"
+        assert pair_agent_shape("$host empty") == "$host: empty"
+        assert pair_agent_shape("$host finish") == "$host: finish"
+        assert pair_agent_shape("$host publish rate=7") == "$host: plan publish rate=7"
+        assert pair_agent_shape("$host activate rate=11") == "$host: plan activate rate=11"
+        assert pair_agent_shape("$host publish rate=11 $key") == "$host: apply publish rate=11 $key"
+        assert pair_agent_shape("$host activate rate=7 $key") == "$host: apply activate rate=7 $key"
+        assert pair_agent_shape("$host witness 7 7") == "$host: witness config=7 loaded=7"
+        assert pair_agent_shape("$host witness 11 7") == "$host: witness config=11 loaded=7"
+        assert pair_agent_shape("$host witness 11 11") == "$host: witness config=11 loaded=11"
+    }
+}
+
+test "pair agent refuses every other request" {
+    let key = "a".repeat(64)
+    for bad in ["", " ", "north", "north ", "identity", "east identity", "North identity", " north identity",
+        "north  identity", "north identity ", "north identity\n", "north\tidentity", "north identity x",
+        "north empty 7", "north finish now", "north shell", "north repair rate=7", "north publish",
+        "north publish ", "north publish rate=8", "north publish rate=07", "north publish 7",
+        "north publish rate=7 ", "north publish rate=7\n", "north publish  rate=7", "north publish rate=7;id",
+        "north publish parcel rate=7", "north publish rate=7 --plan", "north publish rate=7 --plan $key",
+        "north publish rate=7 $key ", "north publish rate=7 $key\n", "north publish rate=7 $key $key",
+        "north publish rate=7 ${"a".repeat(63)}", "north publish rate=7 ${"a".repeat(65)}",
+        "north publish rate=7 ${"A".repeat(64)}", "north publish rate=7 ${"g".repeat(64)}",
+        "north witness", "north witness 7", "north witness 7 8", "north witness 07 7", "north witness 7 7 7",
+        "north witness rate=7 rate=7", "north witness 11  7", "north ${"a".repeat(200)}"] {
+        assert pair_agent_shape(bad) == "refused"
+    }
+}
+
+test "pair agent answers only for the single guest name on the kernel command line" {
+    let base = "root=/dev/vda rw setright.deploy=disposable"
+    assert pair_agent_named("$base setright.pair=north\n", "north")
+    assert pair_agent_named("setright.pair=south $base\n", "south")
+    assert !pair_agent_named("$base setright.pair=north\n", "south")
+    for bad in ["", "$base\n", "$base setright.pair=\n", "$base setright.pair=northern\n",
+        "$base xsetright.pair=north\n", "$base setright.pair=south setright.pair=north\n",
+        "$base setright.pair=north setright.pair=north\n"] {
+        assert !pair_agent_named(bad, "north")
+    }
+}
+
+test "pair log lines join the guest, boot, request and reply" {
+    let boot = "01234567-89ab-4cde-8f01-23456789abcd"
+    let .Some(first) = pair_agent_decode("north identity") else { assert false; return }
+    assert pair_agent_line(first, boot, "north $boot") == "north $boot identity north $boot\n"
+    let .Some(plan) = pair_agent_decode("south publish rate=7") else { assert false; return }
+    let reply = r#"{"result":"current","action":"","fingerprint":"","next":"done"}"#
+    assert pair_agent_line(plan, boot, reply) == "south $boot publish rate=7 $reply\n"
+    assert pair_agent_line(plan, boot, "failed") == "south $boot publish rate=7 failed\n"
+}
+
+test "pair agent forwards one canonical deployment reply" {
+    let reply = r#"{"result":"verified","action":"restart","fingerprint":"","next":"done"}"#
+    let sent: Option<str> = try pair_agent_reply("activate", "$reply\n")
+    assert sent == .Some(reply.clone())
+    for bad in ["", "\n", reply.clone(), " $reply\n", "$reply\n\n", "$reply\n$reply\n", "$reply\r\n", "{}\n"] {
+        let refused: Option<str> = try pair_agent_reply("activate", bad)
+        assert refused is .None
+    }
+    let wrong: Option<str> = try pair_agent_reply("publish", "$reply\n")
+    assert wrong is .None
+}
