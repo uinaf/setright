@@ -108,6 +108,7 @@ side. Each operation has its own calibration and identical controls for
 both tools, a 4 ms delay control on Setright and a comparison series.
 Each series contains 30 batches of eight pairs. A failed control makes
 that operation inconclusive. A failed command or disk check stops collection.
-The runner creates the results file when it records the first pair.
+Smoke and full runs hold the same checkout lock from preflight through
+the final pair. The runner creates the results file on the first pair.
 Before retrying, move the failed `.lab/kiosk-study` directory and any
 partial results file aside for inspection. Existing results block a new run.
