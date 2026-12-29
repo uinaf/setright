@@ -91,22 +91,48 @@ an earlier activation approval and an approval for the wrong process.
 The example acts as the operator. It approves a reload for the expected disk
 snapshot, orchid process and served hours. A fresh request must return `11`.
 In `skip` mode the consumer acknowledges the reload but still returns `10`.
-The trial succeeds only if it detects that mismatch. Both modes require one
+The trial succeeds only if it detects that mismatch. All three modes require one
 reload on orchid, none on cedar and a clean exit from both processes.
 This single-writer exercise adds no activation command to the controller.
 
-With `.lab/rollout` built, run from the disposable checkout:
+## Verify a reload after publication
+
+The [display](../examples/src/display_activation.blood) reads two
+[sibling files](local.md#publish-files-into-one-directory). It shares the
+[reload decision](../examples/src/activation.blood) with the kiosk. Each
+caller validates its own files and reads the running application's response.
+The approval binds the application, process instance, published snapshot,
+desired and served values, and number of reload attempts. The examples
+simulate operator approval in a private directory with one writer.
+
+A successful reload requires the same process and files, one more attempt
+and an independent read of the requested value. `skip` tests a consumer
+that acknowledges the request without loading the change. In `lost`, the
+adapter discards a completed reload reply before verification. The decision
+is `Unconfirmed` until a separate read verifies the original snapshot and
+the served value. The old approval must
+fail and a fresh check must report `Current` without another reload.
+On a timeout or ambiguous response, stop and preserve the trial directory.
+
+Run from the disposable checkout. Each successful trial removes its own
+directory after the consumers exit:
 
 ```sh
 set -e
-(cd examples && blood --db ../.lab/example-store build kiosk_process.main -o ../.lab/kiosk-process)
-(cd examples && blood --db ../.lab/example-store build kiosk_activation.main -o ../.lab/kiosk-activation)
-for mode in normal skip; do
-  root=".lab/kiosk-$mode"
-  mkdir -m 700 "$root" "$root/.lab"
-  cp .lab/rollout .lab/kiosk-process "$root/.lab/"
-  (cd "$root" && ../kiosk-activation "$mode")
-  rm -r "$root"
-  test ! -e "$root"
+blood --db .lab/store build rollout.main -o .lab/rollout
+blood --db .lab/store build batch.main -o .lab/batch
+for app in kiosk display; do
+  controller=rollout
+  if [ "$app" = display ]; then controller=batch; fi
+  (cd examples && blood --db ../.lab/example-store build "${app}_process.main" -o "../.lab/$app-process")
+  (cd examples && blood --db ../.lab/example-store build "${app}_activation.main" -o "../.lab/$app-activation")
+  for mode in normal skip lost; do
+    root=".lab/$app-$mode"
+    mkdir -m 700 "$root" "$root/.lab"
+    cp ".lab/$controller" ".lab/$app-process" "$root/.lab/"
+    (cd "$root" && "../$app-activation" "$mode")
+    rm -r "$root"
+    test ! -e "$root"
+  done
 done
 ```
