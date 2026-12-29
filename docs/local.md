@@ -723,8 +723,9 @@ shows a change to `alerts.conf` only.
 Before adapting this to another project:
 
 - `ROOT` and `APPS` are separate paths relative to the checkout, without `./`,
-  a trailing slash or symlinks. Neither can contain the other. `APPS` and every
-  `APPS/HOST` must already exist with mode `0700`.
+  a trailing slash or symlinks. Neither can contain the other. `APPS` can use
+  up to 256 bytes after JSON escaping, excluding the surrounding quotes.
+  `APPS` and every selected `APPS/HOST` must already exist with mode `0700`.
 - Every selected host needs every slot in the inventory. Each slot declares one
   file, and filenames must be distinct within a host. Directories and links are
   refused. The [resource limits](cli.md#resource-limits) and
@@ -738,7 +739,8 @@ Before adapting this to another project:
 - Undeclared files stay in place, including files whose slot you removed from the
   inventory. [Reserved names and leftover staging files](#publish-files-into-one-directory)
   can block a host for review.
-- Use one writer and keep secrets out of declarations. The controller doesn't
+- Use one writer, keep parent directories stable and keep secrets out of
+  declarations. The controller doesn't
   roll back or reload applications. SSH rollouts don't accept `--into`.
 
 ### Interrupt a rollout
