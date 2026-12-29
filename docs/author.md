@@ -93,7 +93,7 @@ snapshot, orchid process and served hours. A fresh request must return `11`.
 In `skip` mode the consumer acknowledges the reload but still returns `10`.
 The trial succeeds only if it detects that mismatch. All three modes require one
 reload on orchid, none on cedar and a clean exit from both processes.
-This single-writer exercise adds no activation command to the controller.
+The file controller never sends reload requests.
 
 ## Verify a reload after publication
 
@@ -131,6 +131,53 @@ for app in kiosk display; do
     mkdir -m 700 "$root" "$root/.lab"
     cp ".lab/$controller" ".lab/$app-process" "$root/.lab/"
     (cd "$root" && "../$app-activation" "$mode")
+    rm -r "$root"
+    test ! -e "$root"
+  done
+done
+```
+
+## Inspect and approve a reload from separate processes
+
+The [reload command](../examples/src/reload.blood) accepts `kiosk` (orchid)
+or `display`. Use it only in the private, single-writer trial directory
+while the corresponding consumer runs. The operator controls the working
+directory and the installed trial binaries. The fingerprint binds a decision
+to observed state. Anyone with the same access can compute it.
+
+```text
+.lab/reload inspect display
+.lab/reload plan display
+.lab/reload apply display --plan FINGERPRINT
+```
+
+Inspect reads the running application without reloading it. Compare `loaded`
+with `desired`, check the process `instance` and `attempts`, then review
+the published files. Only `plan` supplies a fingerprint. Use it for `apply`
+only after approving that reload. Read `result`, `cause` and `next` even on
+exit zero. After lost output, inspect again. If the expected instance serves
+the requested value with one attempt, stop. On `review`, preserve the
+directory. These trials cover one revision per process. A mismatch after
+an attempt requires review.
+
+To run the [command replay](../examples/src/reload_lab.blood), first build
+the controllers and consumers above. The driver starts the consumers,
+publishes the revision and invokes the operator commands before the
+consumers' 30-second deadline. `lost` discards the apply process's entire
+standard output. The consumer still sends its reply to that process.
+
+```sh
+set -e
+(cd examples && blood --db ../.lab/example-store build reload.main -o ../.lab/reload)
+.lab/reload --help
+for app in kiosk display; do
+  controller=rollout
+  if [ "$app" = display ]; then controller=batch; fi
+  for mode in normal skip lost; do
+    root=".lab/operator-$app-$mode"
+    mkdir -m 700 "$root" "$root/.lab"
+    cp .lab/reload ".lab/$controller" ".lab/$app-process" "$root/.lab/"
+    (cd "$root" && "../$app-activation" "$mode" --cli)
     rm -r "$root"
     test ! -e "$root"
   done

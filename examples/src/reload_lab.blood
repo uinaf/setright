@@ -2,7 +2,7 @@ namespace example
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct ReloadReply {
+priv struct ObservedReload {
     version: u64, application: str, result: str, cause: str, next: str,
     loaded: str, desired: str, instance: str, attempts: u64,
     fingerprint: Option<str>, help: str
@@ -25,11 +25,12 @@ priv fn reload_capture(args: Vec<str>, label: str, discard: bool = false) -> str
     std.text.from_utf8(out.stdout)?
 }
 
-priv fn reload_call(args: Vec<str>, label: str) -> ReloadReply
+priv fn reload_call(args: Vec<str>, label: str) -> ObservedReload
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let raw = reload_capture(args, label)?
-    let decoded: Option<ReloadReply> = try std.json.decode(raw)
+    let decoded: Option<ObservedReload> = try std.json.decode(raw)
     let .Some(reply) = move decoded else { fail Failed { reason: "$label: invalid reload reply" } }
+    expect(raw == "${std.json.encode(reply)}\n", "$label: expected one JSON line")?
     move reply
 }
 
@@ -42,54 +43,54 @@ priv fn reload_hex(key: str) -> bool {
     true
 }
 
-priv fn reload_key_of(reply: ReloadReply, label: str) -> str fails { Failed } {
+priv fn reload_key_of(reply: ObservedReload, label: str) -> str fails { Failed } {
     let .Some(key) = reply.fingerprint else { fail Failed { reason: "$label: missing fingerprint" } }
     expect(reload_hex(key), "$label: invalid fingerprint")?
-    move key
+    key.clone()
 }
 
-priv fn reload_expect(reply: ReloadReply, app: str, result: str, cause: str, next: str,
-    loaded: str, desired: str, instance: str, attempts: u64, approval: bool, label: str)
+@derive(Copy)
+priv enum ReloadCheck { Drift, Plan, Stale, Verified, Review, Current, RepeatPlan }
+
+priv fn reload_expect(reply: ObservedReload, app: str, check: ReloadCheck, view: ActivationView, label: str)
     fails { Failed } {
+    let (result, cause, next) = match check {
+        .Drift => ("change_required", "none", "plan")
+        .Plan => ("change_required", "none", "apply")
+        .Stale => ("refused", "stale_plan", "plan")
+        .Verified => ("verified", "none", "done")
+        .Review => ("incomplete", "mismatch", "review")
+        .Current | .RepeatPlan => ("current", "none", "done")
+    }
     expect(reply.version == 1 && reply.application == app && reply.result == result &&
-        reply.cause == cause && reply.next == next && reply.loaded == loaded &&
-        reply.desired == desired && reply.instance == instance && reply.attempts == attempts,
+        reply.cause == cause && reply.next == next && reply.loaded == view.loaded &&
+        reply.desired == view.desired && reply.instance == view.instance && reply.attempts == view.attempts,
         "$label: unexpected reload reply")?
-    if approval {
-        let .Some(key) = reply.fingerprint else { fail Failed { reason: "$label: missing fingerprint" } }
-        expect(reload_hex(key), "$label: invalid fingerprint")?
-    } else {
+    if !(check is .Plan || check is .RepeatPlan) {
         expect(reply.fingerprint is .None, "$label: unexpected fingerprint")?
     }
 }
 
-priv fn reload_after(app: str, key: str, initial: ActivationView, label: str)
+priv fn reload_after(app: str, key: str, after: ActivationView, label: str)
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
-    let attempts = initial.attempts + 1
     let inspect = reload_call(["inspect", app.clone()], "$label inspect")?
-    reload_expect(inspect, app, "current", "none", "done", initial.desired.clone(),
-        initial.desired.clone(), initial.instance.clone(), attempts, false, "$label inspect")?
+    reload_expect(inspect, app, .Current, after, "$label inspect")?
     let plan = reload_call(["plan", app.clone()], "$label plan")?
-    reload_expect(plan, app, "current", "none", "done", initial.desired.clone(),
-        initial.desired.clone(), initial.instance.clone(), attempts, true, "$label plan")?
+    reload_expect(plan, app, .RepeatPlan, after, "$label plan")?
     let approval = reload_key_of(plan, "$label plan")?
     let repeat = reload_call(["apply", app.clone(), "--plan", approval], "$label repeat")?
-    reload_expect(repeat, app, "current", "none", "done", initial.desired.clone(),
-        initial.desired.clone(), initial.instance.clone(), attempts, false, "$label repeat")?
-    let stale = reload_call(["apply", app.clone(), "--plan", key], "$label stale")?
-    reload_expect(stale, app, "refused", "stale_plan", "plan", initial.desired.clone(),
-        initial.desired.clone(), initial.instance.clone(), attempts, false, "$label stale")?
+    reload_expect(repeat, app, .Current, after, "$label repeat")?
+    let stale = reload_call(["apply", app.clone(), "--plan", key.clone()], "$label stale")?
+    reload_expect(stale, app, .Stale, after, "$label stale")?
 }
 
-fn reload_journey(app: str, mode: str, publication: str, foreign: str, initial: ActivationView)
+fn reload_journey(app: str, mode: str, initial: ActivationView, publication: str, foreign: str)
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     expect(app == "kiosk" || app == "display", "expected kiosk or display")?
     expect(mode == "normal" || mode == "skip" || mode == "lost", "expected normal, skip or lost")?
-    let old = initial.loaded.clone()
-    let new = initial.desired.clone()
-    let instance = initial.instance.clone()
-    let before = initial.attempts
-    let after = before + 1
+    let after = initial.clone()
+    after.attempts += 1
+    if mode != "skip" { after.loaded = initial.desired.clone() }
 
     let help = reload_call(["--help"], "help")?
     expect(help.version == 1 && help.result == "help" && help.cause == "none" &&
@@ -104,38 +105,31 @@ fn reload_journey(app: str, mode: str, publication: str, foreign: str, initial: 
         bad_key.fingerprint is .None, "malformed plan key")?
 
     let inspect = reload_call(["inspect", app.clone()], "inspect drift")?
-    reload_expect(inspect, app, "change_required", "none", "plan",
-        old.clone(), new.clone(), instance.clone(), before, false, "inspect drift")?
+    reload_expect(inspect, app, .Drift, initial, "inspect drift")?
     let plan = reload_call(["plan", app.clone()], "plan drift")?
-    reload_expect(plan, app, "change_required", "none", "apply",
-        old.clone(), new.clone(), instance.clone(), before, true, "plan drift")?
+    reload_expect(plan, app, .Plan, initial, "plan drift")?
     let approval = reload_key_of(plan, "plan drift")?
 
     for (label, bad) in [("publication", publication.clone()), ("foreign", foreign.clone())] {
         let refused = reload_call(["apply", app.clone(), "--plan", bad.clone()], label)?
-        reload_expect(refused, app, "refused", "stale_plan", "plan",
-            old.clone(), new.clone(), instance.clone(), before, false, label)?
+        reload_expect(refused, app, .Stale, initial, label)?
     }
 
     if mode == "normal" {
         let applied = reload_call(["apply", app.clone(), "--plan", approval.clone()], "normal apply")?
-        reload_expect(applied, app, "verified", "none", "done",
-            new.clone(), new.clone(), instance.clone(), after, false, "normal apply")?
-        reload_after(app, approval, initial.clone(), "normal")?
+        reload_expect(applied, app, .Verified, after, "normal apply")?
+        reload_after(app, approval, after, "normal")?
     } else if mode == "skip" {
         let applied = reload_call(["apply", app.clone(), "--plan", approval.clone()], "skip apply")?
-        reload_expect(applied, app, "incomplete", "mismatch", "review",
-            old.clone(), new.clone(), instance.clone(), after, false, "skip apply")?
+        reload_expect(applied, app, .Review, after, "skip apply")?
         for op in ["inspect", "plan"] {
             let reply = reload_call([op.clone(), app.clone()], op)?
-            reload_expect(reply, app, "incomplete", "mismatch", "review",
-                old.clone(), new.clone(), instance.clone(), after, false, op)?
+            reload_expect(reply, app, .Review, after, op)?
         }
         let stale = reload_call(["apply", app.clone(), "--plan", approval], "skip stale")?
-        reload_expect(stale, app, "refused", "stale_plan", "plan",
-            old.clone(), new.clone(), instance.clone(), after, false, "skip stale")?
+        reload_expect(stale, app, .Stale, after, "skip stale")?
     } else {
         let _ = reload_capture(["apply", app.clone(), "--plan", approval.clone()], "lost apply", true)?
-        reload_after(app, approval, initial.clone(), "lost")?
+        reload_after(app, approval, after, "lost")?
     }
 }
