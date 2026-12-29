@@ -258,7 +258,9 @@ exactly one additional attempt. Only the operator can approve recovery.
 `recover-plan` returns `recovery_required` with a separate fingerprint
 only when the pending receipt matches the interrupted reload approval,
 previous receipt, files and running process. `recover` rechecks them and
-renames the pending file without sending a reload. After `recovered` or
+keeps the prior receipt at `.previous` while publishing the pending file
+without sending a reload. If `.previous` remains, preserve both files and
+stop for review. After `recovered` or
 lost output, inspect again. Stop on `review` and preserve the directory.
 First reloads without a predecessor, legacy receipts without a proof,
 and missing or conflicting evidence require manual review. A fingerprint
@@ -281,3 +283,6 @@ done
 The [replay](../examples/src/recover_lab.blood) checks both directions of
 approval misuse and replaces the pending receipt after planning. Only a
 fresh approval may publish the restored receipt. Expect two reloads total.
+For a separate control use `restart` in place of `recover` in both the
+directory name and the last argument. This simulates a changed process
+identity on the final read. Both original receipts must survive.
