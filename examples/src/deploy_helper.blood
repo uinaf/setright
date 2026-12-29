@@ -19,11 +19,7 @@ priv fn deploy_apply(grant: DeployGrant, before: Deployment, plan: DeployReply, 
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     let slot = grant.slot.clone()
     let name = grant.name.clone()
-    {
-        let fd = std.sys.Fs.open("$slot/pending", .CreateNew)?
-        defer std.sys.Fs.close(move fd)?
-        std.sys.Fs.write_all(fd, std.bytes.of_str(std.json.encode(plan)).view_of())?
-    }
+    deploy_record("$slot/pending", std.json.encode(plan))?
     if plan.action == "install" {
         let _ = deploy_run("/usr/bin/dpkg", ["--install", "/trial/$slot/package.deb"])?
         let unit = std.sys.Fs.read_regular_bounded_nofollow("$slot/unit.service", 4096)?.to_str()?
@@ -37,6 +33,10 @@ priv fn deploy_apply(grant: DeployGrant, before: Deployment, plan: DeployReply, 
         let _ = deploy_run("/usr/bin/systemctl", [plan.action.clone(), "$name.service"])?
     }
     let after = deploy_observe(grant)?
+    if grant.repair && plan.action == "reload" && std.json.encode(after) == std.json.encode(before) &&
+        link_missing("$slot/repaired-reload")? {
+        deploy_record("$slot/failed-reload", std.json.encode(after))?
+    }
     if deploy_decision(after, phase, value).result != "current" || after.boot != before.boot ||
         after.archive != before.archive || after.program != before.program || after.unit != before.unit ||
         after.destination != before.destination || after.probe != before.probe ||
@@ -56,7 +56,8 @@ priv fn deploy_command(args: Vec<str>, helper: bool) -> DeployReply
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown operator" } }
     expect((!helper && uid != 0 && args.len() == 3 || helper && uid == 0 && args.len() == 5 &&
-        args[3] == "--plan" && display_hex(args[4])) && (args[0] == "publish" || args[0] == "activate"),
+        args[3] == "--plan" && display_hex(args[4])) &&
+        (args[0] == "publish" || args[0] == "activate" || args[0] == "repair"),
         "invalid deployment request")?
     deploy_guard(uid)?
     let lock = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
@@ -69,6 +70,11 @@ priv fn deploy_command(args: Vec<str>, helper: bool) -> DeployReply
         if v.config == args[2] { allowed = true }
     }
     if !allowed { return DeployReply { result: "refused" } }
+    if args[0] == "repair" {
+        if !grant.repair { return DeployReply { result: "refused" } }
+        let approval = if helper { args[4].clone() } else { "" }
+        return deploy_repair(grant, args[2], approval)?
+    }
     if !link_missing("${grant.slot}/pending")? { return DeployReply { result: "incomplete" } }
     let before = deploy_observe(grant)?
     let plan = deploy_decision(before, args[0], args[2])
