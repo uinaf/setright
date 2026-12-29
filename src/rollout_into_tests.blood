@@ -1,0 +1,254 @@
+namespace lab
+
+priv fn into_project(base: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The application path shares the project prefix without being nested inside it.
+    for dir in ["$base/$name", "$base/$name-apps"] {
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        for host in ["east", "west"] { std.sys.Fs.create_dir_mode("$dir/$host", 448)? }
+    }
+    for host in ["east", "west"] {
+        std.sys.write_text("$base/$name-apps/$host/notes.txt", "keep")?
+        for slot in ["web", "data"] { std.sys.Fs.create_dir_mode("$base/$name/$host/$slot", 448)? }
+        std.sys.write_text("$base/$name/$host/web/desired.json", sibling_file_spec("worker.conf", "port=8080"))?
+        std.sys.write_text("$base/$name/$host/data/desired.json", sibling_file_spec("retention.txt", "days=7"))?
+    }
+    std.sys.write_text("$base/$name/inventory.json",
+        "{\"hosts\":[{\"name\":\"east\",\"group\":\"ops\"},{\"name\":\"west\",\"group\":\"ops\"}],\"slots\":[\"web\",\"data\"]}")?
+}
+
+priv fn into_args(root: str, apps: str, selector: str = "all", limited: bool = false, approval: Option<str> = .None) -> Vec<str> {
+    let args: Vec<str> = [if approval is .Some(_) { "apply" } else { "plan" }, root.clone(), selector.clone(), "--into", apps.clone()]
+    if limited { args.push("--limit"); args.push("1") }
+    if approval is .Some(key) { args.push("--plan"); args.push(key.clone()) }
+    move args
+}
+
+priv fn into_key(args: Vec<str>) -> str needs { std.sys.Fs, std.os.Libc } fails { Rejected } {
+    let plan = rollout_command(args)
+    require(plan.result == .change_required && plan.next == .apply, "control plan: ${std.json.encode(plan)}")?
+    let .Some(key) = plan.fingerprint else { fail Rejected { reason: "control plan has no approval" } }
+    key.clone()
+}
+
+priv fn into_refusal(base: str, args: Vec<str>) -> PlanCause
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let before = judge_disk(base)?
+    let reply = rollout_command(args)
+    let label = "${std.json.encode(args)}: ${std.json.encode(reply)}"
+    require(reply.result == .refused && reply.fingerprint is .None && reply.completed == 0, "expected refusal $label")?
+    for host in reply.hosts { require(!host.attempted, "attempted a host $label")? }
+    require(before == judge_disk(base)?, "refusal wrote $label")?
+    reply.cause
+}
+
+priv fn into_applied(args: Vec<str>, apps: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let reply = rollout_command(args)
+    require(reply.result == .applied && reply.next == .done && reply.completed == 2,
+        "control apply: ${std.json.encode(reply)}")?
+    for host in ["east", "west"] {
+        require(sibling_names("$apps/$host")? == "notes.txt\nretention.txt\nworker.conf\n", "listing for $host")?
+        require(std.sys.Fs.read_text("$apps/$host/worker.conf")? == "port=8080" &&
+            std.sys.Fs.read_text("$apps/$host/notes.txt")? == "keep", "contents for $host")?
+    }
+}
+
+test "an approval for application directories binds the flag, destination, project and limit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = ".lab/into-binding-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        defer std.sys.Fs.remove_tree(base)?
+        for name in ["project", "peer"] { into_project(base, name)? }
+        let root = "$base/project"
+        let apps = "$base/project-apps"
+        let peer = "$base/peer-apps"
+        let before = judge_disk(base)?
+        let key = into_key(into_args(root, apps))?
+        let plain = into_key(["plan", root.clone(), "all"])?
+        assert before == judge_disk(base)? && key != plain
+        let mismatched: Vec<Vec<str>> = [
+            ["apply", root.clone(), "all", "--plan", key.clone()],
+            into_args(root, apps, "all", false, .Some(plain.clone())),
+            into_args(root, peer, "all", false, .Some(key.clone())),
+            into_args("$base/peer", peer, "all", false, .Some(key.clone())),
+            into_args("$base/peer", apps, "all", false, .Some(key.clone())),
+            into_args(root, apps, "group:ops", false, .Some(key.clone())),
+            into_args(root, apps, "all", true, .Some(key.clone()))
+        ]
+        for args in mismatched { assert into_refusal(base, args)? == .stale_plan }
+        let inputs = judge_disk(root)?
+        let others = "${judge_disk("$base/peer")?}${judge_disk(peer)?}"
+        let approved = into_args(root, apps, "all", false, .Some(key.clone()))
+        into_applied(approved, apps)?
+        assert inputs == judge_disk(root)? && others == "${judge_disk("$base/peer")?}${judge_disk(peer)?}"
+        assert into_refusal(base, approved)? == .stale_plan
+    }
+}
+
+test "an invalid later destination or declaration stops every host before publication" {
+    provide { std.sys.Host, std.os.Libc } {
+        for fault in ["missing", "file", "alias", "public", "residue", "target-directory", "target-link",
+            "target-public", "duplicate", "directory", "symlink"] {
+            let base = ".lab/into-$fault-${std.sys.Process.pid()}"
+            std.sys.Fs.create_dir_mode(base, 448)?
+            defer std.sys.Fs.remove_tree(base)?
+            into_project(base, "project")?
+            let root = "$base/project"
+            let apps = "$base/project-apps"
+            let west = "$apps/west"
+            let all = into_key(into_args(root, apps))?
+            let wave = into_key(into_args(root, apps, "all", true))?
+            if fault == "missing" || fault == "file" || fault == "alias" || fault == "public" {
+                std.sys.Fs.rename(west, "$base/saved")?
+            }
+            let source = "$root/west/data/desired.json"
+            match fault {
+                "missing" => {}
+                "file" => std.sys.write_text(west, "keep")?
+                "alias" => std.sys.Fs.symlink("east", west)?
+                "public" => { std.sys.Fs.create_dir_mode(west, 448)?; judge_mode(west, 493)? }
+                "residue" => std.sys.Fs.create_dir_mode("$west/cleanup-review", 448)?
+                "target-directory" => std.sys.Fs.create_dir_mode("$west/retention.txt", 448)?
+                "target-link" => std.sys.Fs.symlink("notes.txt", "$west/retention.txt")?
+                "target-public" => {
+                    std.sys.write_text("$west/retention.txt", "days=7")?
+                    judge_mode("$west/retention.txt", 420)?
+                }
+                "duplicate" => std.sys.write_text(source, sibling_file_spec("worker.conf", "days=7"))?
+                "directory" => std.sys.write_text(source, "{\"kind\":\"directory\",\"name\":\"cache\"}")?
+                "symlink" => std.sys.write_text(source, "{\"kind\":\"symlink\",\"name\":\"current\",\"target\":\"notes.txt\"}")?
+                _ => { assert false }
+            }
+            for limited in [false, true] {
+                let key = if limited { wave.clone() } else { all.clone() }
+                let _ = into_refusal(base, into_args(root, apps, "all", limited))?
+                let _ = into_refusal(base, into_args(root, apps, "all", limited, .Some(move key)))?
+            }
+            // The earlier host remains publishable, so only the fault can explain the refusal.
+            let _ = into_key(into_args(root, apps, "host:east"))?
+        }
+    }
+}
+
+test "changed state at an application directory needs a fresh approval" {
+    provide { std.sys.Host, std.os.Libc } {
+        for drift in ["destination", "target", "declaration", "inventory"] {
+            let base = ".lab/into-drift-$drift-${std.sys.Process.pid()}"
+            std.sys.Fs.create_dir_mode(base, 448)?
+            defer std.sys.Fs.remove_tree(base)?
+            into_project(base, "project")?
+            let root = "$base/project"
+            let apps = "$base/project-apps"
+            let west = "$apps/west"
+            let key = into_key(into_args(root, apps))?
+            match drift {
+                "destination" => {
+                    std.sys.Fs.rename(west, "$base/saved")?
+                    std.sys.Fs.create_dir_mode(west, 448)?
+                    std.sys.write_text("$west/notes.txt", "keep")?
+                }
+                "target" => std.sys.write_text("$west/retention.txt", "days=7")?
+                "declaration" => std.sys.write_text("$root/west/data/desired.json", sibling_file_spec("retention.txt", "days=9"))?
+                "inventory" => std.sys.write_text("$root/inventory.json", "${inventory_text(root)?}\n")?
+                _ => { assert false }
+            }
+            assert into_refusal(base, into_args(root, apps, "all", false, .Some(key.clone())))? == .stale_plan
+            let fresh = into_key(into_args(root, apps))?
+            assert fresh != key
+            into_applied(into_args(root, apps, "all", false, .Some(move fresh)), apps)?
+        }
+    }
+}
+
+test "application roots must be canonical, private and separate from the project" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = ".lab/into-roots-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        defer std.sys.Fs.remove_tree(base)?
+        into_project(base, "project")?
+        let root = "$base/project"
+        let apps = "$base/project-apps"
+        // Give every rejected directory usable hosts so a missing child cannot hide an accepted root.
+        std.sys.Fs.create_dir_mode("$root/nested", 448)?
+        std.sys.Fs.create_dir_mode("$base/public", 448)?
+        judge_mode("$base/public", 493)?
+        for dir in [base.clone(), "$root/nested", "$base/public"] {
+            for host in ["east", "west"] { std.sys.Fs.create_dir_mode("$dir/$host", 448)? }
+        }
+        std.sys.Fs.symlink("project-apps", "$base/alias")?
+        std.sys.write_text("$base/file", "keep")?
+        let key = into_key(into_args(root, apps))?
+        for bad in [root.clone(), "$root/nested", base.clone(), "$base/public", "$base/alias", "$base/file",
+            "$base/missing", "./$apps", "$apps/", "$apps/../project-apps", "${std.sys.Fs.resolve(".")?}/$apps"] {
+            let _ = into_refusal(base, into_args(root, bad))?
+            let _ = into_refusal(base, into_args(root, bad, "all", false, .Some(key.clone())))?
+        }
+        let malformed: Vec<Vec<str>> = [
+            ["plan", root.clone(), "all", "--into"],
+            ["plan", root.clone(), "all", "--into", ""],
+            ["plan", root.clone(), "all", "--into", "--limit", "1"],
+            ["plan", root.clone(), "all", "--into=$apps"],
+            ["plan", root.clone(), "--into", apps.clone(), "all"],
+            ["plan", root.clone(), "all", "--limit", "1", "--into", apps.clone()],
+            ["plan", root.clone(), "all", "--into", apps.clone(), "--into", apps.clone()],
+            ["apply", root.clone(), "all", "--into", apps.clone()],
+            ["apply", root.clone(), "all", "--plan", key.clone(), "--into", apps.clone()]
+        ]
+        for args in malformed { assert into_refusal(base, args)? == .invalid_input }
+        into_applied(into_args(root, apps, "all", false, .Some(move key)), apps)?
+    }
+}
+
+test "rollouts without an application directory keep their original fingerprints" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = ".lab/into-legacy-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        defer std.sys.Fs.remove_tree(base)?
+        into_project(base, "project")?
+        let root = "$base/project"
+        let keys: Vec<str> = []
+        for host in ["east", "west"] {
+            let batch = batch_run(BatchRequest { host: "$root/$host", slots: ["web", "data"], approval: .None })
+            let .Some(key) = batch.fingerprint else { assert false; return }
+            keys.push(key.clone())
+        }
+        let inventory = digest(inventory_text(root)?)
+        // Spell out the v1 encoding so a new field cannot silently invalidate existing approvals.
+        let plan = "{\"schema\":\"setright.rollout.v1\",\"root\":\"$root\",\"selector\":\"all\",\"inventory\":\"$inventory\",\"keys\":${std.json.encode(keys)}}"
+        assert into_key(["plan", root.clone(), "all"])? == digest(plan)
+        assert into_key(["plan", root.clone(), "all", "--limit", "1"])? == digest("{\"plan\":$plan,\"limit\":1}")
+    }
+}
+
+priv layer IntoContact: FleetRunner {
+    fn run(args: Vec<str>) -> RemoteReply {
+        RemoteReply { result: "change_required", next: .apply, fingerprint: .Some(digest(args[1])) }
+    }
+}
+
+test "SSH rejects an application directory before contacting a host" {
+    provide { std.sys.Host, std.os.Libc, IntoContact } {
+        let base = ".lab/into-ssh-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        defer std.sys.Fs.remove_tree(base)?
+        into_project(base, "project")?
+        let root = "$base/project"
+        let apps = "$base/project-apps"
+        let control = fleet_command(["plan", "all"], root)
+        assert control.result == "change_required" && control.hosts.len() == 2
+        let .Some(key) = control.fingerprint else { assert false; return }
+        let requests: Vec<Vec<str>> = [
+            ["plan", "all", "--into", apps.clone()],
+            ["plan", "all", "--into", apps.clone(), "--limit", "1"],
+            ["apply", "all", "--into", apps.clone(), "--plan", key.clone()],
+            ["revision-plan", "all", "web", "--into", apps.clone()],
+            ["revision-apply", "all", "web", "--into", apps.clone(), "--plan", key.clone()],
+            ["audit", "all", "web", "--into", apps.clone()],
+            ["facts", "all", "--into", apps.clone()]
+        ]
+        for args in requests {
+            let reply = fleet_command(args, root)
+            assert reply.cause == "invalid_input" && reply.next == .help && reply.hosts.is_empty()
+        }
+    }
+}
