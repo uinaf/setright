@@ -17,7 +17,7 @@ RUN useradd --create-home --uid 1500 --user-group --shell /usr/sbin/nologin srgu
     && : > /etc/machine-id \
     && install -d -m 755 -o root -g root /trial /trial/demo /trial/queue /trial/status /trial/parcel /etc/sr-status /etc/sr-parcel
 COPY --chown=0:0 --chmod=0644 setright-deploy.service /etc/systemd/system/setright-deploy.service
-COPY --chown=0:0 --chmod=0755 deploy-lab deploy-plan deploy-helper deploy-probe /trial/
+COPY --chown=0:0 --chmod=0755 deploy-lab deploy-plan deploy-helper deploy-probe deploy-repair-cut /trial/
 COPY --chown=0:0 --chmod=0644 sr-demo.service /trial/demo/unit.service
 COPY --chown=0:0 --chmod=0644 sr-queue.service /trial/queue/unit.service
 COPY --chown=0:0 --chmod=0644 sr-status.service /trial/status/unit.service

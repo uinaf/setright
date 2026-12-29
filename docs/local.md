@@ -338,7 +338,9 @@ file means stop for review on that slot. Never retry an uncertain operation blin
 | Publish red and approve reload | The service acknowledges reload but still serves green. Recovery stops for review. The queue remains current |
 | Review the failure and approve `repair demo green` | The helper restores green on disk. The same process still serves green, the reload count stays at two and both peers stay unchanged |
 | Publish blue and approve reload, then publish red and approve reload | The same process now serves blue. It acknowledges red again but keeps serving blue |
-| Request `repair demo blue` | The first repair approval is stale. A new approval restores blue on disk. Both histories survive, with four reloads in total |
+| Approve `repair demo blue` | The green approval is stale. The trial kills the helper after it records the blue repair intent. The file is still red |
+| Plan `repair demo blue` again and approve `resume` | The trial kills the helper just after replacing red with blue. The original approval cannot resume the repair |
+| Plan `repair demo blue` again and approve `finalize` | The helper archives the pending record without rewriting blue. Both histories survive, with four reloads in total |
 | Install the parcel service, then approve start | The installation approval cannot start the service. After start, UID 1503 quotes 21 and 35 cents at rate 7 |
 | Publish `rate=11` | The old process still quotes 21 and 35. Neither the status restart approval nor the parcel publication approval can restart it |
 | Approve the parcel restart | A new PID and invocation quote 33 and 55 cents. Replaying the restart approval is stale. Fresh plans report current and the three peers stay unchanged |
@@ -349,9 +351,20 @@ The planner checks that record, the pending reload approval and the current
 process before offering `restore`. Approve its own fingerprint separately.
 The helper records `repair-intent`, replaces the configuration and checks
 the files and live service before archiving `pending` as `repaired-reload`.
-It sends no service command. Missing evidence or an interrupted repair
-requires review. Each of the three record names ends with the failed
-reload's fingerprint. The planner derives it from the current observation.
+It sends no service command. Each of the three record names ends with the
+failed reload's fingerprint. The planner reads that key from `pending` and
+checks the original approval against the recorded failure.
+
+After an interruption, request the same `repair` plan again. An intact
+intent must match the original repair plan. If the failed configuration
+and process still match, `resume` authorizes the file replacement. If the
+file already matches the served value and the same process is running,
+`finalize` authorizes only the archive step. Each requires its own fresh
+approval. A partial staging file, missing failure record, malformed intent
+or conflicting archive requires review. Preserve the evidence. The
+[interruption trial](../examples/src/deploy_repair_cut.blood) covers helper
+death while the guest stays up. It does not test power loss.
+
 An existing record for that key blocks another reload. Older records
 without a fingerprint still require review before any new change.
 
