@@ -205,3 +205,38 @@ and substitutes evidence after planning to check that apply refuses both
 cases. It restores the original evidence, discards the second apply output
 and checks the same process reports exactly two attempts. Repeating the
 current plan must leave the receipt unchanged.
+
+### Interrupt a receipt write
+
+Build the controllers, consumers and reload command above. In each fresh
+trial the [test operator](../examples/src/receipt_cut.blood) runs the same
+approved second reload. It terminates itself with signal 9 just before
+creating the pending receipt (`before`) or just before renaming the verified
+pending receipt (`staged`). The application keeps running.
+
+```sh
+set -e
+(cd examples && blood --db ../.lab/example-store build receipt_cut.main -o ../.lab/receipt-cut)
+for app in kiosk display; do
+  controller=rollout
+  if [ "$app" = display ]; then controller=batch; fi
+  for cut in before staged early; do
+    root=".lab/operator-$app-$cut"
+    mkdir -m 700 "$root" "$root/.lab"
+    cp .lab/reload .lab/receipt-cut ".lab/$controller" ".lab/$app-process" "$root/.lab/"
+    if [ "$cut" = early ]; then
+      if (cd "$root" && "../$app-activation" successive --cli early) >"$root/early.log" 2>&1; then exit 1; fi
+      grep -Fx 'missed second reload' "$root/early.log"
+    else
+      (cd "$root" && "../$app-activation" successive --cli "$cut")
+    fi
+  done
+done
+```
+
+The [judge](../examples/src/receipt_lab.blood) expects the second value
+and two attempts on the same process. Fresh commands must stop for review
+and preserve the first receipt and any pending file. The `early` control
+terminates before the second reload and must fail with one attempt.
+Keep all six directories for inspection. This tests process interruption
+on a private local filesystem. It makes no claim about power loss.

@@ -1,18 +1,29 @@
 namespace example
 
+priv fn receipt_evidence(path: str, view: ActivationView) -> std.sys.Stat
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let stat = std.sys.Fs.lstat(path)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1024)?
+    expect(stat.kind == .File && stat.nlink == 1 && (stat.mode & 4095u16) == 384u16 &&
+        stat.file_id() is .Some(_) && stat.len == bytes.len() && std.sys.Fs.lstat(path)? == stat,
+        "invalid receipt metadata: $path")?
+    let text = bytes.to_str()?
+    let parsed: Option<ServedRevision> = try std.json.decode(text)
+    let .Some(record) = move parsed else { fail Failed { reason: "invalid receipt: $path" } }
+    expect(record.application == view.application && record.instance == view.instance &&
+        record.loaded == view.loaded && record.attempts == view.attempts && text == std.json.encode(record),
+        "wrong receipt: $path")?
+    move stat
+}
+
 fn interrupted_receipt(app: str, cut: str, second: ActivationView, key: str)
     needs { std.sys.Fs, std.sys.Process, ActivationTarget }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     expect(cut == "before" || cut == "staged" || cut == "early", "unknown receipt cut")?
     let path = ".lab/$app-verified.json"
     let pending = "$path.pending"
-    let prior_stat = std.sys.Fs.lstat(path)?
-    let prior_bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1024)?
-    let prior = prior_bytes.to_str()?
-    expect(prior_stat.kind == .File && prior_stat.nlink == 1 &&
-        (prior_stat.mode & 4095u16) == 384u16 && prior_stat.file_id() is .Some(_) &&
-        prior_stat.len == prior_bytes.len && prior == served_revision(second) &&
-        std.sys.Fs.lstat(path)? == prior_stat, "invalid prior reload receipt")?
+    let prior = receipt_evidence(path, second)?
+    expect(link_missing(pending)?, "unexpected pending receipt before reload")?
 
     let cmd = std.sys.command(".lab/receipt-cut")
     cmd.args = [cut.clone(), app.clone(), key.clone()]
@@ -26,26 +37,14 @@ fn interrupted_receipt(app: str, cut: str, second: ActivationView, key: str)
     after.loaded = second.desired.clone()
     after.attempts = 2
     let observed = ActivationTarget.observe()?
+    expect(receipt_evidence(path, second)? == prior, "cut changed prior receipt")?
     if cut == "early" {
-        expect(observed == second, "early receipt cut changed reload state")?
-        fail Failed { reason: "missed second reload" }
+        expect(observed == second && link_missing(pending)?, "early cut changed evidence")?
     }
-    expect(observed == after, "interrupted receipt state mismatch")?
-
-    expect(std.sys.Fs.lstat(path)? == prior_stat, "receipt cut rewrote prior receipt metadata")?
-    let prior_after = std.sys.Fs.read_regular_bounded_nofollow(path, 1024)?
-    expect(prior_after.len == prior_bytes.len && prior_after.to_str()? == prior &&
-        std.sys.Fs.lstat(path)? == prior_stat, "receipt cut rewrote prior receipt content")?
+    expect(observed == after, "missed second reload")?
 
     let pending_stat: Option<std.sys.Stat> = if cut == "staged" {
-        let stat = std.sys.Fs.lstat(pending)?
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(pending, 1024)?
-        let staged = bytes.to_str()?
-        expect(stat.kind == .File && stat.nlink == 1 && (stat.mode & 4095u16) == 384u16 &&
-            stat.file_id() is .Some(_) && stat.len == bytes.len &&
-            staged == served_revision(after) && std.sys.Fs.lstat(pending)? == stat,
-            "invalid staged receipt")?
-        .Some(move stat)
+        .Some(receipt_evidence(pending, after)?)
     } else {
         expect(link_missing(pending)?, "pending receipt exists before staging")?
         .None
@@ -56,16 +55,9 @@ fn interrupted_receipt(app: str, cut: str, second: ActivationView, key: str)
     reload_expect(stale, app, .Stale, after, "interrupted stale")?
 
     expect(ActivationTarget.observe()? == after, "review changed served state")?
-    expect(std.sys.Fs.lstat(path)? == prior_stat, "review rewrote prior receipt metadata")?
-    let prior_final = std.sys.Fs.read_regular_bounded_nofollow(path, 1024)?
-    expect(prior_final.len == prior_bytes.len && prior_final.to_str()? == prior &&
-        std.sys.Fs.lstat(path)? == prior_stat, "review rewrote prior receipt content")?
-    if pending_stat is .Some(saved) {
-        let stat = std.sys.Fs.lstat(pending)?
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(pending, 1024)?
-        expect(stat == saved && bytes.len == saved.len && bytes.to_str()? == served_revision(after) &&
-            std.sys.Fs.lstat(pending)? == saved, "review changed staged receipt")?
-    } else {
-        expect(link_missing(pending)?, "review created pending receipt")?
+    expect(receipt_evidence(path, second)? == prior, "review rewrote prior receipt")?
+    match pending_stat {
+        .Some(saved) => expect(receipt_evidence(pending, after)? == saved, "review changed staged receipt")?
+        .None => expect(link_missing(pending)?, "review created pending receipt")?
     }
 }
