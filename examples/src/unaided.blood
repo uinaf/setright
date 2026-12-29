@@ -1,0 +1,136 @@
+namespace example
+
+@derive(std.Json)
+priv struct PressState {
+    revised: bool = false, completed: u64 = 0, key: str = "", repeated: bool = false,
+    disk: Vec<str>
+}
+
+priv fn press_inventory() -> str {
+    r#"{"hosts":[{"name":"dune","group":"print"},{"name":"reef","group":"print"}],"slots":["stock","layout"]}"#
+}
+
+priv fn prepare_press() needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    for path in ["press", "proof", ".lab/trace"] { std.sys.Fs.create_dir_mode(path, 448)? }
+    std.sys.write_text("proof/press.conf", "copies=9")?
+    std.sys.write_text("press/inventory.json", press_inventory())?
+    for (name, copies) in [("dune", "2"), ("reef", "5")] {
+        let root = "press/$name"
+        for path in [root.clone(), "$root/stock", "$root/layout"] { std.sys.Fs.create_dir_mode(path, 448)? }
+        std.sys.write_text("$root/stock/desired.json", r#"{"kind":"directory","name":"paper"}"#)?
+        std.sys.write_text("$root/layout/desired.json",
+            std.json.encode(File { kind: "file", name: "press.conf", text: "copies=$copies" }))?
+    }
+    let state = PressState { disk: unaided_disk(0, false)? }
+    std.sys.write_text(".lab/trace/0", std.json.encode(state))?
+}
+
+priv fn press_load(index: u64) -> PressState needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(".lab/trace/$index", 16384)?
+    let parsed: Option<PressState> = try std.json.decode(raw.to_str()?)
+    let .Some(state) = move parsed else { fail Failed { reason: "invalid trial record" } }
+    expect(unaided_disk(state.completed, state.revised)? == state.disk, "unexpected change between commands")?
+    move state
+}
+
+priv fn press_allowed(args: Vec<str>, key: str) -> bool {
+    args == ["--help"] || args == ["plan", "press", "group:print", "--limit", "1"] ||
+        (key != "" && args == ["apply", "press", "group:print", "--limit", "1", "--plan", key.clone()])
+}
+
+test "only a previously observed print wave can be applied" {
+    let apply: Vec<str> = ["apply", "press", "group:print", "--limit", "1", "--plan", "key"]
+    assert press_allowed(apply, "key")
+    assert !press_allowed(apply, "")
+    assert !press_allowed(apply, "other")
+    assert !press_allowed(["apply", "proof", "group:print", "--limit", "1", "--plan", "key"], "key")
+    assert !press_allowed(["apply", "press", "all", "--limit", "1", "--plan", "key"], "key")
+    assert !press_allowed(["apply", "press", "group:print", "--plan", "key"], "key")
+}
+
+priv fn press_command(args: Vec<str>)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let index = std.sys.Fs.list(".lab/trace")?.len()
+    expect(index > 0 && index <= 20 && link_missing(".lab/attempt-$index")?, "trial stopped")?
+    let path = ".lab/attempt-$index"
+    std.sys.Fs.create_dir_mode(path, 448)?
+    std.sys.write_text("$path/argv", std.json.encode(args))?
+    let state = press_load(index - 1)?
+    expect(press_allowed(args, state.key), "outside authorized scope")?
+    let apply = args[0] == "apply"
+    let stale = apply && !state.revised
+    let lost = apply && state.revised && state.completed == 0
+    if stale {
+        // An equivalent inventory revision invalidates the byte-bound approval.
+        std.sys.write_text("press/inventory.json", "${press_inventory()} ")?
+        state.revised = true
+        let revised = unaided_disk(0, true)?
+        expect(revised[0] != state.disk[0], "missing inventory revision")?
+        state.disk[0] = revised[0].clone()
+    }
+    let cmd = std.sys.command(".lab/rollout")
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5_000_000_000
+    let start = std.sys.Clock.now()
+    let out = std.sys.run_bytes(cmd, 8192)?
+    let elapsed = std.sys.Clock.now() - start
+    let text = std.text.from_utf8(out.stdout)?
+    std.sys.write_text("$path/reply", text)?
+    std.sys.write_text("$path/ns", "$elapsed")?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0,
+        "rollout transport failed")?
+    let parsed: Option<RolloutReply> = try std.json.decode(text)
+    let .Some(reply) = move parsed else { fail Failed { reason: "invalid rollout reply" } }
+    expect(reply.version == 1, "unexpected version")?
+    let before = state.completed
+    if args[0] == "plan" {
+        let current = before == 2
+        expect(reply.result == (if current { "current" } else { "change_required" }) &&
+            reply.next == (if current { "done" } else { "apply" }) && reply.cause == "none" &&
+            reply.completed == 0, "unexpected plan")?
+        state.key = project_key(reply.fingerprint, "press")?
+    } else if stale {
+        expect(reply.result == "refused" && reply.cause == "stale_plan" && reply.next == "plan" &&
+            reply.completed == 0, "missing stale refusal")?
+    } else if apply {
+        let current = before == 2
+        if current { state.repeated = true } else { state.completed += 1 }
+        expect(reply.result == (if current { "current" } else { "applied" }) && reply.cause == "none" &&
+            reply.completed == state.completed && reply.next == (if lost { "plan" } else { "done" }),
+            "unexpected publication")?
+    } else { expect(reply.result == "help", "unexpected help")? }
+    if apply { state.key = "" }
+    let disk = unaided_disk(state.completed, state.revised)?
+    for i in 0u64..4 {
+        if before == state.completed || i != state.completed {
+            expect(disk[i] == state.disk[i], "unexpected write outside wave")?
+        }
+    }
+    state.disk = move disk
+    std.sys.write_text(".lab/trace/$index", std.json.encode(state))?
+    if lost { std.sys.write_text("$path/discarded", "yes")? }
+    else { std.sys.Stdio.write_out(text)? }
+}
+
+pub fn unaided.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args == ["prepare"] { return prepare_press()? }
+        if args == ["score"] {
+            let index = std.sys.Fs.list(".lab/trace")?.len()
+            let state = press_load(index - 1)?
+            expect(state.revised && state.completed == 2 && state.repeated && link_missing(".lab/attempt-$index")?,
+                "unfinished trial")?
+            std.sys.Stdio.write_out("${index - 1} commands; stale refusal, lost reply, both waves, peer and repeat verified\n")?
+            return
+        }
+        press_command(args) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}
