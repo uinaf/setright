@@ -488,6 +488,11 @@ so it must work with either limit. Both the old and fresh plans leave the
 live files at 6 workers and a limit of 12. Correcting the proposal to
 7 workers requires a new approval to publish both files.
 
+The trial also removes the limit file to simulate a partial first apply.
+If the installed worker matches the validated declaration, a fresh plan
+can publish just the missing limit. A mismatched worker stops the retry
+for review. This case plants the partial state without interrupting a process.
+
 This example assumes one controller and stable inputs during validation
 and apply. Invoking the generic file controller directly skips the caller's
 settings checks.

@@ -7,7 +7,7 @@ enum ProjectState {
 }
 
 @derive(Copy, Eq)
-priv enum Publication { Both, Display, Jobs, Neither }
+priv enum Publication { Both, Display, Jobs, Limits, Neither }
 
 priv fn application(root: str, name: str, phase: RolloutPhase, key: str = "",
     publish: Publication = .Neither) -> str needs { std.sys.Fs, std.sys.Process }
@@ -40,13 +40,45 @@ priv fn application(root: str, name: str, phase: RolloutPhase, key: str = "",
         let step = batch.steps[i]
         let (slot, target) = slots[i]
         let changed = publish == .Both || (publish == .Display && slot == "display") ||
-            (publish == .Jobs && slot == "jobs")
+            (publish == .Jobs && slot == "jobs") || (publish == .Limits && slot == "limits")
         expect(step.slot == slot && step.target == target && step.attempted == applied &&
             step.published == (if changed { "yes" } else { "no" }), "$name $phase: wrong step $slot")?
     }
     if key == "" { return project_key(reply.fingerprint, name)? }
     expect(reply.fingerprint is .None, "unexpected apply fingerprint")?
     ""
+}
+
+priv fn worker_only(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    // Plant the disk state between the first and second writes.
+    let worker = "$root/queue/one/jobs/worker.conf"
+    let limits = "$root/queue/one/limits/limits.json"
+    let peer = gallery_updated_disk(root)?
+    let old = application(root, "queue", .Verify)?
+    std.sys.Fs.remove(limits)?
+    std.sys.write_text(worker, "parallel=9")?
+    let wrong = read_file(worker, "parallel=9")?
+    let plan = application(root, "queue", .Preview)?
+    let rejected = try {
+        let _ = application(root, "queue", .Publish, plan, .Both)?
+        false
+    } catch {
+        InvalidProfile {} => true
+        _ => ?
+    }
+    expect(rejected && link_missing(limits)? && read_file(worker, "parallel=9")? == wrong,
+        "mismatched worker did not stop completion")?
+    std.sys.write_text(worker, "parallel=7")?
+    let saved = read_file(worker, "parallel=7")?
+    let fresh = application(root, "queue", .Preview)?
+    expect(fresh != old, "missing limit did not change approval")?
+    let _ = application(root, "queue", .Stale, old)?
+    let _ = application(root, "queue", .Publish, fresh, .Limits)?
+    expect(read_file(worker, "parallel=7")? == saved && gallery_updated_disk(root)? == peer,
+        "limit completion rewrote worker or gallery")?
+    let _ = application_disk(root, .Published)?
+    std.sys.Stdio.write_out("Mismatched worker refused; fresh plan completed missing limit without rewriting matching worker\n")?
 }
 
 priv fn changed_limit(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
@@ -184,6 +216,7 @@ priv fn isolated_projects(root: str) needs { std.sys.Fs, std.sys.Process, std.sy
     std.sys.Stdio.write_out("Disk check detected an identical-byte replacement in the queue\n")?
     validated_updates(root)?
     changed_limit(root)?
+    worker_only(root)?
 }
 
 pub fn project_rollout.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
