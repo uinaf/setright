@@ -289,20 +289,28 @@ checking the new program's output. The other user checks its own workspace
 before and after each repair. The workflow removes both users and homes
 before discarding the container. The operating system enforces the boundary.
 
-## Deploy two services inside a fresh Debian guest
+## Deploy three services inside a fresh Debian guest
 
 Run this trial only through [Debian workspace](../.github/workflows/workspace.yml)
 on a GitHub-hosted KVM runner. Never run the helper on your workstation.
-The [image](../.github/deploy/Dockerfile) stages two locally built, script-free
+The [image](../.github/deploy/Dockerfile) stages three locally built, script-free
 archives and their digests. The guest boots without a network adapter or host
 mounts. It has its own package database and system manager.
 
 The [coordinator](../examples/src/deploy_lab.blood) runs the same `deploy-plan`
-as `srguest` for the [color service](../.github/deploy/demo.json) and
-`srqueue` for the [queue](../.github/deploy/queue.json). Each operator grant
+as `srguest` for the [color service](../.github/deploy/demo.json),
+`srqueue` for the [queue](../.github/deploy/queue.json) and `srstatus` for
+the [status service](../.github/deploy/status.json). Each operator grant
 maps a logical slot to a package, account and allowed configuration lines.
 Each line must have a distinct expected live response. The queue answers a
 four-job admission request using its loaded worker count.
+
+The status service reads `/etc/sr-status/settings.ini` only at startup.
+The operator prepares its root-owned directory. A separate [probe](../examples/src/deploy_probe.blood)
+reads a bounded reply on guest loopback port 18731 and checks the reported
+PID against systemd. The service takes no arguments. Its grant requires
+a restart when the loaded mode changes. Review that interruption before
+approving activation. The other services use `read` and reload in place.
 
 Only the coordinator invokes `deploy-helper` as root. It approves
 `publish` and `activate` separately. The helper locks the operator directory,
@@ -311,20 +319,21 @@ file means stop for review on that slot. Never retry an uncertain operation blin
 
 | Request | Independent observation |
 | --- | --- |
-| Swap the two installation approvals | Neither package, unit nor configuration appears |
+| Swap the color and queue installation approvals | Neither package, unit nor configuration appears |
 | Publish blue, then activate | Package version 1, root-owned `0644` configuration and unit, service running as UID 1500 and serving blue |
 | Deploy the queue with two workers | UID 1501 admits two jobs and leaves two waiting. The color service stays unchanged |
 | Publish green | File reads green, process still serves blue, stale approval refused |
 | Activate green and lose the reply | Fresh plans report current. Files, PID and invocation stay unchanged during inspection |
 | Apply the earlier queue plan for five workers and approve reload | All four jobs fit. The color service stays unchanged |
+| Publish maintenance mode, then approve restart | Status stays ready until restart. A new PID serves `draining`. The probe rejects the old PID. Both peers stay unchanged |
 | Publish red and approve reload | The service acknowledges reload but still serves green. Recovery stops for review. The queue remains current |
 
 Inspect the `deploy-debian12` artifact for the serial log, package log,
 configurations, units and final pending record. The [witness](../examples/src/deploy_witness.blood)
 checks the process executable and requests its in-memory value. The guest
 disk is discarded after evidence collection. This one-writer example
-assumes stable, disjoint operator inputs. Both packages follow the same
-version, layout and service command conventions. The helper does not resolve dependencies, run package
+assumes stable, disjoint operator inputs. All packages follow the same
+version and executable naming conventions. The helper does not resolve dependencies, run package
 scripts or recover interrupted system package operations.
 
 ## Request a target-local input

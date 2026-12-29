@@ -10,19 +10,22 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && test -s /boot/initrd.img && test -s /boot/vmlinuz
 RUN useradd --create-home --uid 1500 --user-group --shell /usr/sbin/nologin srguest \
     && useradd --create-home --uid 1501 --user-group --shell /usr/sbin/nologin srqueue \
-    && chmod 700 /home/srguest /home/srqueue \
+    && useradd --create-home --uid 1502 --user-group --shell /usr/sbin/nologin srstatus \
+    && chmod 700 /home/srguest /home/srqueue /home/srstatus \
     && printf '/dev/vda / ext4 defaults 0 1\n' > /etc/fstab \
     && : > /etc/machine-id \
-    && install -d -m 755 -o root -g root /trial /trial/demo /trial/queue
+    && install -d -m 755 -o root -g root /trial /trial/demo /trial/queue /trial/status /etc/sr-status
 COPY --chown=0:0 --chmod=0644 setright-deploy.service /etc/systemd/system/setright-deploy.service
-COPY --chown=0:0 --chmod=0755 deploy-lab deploy-plan deploy-helper /trial/
+COPY --chown=0:0 --chmod=0755 deploy-lab deploy-plan deploy-helper deploy-probe /trial/
 COPY --chown=0:0 --chmod=0644 sr-demo.service /trial/demo/unit.service
 COPY --chown=0:0 --chmod=0644 sr-queue.service /trial/queue/unit.service
+COPY --chown=0:0 --chmod=0644 sr-status.service /trial/status/unit.service
 COPY --chown=0:0 --chmod=0644 demo.json /trial/demo/grant.json
 COPY --chown=0:0 --chmod=0644 queue.json /trial/queue/grant.json
-COPY --chown=0:0 --chmod=0755 sr-demo sr-queue /tmp/
+COPY --chown=0:0 --chmod=0644 status.json /trial/status/grant.json
+COPY --chown=0:0 --chmod=0755 sr-demo sr-queue sr-status /tmp/
 RUN set -eu \
-    && for name in demo queue; do \
+    && for name in demo queue status; do \
         install -d -m 755 -o root -g root "/pkg/$name/DEBIAN" "/pkg/$name/usr/bin"; \
         install -m 0755 -o root -g root "/tmp/sr-$name" "/pkg/$name/usr/bin/sr-$name"; \
         printf '%s\n' \
@@ -39,9 +42,10 @@ RUN set -eu \
         sha256sum "/pkg/$name/usr/bin/sr-$name" | cut -d' ' -f1 > "/trial/$name/program.sha256"; \
         chmod 0644 "/trial/$name/package.sha256" "/trial/$name/program.sha256"; \
     done \
-    && rm -rf /pkg /tmp/sr-demo /tmp/sr-queue \
+    && rm -rf /pkg /tmp/sr-demo /tmp/sr-queue /tmp/sr-status \
     && test ! -e /usr/bin/sr-demo \
-    && test ! -e /usr/bin/sr-queue
+    && test ! -e /usr/bin/sr-queue \
+    && test ! -e /usr/bin/sr-status
 
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS disk
 RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs

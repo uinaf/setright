@@ -1,0 +1,88 @@
+namespace example
+
+priv fn probe_pid(args: Vec<str>) -> u64 fails { Failed } {
+    if args.len() != 1 { fail Failed { reason: "expected one MainPID" } }
+    let parsed: Option<u64> = try std.num.parse_u64(args[0])
+    let .Some(pid) = parsed else { fail Failed { reason: "invalid MainPID" } }
+    if pid == 0 || pid > 4294967295 || args[0] != "$pid" {
+        fail Failed { reason: "expected positive decimal MainPID" }
+    }
+    pid
+}
+
+priv fn probe_state(pid: u64, response: str) -> str fails { Failed } {
+    if response == "$pid ready\n" { return "ready\n" }
+    if response == "$pid draining\n" { return "draining\n" }
+    fail Failed { reason: "unexpected service PID or state" }
+}
+
+priv fn probe_service(pid: u64) -> str needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let deadline = std.sys.Clock.now() + 900_000_000
+    for attempt in 0u64..41u64 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let timeout = std.os.Timespec { sec: 0i64, nsec: (deadline - now).to_i64() }
+        let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(18731), .Some(timeout)) catch {
+            e => {
+                if e.kind != (.Other { code: std.os.ECONNREFUSED }) || attempt == 40 ||
+                    std.sys.Clock.now() + 20_000_000 >= deadline { fail e }
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+        }
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true)?
+        // Ten PID digits plus " draining\n", with one byte to detect overflow.
+        let response = std.bytes.Bytes.with_capacity(21)
+        while std.sys.Clock.now() < deadline {
+            let count = std.sys.Net.recv_upto(socket, mut response, 21 - response.len()) catch {
+                e => {
+                    if e.kind != .WouldBlock { fail e }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue
+                }
+            }
+            if response.len() > 20 { fail Failed { reason: "oversized service response" } }
+            if count == 0 {
+                if std.sys.Clock.now() >= deadline { break }
+                return probe_state(pid, response.to_str()?)?
+            }
+        }
+        break
+    }
+    fail Failed { reason: "service probe deadline exceeded" }
+}
+
+pub fn deploy_probe.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host } {
+        let pid = probe_pid(std.os.args())?
+        let state = probe_service(pid) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+        std.sys.Stdio.write_out(state)?
+    }
+}
+
+test "deployment probe requires one canonical positive MainPID" {
+    assert probe_pid(["1"])? == 1
+    assert probe_pid(["4294967295"])? == 4294967295
+    let invalid: Vec<Vec<str>> = [[], ["1", "2"], [""], ["0"], ["01"], ["+1"],
+        ["-1"], [" 1"], ["1\n"], ["1x"], ["4294967296"]]
+    for args in invalid {
+        let parsed: Option<u64> = try probe_pid(args)
+        assert parsed is .None
+    }
+}
+
+test "deployment probe accepts only the complete state of the expected process" {
+    assert probe_state(42, "42 ready\n")? == "ready\n"
+    assert probe_state(4294967295, "4294967295 draining\n")? == "draining\n"
+    for bad in ["", "41 ready\n", "41 draining\n", "042 ready\n", "ready\n",
+        "42  ready\n", "42\tready\n", "42 Ready\n", "42 stopped\n", "42 ready",
+        "42 draining\r\n", "42 ready\n\n", "42 draining\nx", "42 ready\n42 ready\n"] {
+        let state: Option<str> = try probe_state(42, bad)
+        assert state is .None
+    }
+}
