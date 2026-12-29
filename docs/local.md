@@ -470,7 +470,7 @@ The [project settings](../examples/src/project_settings.blood) validate
 proposals before writing `desired.json`. The gallery accepts 1–8 columns.
 The queue reads its installed `limits.json` and accepts a worker count
 between 1 and `max`, where `max` must be an integer from 1 to 64. The
-trial holds that limit at 12. These rules belong to the callers. The
+initial limit is 12. These rules belong to the callers. The
 rollout binary only sees the resulting declarations.
 
 The trial rejects 9 columns and 13 workers, checking both projects for
@@ -478,6 +478,19 @@ writes after each refusal. It then checks each correction separately:
 5 columns and 6 workers. The previous approval must fail while the live
 file still has its original contents. Only a fresh plan can publish the
 correction. Both projects must remain unchanged on repeat.
+
+The queue then proposes 10 workers and lowers the proposed limit to 8.
+The file controller can plan those changes together. Before calling
+`apply`, the [queue caller](../examples/src/project_inputs.blood) reads
+both declarations again and checks the worker count against the proposed
+limit and the installed limit, if present. The worker file publishes first,
+so it must work with either limit. Both the old and fresh plans leave the
+live files at 6 workers and a limit of 12. Correcting the proposal to
+7 workers requires a new approval to publish both files.
+
+This example assumes one controller and stable inputs during validation
+and apply. Invoking the generic file controller directly skips the caller's
+settings checks.
 
 ### Change one host at a time
 
