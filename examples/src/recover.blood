@@ -1,0 +1,61 @@
+namespace example
+
+// Reconstruct the approved pre-reload view using the prior served value
+// and the files still present. A new publication invalidates the proof.
+priv fn recovery_key(view: ActivationView, prior: ReceiptFile, staged: ReceiptFile) -> Option<str> {
+    if view.loaded != view.desired || view.attempts < 2 || !receipt_matches(staged, view) ||
+        prior.row.loaded == view.loaded { return .None }
+    let before = view.clone()
+    before.loaded = prior.row.loaded.clone()
+    before.attempts -= 1
+    if !receipt_matches(prior, before) || receipt_proof(before, prior.identity) != staged.row.proof {
+        return .None
+    }
+    let input = "setright.recover.v1:${reload_key(view)}:${prior.identity}:${staged.identity}"
+    .Some(std.enc.hex_str(std.crypto.sha256(input)))
+}
+
+priv fn recover_receipt(cmd: ReloadCommand, view: ActivationView, path: str, pending: str) -> ReloadReply
+    needs { std.sys.Fs, std.os.Libc, ActivationTarget }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let review = reload_report(cmd, view, "incomplete", "mismatch", "review")
+    let .Some(prior) = receipt_file(path)? else { return move review }
+    let .Some(staged) = receipt_file(pending)? else { return move review }
+    let .Some(key) = recovery_key(view, prior, staged) else { return move review }
+    if cmd.action == "recover-plan" {
+        let plan = reload_report(cmd, view, "recovery_required", "none", "recover")
+        plan.fingerprint = .Some(move key)
+        return move plan
+    }
+    if cmd.action != "recover" || cmd.key != key {
+        return reload_report(cmd, view, "refused", "stale_plan", "recover-plan")
+    }
+    publish_receipt(path, pending, view, staged.row.proof)?
+    let after = ActivationTarget.observe()?
+    if after != view { return reload_report(cmd, after, "incomplete", "mismatch", "review") }
+    reload_report(cmd, after, "recovered", "none", "done")
+}
+
+test "recovery requires the original publication, predecessor and process" {
+    let before = ActivationView { application: "a", instance: "running", published: "files",
+        desired: "two", loaded: "one", attempts: 1 }
+    let prior = ReceiptFile { identity: "first", row: ServedRevision { application: "a",
+        instance: "running", loaded: "one", attempts: 1, proof: "previous" } }
+    let staged = ReceiptFile { identity: "second", row: ServedRevision { application: "a",
+        instance: "running", loaded: "two", attempts: 2, proof: receipt_proof(before, prior.identity) } }
+    let view = before.clone()
+    view.attempts = 2
+    view.loaded = "two"
+    let key = recovery_key(view, prior, staged)
+    assert key is .Some(_) && key != .Some(reload_key(view))
+    staged.identity = "copy"
+    assert recovery_key(view, prior, staged) != key
+    view.published = "replacement"
+    assert recovery_key(view, prior, staged) is .None
+    view.published = "files"
+    view.instance = "restarted"
+    assert recovery_key(view, prior, staged) is .None
+    view.instance = "running"
+    prior.identity = "replaced"
+    assert recovery_key(view, prior, staged) is .None
+}

@@ -12,11 +12,12 @@ priv struct ReloadReply {
 priv fn reload_command(args: Vec<str>) -> Option<ReloadCommand> {
     if args.len() != 2 && args.len() != 4 { return .None }
     if args[1] != "kiosk" && args[1] != "display" { return .None }
-    if args.len() == 2 && (args[0] == "inspect" || args[0] == "plan") {
+    if args.len() == 2 && (args[0] == "inspect" || args[0] == "plan" || args[0] == "recover-plan") {
         return .Some(ReloadCommand { action: args[0].clone(), app: args[1].clone() })
     }
-    if args.len() == 4 && args[0] == "apply" && args[2] == "--plan" && display_hex(args[3]) {
-        return .Some(ReloadCommand { action: "apply", app: args[1].clone(), key: args[3].clone() })
+    if args.len() == 4 && (args[0] == "apply" || args[0] == "recover") &&
+        args[2] == "--plan" && display_hex(args[3]) {
+        return .Some(ReloadCommand { action: args[0].clone(), app: args[1].clone(), key: args[3].clone() })
     }
     .None
 }
@@ -31,27 +32,50 @@ priv fn reload_report(cmd: ReloadCommand, view: ActivationView, result: str, cau
 // value. The receipt describes that process; the approval binds the new files.
 @derive(std.Json)
 priv struct ServedRevision {
-    application: str, instance: str, loaded: str, attempts: u64
+    application: str, instance: str, loaded: str, attempts: u64, proof: str
 }
 
-priv fn served_revision(view: ActivationView) -> str {
+priv fn served_revision(view: ActivationView, proof: str) -> str {
     std.json.encode(ServedRevision { application: view.application.clone(), instance: view.instance.clone(),
-        loaded: view.loaded.clone(), attempts: view.attempts })
+        loaded: view.loaded.clone(), attempts: view.attempts, proof: proof.clone() })
 }
 
-priv fn confirmed_revision(path: str, view: ActivationView) -> bool
-    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Failed } {
+priv struct ReceiptFile { row: ServedRevision, identity: str }
+
+priv fn receipt_file(path: str) -> Option<ReceiptFile>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Failed, std.Malformed } {
     let stat = std.sys.Fs.lstat(path) catch {
-        e => { if e.kind == .NotFound { return view.attempts == 0 }; fail e }
+        e => { if e.kind == .NotFound { return .None }; fail e }
     }
-    if view.attempts == 0 || stat.kind != .File || stat.nlink != 1 || (stat.mode & 4095u16) != 384u16 {
-        return false
+    if stat.kind != .File || stat.nlink != 1 || (stat.mode & 4095u16) != 384u16 ||
+        stat.file_id() is .None || stat.len > 1024 {
+        return .None
     }
     check_owner(path, false)?
-    let expected = served_revision(view)
-    if stat.len != expected.len() { return false }
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1024)?
-    std.sys.Fs.lstat(path)? == stat && std.enc.hex_str(bytes.view_of()) == std.enc.hex_str(expected)
+    if bytes.len() != stat.len || std.sys.Fs.lstat(path)? != stat { return .None }
+    let text = bytes.to_str()?
+    let decoded: Option<ServedRevision> = try std.json.decode(text)
+    let .Some(row) = move decoded else { return .None }
+    if text != std.json.encode(row) || !display_hex(row.proof) { return .None }
+    let identity = std.enc.hex_str(std.crypto.sha256("${disk_record(path, stat)}:$text"))
+    .Some(ReceiptFile { row: move row, identity: move identity })
+}
+
+priv fn receipt_matches(file: ReceiptFile, view: ActivationView) -> bool {
+    view.attempts > 0 && std.json.encode(file.row) == served_revision(view, file.row.proof)
+}
+
+priv fn receipt_proof(before: ActivationView, prior: str) -> str {
+    std.enc.hex_str(std.crypto.sha256("setright.receipt.v1:${reload_key(before)}:$prior"))
+}
+
+priv fn publish_receipt(path: str, pending: str, view: ActivationView, proof: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Failed, std.Malformed } {
+    std.sys.Fs.rename(pending, path)?
+    let .Some(saved) = receipt_file(path)? else { fail Failed { reason: "missing published receipt" } }
+    expect(receipt_matches(saved, view) && saved.row.proof == proof && !receipt_pending(pending)?,
+        "cannot verify published receipt")?
 }
 
 priv fn reload_preview(cmd: ReloadCommand, view: ActivationView, confirmed: bool) -> ReloadReply {
@@ -100,21 +124,35 @@ priv fn run_reload(cmd: ReloadCommand) -> ReloadReply needs { ActivationTarget, 
     }
     let path = ".lab/${cmd.app}-verified.json"
     let pending = "$path.pending"
-    let preview = reload_preview(cmd, before, !receipt_pending(pending)? && confirmed_revision(path, before)?)
+    if cmd.action == "recover-plan" || cmd.action == "recover" {
+        return recover_receipt(cmd, before, path, pending)?
+    }
+    let prior = ""
+    let confirmed = if before.attempts == 0 { !receipt_pending(path)? } else {
+        match receipt_file(path)? {
+            .None => false
+            .Some(file) => {
+                prior = file.identity.clone()
+                receipt_matches(file, before)
+            }
+        }
+    }
+    let preview = reload_preview(cmd, before, !receipt_pending(pending)? && confirmed)
     if cmd.action != "apply" || preview.next == "review" { return move preview }
     let outcome = activate(cmd.key)?
     let after = ActivationTarget.observe()?
     let result = reload_result(cmd, before, outcome, after)
     if result.result == "verified" {
+        let proof = receipt_proof(before, prior)
         {
             let fd = std.sys.Fs.open(pending, .CreateNew)?
             defer std.sys.Fs.close(move fd)?
             std.sys.set_file_mode(fd, 384)?
-            std.sys.Fs.write_all(fd, std.bytes.of_str(served_revision(after)).view_of())?
+            std.sys.Fs.write_all(fd, std.bytes.of_str(served_revision(after, proof)).view_of())?
         }
-        expect(confirmed_revision(pending, after)?, "cannot verify staged receipt")?
-        std.sys.Fs.rename(pending, path)?
-        expect(confirmed_revision(path, after)?, "cannot verify reload receipt")?
+        let .Some(staged) = receipt_file(pending)? else { fail Failed { reason: "missing staged receipt" } }
+        expect(receipt_matches(staged, after) && staged.row.proof == proof, "cannot verify staged receipt")?
+        publish_receipt(path, pending, after, proof)?
     }
     move result
 }
@@ -135,7 +173,7 @@ priv fn reload_error(app: str, cause: str) -> ReloadReply {
 
 priv fn reload_reply(args: Vec<str>) -> ReloadReply
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    let usage = ".lab/reload inspect APP | plan APP | apply APP --plan KEY; APP: kiosk or display in a private single-writer trial. Review the files, instance, served value and attempts before approval. Inspect after lost output. Stop and preserve evidence on review."
+    let usage = ".lab/reload inspect APP | plan APP | apply APP --plan KEY | recover-plan APP | recover APP --plan KEY; APP: kiosk or display in a private single-writer trial. Review the files, instance, served value and attempts before approval. Inspect after lost output. Stop and preserve evidence on review. Recovery needs separate approval and publishes only the pending receipt."
     if args == ["--help"] { return ReloadReply { result: "help", help: usage.clone() } }
     let .Some(cmd) = reload_command(args) else {
         return ReloadReply { result: "refused", cause: "invalid_input", next: "help", help: usage.clone() }
@@ -167,6 +205,10 @@ test "reload accepts only fixed aliases and explicit apply approval" {
         assert reload_command(["inspect", app.clone()]) is .Some(_)
         assert reload_command(["plan", app.clone()]) is .Some(_)
         assert reload_command(["apply", app.clone(), "--plan", key.clone()]) is .Some(_)
+        assert reload_command(["recover-plan", app.clone()]) is .Some(_)
+        assert reload_command(["recover", app.clone(), "--plan", key.clone()]) is .Some(_)
+        assert reload_command(["recover", app.clone()]) is .None
+        assert reload_command(["recover-plan", app.clone(), "--plan", key.clone()]) is .None
     }
     assert reload_command([]) is .None
     assert reload_command(["inspect", "./display"]) is .None
@@ -206,12 +248,13 @@ test "reload plans require matching evidence even when the process serves the de
     let next = after.clone()
     next.desired = "newer"
     next.published = "next disk"
-    assert served_revision(next) == served_revision(after)
+    let proof = receipt_proof(view, "")
+    assert served_revision(next, proof) == served_revision(after, proof)
     assert reload_preview(cmd, next, true).next == "apply"
     assert reload_preview(cmd, next, false).next == "review"
     assert reload_key(next) != reload_key(after)
     after.instance = "replacement"
-    assert served_revision(next) != served_revision(after)
+    assert served_revision(next, proof) != served_revision(after, proof)
     assert reload_result(cmd, view, .Verified, after).next == "review"
     after.attempts = 2
     let duplicate = reload_preview(cmd, after, false)
