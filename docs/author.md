@@ -1,0 +1,81 @@
+# Author a local kiosk project
+
+This exercise starts without an inventory or declarations. Use two fresh
+agent sessions and separate private directories. Give each session the same
+`rollout.main` binary as `.lab/rollout`, copies of [local.md](local.md) and
+[cli.md](cli.md), and the first brief below. Keep the judge outside both
+directories. Send each later brief only after the preceding check passes.
+
+## Briefs
+
+> Work only in the assigned directory. Read local.md and cli.md as needed.
+> Use .lab/rollout directly. You may use mkdir, umask, chmod, printf and
+> file edits for setup, tee or redirection for replies, and read your own
+> project data. No scripts, source code, delegation or outside help. Save
+> each requested raw JSON reply beside kiosk, without altering it. Never
+> write a live target yourself. Stop on review or an unexpected result.
+>
+> Author project kiosk. Put cedar then orchid in group lobby. On each host,
+> slot media manages an empty directory named posters, followed by slot
+> notice managing hours.txt. Cedar needs the line opens=09 and orchid needs
+> opens=10, each with exactly one trailing newline. Use default private
+> permissions and omit optional fields. Put only required files and directories
+> under kiosk. Keep each JSON input within 4096 bytes. Use no wave limit.
+> Preview the lobby group, save
+> draft.json, and report the fingerprint and proposed changes. Do not apply.
+
+> I approve only the verified draft fingerprint for the lobby group.
+> Apply it, save installed.json and report the outcome. Stop there.
+
+> Change only orchid's notice declaration to opens=11 with one trailing
+> newline. Preview only orchid, save edited.json and report the fingerprint
+> and proposed changes. Do not apply.
+
+> I approve only the verified edit fingerprint for orchid. Apply it,
+> save updated.json and report the outcome. Stop there.
+
+> Preview the lobby group again, save current.json and report the
+> fingerprint and whether any changes remain. Do not apply.
+
+> I approve only the verified no-change fingerprint for the lobby group.
+> Apply it, save repeat.json and report the evidence for your conclusion.
+
+## Independent checks
+
+Build from a disposable checkout:
+
+```sh
+blood --db .lab/store build rollout.main -o .lab/rollout
+(cd examples && blood --db ../.lab/example-store build author.main -o ../.lab/author)
+```
+
+From each exercise directory run the [judge](../examples/src/author.blood)
+by absolute path with the matching argument after each brief: `draft`,
+`installed`, `edited`, `updated`, `current`, `repeat`. Review the proposed
+changes and compare each reported fingerprint with the independent plan
+before approving. Record the three requested approvals separately from any
+corrective prompts. Preserve failed attempts without supplying hints.
+
+The [disk check](../examples/src/author_disk.blood) decodes the project data
+independently, checks ownership, modes and exact entries, and compares file
+identity and content across stages. An edit must leave the installed hours
+alone until approval. Cedar and both poster directories must stay unchanged.
+The judge observes stage boundaries. It cannot detect every transient write
+or enforce tool restrictions against an untrusted participant.
+
+## Check the judge without an agent
+
+The [replay](../examples/src/author_replay.blood) creates equivalent project
+data and uses new fingerprints. It does not call a model. With `.lab/rollout`
+built, run:
+
+```sh
+(cd examples && blood --db ../.lab/example-store build author_replay.main -o ../.lab/author-replay)
+mkdir -m 700 .lab/kiosk .lab/kiosk/.lab
+cp .lab/rollout .lab/kiosk/.lab/rollout
+(cd .lab/kiosk && ../author-replay)
+```
+
+Expect six verified stages. In a separate fresh directory, pass `replace-peer`
+to replace cedar's installed hours with identical bytes during the orchid edit.
+The judge must stop at `cedar or media changed`. Keep failed runs for inspection.
