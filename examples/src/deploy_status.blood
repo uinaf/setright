@@ -1,0 +1,65 @@
+namespace example
+
+priv fn status_reply(config: str, pid: u32) -> Option<str> {
+    if config == "mode=normal\n" { return .Some("$pid ready\n") }
+    if config == "mode=maintenance\n" { return .Some("$pid draining\n") }
+    .None
+}
+
+priv fn status_serve(reply: str) needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, Failed } {
+    let start = std.sys.Clock.now()
+    let response = std.bytes.Bytes.with_capacity(32)
+    response.push_str(reply)
+    let options = std.sys.ListenOptions { reuse_addr: true, backlog: 4 }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(18731), options)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    while std.sys.Clock.now() - start < 150_000_000_000 {
+        let client = std.sys.Net.accept_nonblocking(listener) catch {
+            e => {
+                if e.kind != .WouldBlock { fail e }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+        }
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, response.view_of()) catch {
+            e => {
+                if e.kind == .BrokenPipe || e.kind == .WouldBlock || e.kind == (.Other { code: std.os.ECONNRESET }) {
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    fail Failed { reason: "sr-status lifetime exceeded" }
+}
+
+pub fn deploy_status.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let args = std.os.args()
+        expect(args.len() == 0, "sr-status takes no arguments")?
+        expect(std.os.linux() && std.os.current_euid() == .Some(1502u32) &&
+            std.sys.Fs.resolve(".")? == "/run/sr-status", "unexpected sr-status user or directory")?
+        let _ = directory(".")?
+        check_owner(".", false)?
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("/etc/sr-status/settings.ini", 17)?
+        let .Some(reply) = status_reply(bytes.to_str()?, std.sys.Process.pid()) else {
+            fail Failed { reason: "invalid sr-status config" }
+        }
+        status_serve(reply)?
+    }
+}
+
+test "status reports the serving process and startup mode" {
+    assert status_reply("mode=normal\n", 1234) == .Some("1234 ready\n")
+    assert status_reply("mode=maintenance\n", 57) == .Some("57 draining\n")
+}
+
+test "status requires exactly one canonical mode line" {
+    for bad in ["", "mode=normal", "mode=maintenance", "mode=normal\r\n", "mode=normal\n\n",
+        "mode=ready\n", "mode= normal\n", "mode=maintenance\nextra"] {
+        assert status_reply(bad, 1234) is .None
+    }
+}
