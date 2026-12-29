@@ -59,3 +59,27 @@ cleanup. An interrupted command can leave partial state. The fixture assumes
 exclusive access; its local verification records do not authenticate a writer.
 The observation covers a bounded interval on one boot. It makes no claim about
 reboot, clock changes or multiple missed deadlines.
+
+## Automatic startup across guest boots
+
+The [guest workflow](../.github/workflows/boot.yml) boots one disposable
+Ubuntu 24.04 disk three times with KVM. The virtual machine has no network
+interface or host mounts. Only the guest powers off. Its `srguest` account
+has lingering enabled so the user manager starts without a login.
+
+On each boot a [system service](../.github/boot/setright-boot@.service)
+runs the [observer](../examples/src/boot_trial.blood) as `srguest`.
+The observer waits for the user manager and invokes the same persistent
+timer fixture described above. It never starts the timer or its service.
+
+1. `arm` publishes and enables the units. Both must remain inactive.
+2. `verify` checks one automatic execution against the original approval,
+   then removes the units.
+3. `absent` checks the removed units and the unchanged receipt over 3.5 seconds.
+
+The workflow requires three different kernel boot IDs, checks the filesystem
+after each shutdown and reads the receipt directly from the stopped disk
+after the last two boots. It saves the serial logs and collects the fixture
+home on failure before removing the guest container and writable disk.
+This covers orderly shutdown and startup. It does not test power loss or
+a missed calendar deadline while powered off.

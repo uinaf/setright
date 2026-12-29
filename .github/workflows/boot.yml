@@ -1,0 +1,89 @@
+name: Guest startup
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: &boot
+      - .github/workflows/boot.yml
+      - .github/boot/**
+      - examples/src/boot_trial.blood
+      - examples/src/persistent_timer.blood
+      - examples/src/timer_jobs.blood
+  push:
+    branches: [main]
+    paths: *boot
+permissions:
+  contents: read
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build the guest and native user fixtures
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+          mkdir -p .lab/compiler .lab/boot
+          cp .github/boot/* .lab/boot/
+          curl -fsSL --proto '=https' --retry 2 -o .lab/compiler.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
+          echo 'e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  .lab/compiler.tar.gz' | sha256sum -c -
+          tar xzf .lab/compiler.tar.gz -C .lab/compiler
+          export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
+          blood --db .lab/store build agent.main -o .lab/boot/setright
+          cd examples
+          for entry in cycle_job persistent_timer boot_trial; do
+            blood --db ../.lab/example-store build "$entry.main" -o "../.lab/boot/${entry//_/-}"
+          done
+          docker build -t setright-boot ../.lab/boot
+      - name: Boot the same isolated disk three times
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/boot"
+          cd "$RUNNER_TEMP/boot"
+          vm=$(docker run -d --network none --cap-drop ALL --security-opt no-new-privileges \
+            --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" setright-boot sleep 600)
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            if (( status != 0 )); then
+              docker exec "$vm" sh -ec 'mkdir /tmp/home
+                debugfs -R "rdump /home/srguest /tmp/home" root.img
+                tar -C /tmp/home --exclude=setright --exclude=persistent-timer --exclude=cycle-job --exclude=boot-trial -cf - srguest' \
+                > home.tar && tar -tf home.tar >/dev/null || status=1
+            fi
+            docker stop -t 2 "$vm" && docker rm "$vm" || status=1
+            remaining=$(docker ps -aq --filter "id=$vm") || status=1
+            test -z "$remaining" || status=1
+            if (( status == 0 )); then echo 'Guest container and writable disk removed'; fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          for phase in arm verify absent; do
+            docker exec "$vm" timeout -k 5 120 qemu-system-x86_64 \
+              -accel kvm -cpu host -m 1536 -smp 2 -nic none -display none -serial stdio -monitor none -no-reboot \
+              -kernel kernel -initrd initrd -drive file=root.img,format=raw,if=virtio \
+              -append "root=/dev/vda rw console=ttyS0 quiet systemd.show_status=no systemd.wants=setright-boot@$phase.service" \
+              2>&1 | tr -d '\r' | tee "$phase.log"
+            grep -Ex "setright-boot $phase [0-9a-f-]{36}" "$phase.log" > "$phase.id"
+            test "$(wc -l < "$phase.id")" -eq 1
+            docker exec "$vm" e2fsck -fn root.img
+            if [[ "$phase" != arm ]]; then
+              docker exec "$vm" debugfs -R 'cat /home/srguest/.lab/persistent-work/receipt-1' root.img > "$phase.receipt"
+              printf '1:schedule\n' | cmp - "$phase.receipt"
+            fi
+          done
+          test "$(awk '{print $3}' ./*.id | sort -u | wc -l)" -eq 3
+          echo 'Three distinct guest boot IDs; one unchanged receipt after removal'
+      - name: Preserve serial logs and guest evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: guest-boot-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/boot/
+          if-no-files-found: error
+          retention-days: 7
