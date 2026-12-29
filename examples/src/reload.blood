@@ -1,0 +1,164 @@
+namespace example
+
+priv struct ReloadCommand { action: str, app: str, key: str = "" }
+
+@derive(std.Json)
+priv struct ReloadReply {
+    version: u64 = 1, application: str = "", result: str, cause: str = "none", next: str = "done",
+    loaded: str = "", desired: str = "", instance: str = "", attempts: u64 = 0,
+    fingerprint: Option<str> = .None, help: str = ""
+}
+
+priv fn reload_command(args: Vec<str>) -> Option<ReloadCommand> {
+    if args.len() != 2 && args.len() != 4 { return .None }
+    if args[1] != "kiosk" && args[1] != "display" { return .None }
+    if args.len() == 2 && (args[0] == "inspect" || args[0] == "plan") {
+        return .Some(ReloadCommand { action: args[0].clone(), app: args[1].clone() })
+    }
+    if args.len() == 4 && args[0] == "apply" && args[2] == "--plan" && display_hex(args[3]) {
+        return .Some(ReloadCommand { action: "apply", app: args[1].clone(), key: args[3].clone() })
+    }
+    .None
+}
+
+priv fn reload_report(cmd: ReloadCommand, view: ActivationView, result: str, cause: str, next: str) -> ReloadReply {
+    ReloadReply { application: cmd.app.clone(), result: result.clone(), cause: cause.clone(),
+        next: next.clone(), loaded: view.loaded.clone(), desired: view.desired.clone(),
+        instance: view.instance.clone(), attempts: view.attempts }
+}
+
+priv fn reload_preview(cmd: ReloadCommand, view: ActivationView) -> ReloadReply {
+    let current = view.loaded == view.desired
+    // Each fixture publishes one revision. Drift after an attempt needs review.
+    if view.attempts > 1 || (!current && view.attempts > 0) {
+        return reload_report(cmd, view, "incomplete", "mismatch", "review")
+    }
+    let reply = if current { reload_report(cmd, view, "current", "none", "done") }
+        else { reload_report(cmd, view, "change_required", "none", "plan") }
+    if cmd.action == "plan" {
+        reply.fingerprint = .Some(reload_key(view))
+        if !current { reply.next = "apply" }
+    }
+    move reply
+}
+
+priv fn reload_result(cmd: ReloadCommand, before: ActivationView, outcome: Activation,
+    after: ActivationView) -> ReloadReply {
+    if outcome == .Refused {
+        return reload_report(cmd, after, "refused", "stale_plan", "plan")
+    }
+    if outcome == .Current && before == after && after.loaded == after.desired {
+        return reload_report(cmd, after, "current", "none", "done")
+    }
+    if outcome == .Verified && reload_verified(before, after) {
+        return reload_report(cmd, after, "verified", "none", "done")
+    }
+    if outcome == .Unconfirmed {
+        return reload_report(cmd, after, "incomplete", "unconfirmed", "review")
+    }
+    reload_report(cmd, after, "incomplete", "mismatch", "review")
+}
+
+priv fn run_reload(cmd: ReloadCommand) -> ReloadReply needs { ActivationTarget }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let before = ActivationTarget.observe()?
+    if cmd.action != "apply" { return reload_preview(cmd, before) }
+    if cmd.key != reload_key(before) {
+        return reload_report(cmd, before, "refused", "stale_plan", "plan")
+    }
+    let preview = reload_preview(cmd, before)
+    if preview.next == "review" { return move preview }
+    let outcome = activate(cmd.key)?
+    reload_result(cmd, before, outcome, ActivationTarget.observe()?)
+}
+
+priv fn reload_fixture(cmd: ReloadCommand) -> ReloadReply
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    if cmd.app == "kiosk" {
+        provide { OrchidNotice(false) } { return run_reload(cmd)? }
+    }
+    let instance = display_message("display/state/instance")?
+    provide { DisplayTarget("display", instance.clone(), false) } { return run_reload(cmd)? }
+}
+
+priv fn reload_error(app: str, cause: str) -> ReloadReply {
+    ReloadReply { application: app.clone(), result: "incomplete", cause: cause.clone(), next: "review" }
+}
+
+priv fn reload_reply(args: Vec<str>) -> ReloadReply
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let usage = ".lab/reload inspect APP | plan APP | apply APP --plan KEY; APP: kiosk or display in a private single-writer trial. Review the files, instance, served value and attempts before approval. Inspect after lost output. Stop and preserve evidence on review."
+    if args == ["--help"] { return ReloadReply { result: "help", help: usage.clone() } }
+    let .Some(cmd) = reload_command(args) else {
+        return ReloadReply { result: "refused", cause: "invalid_input", next: "help", help: usage.clone() }
+    }
+    reload_fixture(cmd) catch {
+        Failed { reason } => reload_error(cmd.app, reason)
+        std.sys.IoError { .. } => reload_error(cmd.app, "io_error")
+        std.os.Errno { .. } => reload_error(cmd.app, "metadata_error")
+        std.Malformed { .. } => reload_error(cmd.app, "malformed")
+    }
+}
+
+priv fn reload_line(reply: ReloadReply) -> str {
+    let line = std.json.encode(reply)
+    if line.len() < 8192 { return "$line\n" }
+    let small = reload_error(reply.application, "reply_too_large")
+    "${std.json.encode(small)}\n"
+}
+
+pub fn reload.main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        std.sys.Stdio.write_out(reload_line(reload_reply(std.os.args())))?
+    }
+}
+
+test "reload accepts only fixed aliases and explicit apply approval" {
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for app in ["kiosk", "display"] {
+        assert reload_command(["inspect", app.clone()]) is .Some(_)
+        assert reload_command(["plan", app.clone()]) is .Some(_)
+        assert reload_command(["apply", app.clone(), "--plan", key.clone()]) is .Some(_)
+    }
+    assert reload_command([]) is .None
+    assert reload_command(["inspect", "./display"]) is .None
+    assert reload_command(["apply", "kiosk"]) is .None
+    assert reload_command(["plan", "kiosk", "--plan", key.clone()]) is .None
+    assert reload_command(["apply", "display", "--key", key.clone()]) is .None
+    assert reload_command(["apply", "display", "--plan", "abc"]) is .None
+    assert reload_command(["apply", "display", "--plan", key.clone(), "extra"]) is .None
+}
+
+test "reload bounds the encoded reply including escaping and newline" {
+    let text = "\n"
+    while text.len() < 4096 { text = "$text$text" }
+    let line = reload_line(reload_error("display", text))
+    assert line.len() <= 8192 && line.contains("reply_too_large")
+    assert line.split("\n").len() == 2
+}
+
+test "reload plans only offer approval before an attempt or when current" {
+    let cmd = ReloadCommand { action: "inspect", app: "display" }
+    let view = ActivationView { application: "display", instance: "one", published: "disk",
+        loaded: "old", desired: "new", attempts: 0 }
+    let inspect = reload_preview(cmd, view)
+    assert inspect.next == "plan" && inspect.fingerprint is .None
+    cmd.action = "plan"
+    let plan = reload_preview(cmd, view)
+    assert plan.next == "apply" && plan.fingerprint == .Some(reload_key(view))
+    let after = view.clone()
+    after.attempts = 1
+    let review = reload_preview(cmd, after)
+    assert review.next == "review" && review.fingerprint is .None
+    assert reload_result(cmd, view, .Verified, after).cause == "mismatch"
+    after.loaded = "new"
+    assert reload_result(cmd, view, .Verified, after).result == "verified"
+    let current = reload_preview(cmd, after)
+    assert current.next == "done" && current.fingerprint == .Some(reload_key(after))
+    after.instance = "replacement"
+    assert reload_result(cmd, view, .Verified, after).next == "review"
+    after.attempts = 2
+    let duplicate = reload_preview(cmd, after)
+    assert duplicate.next == "review" && duplicate.fingerprint is .None
+}

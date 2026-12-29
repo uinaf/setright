@@ -82,6 +82,8 @@ priv layer DisplayTarget(root: str, instance: str, discard: bool): ActivationTar
         fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
         let disk = display_disk(root)?
         let loaded = display_call(root, "read")?
+        expect(loaded == "frame=wide;accent=teal" || loaded == "frame=wide;accent=amber",
+            "invalid served display state")?
         let attempts = display_attempts(root)?
         let current = display_message("$root/state/instance")?
         expect(current == instance, "display instance changed")?
@@ -193,7 +195,7 @@ priv fn display_ready(mut child: std.sys.IoChild)
         ready.to_str()? == "R", "display startup")?
 }
 
-priv fn display_stage(root: str, mode: DisplayMode, instance: str)
+priv fn display_stage(root: str, mode: DisplayMode, instance: str, cli: bool)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ActivationTarget }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     let old_state = "frame=wide;accent=teal"
@@ -224,7 +226,7 @@ priv fn display_stage(root: str, mode: DisplayMode, instance: str)
     foreign_app.application = "kiosk"
     let foreign_peer = view.clone()
     foreign_peer.instance = "foreign-display"
-    for key in [publication, stale, reload_key(foreign_app), reload_key(foreign_peer)] {
+    for key in [publication.clone(), stale, reload_key(foreign_app), reload_key(foreign_peer)] {
         expect(activate(key)? == .Refused, "accepted unrelated approval")?
         expect(ActivationTarget.observe()? == view, "refusal changed display view")?
         expect(display_call(root, "read")? == old_state && display_attempts(root)? == 0,
@@ -232,13 +234,18 @@ priv fn display_stage(root: str, mode: DisplayMode, instance: str)
     }
 
     let approval = reload_key(view)
-    let outcome = activate(approval)?
-    match mode {
-        .Normal => expect(outcome == .Verified, "display activation failed")?
-        .Skip => expect(outcome == .Mismatch, "trusted false reload acknowledgement")?
-        .Lost => {
-            expect(outcome == .Unconfirmed, "trusted discarded display reply")?
-            expect(verify_reload(view)? == .Verified, "cannot confirm display reload")?
+    if cli {
+        let trial = match mode { .Normal => "normal", .Skip => "skip", .Lost => "lost" }
+        reload_journey("display", trial, view, publication, reload_key(foreign_app))?
+    } else {
+        let outcome = activate(approval)?
+        match mode {
+            .Normal => expect(outcome == .Verified, "display activation failed")?
+            .Skip => expect(outcome == .Mismatch, "trusted false reload acknowledgement")?
+            .Lost => {
+                expect(outcome == .Unconfirmed, "trusted discarded display reply")?
+                expect(verify_reload(view)? == .Verified, "cannot confirm display reload")?
+            }
         }
     }
     let expected = if mode == .Skip { old_state } else { new_state }
@@ -252,7 +259,7 @@ priv fn display_stage(root: str, mode: DisplayMode, instance: str)
         "display changed on repeat")?
 }
 
-priv fn display_trial(root: str, mode: DisplayMode)
+priv fn display_trial(root: str, mode: DisplayMode, cli: bool)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     display_prepare(root, display_ini_text(), display_teal_palette())?
@@ -263,8 +270,8 @@ priv fn display_trial(root: str, mode: DisplayMode)
     defer child.abort()
     display_ready(mut child)?
     let instance = display_message("$root/state/instance")?
-    provide { DisplayTarget(root.clone(), instance.clone(), mode == .Lost) } {
-        display_stage(root, mode, instance)?
+    provide { DisplayTarget(root.clone(), instance.clone(), !cli && mode == .Lost) } {
+        display_stage(root, mode, instance, cli)?
     }
     expect(display_call(root, "stop")? == "ok", "display stop")?
     expect(child.wait_within(2_000_000_000)? == .Some(.Code(0)), "display exit")?
@@ -275,23 +282,26 @@ priv fn display_trial(root: str, mode: DisplayMode)
 pub fn display_activation.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     provide { std.sys.Host, std.os.Libc } {
         let args = std.os.args()
-        expect(args.len() == 1 && (args[0] == "normal" || args[0] == "skip" || args[0] == "lost"),
-            "display_activation normal|skip|lost")?
+        let cli = args.len() == 2 && args[1] == "--cli"
+        expect((args.len() == 1 || cli) && (args[0] == "normal" || args[0] == "skip" || args[0] == "lost"),
+            "display-activation normal|skip|lost [--cli]")?
         let mode: DisplayMode = match args[0] {
             "normal" => .Normal
             "skip" => .Skip
             _ => .Lost
         }
-        let root = ".lab/display-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        let root = if cli { "display" } else { ".lab/display-${std.sys.Process.pid()}-${std.sys.Clock.now()}" }
         std.sys.Stdio.eprintln("display evidence on failure: $root")
-        display_trial(root, mode) catch {
+        display_trial(root, mode, cli) catch {
             Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
             _ => ?
         }
-        let result = match mode {
-            .Normal => "display served old until approval, then new; repeat current"
-            .Skip => "false acknowledgement rejected; still serving old"
-            .Lost => "lost activation reconstructed current; stale refused"
+        let result = if cli { "display CLI ${args[0]} verified" } else {
+            match mode {
+                .Normal => "display served old until approval, then new; repeat current"
+                .Skip => "false acknowledgement rejected; still serving old"
+                .Lost => "lost activation reconstructed current; stale refused"
+            }
         }
         std.sys.Stdio.write_out("$result; reloads=1; child exited; evidence removed\n")?
     }
