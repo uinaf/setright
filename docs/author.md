@@ -157,8 +157,8 @@ the published files. Only `plan` supplies a fingerprint. Use it for `apply`
 only after approving that reload. Read `result`, `cause` and `next` even on
 exit zero. After lost output, inspect again. If the expected instance serves
 the requested value with one attempt, stop. On `review`, preserve the
-directory. These trials cover one revision per process. A mismatch after
-an attempt requires review.
+directory. A later change requires a fresh plan and proof of the last
+successful reload.
 
 To run the [command replay](../examples/src/reload_lab.blood), first build
 the controllers and consumers above. The driver starts the consumers,
@@ -173,7 +173,7 @@ set -e
 for app in kiosk display; do
   controller=rollout
   if [ "$app" = display ]; then controller=batch; fi
-  for mode in normal skip lost; do
+  for mode in normal skip lost successive; do
     root=".lab/operator-$app-$mode"
     mkdir -m 700 "$root" "$root/.lab"
     cp .lab/reload ".lab/$controller" ".lab/$app-process" "$root/.lab/"
@@ -183,3 +183,25 @@ for app in kiosk display; do
   done
 done
 ```
+
+### Approve another revision
+
+After a verified reload, the CLI atomically replaces `.lab/kiosk-verified.json`
+or `.lab/display-verified.json` in the trial directory. The receipt records
+the application, process instance, served value and attempt count. Publishing
+new settings leaves that receipt alone. Before approving the next change,
+compare the served value with the receipt and review the new files.
+
+If a `.pending` file remains beside the receipt, stop for review. Do the same
+if the receipt is missing after an attempt, disagrees with the consumer or
+belongs to another process. Even a matching served value
+cannot establish what happened to the previous attempt. Keep the receipt
+and the attempt log together. Both are trusted local evidence under the
+single-writer assumption.
+
+The `successive` trial changes orchid from `10` to `11` and back to `10`.
+The display changes from teal to amber and back to teal. The driver removes
+and substitutes evidence after planning to check that apply refuses both
+cases. It restores the original evidence, discards the second apply output
+and checks the same process reports exactly two attempts. Repeating the
+current plan must leave the receipt unchanged.
