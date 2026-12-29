@@ -240,6 +240,40 @@ test "identical file declarations cannot transfer approval between projects or d
     }
 }
 
+test "late sibling drift preserves the verified prefix through a fresh apply" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".lab/sibling-late-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.sys.Fs.remove_tree(root)?
+        let host = "$root/inputs"
+        let dest = "$root/app"
+        std.sys.Fs.create_dir_mode(host, 448)?
+        std.sys.Fs.create_dir_mode(dest, 448)?
+        let plan = BatchBinding { slots: ["first", "second"] }
+        let out = BatchReply {}
+        for slot in plan.slots {
+            std.sys.Fs.create_dir_mode("$host/$slot", 448)?
+            std.sys.write_text("$host/$slot/desired.json", "{\"kind\":\"file\",\"name\":\"$slot\",\"text\":\"new\"}")?
+            let r = run_file_into("$host/$slot", dest, .Plan)
+            let .Some(key) = r.fingerprint else { assert false; return }
+            plan.fingerprints.push(key.clone())
+            out.steps.push(batch_step(slot, r))
+        }
+        std.sys.write_text("$dest/second", "drift")?
+        batch_apply(host, plan, mut out, dest)
+        assert out.result == .incomplete && out.completed == 1 && out.cause == .stale_plan
+        assert std.sys.Fs.read_text("$dest/first")? == "new" && std.sys.Fs.read_text("$dest/second")? == "drift"
+        let first = std.sys.Fs.lstat("$dest/first")?
+        let req = BatchRequest { host: host.clone(), destination: dest.clone(), slots: plan.slots.clone(), approval: .None }
+        let fresh = batch_run(req)
+        assert fresh.result == .change_required && fresh.steps[0].result == .current
+        req.approval = fresh.fingerprint.clone()
+        let done = batch_run(req)
+        assert done.result == .applied && done.completed == 2 && done.steps[0].published == .no
+        assert std.sys.Fs.lstat("$dest/first")? == first && std.sys.Fs.read_text("$dest/second")? == "new"
+    }
+}
+
 test "batch requires distinct direct slots and an explicit apply approval" {
     for name in ["", ".", "..", "a/b", "A", "--plan", "2", "a b", "a\n", "abcdefghijklmnopqrstuvwxyz1234567"] {
         assert batch_request(["plan", "host", name.clone()]) is .None
