@@ -373,9 +373,11 @@ dependencies or manage system packages.
 For a single-package installation, the runner writes the approved archive
 bytes to `deb/.install.deb` under the private lock. It verifies the copy and
 checks the source digest again before handing the copy to `dpkg`. A changed
-source returns `digest_mismatch` and removes the unused copy. A leftover
-copy blocks further commands with `incomplete`. Preserve it with the private
-database and payload for review.
+source returns `digest_mismatch`; a missing source returns `incomplete`.
+Both discard the unused copy. A leftover copy blocks further changes.
+Apply and removal still report `drift` when the installed files disagree
+with the database. Otherwise the runner returns `incomplete`. Preserve
+the copy with the private database and payload for review.
 
 The [offline staging trial](../examples/src/deb_stage_trial.blood) hands off
 version 2 while the runner stages version 1. It checks that the database,
