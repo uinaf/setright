@@ -1,0 +1,143 @@
+namespace example
+
+@derive(Copy)
+priv struct BootDeadline { armed: u64, deadline: u64 }
+
+priv fn boot_deadline(args: Vec<str>) -> BootDeadline fails { Failed } {
+    expect(args.len() == 2, "expected armed realtime microseconds and deadline epoch seconds")?
+    let armed = calendar_number(args[0])?
+    let seconds = calendar_number(args[1])?
+    expect(seconds < 10_000_000_000, "calendar deadline out of range: $seconds")?
+    BootDeadline { armed, deadline: seconds * 1_000_000 }
+}
+
+priv fn boot_delay_ms(armed: u64, stopped: u64, deadline: u64) -> u64 fails { Failed } {
+    expect(armed > 0 && armed <= stopped && stopped < deadline, "inconclusive: unordered calendar stop")?
+    let remaining = deadline - stopped
+    expect(remaining > 2_000_000 && remaining <= 30_000_000, "inconclusive: missed calendar stop window")?
+    (remaining + 999) / 1000 + 2000
+}
+
+priv fn boot_resume_valid(armed: u64, stopped: u64, deadline: u64, resume: u64,
+    start_ns: u64, end_ns: u64) -> bool {
+    if !calendar_window(armed, stopped, deadline, resume) || end_ns < start_ns { return false }
+    if resume - deadline < 2_000_000 { return false }
+    // calendar_window bounds the realtime interval to 60 seconds before scaling.
+    let real_ns = (resume - stopped) * 1000
+    let elapsed_ns = end_ns - start_ns
+    if elapsed_ns > real_ns { return elapsed_ns - real_ns <= 250_000_000 }
+    real_ns - elapsed_ns <= 250_000_000
+}
+
+priv fn stamp_word(word: str, offset: u64) -> u64 fails { Failed } {
+    let n = 0u64
+    for i in offset..word.len() {
+        let c = word.byte(i).to_u64()
+        expect((c >= 48 && c <= 57) || (c >= 97 && c <= 102), "invalid stamp hex")?
+        n = n * 16 + (if c <= 57 { c - 48 } else { c - 87 })
+    }
+    n
+}
+
+// debugfs prints ext4 seconds and a word containing nanoseconds above two epoch bits.
+priv fn stamp_ns(raw: str) -> u64 fails { Failed } {
+    let words = raw.split(":")
+    expect(words.len() == 2 && words[0].starts_with("0x") && words[0].len() == 10 &&
+        words[1].len() == 8, "invalid ext4 timestamp")?
+    let seconds = stamp_word(words[0], 2)?
+    let extra = stamp_word(words[1], 0)?
+    expect(seconds < 2_147_483_648 && extra % 4 == 0 && extra / 4 < 1_000_000_000,
+        "unexpected stamp epoch or nanoseconds")?
+    seconds * 1_000_000_000 + extra / 4
+}
+
+priv fn check_stamp(mark: str, raw: str) fails { Failed } {
+    let fields = mark.split(":")
+    expect(fields.len() == 5 && fields[2] == "0", "invalid guest stamp identity")?
+    let inode = ""
+    let modified = 0u64
+    let changed = 0u64
+    for line in raw.split("\n") {
+        let parts = line.trim().split(" ")
+        if parts.len() < 2 { continue }
+        if parts[0] == "Inode:" { inode = parts[1].clone() }
+        if parts[0] == "mtime:" { modified = stamp_ns(parts[1])? }
+        if parts[0] == "ctime:" { changed = stamp_ns(parts[1])? }
+    }
+    expect(inode == fields[1] && modified == calendar_number(fields[3])? &&
+        changed == calendar_number(fields[4])?, "stamp changed before guest stopped")?
+}
+
+test "stopped disk stamp matches the armed inode and both nanosecond timestamps" {
+    let raw = "Inode: 14   Type: regular\n mtime: 0x00000001:0000000c -- time\n ctime: 0x00000002:00000004 -- time\n"
+    check_stamp("1:14:0:1000000003:2000000001", raw)?
+    for mark in ["1:15:0:1000000003:2000000001", "1:14:0:1000000002:2000000001", "1:14:0:1000000003:2000000002"] {
+        let rejected: Option<()> = try check_stamp(mark, raw)
+        assert rejected is .None
+    }
+}
+
+priv fn wait_for_boot(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let plan = boot_deadline(args)?
+    check_stamp(std.sys.Fs.read_regular_bounded_nofollow("initial", 160)?.to_str()?,
+        std.sys.Fs.read_regular_bounded_nofollow("stopped.stamp", 4096)?.to_str()?)?
+    let stopped = calendar_now()?
+    let start_ns = std.sys.Clock.now()
+    std.sys.Stdio.eprintln("armed_us=${plan.armed} stopped_us=$stopped deadline_us=${plan.deadline} monotonic_start_ns=$start_ns")
+    let delay = boot_delay_ms(plan.armed, stopped, plan.deadline)?
+    std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+    let resume = calendar_now()?
+    let end_ns = std.sys.Clock.now()
+    std.sys.Stdio.eprintln("resume_us=$resume monotonic_end_ns=$end_ns")
+    expect(boot_resume_valid(plan.armed, stopped, plan.deadline, resume, start_ns, end_ns),
+        "inconclusive: invalid calendar resume window or clock drift over 250 ms")?
+    std.sys.Stdio.write_out("$resume\n")?
+}
+
+pub fn boot_wait.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host } {
+        wait_for_boot(std.os.args()) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}
+
+test "boot wait accepts only two canonical calendar timestamps and bounds seconds before scaling" {
+    let valid: Option<BootDeadline> = try boot_deadline(["1000001", "9999999999"])
+    let .Some(plan) = move valid else { assert false; return }
+    assert plan.armed == 1_000_001 && plan.deadline == 9_999_999_999_000_000
+    let cases: Vec<Vec<str>> = [["1"], ["1", "2", "3"], ["01", "2"], ["1", "02"], ["0", "2"],
+        ["1", "0"], ["-1", "2"], ["1", "2\n"], ["1", "10000000000"], ["1", "18446744073709551615"]]
+    for args in cases {
+        let rejected: Option<BootDeadline> = try boot_deadline(args)
+        assert rejected is .None
+    }
+}
+
+test "boot wait rounds up only inside the open two second and closed thirty second limits" {
+    let shortest: Option<u64> = try boot_delay_ms(1, 1, 2_000_002)
+    let longest: Option<u64> = try boot_delay_ms(1, 1, 30_000_001)
+    assert shortest == .Some(4001)
+    assert longest == .Some(32000)
+    for stopped in [0u64, 1u64, 28_000_002u64, 30_000_002u64, 18_446_744_073_709_551_615u64] {
+        let rejected: Option<u64> = try boot_delay_ms(1, stopped, 30_000_002)
+        assert rejected is .None
+    }
+    let early: Option<u64> = try boot_delay_ms(2, 1, 5_000_000)
+    assert early is .None
+}
+
+test "boot resume requires the calendar window, two seconds past due and at most 250 ms drift either way" {
+    assert boot_resume_valid(1, 1, 3_000_001, 5_000_001, 10, 4_750_000_010)
+    assert boot_resume_valid(1, 1, 3_000_001, 5_000_001, 10, 5_250_000_010)
+    assert !boot_resume_valid(1, 1, 3_000_001, 5_000_001, 10, 4_750_000_009)
+    assert !boot_resume_valid(1, 1, 3_000_001, 5_000_001, 10, 5_250_000_011)
+    assert !boot_resume_valid(1, 1, 3_000_001, 5_000_000, 10, 5_000_000_010)
+    assert !boot_resume_valid(1, 55_000_002, 58_000_002, 60_000_002, 10, 5_000_000_010)
+    let high: u64 = 18_446_744_073_709_551_615
+    assert !boot_resume_valid(1, 1, 3_000_001, high, 10, 5_000_000_010)
+    assert !boot_resume_valid(1, 1, 3_000_001, 5_000_001, high, 1)
+    assert !boot_resume_valid(1, 1, 3_000_001, 5_000_001, 1, high)
+}

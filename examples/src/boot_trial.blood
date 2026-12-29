@@ -110,14 +110,46 @@ priv fn boot_timer(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio
     expect(out.status == .Code(0) && !out.timed_out && !out.truncated,
         "persistent-timer ${args[0]}: ${out.status} timeout=${out.timed_out} truncated=${out.truncated}")?
     let reply = std.text.from_utf8(out.stdout)?
-    if args[0] != "publish" { std.sys.Stdio.eprintln(reply.trim()) }
+    if args[0] != "publish" && args != ["calendar", "publish"] { std.sys.Stdio.eprintln(reply.trim()) }
     move reply
+}
+
+priv fn calendar_boot(phase: str, id: str, resume: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let armed = boot_record(".lab/boot-absent")?
+    let fields = armed.split(" ")
+    expect(fields.len() == 3 && fields[0] == "absent" && boot_uuid(fields[1]) &&
+        fields[1] != id, "expected calendar arm on a previous boot")?
+    let approval = boot_approval(fields[2])?
+    if phase == "catchup" {
+        let deadline = calendar_number(boot_record(".lab/calendar-deadline")?)?
+        expect(deadline < 10_000_000_000 && resume >= deadline * 1_000_000 + 2_000_000 &&
+            resume <= calendar_now()? && link_missing(".lab/calendar-resume")?, "invalid guest resume")?
+        std.sys.write_text(".lab/calendar-resume", "$resume")?
+        let _ = boot_timer(["calendar", "verify", approval.clone()])?
+    } else if phase == "remove" {
+        expect(boot_record(".lab/boot-catchup")? != "", "missing catch-up boot")?
+        let _ = boot_timer(["calendar", "remove", approval.clone()])?
+    } else {
+        expect(phase == "clean" && boot_record(".lab/boot-remove")? != "", "missing removal boot")?
+        let _ = boot_timer(["calendar", "absent"])?
+    }
 }
 
 priv fn guest_boot(args: Vec<str>)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
-    expect(args == ["arm"] || args == ["verify"] || args == ["absent"], "expected arm, verify or absent")?
+    expect(args.len() == 1 && args[0] != "", "expected one boot phase")?
+    let parts = args[0].split("-")
+    let phase = parts[0]
+    let resume = if phase == "catchup" {
+        expect(parts.len() == 2, "missing resume observation")?
+        calendar_number(parts[1])?
+    } else {
+        expect(parts.len() == 1, "unexpected boot argument")?
+        0u64
+    }
     expect(std.os.linux() && std.os.current_euid() == .Some(1500u32) &&
         std.sys.Fs.resolve(".")? == "/home/srguest" && std.sys.Env.var("HOME") == .Some("/home/srguest") &&
         std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
@@ -125,13 +157,17 @@ priv fn guest_boot(args: Vec<str>)
     check_owner(".", false)?
     let _ = directory(".lab")?
     check_owner(".lab", false)?
-    let phase = args[0]
     let id = kernel_boot_id()?
-    expect(link_missing(".lab/boot-absent")?, "boot trial already completed")?
+    let calendar = phase == "catchup" || phase == "remove" || phase == "clean"
+    expect(link_missing(".lab/boot-$phase")?, "repeated boot phase")?
+    expect(calendar || link_missing(".lab/boot-absent")?, "boot trial already completed")?
     let records = BootRecords { armed: boot_record(".lab/boot-arm")?, verified: boot_record(".lab/boot-verify")? }
-    let key = boot_previous(phase, id, records)?
+    let key = boot_previous(if calendar { "absent" } else { phase.clone() }, id, records)?
     await_guest_timers()?
-    let record = if phase == "arm" {
+    let record = if calendar {
+        calendar_boot(phase, id, resume)?
+        "$phase $id\n"
+    } else if phase == "arm" {
         let approval = boot_approval(boot_timer(["publish"])?)?
         let _ = boot_timer(["enable", approval.clone()])?
         "arm $id $approval\n"
@@ -141,7 +177,9 @@ priv fn guest_boot(args: Vec<str>)
         "verify $id ${records.armed}"
     } else {
         let _ = boot_timer(["absent"])?
-        "absent $id\n"
+        let approval = boot_approval(boot_timer(["calendar", "publish"])?)?
+        let _ = boot_timer(["calendar", "arm", approval.clone()])?
+        "absent $id $approval\n"
     }
     let path = ".lab/boot-$phase"
     {
