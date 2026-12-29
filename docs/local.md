@@ -339,7 +339,8 @@ It sends no service command. Missing evidence or an interrupted repair
 requires review. This trial keeps one repair history per slot. After repair
 you can check the current state, but another change requires operator review.
 
-Inspect the `deploy-debian12` artifact for the serial log, package log,
+Inspect the `deploy-debian12` artifact for the coordinator transcript
+(`guest.log`), separate boot console (`serial.log`), package log,
 configurations, units and all three repair records. The [witness](../examples/src/deploy_witness.blood)
 checks the process executable and requests its in-memory value. The guest
 disk is discarded after evidence collection. This one-writer example
