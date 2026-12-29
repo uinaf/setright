@@ -250,6 +250,26 @@ priv fn setup_deb(cwd: str, project: DebManifest) -> str
     "installed"
 }
 
+fn stage_archive(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, 384) catch {
+        e => { std.sys.Fs.remove(path)?; fail e }
+    }
+    std.sys.Fs.write_all(fd, bytes) catch {
+        e => { std.sys.Fs.remove(path)?; fail e }
+    }
+}
+
+fn archive_refusal(stage: str, archive: str, expected: str) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc } {
+    let copy: Option<str> = try input_digest(stage)
+    let source: Option<str> = try input_digest(archive)
+    if copy != .Some(expected.clone()) || source is .None { return .Some("incomplete") }
+    if source != .Some(expected.clone()) { return .Some("digest_mismatch") }
+    .None
+}
+
 priv fn apply_deb(paths: DebRoot, project: DebManifest, version: str, expected: str) -> str
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Rejected } {
@@ -270,21 +290,10 @@ priv fn apply_deb(paths: DebRoot, project: DebManifest, version: str, expected: 
             // Give dpkg the approved bytes. The caller's archive may have
             // changed since the initial read, even if its name is unchanged.
             let stage = "${paths.cwd}/deb/.install.deb"
-            {
-                let fd = std.sys.Fs.open(stage, .CreateNew)?
-                defer std.sys.Fs.close(move fd)?
-                std.sys.set_file_mode(fd, 384)?
-                std.sys.Fs.write_all(fd, bytes.view_of())?
-            }
-            let copy: Option<str> = try input_digest(stage)
-            let source: Option<str> = try input_digest(archive)
-            if copy != .Some(expected.clone()) || source is .None {
+            stage_archive(stage, bytes.view_of())?
+            if archive_refusal(stage, archive, expected) is .Some(reason) {
                 std.sys.Fs.remove(stage)?
-                return "incomplete"
-            }
-            if source != .Some(expected.clone()) {
-                std.sys.Fs.remove(stage)?
-                return "digest_mismatch"
+                return reason.clone()
             }
             if !dpkg_change(paths.root, .Install, stage) { return "incomplete" }
             let after = dpkg_query(paths.root, project)
@@ -344,6 +353,7 @@ fn run_deb(args: Vec<str>) -> str
     let .Some(req) = parse_deb_args(request) else { return "incomplete" }
     let lock = lock_root("deb")?
     defer std.sys.close_quiet(move lock)
+    if deb_entry("deb/.dependent.deb")? is .Some(_) { return "incomplete" }
     let pending = deb_entry("deb/.install.deb")? is .Some(_)
     if pending && !(req is .Apply { .. } || req is .Remove) { return "incomplete" }
     let cwd = std.sys.Fs.resolve(".")?
@@ -394,17 +404,8 @@ fn run_deb(args: Vec<str>) -> str
             project, args[0], request)?
         .Apply { version, digest } => apply_deb(DebRoot { cwd: cwd.clone(), root: root.clone() }, project, version, digest)?
         .Remove => remove_deb(root, project)?
-        .PairApply { base, dependent } => {
-            if input_digest("$cwd/deb/${project.packages[0].archive}")? != base ||
-                input_digest("$cwd/deb/${project.packages[1].archive}")? != dependent {
-                return "digest_mismatch"
-            }
-            for pkg in project.packages {
-                if !archive_matches(cwd, pkg) { return "incomplete" }
-            }
-            converge_pair(root, cwd, project, false)?
-        }
-        .PairRemove => converge_pair(root, cwd, project, true)?
+        .PairApply { base, dependent } => converge_pair(root, cwd, project, .Apply(base.clone(), dependent.clone()))?
+        .PairRemove => converge_pair(root, cwd, project, .Remove)?
     }
 }
 

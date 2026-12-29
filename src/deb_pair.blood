@@ -7,25 +7,58 @@ priv fn observe_pair(root: str, project: DebManifest) -> PairState needs { std.s
     package_pair(project, query, payload_state(root, project, 0)?, payload_state(root, project, 1)?)
 }
 
-fn converge_pair(root: str, cwd: str, project: DebManifest, remove: bool) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { std.sys.IoError, std.os.Errno } {
-    let state = observe_pair(root, project)?
+enum PairAction { Apply(str, str), Remove }
+
+fn converge_pair(root: str, cwd: str, project: DebManifest, action: PairAction) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let base = project.packages[0]
     let dependent = project.packages[1]
+    let first = "$cwd/deb/.install.deb"
+    let second = "$cwd/deb/.dependent.deb"
+    let remove = action is .Remove
+    let state = observe_pair(root, project)?
+    if action is .Apply(a, b) {
+        let source = "$cwd/deb/${base.archive}"
+        let addon = "$cwd/deb/${dependent.archive}"
+        let left = read_input(source)?
+        let right = read_input(addon)?
+        if digest(left.view_of()) != a || digest(right.view_of()) != b { return "digest_mismatch" }
+        if !archive_matches(cwd, base) || !archive_matches(cwd, dependent) { return "incomplete" }
+        if state == .Empty || state == .Base {
+            stage_archive(first, left.view_of())?
+            stage_archive(second, right.view_of()) catch {
+                e => { std.sys.Fs.remove(first)?; fail e }
+            }
+            // Recheck the base after staging the dependent, even on resume.
+            for (copy, original, key) in [(first.clone(), source, a.clone()), (second.clone(), addon, b.clone())] {
+                if archive_refusal(copy, original, key) is .Some(reason) {
+                    std.sys.Fs.remove(second)?
+                    std.sys.Fs.remove(first)?
+                    return reason.clone()
+                }
+            }
+        }
+    }
     for i in 0u64..2 {
         let (ok, expected) = match pair_step(state, remove) {
             .Current => return "current"
             .Drift => return "drift"
             .Incomplete => return "incomplete"
-            .InstallBase => (dpkg_change(root, .Install, "$cwd/deb/${base.archive}"), PairState.Base)
-            .InstallDependent => (dpkg_change(root, .Install, "$cwd/deb/${dependent.archive}"), PairState.Both)
+            .InstallBase => (dpkg_change(root, .Install, first), PairState.Base)
+            .InstallDependent => (dpkg_change(root, .Install, second), PairState.Both)
             .PurgeDependent => (dpkg_change(root, .Purge, dependent.name), PairState.Base)
             .PurgeBase => (dpkg_change(root, .Purge, base.name), PairState.Empty)
         }
         if !ok { return "incomplete" }
         state = observe_pair(root, project)?
         if state != expected { return "incomplete" }
-        if pair_step(state, remove) == .Current { return "applied" }
+        if pair_step(state, remove) == .Current {
+            if !remove {
+                std.sys.Fs.remove(second)?
+                std.sys.Fs.remove(first)?
+            }
+            return "applied"
+        }
     }
     "incomplete"
 }

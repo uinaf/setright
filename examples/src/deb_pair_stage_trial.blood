@@ -1,0 +1,115 @@
+namespace example
+
+priv struct PairInputs { key: str, first: str, second: str, addon: str }
+
+priv fn pair_stage_refusal(inputs: PairInputs, target: str, state: StageState, snapshot: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let changed = if target == "base" { "deb/v1.deb" } else { "deb/addon.deb" }
+    let reply = capture("../deb-stage-lab",
+        [inputs.key.clone(), inputs.first.clone(), inputs.addon.clone(), target.clone()], "changed $target")?
+    expect(reply == "digest_mismatch\n", "$target input reached installation: $reply")?
+    expect(link_missing("deb/.install.deb")? && link_missing("deb/.dependent.deb")?,
+        "$target refusal left a staging copy")?
+    expect(std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(changed)?)) == inputs.second &&
+        link_missing("deb/v2.deb")?, "$target handoff not observed")?
+    expect(stage_disk(state)? == snapshot,
+        "$target refusal changed the private tree or system status")?
+    std.sys.Stdio.write_out("$state: changed $target refused; private tree and system status unchanged\n")?
+    for name in ["v1.deb", "v2.deb", "addon.deb"] {
+        let _ = capture("/usr/bin/cp", [".lab/$name", "deb/$name"], "restore $name")?
+    }
+}
+
+priv fn pair_stage_prefix(root: str, archive: str) needs { std.sys.Process }
+    fails { std.sys.IoError, Failed } {
+    let cmd = std.sys.command("/usr/bin/dpkg")
+    cmd.args = ["--root=$root", "--admindir=$root/var/lib/dpkg", "--log=$root/var/log/dpkg.log",
+        "--force-not-root", "--install", archive.clone()]
+    cmd.env = .Some(["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "LANG=C", "TMPDIR=$root/tmp"])
+    cmd.timeout_ns = 8_000_000_000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(out.spawn is .None && out.status == .Code(0) && !out.timed_out &&
+        !out.truncated && out.stderr.len() == 0,
+        "base prefix: ${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr_bytes=${out.stderr.len()}")?
+}
+
+priv fn pair_stage_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown uid" } }
+    expect(std.os.linux() && uid != 0 && std.sys.Fs.resolve(".")? == "/trial/.lab/deb-pair-stage",
+        "expected unprivileged workspace fixture")?
+    std.sys.Fs.create_dir_mode(".lab", 448)?
+    std.sys.Fs.create_dir_mode("deb", 448)?
+    let first = deb_archive("1")?
+    let second = deb_archive("2")?
+    let addon = addon_archive()?
+    expect(first != second && addon != first && addon != second, "expected distinct archives")?
+    for name in ["v1.deb", "addon.deb"] {
+        let _ = capture("/usr/bin/cp", [".lab/$name", "deb/$name"], "stage $name")?
+    }
+    let manifest = example_packages(true)
+    std.sys.write_text("deb/packages.json", manifest)?
+    let key = std.enc.hex_str(std.crypto.sha256(manifest))
+    let runner = "../deb-runner"
+    let apply: Vec<str> = [key.clone(), "pair-apply", first.clone(), addon.clone()]
+    let remove: Vec<str> = [key.clone(), "pair-remove"]
+    expect(capture(runner, [key.clone(), "pair-setup"], "setup")? == "installed\n", "private setup failed")?
+    let _ = capture("/usr/bin/cp", [".lab/v2.deb", "deb/v2.deb"], "stage v2.deb")?
+    let inputs = PairInputs { key: move key, first: move first, second: move second, addon: move addon }
+    let empty = stage_disk(.Empty)?
+    for target in ["base", "dependent"] {
+        pair_stage_refusal(inputs, target, .Empty, empty)?
+    }
+
+    expect(capture(runner, apply, "full install")? == "applied\n", "full pair install failed")?
+    let both = stage_disk(.Both)?
+    expect(both.split("\n")[0] == empty.split("\n")[0] && link_missing("deb/.install.deb")? &&
+        link_missing("deb/.dependent.deb")?, "system status changed or stage remains")?
+    expect(capture(runner, apply, "repeat")? == "current\n" && stage_disk(.Both)? == both,
+        "repeat changed installed pair")?
+    expect(capture(runner, remove, "remove")? == "applied\n", "pair removal failed")?
+    let cleared = stage_disk(.Empty)?
+    expect(capture(runner, remove, "repeat remove")? == "current\n" && stage_disk(.Empty)? == cleared,
+        "repeat removal changed private tree")?
+    expect(cleared.split("\n")[0] == empty.split("\n")[0], "removal changed system status")?
+
+    let root = std.sys.Fs.resolve("deb/root")?
+    let cwd = std.sys.Fs.resolve(".")?
+    pair_stage_prefix(root, "$cwd/deb/v1.deb")?
+    let base = stage_disk(.Base)?
+    let demo = "deb/root/usr/share/setright-demo/version"
+    let saved = std.sys.Fs.lstat(demo)?
+    expect(base.split("\n")[0] == empty.split("\n")[0], "prefix changed system status")?
+    for target in ["base", "dependent"] {
+        pair_stage_refusal(inputs, target, .Base, base)?
+    }
+    expect(capture(runner, apply, "complete pair")? == "applied\n", "base completion failed")?
+    let completed = stage_disk(.Both)?
+    expect(std.sys.Fs.lstat(demo)? == saved, "completion rewrote the verified base")?
+    expect(completed.split("\n")[0] == empty.split("\n")[0] && link_missing("deb/.install.deb")? &&
+        link_missing("deb/.dependent.deb")?, "system status changed or stage remains")?
+    expect(capture(runner, apply, "repeat completion")? == "current\n" &&
+        stage_disk(.Both)? == completed, "repeat changed completed pair")?
+    std.sys.Stdio.write_out("Pair installed, removed and completed without rewriting the base; repeats unchanged\n")?
+    for path in ["deb/.install.deb", "deb/.dependent.deb"] {
+        std.sys.Fs.rename(".lab/v2.deb", path)?
+        let copy = std.sys.Fs.lstat(path)?
+        for request in [apply.clone(), remove.clone()] {
+            expect(capture(runner, request, "pending pair copy")? == "incomplete\n" &&
+                stage_disk(.Both)? == completed && std.sys.Fs.lstat(path)? == copy &&
+                std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(path)?)) == inputs.second,
+                "pending $path or installed pair changed")?
+        }
+        std.sys.Fs.rename(path, ".lab/v2.deb")?
+    }
+    std.sys.Stdio.write_out("Either pending copy blocked apply and removal; installed pair preserved\n")?
+}
+
+pub fn deb_pair_stage_trial.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        pair_stage_trial() catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}
