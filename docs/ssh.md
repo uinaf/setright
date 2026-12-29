@@ -424,7 +424,13 @@ The [pair trial](../examples/src/deb_pair_lab.blood) uses a fresh `node3`.
 ```
 
 Use the digests of `.lab/v1.deb` and `.lab/addon.deb` in that order.
-Apply checks both archives before installing the demo, then the add-on.
+Apply stages both archives before installing the demo, then the add-on.
+It checks `deb/.install.deb` and `deb/.dependent.deb` against the approved
+digests and rechecks both sources after writing the second copy. A changed
+source stops installation and discards the unused copies. An unconfirmed
+installation retains both copies for review. The [offline pair trial](../examples/src/deb_pair_stage_trial.blood)
+changes each input in turn, starting with an empty database and again
+with only the demo installed. Both cases must preserve the starting state.
 Removal purges the add-on first. Each step checks the entire private package
 list and both payloads. A verified demo alone lets either command finish
 its remaining step. Keep unfinished installations for review. Setup marks

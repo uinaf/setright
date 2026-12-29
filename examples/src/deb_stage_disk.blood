@@ -13,13 +13,31 @@ priv fn stage_read(program: str, args: Vec<str>) -> str needs { std.sys.Process 
     std.text.from_utf8(out.stdout)?
 }
 
-fn stage_disk(installed: bool) -> str needs { std.sys.Fs, std.sys.Process }
+priv fn stage_packages(installed: bool, addon: bool, database: str, demo: Option<str>, extra: Option<str>)
+    fails { Failed } {
+    expect(!addon || installed, "addon requires the base package")?
+    let base = "setright-demo install ok installed 1 all:\n"
+    let expected = if addon {
+        "setright-addon install ok installed 1 all:setright-demo (= 1)\n$base"
+    } else if installed { base.clone() } else { "" }
+    expect(database == expected, "unexpected private package state or dependency")?
+    expect(if installed { demo == .Some("1\n") } else { demo is .None }, "unexpected demo payload")?
+    expect(if addon { extra == .Some("1\n") } else { extra is .None }, "unexpected addon payload")?
+}
+
+@derive(Copy, Eq, std.Show)
+enum StageState { Empty, Base, Both }
+
+fn stage_disk(state: StageState) -> str needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, Failed } {
+    let installed = state != .Empty
+    let addon = state == .Both
     let uid = stage_read("/usr/bin/id", ["-u"])?
     expect(uid != "0\n", "package witness requires an unprivileged user")?
     let root = "deb/root"
     let db = "$root/var/lib/dpkg"
-    let file = "$root/usr/share/setright-demo/version"
+    let demo_file = "$root/usr/share/setright-demo/version"
+    let addon_file = "$root/usr/share/setright-addon/version"
     expect(std.sys.Fs.lstat("deb")?.kind == .Dir, "expected private deb directory")?
     // Ignore access times: the witness itself reads every regular file, including dpkg.log.
     let tree = stage_read("/usr/bin/find", [root, "-printf", "%p %y %U %G %m %n %s %D:%i %T@ %C@\\n"])?
@@ -27,14 +45,16 @@ fn stage_disk(installed: bool) -> str needs { std.sys.Fs, std.sys.Process }
     records.sort()
     let files: Vec<str> = []
     let status = false
-    let present = false
+    let demo: Option<str> = .None
+    let extra: Option<str> = .None
     for line in records {
         if line == "" { continue }
         let fields = std.text.split(line, " ")
         expect(fields.len() == 10 && "${fields[2]}\n" == uid, "unexpected private entry: $line")?
         expect(!fields[0].starts_with("$db/updates/"), "pending private dpkg update")?
+        let payload = fields[0] == demo_file || fields[0] == addon_file
         if fields[1] == "d" {
-            expect(fields[0] != file, "package payload is a directory")?
+            expect(!payload, "package payload is a directory")?
             continue
         }
         expect(fields[1] == "f" && fields[5] == "1", "unexpected private file: $line")?
@@ -42,19 +62,40 @@ fn stage_disk(installed: bool) -> str needs { std.sys.Fs, std.sys.Process }
             status = true
             expect(installed || fields[6] == "0", "expected empty private status")?
         }
-        if fields[0] == file {
-            present = true
+        if payload {
             expect(fields[4] == "644" || fields[4] == "600", "unexpected package payload mode")?
+            if fields[0] == demo_file {
+                demo = .Some(stage_read("/usr/bin/cat", [demo_file.clone()])?)
+            } else {
+                extra = .Some(stage_read("/usr/bin/cat", [addon_file.clone()])?)
+            }
         }
         files.push(fields[0].clone())
     }
-    expect(status && present == installed, "missing private status or unexpected payload presence")?
-    let format = "--showformat=$${Package} $${Status} $${Version} $${Architecture}\\n"
+    expect(status, "missing private status")?
+    let format = "--showformat=$${Package} $${Status} $${Version} $${Architecture}:$${Depends}\\n"
     let admin = std.sys.Fs.resolve(db)?
     let database = stage_read("/usr/bin/dpkg-query", ["--admindir=$admin", "-W", format])?
-    let payload = if present { stage_read("/usr/bin/cat", [file])? } else { "" }
-    deb_bytes("stage", if installed { DebState.First } else { DebState.Absent }, database, payload)?
+    stage_packages(installed, addon, database, demo, extra)?
     let contents = stage_read("/usr/bin/sha256sum", files)?
     let system = stage_read("/usr/bin/sha256sum", ["/var/lib/dpkg/status"])?
     "$system${std.json.encode(records)}\n$contents"
+}
+
+test "stage witness checks both payloads and the exact dependency" {
+    let base = "setright-demo install ok installed 1 all:\n"
+    let both = "setright-addon install ok installed 1 all:setright-demo (= 1)\n$base"
+    let wrong = "setright-addon install ok installed 1 all:setright-demo (>= 1)\n$base"
+    stage_packages(false, false, "", .None, .None)?
+    stage_packages(true, false, base, .Some("1\n"), .None)?
+    stage_packages(true, true, both, .Some("1\n"), .Some("1\n"))?
+    assert (try stage_packages(false, false, "", .Some(""), .None)) is .Err(_)
+    assert (try stage_packages(true, false, base, .Some("1\n"), .Some(""))) is .Err(_)
+    assert (try stage_packages(false, true, both, .None, .Some("1\n"))) is .Err(_)
+    assert (try stage_packages(true, true, wrong, .Some("1\n"), .Some("1\n"))) is .Err(_)
+    assert (try stage_packages(true, true, base, .Some("1\n"), .Some("1\n"))) is .Err(_)
+    assert (try stage_packages(true, true, both, .None, .Some("1\n"))) is .Err(_)
+    assert (try stage_packages(true, true, both, .Some("1\n"), .None)) is .Err(_)
+    assert (try stage_packages(true, true, both, .Some("2\n"), .Some("1\n"))) is .Err(_)
+    assert (try stage_packages(true, true, both, .Some("1\n"), .Some("2\n"))) is .Err(_)
 }
