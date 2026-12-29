@@ -290,18 +290,19 @@ checking the new program's output. The other user checks its own workspace
 before and after each repair. The workflow removes both users and homes
 before discarding the container. The operating system enforces the boundary.
 
-## Deploy three services inside a fresh Debian guest
+## Deploy four services inside a fresh Debian guest
 
 Run this trial only through [Debian workspace](../.github/workflows/workspace.yml)
 on a GitHub-hosted KVM runner. Never run the helper on your workstation.
-The [image](../.github/deploy/Dockerfile) stages three locally built, script-free
+The [image](../.github/deploy/Dockerfile) stages four locally built, script-free
 archives and their digests. The guest boots without a network adapter or host
 mounts. It has its own package database and system manager.
 
 The [coordinator](../examples/src/deploy_lab.blood) runs the same `deploy-plan`
 as `srguest` for the [color service](../.github/deploy/demo.json),
-`srqueue` for the [queue](../.github/deploy/queue.json) and `srstatus` for
-the [status service](../.github/deploy/status.json). Each operator grant
+`srqueue` for the [queue](../.github/deploy/queue.json), `srstatus` for
+the [status service](../.github/deploy/status.json) and `srparcel` for
+the [parcel service](../.github/deploy/parcel.json). Each operator grant
 maps a logical slot to a package, account and allowed configuration lines.
 Each line must have a distinct expected live response. The queue answers a
 four-job admission request using its loaded worker count.
@@ -311,7 +312,14 @@ The operator prepares its root-owned directory. A separate [probe](../examples/s
 reads a bounded reply on guest loopback port 18731 and checks the reported
 PID against systemd. The service takes no arguments. Its grant requires
 a restart when the loaded mode changes. Review that interruption before
-approving activation. The other services use `read` and reload in place.
+approving activation. The color and queue services use `read` and reload in place.
+
+The [parcel service](../examples/src/deploy_parcel.blood) reads
+`/etc/sr-parcel/settings.ini` at startup. Like the status service, it needs
+a restart to pick up a new value. Its built-in `read` asks the running
+process for the price of three units. The witness also requests a five-unit
+quote that isn't listed in the grant. Both prices must reflect the loaded
+rate even when the file already contains the next rate.
 
 Only the coordinator invokes `deploy-helper` as root. It approves
 `publish` and `activate` separately. The helper locks the operator directory,
@@ -331,6 +339,9 @@ file means stop for review on that slot. Never retry an uncertain operation blin
 | Review the failure and approve `repair demo green` | The helper restores green on disk. The same process still serves green, the reload count stays at two and both peers stay unchanged |
 | Publish blue and approve reload, then publish red and approve reload | The same process now serves blue. It acknowledges red again but keeps serving blue |
 | Request `repair demo blue` | The first repair approval is stale. A new approval restores blue on disk. Both histories survive, with four reloads in total |
+| Install the parcel service, then approve start | The installation approval cannot start the service. After start, UID 1503 quotes 21 and 35 cents at rate 7 |
+| Publish `rate=11` | The old process still quotes 21 and 35. Neither the status restart approval nor the parcel publication approval can restart it |
+| Approve the parcel restart | A new PID and invocation quote 33 and 55 cents. Replaying the restart approval is stale. Fresh plans report current and the three peers stay unchanged |
 
 Only the color grant permits repair. After a completed reload the helper
 records `failed-reload` only if the full observation stayed unchanged.
@@ -346,7 +357,9 @@ without a fingerprint still require review before any new change.
 
 Inspect the `deploy-debian12` artifact for the coordinator transcript
 (`guest.log`), separate boot console (`serial.log`), package log,
-configurations, units and both sets of repair records. The [witness](../examples/src/deploy_witness.blood)
+configurations, units and both sets of repair records. After shutdown the
+workflow compares the planner and helper on disk with the original builds.
+The [witness](../examples/src/deploy_witness.blood)
 checks the process executable and requests its in-memory value. The guest
 disk is discarded after evidence collection. This one-writer example
 assumes stable, disjoint operator inputs. All packages follow the same

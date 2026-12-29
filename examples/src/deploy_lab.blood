@@ -1,19 +1,23 @@
 namespace example
 
 @derive(Copy)
-priv enum DeployPhase { Publish, Activate, Repair, QueuePublish, QueueActivate, StatusPublish, StatusActivate }
+priv enum DeployPhase {
+    Publish, Activate, Repair, QueuePublish, QueueActivate, StatusPublish, StatusActivate,
+    ParcelPublish, ParcelActivate
+}
 
 priv fn deploy_trial_call(step: DeployPhase, value: str, result: str, action: str = "", key: Option<str> = .None)
     -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
     let phase = match step {
-        .Publish | .QueuePublish | .StatusPublish => "publish"
-        .Activate | .QueueActivate | .StatusActivate => "activate"
+        .Publish | .QueuePublish | .StatusPublish | .ParcelPublish => "publish"
+        .Activate | .QueueActivate | .StatusActivate | .ParcelActivate => "activate"
         .Repair => "repair"
     }
     let (slot, user) = match step {
         .Publish | .Activate | .Repair => ("demo", "srguest")
         .QueuePublish | .QueueActivate => ("queue", "srqueue")
         .StatusPublish | .StatusActivate => ("status", "srstatus")
+        .ParcelPublish | .ParcelActivate => ("parcel", "srparcel")
     }
     let raw = if key is .Some(approval) {
         deploy_run("/trial/deploy-helper", [phase.clone(), slot.clone(), value.clone(), "--plan", approval.clone()])?
@@ -37,7 +41,7 @@ priv fn deploy_trial_call(step: DeployPhase, value: str, result: str, action: st
     reply.fingerprint.clone()
 }
 
-priv fn status_trial(foreign: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+priv fn status_trial(foreign: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     let initial = "mode=normal"
     let change = "mode=maintenance"
@@ -56,7 +60,7 @@ priv fn status_trial(foreign: str) -> str needs { std.sys.Fs, std.sys.Process, s
     let _ = deploy_trial_call(.StatusActivate, change, "stale_plan", "", .Some(foreign.clone()))?
     expect(status_witness("maintenance", "ready")? == waiting &&
         deployment_property("sr-status", "InvocationID")? == instance, "early restart")?
-    let _ = deploy_trial_call(.StatusActivate, change, "verified", "restart", .Some(restart))?
+    let _ = deploy_trial_call(.StatusActivate, change, "verified", "restart", .Some(restart.clone()))?
     let draining = status_witness("maintenance", "draining")?
     expect(deployment_property("sr-status", "MainPID")? != pid &&
         deployment_property("sr-status", "InvocationID")? != instance, "unchanged status process")?
@@ -72,7 +76,46 @@ priv fn status_trial(foreign: str) -> str needs { std.sys.Fs, std.sys.Process, s
     let _ = deploy_trial_call(.StatusActivate, change, "current")?
     expect(status_witness("maintenance", "draining")? == draining, "status repeat changed service")?
     std.sys.Stdio.write_out("maintenance $draining\n")?
-    move draining
+    (move draining, move restart)
+}
+
+priv fn parcel_trial(foreign_restart: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let initial = "rate=7"
+    let change = "rate=11"
+    let install = deploy_trial_call(.ParcelPublish, initial, "change_required", "install")?
+    let _ = deploy_trial_call(.ParcelPublish, initial, "verified", "install", .Some(install.clone()))?
+    let start = deploy_trial_call(.ParcelActivate, initial, "change_required", "start")?
+    let _ = deploy_trial_call(.ParcelActivate, initial, "stale_plan", "", .Some(install))?
+    expect(deployment_property("sr-parcel", "ActiveState")? == "inactive\n" &&
+        link_missing("parcel/pending")?, "publication started parcel")?
+    let _ = deploy_trial_call(.ParcelActivate, initial, "verified", "start", .Some(start))?
+    let original = parcel_witness(7, 7)?
+    std.sys.Stdio.write_out("parcel-started $original\n")?
+    let pid = deployment_property("sr-parcel", "MainPID")?
+    let instance = deployment_property("sr-parcel", "InvocationID")?
+    let edit = deploy_trial_call(.ParcelPublish, change, "change_required", "configure")?
+    let _ = deploy_trial_call(.ParcelPublish, change, "verified", "configure", .Some(edit.clone()))?
+    let waiting = parcel_witness(11, 7)?
+    expect(deployment_property("sr-parcel", "MainPID")? == pid &&
+        deployment_property("sr-parcel", "InvocationID")? == instance, "publication replaced parcel")?
+    std.sys.Stdio.write_out("parcel-waiting $waiting\n")?
+    reject_unloaded_quote()?
+    std.sys.Stdio.write_out("parcel rejected unloaded five-unit price\n")?
+    let restart = deploy_trial_call(.ParcelActivate, change, "change_required", "restart")?
+    for key in [foreign_restart.clone(), move edit] {
+        let _ = deploy_trial_call(.ParcelActivate, change, "stale_plan", "", .Some(key.clone()))?
+        expect(parcel_witness(11, 7)? == waiting, "stale approval changed parcel")?
+    }
+    let _ = deploy_trial_call(.ParcelActivate, change, "verified", "restart", .Some(restart.clone()))?
+    let revised = parcel_witness(11, 11)?
+    expect(deployment_property("sr-parcel", "MainPID")? != pid &&
+        deployment_property("sr-parcel", "InvocationID")? != instance, "unchanged parcel process")?
+    let _ = deploy_trial_call(.ParcelActivate, change, "stale_plan", "", .Some(restart))?
+    let _ = deploy_trial_call(.ParcelPublish, change, "current")?
+    let _ = deploy_trial_call(.ParcelActivate, change, "current")?
+    expect(parcel_witness(11, 11)? == revised, "repeat changed parcel")?
+    std.sys.Stdio.write_out("parcel-restarted $revised\n")?
 }
 
 priv fn check_history(key: str, snapshot: str, repair: str)
@@ -178,7 +221,7 @@ priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.o
     let large = queue_witness(5)?
     std.sys.Stdio.write_out("queue-five $large\n")?
     expect(deployment_witness("green", "green")? == green, "queue update changed demo")?
-    let draining = status_trial(reload)?
+    let (draining, status_restart) = status_trial(reload)?
     expect(deployment_witness("green", "green")? == green && queue_witness(5)? == large,
         "status deployment changed peers")?
     let change = deploy_trial_call(.Publish, "red", "change_required", "configure")?
@@ -244,7 +287,11 @@ priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.o
     expect(queue_witness(5)? == large && link_missing("queue/pending")?, "blue repair affected queue")?
     expect(status_witness("maintenance", "draining")? == draining && link_missing("status/pending")?,
         "blue repair affected status")?
-    std.sys.Stdio.write_out("restored-blue $second\nsetright-deploy verified\n")?
+    std.sys.Stdio.write_out("restored-blue $second\n")?
+    parcel_trial(status_restart)?
+    expect(deployment_witness("blue", "blue")? == second && queue_witness(5)? == large &&
+        status_witness("maintenance", "draining")? == draining, "parcel deployment changed peers")?
+    std.sys.Stdio.write_out("setright-deploy verified\n")?
 }
 
 pub fn deploy_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
