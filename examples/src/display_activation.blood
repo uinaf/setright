@@ -1,7 +1,7 @@
 namespace example
 
 @derive(Copy, Eq)
-priv enum DisplayMode { Normal, Skip, Lost }
+priv enum DisplayMode { Normal, Skip, Lost, Successive }
 
 @derive(std.Json)
 priv struct DisplayStep {
@@ -259,6 +259,102 @@ priv fn display_stage(root: str, mode: DisplayMode, instance: str, cli: bool)
         "display changed on repeat")?
 }
 
+priv fn display_successive(root: str, instance: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ActivationTarget }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let old_state = "frame=wide;accent=teal"
+    let new_state = "frame=wide;accent=amber"
+
+    let before = ActivationTarget.observe()?
+    expect(before.application == "display" && before.instance == instance &&
+        before.loaded == old_state && before.desired == old_state && before.attempts == 0,
+        "unexpected initial display view")?
+    let stale = reload_key(before)
+    let ini_stat = std.sys.Fs.lstat("$root/app/display.ini")?
+    let palette_stat = std.sys.Fs.lstat("$root/app/palette.txt")?
+
+    display_palette(root, display_amber_palette())?
+    let publication = display_plan(root, "display change", true)?
+    display_apply(root, "display change", publication, true)?
+    expect(std.sys.Fs.lstat("$root/app/display.ini")? == ini_stat &&
+        std.sys.Fs.lstat("$root/app/palette.txt")? != palette_stat,
+        "expected exactly one changed file")?
+    expect(display_call(root, "read")? == old_state && display_attempts(root)? == 0,
+        "display changed before approval")?
+    let first = ActivationTarget.observe()?
+    expect(first.application == "display" && first.instance == instance &&
+        first.published != before.published && first.loaded == old_state &&
+        first.desired == new_state && first.attempts == 0,
+        "unexpected published display view")?
+
+    let foreign_app = first.clone()
+    foreign_app.application = "kiosk"
+    let foreign_peer = first.clone()
+    foreign_peer.instance = "foreign-display"
+    for key in [publication.clone(), stale, reload_key(foreign_app), reload_key(foreign_peer)] {
+        expect(activate(key)? == .Refused, "accepted unrelated approval")?
+        expect(ActivationTarget.observe()? == first, "refusal changed display view")?
+        expect(display_call(root, "read")? == old_state && display_attempts(root)? == 0,
+            "refusal changed served state")?
+    }
+
+    let first_approval = reload_key(first)
+    reload_journey("display", "normal", first.clone(), publication.clone(),
+        reload_key(foreign_app))?
+    let after_first = ActivationTarget.observe()?
+    expect(after_first.application == "display" && after_first.instance == instance &&
+        after_first.published == first.published && after_first.desired == new_state &&
+        after_first.loaded == new_state && after_first.attempts == 1,
+        "unexpected display after first reload")?
+    expect(std.sys.Fs.lstat("$root/app/display.ini")? == ini_stat &&
+        display_call(root, "read")? == new_state && display_attempts(root)? == 1,
+        "first reload changed ini or failed to serve")?
+
+    let palette_after_first = std.sys.Fs.lstat("$root/app/palette.txt")?
+    display_palette(root, display_teal_palette())?
+    let second_publication = display_plan(root, "display second change", true)?
+    display_apply(root, "display second change", second_publication, true)?
+    expect(std.sys.Fs.lstat("$root/app/display.ini")? == ini_stat &&
+        std.sys.Fs.lstat("$root/app/palette.txt")? != palette_after_first,
+        "expected exactly one changed file for second revision")?
+    expect(display_call(root, "read")? == new_state && display_attempts(root)? == 1,
+        "second publication changed served state")?
+    let second = ActivationTarget.observe()?
+    expect(second.application == "display" && second.instance == instance &&
+        second.published != first.published && second.loaded == new_state &&
+        second.desired == old_state && second.attempts == 1,
+        "unexpected second published display view")?
+
+    let second_foreign_app = second.clone()
+    second_foreign_app.application = "kiosk"
+    let second_foreign_peer = second.clone()
+    second_foreign_peer.instance = "foreign-display"
+    for key in [second_publication.clone(), first_approval.clone(), reload_key(second_foreign_app),
+        reload_key(second_foreign_peer)] {
+        expect(activate(key)? == .Refused, "accepted unrelated second approval")?
+        expect(ActivationTarget.observe()? == second, "refusal changed second display view")?
+        expect(display_call(root, "read")? == new_state && display_attempts(root)? == 1 &&
+            std.sys.Fs.lstat("$root/app/display.ini")? == ini_stat,
+            "second refusal changed served state")?
+    }
+
+    second_journey("display", first.clone(), second.clone(), second_publication.clone())?
+
+    let after_second = ActivationTarget.observe()?
+    expect(after_second.application == "display" && after_second.instance == instance &&
+        after_second.published == second.published && after_second.desired == old_state &&
+        after_second.loaded == old_state && after_second.attempts == 2,
+        "unexpected display after second reload")?
+    expect(std.sys.Fs.lstat("$root/app/display.ini")? == ini_stat &&
+        display_call(root, "read")? == old_state && display_attempts(root)? == 2,
+        "second reload changed ini or failed to serve")?
+    expect(activate(first_approval)? == .Refused && activate(reload_key(second))? == .Refused,
+        "reused earlier approval after second revision")?
+    expect(activate(reload_key(after_second))? == .Current, "repeat second activation")?
+    expect(display_call(root, "read")? == old_state && display_attempts(root)? == 2,
+        "display changed on second repeat")?
+}
+
 priv fn display_trial(root: str, mode: DisplayMode, cli: bool)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
@@ -271,7 +367,11 @@ priv fn display_trial(root: str, mode: DisplayMode, cli: bool)
     display_ready(mut child)?
     let instance = display_message("$root/state/instance")?
     provide { DisplayTarget(root.clone(), instance.clone(), !cli && mode == .Lost) } {
-        display_stage(root, mode, instance, cli)?
+        if mode == .Successive {
+            display_successive(root, instance)?
+        } else {
+            display_stage(root, mode, instance, cli)?
+        }
     }
     expect(display_call(root, "stop")? == "ok", "display stop")?
     expect(child.wait_within(2_000_000_000)? == .Some(.Code(0)), "display exit")?
@@ -283,12 +383,15 @@ pub fn display_activation.main() fails { std.sys.IoError, std.os.Errno, std.Malf
     provide { std.sys.Host, std.os.Libc } {
         let args = std.os.args()
         let cli = args.len() == 2 && args[1] == "--cli"
-        expect((args.len() == 1 || cli) && (args[0] == "normal" || args[0] == "skip" || args[0] == "lost"),
-            "display-activation normal|skip|lost [--cli]")?
+        let successive = cli && args[0] == "successive"
+        expect((args.len() == 1 || cli) && (args[0] == "normal" || args[0] == "skip" ||
+            args[0] == "lost" || successive),
+            "display-activation normal|skip|lost [--cli] | successive --cli")?
         let mode: DisplayMode = match args[0] {
             "normal" => .Normal
             "skip" => .Skip
-            _ => .Lost
+            "lost" => .Lost
+            _ => .Successive
         }
         let root = if cli { "display" } else { ".lab/display-${std.sys.Process.pid()}-${std.sys.Clock.now()}" }
         std.sys.Stdio.eprintln("display evidence on failure: $root")
@@ -301,8 +404,10 @@ pub fn display_activation.main() fails { std.sys.IoError, std.os.Errno, std.Malf
                 .Normal => "display served old until approval, then new; repeat current"
                 .Skip => "false acknowledgement rejected; still serving old"
                 .Lost => "lost activation reconstructed current; stale refused"
+                .Successive => "display CLI successive verified"
             }
         }
-        std.sys.Stdio.write_out("$result; reloads=1; child exited; evidence removed\n")?
+        let reloads = if mode == .Successive { 2 } else { 1 }
+        std.sys.Stdio.write_out("$result; reloads=$reloads; child exited; evidence removed\n")?
     }
 }
