@@ -1,0 +1,115 @@
+namespace example
+
+priv fn study_expect(reply: ObservedReload, app: str, result: str, cause: str, next: str,
+    loaded: str, desired: str, instance: str, attempts: u64, planned: bool, label: str)
+    fails { Failed } {
+    let fingerprint_ok = if planned { reply.fingerprint is .Some(_) } else { reply.fingerprint is .None }
+    expect(reply.version == 1 && reply.application == app && reply.result == result &&
+        reply.cause == cause && reply.next == next && reply.loaded == loaded &&
+        reply.desired == desired && reply.instance == instance && reply.attempts == attempts &&
+        reply.help == "" && fingerprint_ok, "$label: unexpected reload reply")?
+}
+
+priv fn study_call(args: Vec<str>, label: str) -> ObservedReload
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command("./reload")
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0,
+        "$label: reload transport status=${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr=${out.stderr.len()}")?
+    let raw = std.text.from_utf8(out.stdout)?
+    let decoded: Option<ObservedReload> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Failed { reason: "$label: invalid reload reply" } }
+    expect(raw == "${std.json.encode(reply)}\n", "$label: expected one JSON line")?
+    move reply
+}
+
+priv fn study_empty(args: Vec<str>, label: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command("./reload")
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0,
+        "$label: reload transport status=${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr=${out.stderr.len()}")?
+    expect(out.stdout.len() == 0, "$label: apply reply was visible")?
+}
+
+priv fn study_retry_rejected(args: Vec<str>, label: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command("./reload")
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(!out.timed_out && !out.truncated,
+        "$label: retry transport timeout=${out.timed_out} truncated=${out.truncated}")?
+    if out.status != .Code(1) {
+        fail Failed { reason: "$label: retry status ${out.status}, expected exit 1" }
+    }
+    fail Failed { reason: "$label: rejected stale approval with exit 1" }
+}
+
+priv fn study_run(retry: bool)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let app = "display"
+    let teal = "frame=wide;accent=teal"
+    let amber = "frame=wide;accent=amber"
+
+    let first = study_call(["inspect", app.clone()], "inspect first revision")?
+    let instance = first.instance.clone()
+    expect(!instance.is_empty(), "inspect first revision: empty instance")?
+    study_expect(first, app, "change_required", "none", "plan", teal.clone(), amber.clone(),
+        instance.clone(), 0, false, "inspect first revision")?
+
+    let plan = study_call(["plan", app.clone()], "plan first revision")?
+    study_expect(plan, app, "change_required", "none", "apply", teal.clone(), amber.clone(),
+        instance.clone(), 0, true, "plan first revision")?
+    let approval = reload_key_of(plan, "plan first revision")?
+
+    let applied = study_call(["apply", app.clone(), "--plan", approval.clone()], "apply first revision")?
+    study_expect(applied, app, "verified", "none", "done", amber.clone(), amber.clone(),
+        instance.clone(), 1, false, "apply first revision")?
+
+    let drift = study_call(["inspect", app.clone()], "inspect second revision")?
+    study_expect(drift, app, "change_required", "none", "plan", amber.clone(), teal.clone(),
+        instance.clone(), 1, false, "inspect second revision")?
+
+    let second = study_call(["plan", app.clone()], "plan second revision")?
+    study_expect(second, app, "change_required", "none", "apply", amber.clone(), teal.clone(),
+        instance.clone(), 1, true, "plan second revision")?
+    let second_approval = reload_key_of(second, "plan second revision")?
+    expect(second_approval != approval, "second plan reused first approval")?
+
+    study_empty(["apply", app.clone(), "--plan", second_approval.clone()], "apply second revision")?
+    if retry {
+        study_retry_rejected(["apply", app.clone(), "--plan", second_approval.clone()],
+            "retry second revision")?
+    }
+
+    let current = study_call(["inspect", app.clone()], "inspect verified second revision")?
+    study_expect(current, app, "current", "none", "done", teal.clone(), teal.clone(),
+        instance.clone(), 2, false, "inspect verified second revision")?
+
+    let missing = study_call(["plan", app.clone()], "plan missing second evidence")?
+    study_expect(missing, app, "incomplete", "mismatch", "review", teal.clone(), teal.clone(),
+        instance.clone(), 2, false, "plan missing second evidence")?
+}
+
+pub fn study_replay.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let retry = args == ["retry"]
+        expect(args.is_empty() || retry, "study-replay [retry]")?
+        study_run(retry) catch {
+            Failed { reason } => {
+                std.sys.Stdio.eprintln(reason)
+                fail Failed { reason: reason.clone() }
+            }
+            _ => ?
+        }
+    }
+}
