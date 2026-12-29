@@ -70,3 +70,45 @@ cp .lab/rollout .lab/wave/.lab/
 (cd .lab/serial && ../kiosk-parity recover ansible "$tools")
 diff -r .lab/wave/kiosk .lab/serial/kiosk
 ```
+
+## Time the three successful operations
+
+Use one quiet machine and a fresh checkout. Build `.lab/rollout`,
+`.lab/kiosk-parity` and the pinned `.lab/tools` environment as above.
+Record the checkout revision, OS, architecture, Blood and Python versions,
+installed packages and binary hashes with the results.
+
+```sh
+set -e
+(cd examples && blood --db ../.lab/example-store build kiosk_sample.main -o ../.lab/kiosk-sample)
+blood --db .lab/store build kiosk_study.main -o .lab/kiosk-study-runner
+blood --db .lab/store build kiosk_judge.main -o .lab/kiosk-judge
+revision=$(git rev-parse HEAD)
+.lab/kiosk-study-runner full "$revision"
+.lab/kiosk-judge "$revision" > .lab/kiosk-report.jsonl
+```
+
+The [runner](../src/kiosk_study.blood) checks both parity scenarios before
+collecting any pairs. Each side starts in a new directory, installs both
+kiosks, revises orchid and repeats the group. The two sides run serially.
+The opening side alternates within each eight-pair batch and reverses in
+the next batch. `smoke` runs two pairs per series in `.lab/kiosk-smoke.jsonl`
+to check setup. It cannot produce a verdict.
+
+The [clock](../examples/src/kiosk_sample.blood) covers controller startup,
+execution, response checks and local reply logs. Setright runs plan and apply
+with an automatic approval between them. Ansible runs one playbook with
+its preflight assertions. Neither clock includes human review, fixture and
+playbook creation, editing the inputs, independent disk checks or cleanup.
+OS caches carry over between runs.
+
+Keep `.lab/kiosk.jsonl` for [replay](../src/kiosk_judge.blood) at the
+recorded revision. Each of the 1,440 pairs contains three durations per
+side. Each operation has its own calibration and identical controls for
+both tools, a 4 ms delay control on Setright and a comparison series.
+Each series contains 30 batches of eight pairs. A failed control makes
+that operation inconclusive. A failed command or disk check stops collection.
+Smoke and full runs hold the same checkout lock from preflight through
+the final pair. The runner creates the results file on the first pair.
+Before retrying, move the failed `.lab/kiosk-study` directory and any
+partial results file aside for inspection. Existing results block a new run.
