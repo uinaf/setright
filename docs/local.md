@@ -328,6 +328,8 @@ file means stop for review on that slot. Never retry an uncertain operation blin
 | Publish maintenance mode, then approve restart | Status stays ready until restart. A new PID serves `draining`. The probe rejects the old PID. Both peers stay unchanged |
 | Publish red and approve reload | The service acknowledges reload but still serves green. Recovery stops for review. The queue remains current |
 | Review the failure and approve `repair demo green` | The helper restores green on disk. The same process still serves green, the reload count stays at two and both peers stay unchanged |
+| Publish blue and approve reload, then publish red and approve reload | The same process now serves blue. It acknowledges red again but keeps serving blue |
+| Request `repair demo blue` | The first repair approval is stale. A new approval restores blue on disk. Both histories survive, with four reloads in total |
 
 Only the color grant permits repair. After a completed reload the helper
 records `failed-reload` only if the full observation stayed unchanged.
@@ -336,12 +338,14 @@ process before offering `restore`. Approve its own fingerprint separately.
 The helper records `repair-intent`, replaces the configuration and checks
 the files and live service before archiving `pending` as `repaired-reload`.
 It sends no service command. Missing evidence or an interrupted repair
-requires review. This trial keeps one repair history per slot. After repair
-you can check the current state, but another change requires operator review.
+requires review. Each of the three record names ends with the failed
+reload's fingerprint. The planner derives it from the current observation.
+An existing record for that key blocks another reload. Older records
+without a fingerprint still require review before any new change.
 
 Inspect the `deploy-debian12` artifact for the coordinator transcript
 (`guest.log`), separate boot console (`serial.log`), package log,
-configurations, units and all three repair records. The [witness](../examples/src/deploy_witness.blood)
+configurations, units and both sets of repair records. The [witness](../examples/src/deploy_witness.blood)
 checks the process executable and requests its in-memory value. The guest
 disk is discarded after evidence collection. This one-writer example
 assumes stable, disjoint operator inputs. All packages follow the same

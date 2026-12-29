@@ -111,33 +111,16 @@ jobs:
           if (( guest_status != 0 )); then exit "$guest_status"; fi
           if (( log_status != 0 )); then exit "$log_status"; fi
           docker exec "$vm" e2fsck -fn root.img
-          reload_keys=()
-          while IFS= read -r line; do
-            case "$line" in
-              'demo activate red {'*) ;;
-              *) continue ;;
-            esac
-            reply=${line#demo activate red }
-            if ! jq -e 'type == "object"' >/dev/null <<<"$reply"; then
-              echo 'Malformed demo activate red reply' >&2
-              exit 1
-            fi
-            if ! jq -e '.result == "change_required" and .action == "reload"' >/dev/null <<<"$reply"; then
-              continue
-            fi
-            key=$(jq -er '.fingerprint' <<<"$reply")
-            if [[ ! "$key" =~ ^[0-9a-f]{64}$ ]]; then
-              echo 'Malformed demo reload plan fingerprint' >&2
-              exit 1
-            fi
-            for seen in ${reload_keys[@]+"${reload_keys[@]}"}; do
-              if [[ "$seen" == "$key" ]]; then
-                echo 'Repeated demo reload plan fingerprint' >&2
-                exit 1
-              fi
-            done
-            reload_keys+=("$key")
-          done < guest.log
+          plans=$(jq -Rnce '
+            def keys_for($prefix; $action):
+              [.[] | select(startswith($prefix)) | ltrimstr($prefix) | fromjson |
+                select(.result == "change_required" and .action == $action) | .fingerprint];
+            [inputs] | {reload: keys_for("demo activate red "; "reload"),
+              restore: [keys_for("demo repair green "; "restore")[-1], keys_for("demo repair blue "; "restore")[-1]]}
+            | select((.reload | length) == 2 and ([.reload[], .restore[]] | unique | length) == 4)
+            | select(all(.reload[], .restore[]; type == "string" and length == 64 and test("^[0-9a-f]+$")))
+          ' guest.log)
+          mapfile -t reload_keys < <(jq -r '.reload[]' <<<"$plans")
           test "${#reload_keys[@]}" -eq 2
           for file in /etc/sr-{demo,queue}.conf /etc/sr-status/settings.ini \
               /etc/systemd/system/sr-{demo,queue,status}.service /var/log/dpkg.log; do
@@ -165,41 +148,13 @@ jobs:
             (.[0].invocation | type == "string" and length > 0) and
             .[0].pid == .[1].pid and .[0].invocation == .[1].invocation' \
             "failed-reload-${reload_keys[0]}" "failed-reload-${reload_keys[1]}"
-          repair_green=
-          repair_blue=
-          while IFS= read -r line; do
-            case "$line" in
-              'demo repair green {'*|'demo repair blue {'*) ;;
-              *) continue ;;
-            esac
-            value=${line#demo repair }
-            value=${value%% *}
-            reply=${line#demo repair }
-            reply=${reply#* }
-            if ! jq -e 'type == "object"' >/dev/null <<<"$reply"; then
-              echo 'Malformed demo repair reply' >&2
-              exit 1
-            fi
-            if ! jq -e '.result == "change_required" and .action == "restore"' >/dev/null <<<"$reply"; then
-              continue
-            fi
-            plan=$(jq -er '.fingerprint' <<<"$reply")
-            if [[ ! "$plan" =~ ^[0-9a-f]{64}$ ]]; then
-              echo 'Malformed demo repair plan fingerprint' >&2
-              exit 1
-            fi
-            if [[ "$value" == green ]]; then repair_green=$plan; else repair_blue=$plan; fi
-          done < guest.log
-          test -n "$repair_green"
-          test -n "$repair_blue"
-          test "$repair_green" != "$repair_blue"
-          for key in "${reload_keys[@]}"; do
+          for i in 0 1; do
+            key=${reload_keys[$i]}
             jq -e --arg key "$key" '.result == "change_required" and .action == "reload" and
               .fingerprint == $key' "repaired-reload-$key"
-            jq -e '.result == "change_required" and .action == "restore"' "repair-intent-$key"
+            jq -e --argjson plans "$plans" --argjson i "$i" '.result == "change_required" and
+              .action == "restore" and .fingerprint == $plans.restore[$i]' "repair-intent-$key"
           done
-          test "$(jq -er '.fingerprint' "repair-intent-${reload_keys[0]}")" = "$repair_green"
-          test "$(jq -er '.fingerprint' "repair-intent-${reload_keys[1]}")" = "$repair_blue"
       - name: Preserve deployment observations
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
