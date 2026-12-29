@@ -1,16 +1,17 @@
 namespace example
 
 @derive(Copy)
-priv enum DeployPhase { Publish, Activate, QueuePublish, QueueActivate, StatusPublish, StatusActivate }
+priv enum DeployPhase { Publish, Activate, Repair, QueuePublish, QueueActivate, StatusPublish, StatusActivate }
 
 priv fn deploy_trial_call(step: DeployPhase, value: str, result: str, action: str = "", key: Option<str> = .None)
     -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
     let phase = match step {
         .Publish | .QueuePublish | .StatusPublish => "publish"
         .Activate | .QueueActivate | .StatusActivate => "activate"
+        .Repair => "repair"
     }
     let (slot, user) = match step {
-        .Publish | .Activate => ("demo", "srguest")
+        .Publish | .Activate | .Repair => ("demo", "srguest")
         .QueuePublish | .QueueActivate => ("queue", "srqueue")
         .StatusPublish | .StatusActivate => ("status", "srstatus")
     }
@@ -128,7 +129,7 @@ priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.o
     let held = deployment_witness("red", "green")?
     let false_ack = deploy_trial_call(.Activate, "red", "change_required", "reload")?
     let _ = deploy_trial_call(.Activate, "red", "stale_plan", "", .Some(reload))?
-    let _ = deploy_trial_call(.Activate, "red", "incomplete", "reload", .Some(false_ack))?
+    let _ = deploy_trial_call(.Activate, "red", "incomplete", "reload", .Some(false_ack.clone()))?
     let _ = deploy_trial_call(.Activate, "red", "incomplete")?
     expect(deployment_witness("red", "green")? == held && !link_missing("demo/pending")? &&
         std.sys.Fs.read_regular_bounded_nofollow("/run/sr-demo/reloads", 32)?.to_str()? == "green\nred\n",
@@ -137,7 +138,40 @@ priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.o
     let _ = deploy_trial_call(.QueueActivate, "workers=5", "current")?
     expect(queue_witness(5)? == large && link_missing("queue/pending")?, "demo review affected queue")?
     expect(status_witness("maintenance", "draining")? == draining, "demo review affected status")?
-    std.sys.Stdio.write_out("red $held\nsetright-deploy verified\n")?
+    std.sys.Stdio.write_out("red $held\n")?
+    let pid = deployment_property("sr-demo", "MainPID")?
+    let instance = deployment_property("sr-demo", "InvocationID")?
+    let pending = std.sys.Fs.read_regular_bounded_nofollow("demo/pending", 65536)?.to_str()?
+    let snapshot = std.sys.Fs.read_regular_bounded_nofollow("demo/failed-reload", 65536)?.to_str()?
+    let _ = deploy_trial_call(.Repair, "blue", "incomplete")?
+    let _ = deploy_trial_call(.Repair, "green", "change_required", "restore")?
+    {
+        std.sys.Fs.rename("demo/failed-reload", "demo/held-reload")?
+        defer std.sys.Fs.rename("demo/held-reload", "demo/failed-reload")?
+        let _ = deploy_trial_call(.Repair, "green", "incomplete")?
+    }
+    let repair = deploy_trial_call(.Repair, "green", "change_required", "restore")?
+    let _ = deploy_trial_call(.Repair, "green", "stale_plan", "", .Some(false_ack))?
+    expect(deployment_witness("red", "green")? == held && link_missing("demo/repaired-reload")? &&
+        std.sys.Fs.read_regular_bounded_nofollow("demo/pending", pending.len())?.to_str()? == pending &&
+        std.sys.Fs.read_regular_bounded_nofollow("demo/failed-reload", snapshot.len())?.to_str()? == snapshot,
+        "stale repair changed deployment or evidence")?
+    let _ = deploy_trial_call(.Repair, "green", "verified", "restore", .Some(repair.clone()))?
+    let restored = deployment_witness("green", "green")?
+    expect(deployment_property("sr-demo", "MainPID")? == pid &&
+        deployment_property("sr-demo", "InvocationID")? == instance, "repair replaced demo process")?
+    let _ = deploy_trial_call(.Publish, "green", "current")?
+    let _ = deploy_trial_call(.Activate, "green", "current")?
+    let _ = deploy_trial_call(.Repair, "green", "incomplete", "", .Some(repair))?
+    expect(deployment_witness("green", "green")? == restored && link_missing("demo/pending")? &&
+        std.sys.Fs.read_regular_bounded_nofollow("/run/sr-demo/reloads", 32)?.to_str()? == "green\nred\n",
+        "repair or repeat changed demo or retried reload")?
+    expect(std.sys.Fs.read_regular_bounded_nofollow("demo/repaired-reload", pending.len())?.to_str()? == pending &&
+        std.sys.Fs.read_regular_bounded_nofollow("demo/failed-reload", snapshot.len())?.to_str()? == snapshot,
+        "repair lost reload evidence")?
+    expect(queue_witness(5)? == large && link_missing("queue/pending")?, "demo repair affected queue")?
+    expect(status_witness("maintenance", "draining")? == draining, "demo repair affected status")?
+    std.sys.Stdio.write_out("restored $restored\nsetright-deploy verified\n")?
 }
 
 pub fn deploy_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
