@@ -1,0 +1,112 @@
+namespace example
+
+priv struct ReloadEvidence { pending: str, failure: str, identity: str }
+
+priv fn deploy_repair_plan(state: Deployment, value: str, evidence: ReloadEvidence) -> DeployReply {
+    if evidence.identity.trim().is_empty() || value.is_empty() || state.config.is_empty() ||
+        state.pid.trim().is_empty() || state.invocation.trim().is_empty() ||
+        state.served != value || state.config == value || state.activation != "reload" {
+        return DeployReply { result: "incomplete" }
+    }
+    if evidence.failure != std.json.encode(state) { return DeployReply { result: "incomplete" } }
+    let original = deploy_decision(state, "activate", state.config)
+    if original.result != "change_required" || original.action != "reload" ||
+        original.next != "apply" || evidence.pending != std.json.encode(original) {
+        return DeployReply { result: "incomplete" }
+    }
+    let fields: Vec<str> = ["deploy-repair-v1", value.clone(), evidence.pending.clone(),
+        evidence.failure.clone(), evidence.identity.clone()]
+    DeployReply { result: "change_required", action: "restore", next: "apply",
+        fingerprint: std.enc.hex_str(std.crypto.sha256(std.json.encode(fields))) }
+}
+
+priv fn deploy_repair_example() -> Deployment {
+    Deployment { boot: "boot", archive: "archive", program: "program", unit: "unit",
+        files: "file-record", grant: "grant", config: "red",
+        invocation: "0123456789abcdef0123456789abcdef", served: "green",
+        activation: "reload", pid: "42", destination: "destination", probe: "probe" }
+}
+
+priv fn deploy_repair_valid(state: Deployment, value: str, identity: str) -> DeployReply {
+    let pending = std.json.encode(deploy_decision(state, "activate", state.config))
+    let failure = std.json.encode(state)
+    deploy_repair_plan(state, value, ReloadEvidence { pending: move pending, failure: move failure, identity: identity.clone() })
+}
+
+priv fn deploy_repair_rejected(reply: DeployReply) -> bool {
+    reply.result == "incomplete" && reply.action == "" && reply.fingerprint == "" && reply.next == "review"
+}
+
+test "deployment repair restores only the served configuration with exact evidence" {
+    let state = deploy_repair_example()
+    let original = deploy_decision(state, "activate", state.config)
+    let proof = ReloadEvidence { pending: std.json.encode(original), failure: std.json.encode(state), identity: "record" }
+    let repair = deploy_repair_plan(state, "green", proof)
+    assert repair.result == "change_required" && repair.action == "restore" &&
+        repair.next == "apply" && repair.fingerprint.len() == 64
+    assert repair.fingerprint != original.fingerprint
+    assert repair.fingerprint != std.enc.hex_str(std.crypto.sha256(std.json.encode(state)))
+
+    assert deploy_repair_rejected(deploy_repair_valid(state, "blue", "identity-record"))
+    assert deploy_repair_rejected(deploy_repair_valid(state, "", "identity-record"))
+    for suffix in ["", " "] {
+        let bad = proof.clone()
+        bad.pending = if suffix == "" { "" } else { "${proof.pending} " }
+        assert deploy_repair_rejected(deploy_repair_plan(state, "green", bad))
+        bad.pending = proof.pending.clone()
+        bad.failure = if suffix == "" { "" } else { "${proof.failure} " }
+        assert deploy_repair_rejected(deploy_repair_plan(state, "green", bad))
+    }
+    assert deploy_repair_rejected(deploy_repair_valid(state, "green", ""))
+}
+
+test "deployment repair rejects stale process files and grant" {
+    let base = deploy_repair_example()
+    let proof = ReloadEvidence { pending: std.json.encode(deploy_decision(base, "activate", base.config)),
+        failure: std.json.encode(base), identity: "record" }
+
+    let pid = deploy_repair_example()
+    pid.pid = "43"
+    assert deploy_repair_rejected(deploy_repair_plan(pid, "green", proof))
+
+    let invocation = deploy_repair_example()
+    invocation.invocation = "fedcba9876543210fedcba9876543210"
+    assert deploy_repair_rejected(deploy_repair_plan(invocation, "green", proof))
+
+    let files = deploy_repair_example()
+    files.files = "other-files"
+    assert deploy_repair_rejected(deploy_repair_plan(files, "green", proof))
+
+    let grant = deploy_repair_example()
+    grant.grant = "other-grant"
+    assert deploy_repair_rejected(deploy_repair_plan(grant, "green", proof))
+
+    let inactive = deploy_repair_example()
+    inactive.pid = ""
+    assert deploy_repair_rejected(deploy_repair_valid(inactive, "green", "identity-record"))
+
+    let uninvoked = deploy_repair_example()
+    uninvoked.invocation = ""
+    assert deploy_repair_rejected(deploy_repair_valid(uninvoked, "green", "identity-record"))
+}
+
+test "deployment repair rejects restart and unchanged published configuration" {
+    let restart = deploy_repair_example()
+    restart.activation = "restart"
+    assert deploy_repair_rejected(deploy_repair_valid(restart, "green", "identity-record"))
+
+    let unchanged = deploy_repair_example()
+    unchanged.config = "green"
+    assert deploy_repair_rejected(deploy_repair_valid(unchanged, "green", "identity-record"))
+}
+
+test "deployment repair binds identity and separates restore approval from reload" {
+    let state = deploy_repair_example()
+    let original = deploy_decision(state, "activate", state.config)
+    let first = deploy_repair_valid(state, "green", "identity-one")
+    let second = deploy_repair_valid(state, "green", "identity-two")
+    assert first.result == "change_required" && second.result == "change_required"
+    assert first.action == "restore" && original.action == "reload"
+    assert first.fingerprint != second.fingerprint
+    assert first.fingerprint != original.fingerprint
+}

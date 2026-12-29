@@ -99,17 +99,25 @@ jobs:
             exit "$status"
           }
           trap cleanup EXIT
+          guest_status=0
           docker exec "$vm" timeout -k 5 180 qemu-system-x86_64 \
             -accel kvm -cpu host -m 1536 -smp 2 -nic none -display none -serial stdio -monitor none -no-reboot \
             -kernel kernel -initrd initrd -drive file=root.img,format=raw,if=virtio \
             -append 'root=/dev/vda rw console=ttyS0 quiet systemd.show_status=no setright.deploy=disposable systemd.wants=setright-deploy.service' \
-            2>&1 | tr -d '\r' | tee guest.log
+            2>&1 | tr -d '\r' | tee serial.log || guest_status=$?
+          # Recover diagnostics even on timeout or an unclean disk. Only trust a clean run.
+          log_status=0
+          docker exec "$vm" debugfs -R 'cat /trial/guest.log' root.img > guest.log || log_status=$?
+          if (( guest_status != 0 )); then exit "$guest_status"; fi
+          if (( log_status != 0 )); then exit "$log_status"; fi
           docker exec "$vm" e2fsck -fn root.img
-          for file in /trial/demo/pending /etc/sr-{demo,queue}.conf /etc/sr-status/settings.ini \
+          for file in /trial/demo/{failed-reload,repaired-reload,repair-intent} \
+              /etc/sr-{demo,queue}.conf /etc/sr-status/settings.ini \
               /etc/systemd/system/sr-{demo,queue,status}.service /var/log/dpkg.log; do
             docker exec "$vm" debugfs -R "cat $file" root.img > "${file##*/}"
           done
-          grep -Fx 'setright-deploy verified' guest.log
+          cat guest.log
+          test "$(tail -n 1 guest.log)" = 'setright-deploy verified'
           grep -F 'status installed sr-demo:amd64 1' dpkg.log
           grep -F 'status installed sr-queue:amd64 1' dpkg.log
           grep -F 'status installed sr-status:amd64 1' dpkg.log
@@ -117,9 +125,11 @@ jobs:
           cmp sr-status.service "$GITHUB_WORKSPACE/.github/deploy/sr-status.service"
           grep -Fx 'workers=5' sr-queue.conf
           cmp sr-queue.service "$GITHUB_WORKSPACE/.github/deploy/sr-queue.service"
-          grep -Fx red sr-demo.conf
+          printf 'green\n' | cmp - sr-demo.conf
           cmp sr-demo.service "$GITHUB_WORKSPACE/.github/deploy/sr-demo.service"
-          jq -e '.action == "reload" and .result == "change_required"' pending
+          jq -e '.config == "red" and .served == "green"' failed-reload
+          jq -e '.action == "reload" and .result == "change_required"' repaired-reload
+          jq -e '.action == "restore" and .result == "change_required"' repair-intent
       - name: Preserve deployment observations
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

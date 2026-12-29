@@ -1,0 +1,68 @@
+namespace example
+
+priv fn deploy_record(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    std.sys.set_file_mode(fd, 420)?
+}
+
+priv fn deploy_repair(grant: DeployGrant, value: str, approval: str) -> DeployReply
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let slot = grant.slot.clone()
+    let pending = "$slot/pending"
+    let failure = "$slot/failed-reload"
+    let intent = "$slot/repair-intent"
+    let archive = "$slot/repaired-reload"
+    if link_missing(pending)? || link_missing(failure)? || !link_missing(intent)? || !link_missing(archive)? {
+        return DeployReply { result: "incomplete" }
+    }
+    let identity = ""
+    for path in [pending.clone(), failure.clone()] {
+        let digest = deploy_file(path, 420, 8192)?
+        identity = "$identity$digest:${disk_record(path, std.sys.Fs.lstat(path)?)}\n"
+    }
+    let original = std.sys.Fs.read_regular_bounded_nofollow(pending, 8192)?.to_str()?
+    let observed = std.sys.Fs.read_regular_bounded_nofollow(failure, 8192)?.to_str()?
+    let before = deploy_observe(grant)?
+    let proof = ReloadEvidence { pending: move original, failure: move observed, identity: move identity }
+    let plan = deploy_repair_plan(before, value, proof)
+    if approval == "" || plan.next != "apply" { return move plan }
+    if approval != plan.fingerprint { return DeployReply { result: "stale_plan", next: "plan" } }
+
+    // Keep pending in place until the replacement and live process are verified.
+    deploy_record(intent, std.json.encode(plan))?
+    deploy_publish(deploy_config_path(grant), "$value\n")?
+    let after = deploy_observe(grant)?
+    expect(deploy_restored(before, after, value), "unverified configuration repair")?
+    std.sys.Fs.rename(pending, archive)?
+    DeployReply { result: "verified", action: "restore", next: "done" }
+}
+
+priv fn deploy_restored(before: Deployment, after: Deployment, value: str) -> bool {
+    let prior = before.files.lines()
+    let current = after.files.lines()
+    if prior.len() != 3 || current.len() != 3 || prior[0] != current[0] || prior[1] != current[1] {
+        return false
+    }
+    let expected = before.clone()
+    expected.config = value.clone()
+    expected.files = after.files.clone()
+    std.json.encode(expected) == std.json.encode(after)
+}
+
+test "repair verifies the same process and unchanged executable and unit" {
+    let before = Deployment { boot: "boot", archive: "archive", program: "program", unit: "unit",
+        grant: "grant", activation: "reload", files: "binary\nunit\nold\n", config: "red",
+        served: "green", pid: "12", invocation: "first" }
+    let after = before.clone()
+    after.config = "green"
+    after.files = "binary\nunit\nnew\n"
+    assert deploy_restored(before, after, "green")
+    after.pid = "13"
+    assert !deploy_restored(before, after, "green")
+    after.pid = "12"
+    after.files = "binary\nchanged\nnew\n"
+    assert !deploy_restored(before, after, "green")
+}
