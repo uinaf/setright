@@ -1,0 +1,85 @@
+namespace example
+
+priv fn queue_workers(config: str) -> Option<u64> {
+    if config == "workers=2\n" { return .Some(2) }
+    if config == "workers=5\n" { return .Some(5) }
+    .None
+}
+
+priv fn queue_config() -> u64 needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("/etc/sr-queue.conf", 10)?
+    let .Some(workers) = queue_workers(bytes.to_str()?) else {
+        fail Failed { reason: "invalid sr-queue config" }
+    }
+    workers
+}
+
+priv fn queue_admission(workers: u64, request: str) -> Option<str> {
+    if request.len() != 7 || !request.starts_with("admit=") { return .None }
+    let digit = request.byte(6).to_u64()
+    if digit < 49 || digit > 57 { return .None }
+    let jobs = digit - 48
+    let admitted = if jobs < workers { jobs } else { workers }
+    let waiting = jobs - admitted
+    .Some("admitted=$admitted;waiting=$waiting\n")
+}
+
+priv fn queue_serve() needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let start = std.sys.Clock.now()
+    let workers = queue_config()?
+    let last = mailbox_start()?
+    while std.sys.Clock.now() - start < 150_000_000_000 {
+        let token = mailbox_message("request")?
+        if token == last { std.sys.Clock.sleep(std.time.millis(2)); continue }
+        last = token.clone()
+        let parts = std.text.split(token, " ")
+        expect(parts.len() == 2 && !parts[1].is_empty(), "invalid sr-queue request")?
+        if parts[0] == "reload" {
+            workers = queue_config()?
+            std.sys.Fs.write_atomic("reply", "$token ok")?
+        } else {
+            let .Some(result) = queue_admission(workers, parts[0]) else {
+                fail Failed { reason: "invalid sr-queue admission" }
+            }
+            std.sys.Fs.write_atomic("reply", "$token $result")?
+        }
+    }
+    fail Failed { reason: "sr-queue lifetime exceeded" }
+}
+
+pub fn deploy_queue.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let args = std.os.args()
+        expect(args.len() == 1 && (args[0] == "serve" || args[0] == "read" || args[0] == "reload"),
+            "sr-queue serve|read|reload")?
+        expect(std.os.linux() && std.os.current_euid() == .Some(1501u32) &&
+            std.sys.Fs.resolve(".")? == "/run/sr-queue", "unexpected sr-queue user or directory")?
+        let _ = directory(".")?
+        check_owner(".", false)?
+        if args[0] == "serve" {
+            queue_serve()?
+        } else if args[0] == "reload" {
+            let _ = mailbox_call("reload")?
+        } else {
+            let answer = mailbox_call("admit=4")?
+            expect(answer == "admitted=2;waiting=2\n" || answer == "admitted=4;waiting=0\n",
+                "invalid sr-queue admission reply")?
+            std.sys.Stdio.write_out(answer)?
+        }
+    }
+}
+
+test "queue admission limits a batch by loaded worker capacity" {
+    assert queue_workers("workers=2\n") == .Some(2)
+    assert queue_workers("workers=5\n") == .Some(5)
+    assert queue_workers("workers=2") is .None
+    assert queue_workers("workers=3\n") is .None
+    assert queue_admission(2, "admit=4") == .Some("admitted=2;waiting=2\n")
+    assert queue_admission(5, "admit=4") == .Some("admitted=4;waiting=0\n")
+    assert queue_admission(5, "admit=6") == .Some("admitted=5;waiting=1\n")
+    assert queue_admission(2, "read") is .None
+    assert queue_admission(2, "admit=0") is .None
+    assert queue_admission(2, "admit=4\n") is .None
+}
