@@ -1,0 +1,100 @@
+namespace example
+
+priv fn capture_reply(phase: str, text: str) -> bool {
+    let decoded: Option<DeployReply> = try std.json.decode(text)
+    let .Some(reply) = move decoded else { return false }
+    if std.json.encode(reply) != text { return false }
+    let action = reply.action
+    let change = if phase == "publish" {
+        action == "install" || action == "configure"
+    } else {
+        action == "start" || action == "reload" || action == "restart"
+    }
+    if reply.result == "change_required" {
+        return change && reply.next == "apply" && display_hex(reply.fingerprint)
+    }
+    if reply.fingerprint != "" { return false }
+    match reply.result {
+        "verified" => change && reply.next == "done"
+        "current" => action == "" && reply.next == "done"
+        "stale_plan" => action == "" && reply.next == "plan"
+        "refused" => action == "" && reply.next == "review"
+        "incomplete" => reply.next == "review" && (change || action == "" ||
+            action == "io_error" || action == "metadata_error" || action == "malformed")
+        _ => false
+    }
+}
+
+priv fn capture_value(value: str) -> bool {
+    if value.is_empty() || value.len() >= 64 { return false }
+    for i in 0u64..value.len() {
+        let c = value.byte(i)
+        if c < 33u8 || c > 126u8 { return false }
+    }
+    true
+}
+
+fn deployment_capture(raw: str) -> Vec<str> fails { Failed } {
+    expect(raw.len() <= 65_536 && !raw.contains("\r"), "invalid deployment log")?
+    let replies: Vec<str> = []
+    let verified = false
+    for line in raw.split("\n") {
+        if line.starts_with("setright-deploy verified") {
+            expect(line == "setright-deploy verified" && !verified && !replies.is_empty(),
+                "invalid deployment verification")?
+            verified = true
+        } else if line.starts_with("demo publish ") || line.starts_with("demo activate ") ||
+            line.starts_with("queue publish ") || line.starts_with("queue activate ") ||
+            line.starts_with("status publish ") || line.starts_with("status activate ") {
+            expect(!verified && line.len() <= 256, "late or oversized deployment reply")?
+            let fields = line.split(" ")
+            expect(fields.len() == 4 && capture_value(fields[2]) &&
+                capture_reply(fields[1], fields[3]), "invalid deployment reply")?
+            replies.push(line.clone())
+        }
+    }
+    expect(verified, "missing deployment verification")?
+    move replies
+}
+
+test "deployment capture keeps ordered replies including refusals and ignores probe output" {
+    let first = r#"queue publish blue {"result":"refused","action":"","fingerprint":"","next":"review"}"#
+    let second = r#"status activate mode=normal {"result":"current","action":"","fingerprint":"","next":"done"}"#
+    let log = "$first\nstatus probe rejected prior PID 9\n$second\n$first\nsetright-deploy verified\nreboot\n"
+    let captured: Option<Vec<str>> = try deployment_capture(log)
+    assert captured is .Some(_)
+    if captured is .Some(lines) {
+        assert lines.len() == 3 && lines[0] == first && lines[1] == second && lines[2] == first
+    }
+}
+
+test "deployment capture requires a single verification after the replies" {
+    let line = r#"demo activate red {"result":"incomplete","action":"reload","fingerprint":"","next":"review"}"#
+    let end = "setright-deploy verified"
+    for log in ["$line\n", "$end\n", "$end\n$line\n", "$line\n$end\n$end\n",
+        "$line\n$end\n$line\n", "$line\r\n$end\n", "$line\n$end extra\n",
+        "${"x".repeat(65_536)}\n$line\n$end\n"] {
+        let captured: Option<Vec<str>> = try deployment_capture(log)
+        assert captured is .None
+    }
+}
+
+test "deployment capture rejects malformed or noncanonical replies even beside a valid plan" {
+    let key = "a".repeat(64)
+    let plan = "demo publish blue {\"result\":\"change_required\",\"action\":\"install\",\"fingerprint\":\"$key\",\"next\":\"apply\"}"
+    let end = "setright-deploy verified\n"
+    let valid: Option<Vec<str>> = try deployment_capture("$plan\n$end")
+    assert valid is .Some(_)
+    let current = r#"{"result":"current","action":"","fingerprint":"","next":"done"}"#
+    for bad in [" $current", "blue\t $current", "blue $current extra", "blue {", "blue  $current",
+        "${"x".repeat(257)} $current", r#"blue {"result":"refused"}"#,
+        r#"blue {"result":"current","action":"","fingerprint":"","next":"done","extra":1}"#,
+        r#"blue {"action":"","result":"current","fingerprint":"","next":"done"}"#,
+        r#"blue {"result":"current","action":"","fingerprint":"","next":"apply"}"#,
+        r#"blue {"result":"verified","action":"reload","fingerprint":"","next":"done"}"#,
+        r#"blue {"result":"change_required","action":"install","fingerprint":"","next":"apply"}"#,
+        "blue {\"result\":\"current\",\"action\":\"\",\"fingerprint\":\"$key\",\"next\":\"done\"}"] {
+        let captured: Option<Vec<str>> = try deployment_capture("$plan\ndemo publish $bad\n$end")
+        assert captured is .None
+    }
+}

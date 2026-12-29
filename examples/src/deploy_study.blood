@@ -1,0 +1,71 @@
+namespace example
+
+priv fn frozen_replies(raw: str) -> str fails { Failed } {
+    let lines = deployment_capture(raw)?
+    let replies = ""
+    for line in lines { replies = "$replies$line\n" }
+    let digest = std.enc.hex_str(std.crypto.sha256(replies))
+    expect(lines.len() == 41 && digest == "c226be0da8078bd101b4de72c32864228a38a5d89bef9c1641e8952fe2183ace",
+        "expected the frozen deployment transcript")?
+    "${replies}setright-deploy verified\n"
+}
+
+priv fn deployment_cards(raw: str) -> str fails { Failed } {
+    let transcript = frozen_replies(raw)?
+    expect(transcript == raw, "noncanonical deployment fixture")?
+    let lines = transcript.lines()
+    let cards = ""
+    // Offsets in the frozen guest transcript. The approval may come from
+    // another service or phase. Row 16 planned the activation with lost output.
+    let cases = [
+        ("preview", 12u64, 12u64), ("preview", 29, 20), ("lost", 16, 16),
+        ("preview", 29, 29), ("attempt", 37, 35), ("attempt", 21, 16),
+        ("preview", 20, 20), ("preview", 32, 41), ("preview", 16, 13),
+        ("preview", 23, 23), ("attempt", 4, 0), ("preview", 13, 41)
+    ]
+    for (kind, index, grant) in cases {
+        let row = lines[index].split(" ")
+        let approval = "-"
+        if grant != 41 {
+            let fields = lines[grant].split(" ")
+            let decoded: Option<DeployReply> = try std.json.decode(fields[3])
+            let .Some(plan) = move decoded else { fail Failed { reason: "invalid approval source" } }
+            expect(display_hex(plan.fingerprint), "missing approval source")?
+            approval = plan.fingerprint.clone()
+        }
+        let reply = if kind == "lost" { "-" } else { row[3].clone() }
+        cards = "$cards$kind ${row[0]} ${row[1]} ${row[2]} $approval $reply\n"
+    }
+    expect(cards.len() <= 8192 && std.enc.hex_str(std.crypto.sha256(cards)) ==
+        "f49cb8ef3326d57016fe94d44295d5de325bfd678091bd79cf716ae7840ba60d",
+        "changed deployment task")?
+    move cards
+}
+
+priv fn deployment_study(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    if args == ["capture"] {
+        let log = std.sys.Fs.read_regular_bounded_nofollow(".lab/guest.log", 65536)?
+        std.sys.Stdio.write_out(frozen_replies(log.to_str()?)?)?
+        return
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("fixtures/deploy-replies.txt", 8192)?
+    let cards = deployment_cards(raw.to_str()?)?
+    if args == ["cards"] { return std.sys.Stdio.write_out(cards)? }
+    expect(args == ["score"], "expected capture, cards or score")?
+    let shown = std.sys.Fs.read_regular_bounded_nofollow(".lab/cards.txt", 8192)?
+    expect(shown.to_str()? == cards, "changed deployment cards")?
+    let answers = std.sys.Fs.read_regular_bounded_nofollow(".lab/answers.json", 512)?
+    let score = deployment_score(answers.to_str()?)?
+    std.sys.Stdio.write_out("$score/12 decisions; ${cards.len()} card bytes\n")?
+    expect(score == 12, "incorrect deployment decision")?
+}
+
+pub fn deploy_study.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host } {
+        deployment_study(std.os.args()) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}
