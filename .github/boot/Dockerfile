@@ -1,4 +1,4 @@
-FROM ubuntu:24.04 AS guest
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS guest
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     linux-image-virtual initramfs-tools systemd-sysv dbus-user-session libpam-systemd udev \
     && rm -rf /var/lib/apt/lists/* \
@@ -14,13 +14,13 @@ RUN useradd --create-home --uid 1500 --user-group --shell /usr/sbin/nologin srgu
 COPY setright-boot@.service /etc/systemd/system/
 COPY --chown=1500:1500 --chmod=0700 setright persistent-timer cycle-job boot-trial /home/srguest/.lab/
 
-FROM ubuntu:24.04 AS disk
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS disk
 RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs
 COPY --from=guest / /guest
 RUN cp -L /guest/boot/vmlinuz /kernel && cp -L /guest/boot/initrd.img /initrd \
     && mkfs.ext4 -q -d /guest /root.img 2G
 
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     qemu-system-x86 seabios e2fsprogs && rm -rf /var/lib/apt/lists/*
 COPY --from=disk --chown=1000:1000 --chmod=0600 /kernel /initrd /root.img /vm/
