@@ -1,0 +1,74 @@
+namespace example
+
+// The caller validates the files and the independent response, and identifies
+// the live instance. Count attempts even when the consumer ignored a reload.
+@derive(Eq, std.Json)
+struct ActivationView {
+    application: str, instance: str, published: str, desired: str, loaded: str, attempts: u64
+}
+
+@derive(Copy, Eq)
+enum Activation { Refused, Current, Verified, Mismatch, Unconfirmed }
+
+@derive(Copy, Eq)
+enum ReloadReceipt { Acknowledged, Discarded }
+
+service ActivationTarget {
+    fn observe() -> ActivationView fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed }
+    fn reload() -> ReloadReceipt fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed }
+}
+
+fn reload_key(view: ActivationView) -> str {
+    std.enc.hex_str(std.crypto.sha256("setright.reload.v1:${std.json.encode(view)}"))
+}
+
+priv fn reload_verified(before: ActivationView, after: ActivationView) -> bool {
+    before.application == after.application && before.instance == after.instance &&
+        before.published == after.published && before.desired == after.desired &&
+        before.loaded != before.desired && after.loaded == before.desired &&
+        after.attempts > before.attempts && after.attempts - before.attempts == 1
+}
+
+fn activate(key: str) -> Activation needs { ActivationTarget }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let before = ActivationTarget.observe()?
+    if key != reload_key(before) { return .Refused }
+    if before.loaded == before.desired { return .Current }
+    if ActivationTarget.reload()? == .Discarded { return .Unconfirmed }
+    verify_reload(before)?
+}
+
+// A caller that lost the result can use the approved snapshot to observe
+// completion without permission to issue another reload.
+fn verify_reload(before: ActivationView) -> Activation needs { ActivationTarget }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let after = ActivationTarget.observe()?
+    if reload_verified(before, after) { .Verified } else { .Mismatch }
+}
+
+test "only one observed reload on the approved process and publication can verify" {
+    let before = ActivationView { application: "app", instance: "one", published: "snapshot",
+        desired: "new", loaded: "old", attempts: 3 }
+    let after = before.clone()
+    after.loaded = "new"
+    after.attempts = 4
+    assert reload_verified(before, after)
+    for attempts in [0u64, 3u64, 5u64] {
+        let wrong = after.clone()
+        wrong.attempts = attempts
+        assert !reload_verified(before, wrong)
+    }
+    for field in ["application", "instance", "published", "desired", "loaded", "attempts"] {
+        let changed = before.clone()
+        if field == "application" { changed.application = "peer" }
+        if field == "instance" { changed.instance = "two" }
+        if field == "published" { changed.published = "replacement" }
+        if field == "desired" { changed.desired = "other" }
+        if field == "loaded" { changed.loaded = "new" }
+        if field == "attempts" { changed.attempts = 4 }
+        assert reload_key(before) != reload_key(changed)
+        assert !reload_verified(changed, after)
+    }
+    after.loaded = "old"
+    assert !reload_verified(before, after)
+}

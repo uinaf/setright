@@ -42,7 +42,7 @@ priv fn kiosk_instance(host: str) -> str needs { std.sys.Fs }
     move token
 }
 
-priv layer OrchidNotice: ActivationTarget
+priv layer OrchidNotice(discard: bool): ActivationTarget
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     fn observe() -> ActivationView fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
         let disk = kiosk_disk(.Updated)?
@@ -54,8 +54,11 @@ priv layer OrchidNotice: ActivationTarget
             published: std.json.encode(disk), desired: "11", loaded: move loaded, attempts: log.len() }
     }
 
-    fn reload() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
-        expect(kiosk_call("orchid", "reload")? == "ok", "reload failed")?
+    fn reload() -> ReloadReceipt fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+        let reply = kiosk_call("orchid", "reload")?
+        if discard { return .Discarded }
+        expect(reply == "ok", "reload failed")?
+        .Acknowledged
     }
 }
 
@@ -77,26 +80,30 @@ priv fn kiosk_trial(mode: str)
     other.instance = peer.clone()
     let unrelated = view.clone()
     unrelated.application = "kiosk:cedar:notice"
-    for key in [publication, activation_key(stale), activation_key(other), activation_key(unrelated)] {
+    for key in [publication, reload_key(stale), reload_key(other), reload_key(unrelated)] {
         expect(activate(key)? == .Refused, "accepted unrelated approval")?
         kiosk_observe("10", "")?
         expect(kiosk_disk(.Updated)? == disk, "refusal changed kiosk")?
     }
-    let approval = activation_key(view)
+    let approval = reload_key(view)
     if mode == "skip" {
         expect(activate(approval)? == .Mismatch, "trusted false reload acknowledgement")?
+        expect(verify_reload(view)? == .Mismatch, "accepted unchanged kiosk on inspection")?
         kiosk_observe("10", "r")?
         expect(activate(approval)? == .Refused, "retried skipped reload")?
         kiosk_observe("10", "r")?
     } else {
-        if mode == "lost" { let _ = activate(approval)? }
+        if mode == "lost" {
+            expect(activate(approval)? == .Unconfirmed, "trusted discarded kiosk reply")?
+            expect(verify_reload(view)? == .Verified, "cannot confirm kiosk reload")?
+        }
         else { expect(activate(approval)? == .Verified, "activation failed")? }
         let fresh = ActivationTarget.observe()?
         expect(fresh.loaded == "11" && fresh.attempts == 1, "missing kiosk reload")?
         kiosk_observe("11", "r")?
         expect(activate(approval)? == .Refused, "reused pre-activation state")?
         repeat_kiosk()?
-        expect(activate(activation_key(fresh))? == .Current, "repeat activation")?
+        expect(activate(reload_key(fresh))? == .Current, "repeat activation")?
         kiosk_observe("11", "r")?
     }
     expect(kiosk_disk(.Updated)? == disk, "activation changed disk")?
@@ -118,7 +125,7 @@ pub fn kiosk_activation.main() fails { std.sys.IoError, std.os.Errno, std.Malfor
         kiosk_ready(mut orchid)?
         // A timed-out request can still be pending. Abort on failure instead of
         // sending another request that would obscure the original diagnostic.
-        provide { OrchidNotice } {
+        provide { OrchidNotice(args == ["lost"]) } {
             kiosk_trial(args[0]) catch {
                 Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
                 _ => ?
@@ -129,7 +136,7 @@ pub fn kiosk_activation.main() fails { std.sys.IoError, std.os.Errno, std.Malfor
         }
         expect(cedar.wait_within(2_000_000_000)? == .Some(.Code(0)) &&
             orchid.wait_within(2_000_000_000)? == .Some(.Code(0)), "kiosk exit")?
-        let result = if args == ["lost"] { "activation output discarded; serving 11; repeat current" }
+        let result = if args == ["lost"] { "reload reply discarded; serving 11; repeat current" }
             else if !skip { "served 10 until activation, then 11; repeat current" }
             else { "false acknowledgement rejected; still serving 10" }
         std.sys.Stdio.write_out("$result; reloads cedar/orchid 0/1; both exited\n")?
