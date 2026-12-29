@@ -1,0 +1,121 @@
+namespace example
+
+priv fn kiosk_play(stop: bool) -> str {
+    let play = "- hosts: lobby\n  connection: local\n  gather_facts: false\n"
+    play.push("  order: inventory\n  strategy: linear\n  any_errors_fatal: true\n")
+    if stop { play.push("  serial: 1\n") }
+    // Resolve python through the private PATH even when the venv name contains spaces.
+    play.push("  vars:\n    ansible_python_interpreter: python\n")
+    play.push("    root: \"{{ playbook_dir }}/../kiosk/{{ inventory_hostname }}\"\n")
+    play.push("    notice: \"{{ lookup('ansible.builtin.file', root ~ '/notice/desired.json') | ansible.builtin.from_json }}\"\n")
+    play.push("  pre_tasks:\n    - name: Check notice declaration\n      ansible.builtin.assert:\n        that:\n")
+    play.push("          - ansible_version.full == '2.21.7'\n          - notice is mapping\n")
+    play.push("          - notice.kind == 'file'\n          - notice.name == 'hours.txt'\n          - notice.text is string\n")
+    play.push("    - name: Require the default notice permissions\n      ansible.builtin.assert:\n")
+    play.push("        that: \"'mode' not in notice\"\n")
+    play.push("        fail_msg: \"{{ inventory_hostname }} notice forbids explicit mode {{ notice.mode | default('') }}\"\n")
+    if stop {
+        play.push("    - name: Pause rollout at the second host\n      ansible.builtin.fail:\n")
+        play.push("        msg: Controlled stop before orchid publication\n      when: inventory_hostname == 'orchid'\n")
+    }
+    play.push("  tasks:\n    - name: Ensure posters directory\n      ansible.builtin.file:\n")
+    play.push("        path: \"{{ root }}/media/posters\"\n        state: directory\n        mode: '0700'\n")
+    play.push("    - name: Publish hours\n      ansible.builtin.copy:\n")
+    play.push("        dest: \"{{ root }}/notice/hours.txt\"\n        content: \"{{ notice.text }}\"\n        mode: '0600'\n")
+    move play
+}
+
+priv fn kiosk_recap(log: str, stage: str) -> bool {
+    let parts = log.split("PLAY RECAP")
+    if parts.len() != 2 { return false }
+    let lines = parts[1].split("\n")
+    if lines.is_empty() || !lines[0].trim().starts_with("***") { return false }
+    let rows: Vec<str> = []
+    let index = 1u64
+    while index < lines.len() {
+        let fields: Vec<str> = []
+        for word in lines[index].split(" ") {
+            if !word.is_empty() { fields.push(word.clone()) }
+        }
+        index = index + 1
+        if fields.is_empty() { continue }
+        if fields.len() != 9 || fields[1] != ":" || fields[4] != "unreachable=0" ||
+            fields[7] != "rescued=0" || fields[8] != "ignored=0" { return false }
+        let skipped = if stage == "stop" && fields[0] == "cedar" { "skipped=1" } else { "skipped=0" }
+        if fields[6] != skipped { return false }
+        rows.push("${fields[0]} ${fields[2]} ${fields[3]} ${fields[5]}")
+    }
+    match stage {
+        "install" => rows == ["cedar ok=4 changed=2 failed=0", "orchid ok=4 changed=2 failed=0"]
+        "stop" => rows == ["cedar ok=4 changed=2 failed=0", "orchid ok=2 changed=0 failed=1"] &&
+            parts[0].contains("Controlled stop before orchid publication")
+        "resume" => rows == ["cedar ok=4 changed=0 failed=0", "orchid ok=4 changed=2 failed=0"]
+        "invalid" => rows == ["cedar ok=2 changed=0 failed=0", "orchid ok=1 changed=0 failed=1"] &&
+            parts[0].contains("orchid notice forbids explicit mode 0644")
+        "update" => rows == ["orchid ok=4 changed=1 failed=0"]
+        "repeat" => rows == ["cedar ok=4 changed=0 failed=0", "orchid ok=4 changed=0 failed=0"]
+        _ => false
+    }
+}
+
+test "controlled stop requires cedar publication and the intended orchid failure" {
+    let header = "Controlled stop before orchid publication\nPLAY RECAP ***\n"
+    let cedar = "cedar : ok=4 changed=2 unreachable=0 failed=0 skipped=1 rescued=0 ignored=0\n"
+    let incomplete = "cedar : ok=4 changed=1 unreachable=0 failed=0 skipped=1 rescued=0 ignored=0\n"
+    let orchid = "orchid : ok=2 changed=0 unreachable=0 failed=1 skipped=0 rescued=0 ignored=0\n"
+    let late = "orchid : ok=3 changed=1 unreachable=0 failed=1 skipped=0 rescued=0 ignored=0\n"
+    assert kiosk_recap("$header$cedar$orchid", "stop")
+    assert !kiosk_recap("PLAY RECAP ***\n$cedar$orchid", "stop")
+    assert !kiosk_recap("$header$incomplete$orchid", "stop")
+    assert !kiosk_recap("$header$cedar$late", "stop")
+}
+
+test "resume checks both hosts and publishes only orchid" {
+    let header = "PLAY RECAP ***\n"
+    let cedar = "cedar : ok=4 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n"
+    let rewritten = "cedar : ok=4 changed=2 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n"
+    let orchid = "orchid : ok=4 changed=2 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n"
+    let partial = "orchid : ok=4 changed=1 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n"
+    assert kiosk_recap("$header$cedar$orchid", "resume")
+    assert !kiosk_recap("$header$orchid", "resume")
+    assert !kiosk_recap("$header$rewritten$orchid", "resume")
+    assert !kiosk_recap("$header$cedar$partial", "resume")
+}
+
+test "orchid refusal cannot conceal cedar changes" {
+    let header = "orchid notice forbids explicit mode 0644\nPLAY RECAP ***\n"
+    let orchid = "orchid : ok=1 changed=0 unreachable=0 failed=1 skipped=0 rescued=0 ignored=0\n"
+    let clean = "cedar : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n"
+    let early = "cedar : ok=4 changed=2 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n"
+    assert kiosk_recap("$header$clean$orchid", "invalid")
+    assert !kiosk_recap("$header$early$orchid", "invalid")
+    assert !kiosk_recap("$header$orchid", "invalid")
+}
+
+fn kiosk_ansible(tools: str, stage: str)
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(tools.starts_with("/") && !tools.contains(":"), "expected absolute kiosk venv usable on PATH")?
+    expect(stage == "install" || stage == "invalid" || stage == "update" || stage == "repeat" ||
+        stage == "stop" || stage == "resume",
+        "unknown Ansible kiosk stage")?
+    let lab = std.sys.Fs.resolve(".lab")?
+    std.sys.write_text("$lab/lobby.ini", "[lobby]\ncedar\norchid\n")?
+    std.sys.write_text("$lab/kiosk.yml", kiosk_play(stage == "stop"))?
+    std.sys.write_text("$lab/ansible.cfg", "[defaults]\nretry_files_enabled=False\n[inventory]\nenable_plugins=ini\n")?
+    let cmd = std.sys.command("$tools/bin/python")
+    cmd.args = ["$tools/bin/ansible-playbook", "-i", "$lab/lobby.ini", "--forks", "1"]
+    if stage == "update" { cmd.args.push("--limit"); cmd.args.push("orchid") }
+    cmd.args.push("$lab/kiosk.yml")
+    // Python's private multiprocessing socket must fit the local UNIX path limit.
+    cmd.env = .Some(["HOME=$lab", "PATH=$tools/bin:/usr/bin:/bin", "LANG=C.UTF-8",
+        "PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1", "ANSIBLE_CONFIG=$lab/ansible.cfg",
+        "ANSIBLE_LOCAL_TEMP=$lab/local", "ANSIBLE_REMOTE_TEMP=$lab/remote", "ANSIBLE_NOCOLOR=1"])
+    cmd.timeout_ns = 45000000000
+    let out = std.sys.run_bytes(cmd, 262144)?
+    let log = std.text.from_utf8(out.stdout)?
+    std.sys.write_text("$lab/ansible-$stage.stdout", log)?
+    std.sys.write_text("$lab/ansible-$stage.stderr", std.text.from_utf8(out.stderr)?)?
+    let status = if stage == "invalid" || stage == "stop" { out.status == .Code(2) } else { out.status == .Code(0) }
+    expect(status && !out.timed_out && !out.truncated && kiosk_recap(log, stage),
+        "unexpected Ansible kiosk result: see .lab/ansible-$stage.stdout and .stderr")?
+}
