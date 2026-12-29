@@ -12,29 +12,31 @@ priv fn deploy_publish(path: str, text: str) needs { std.sys.Fs, std.os.Libc }
     std.sys.Fs.rename(pending, path)?
 }
 
-// This guest has one operator grant. The caller cannot supply an executable,
+// The caller selects a logical slot. It cannot supply an executable,
 // a path, a package, a unit body or arguments for the service manager.
-priv fn deploy_apply(before: Deployment, plan: DeployReply, phase: str, value: str) -> DeployReply
+priv fn deploy_apply(grant: DeployGrant, before: Deployment, plan: DeployReply, phase: str, value: str) -> DeployReply
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let slot = grant.slot.clone()
+    let name = grant.name.clone()
     {
-        let fd = std.sys.Fs.open("pending", .CreateNew)?
+        let fd = std.sys.Fs.open("$slot/pending", .CreateNew)?
         defer std.sys.Fs.close(move fd)?
         std.sys.Fs.write_all(fd, std.bytes.of_str(std.json.encode(plan)).view_of())?
     }
     if plan.action == "install" {
-        let _ = deploy_run("/usr/bin/dpkg", ["--install", "/trial/demo.deb"])?
-        let unit = std.sys.Fs.read_regular_bounded_nofollow("sr-demo.service", 4096)?.to_str()?
-        deploy_publish("/etc/systemd/system/sr-demo.service", unit)?
+        let _ = deploy_run("/usr/bin/dpkg", ["--install", "/trial/$slot/package.deb"])?
+        let unit = std.sys.Fs.read_regular_bounded_nofollow("$slot/unit.service", 4096)?.to_str()?
+        deploy_publish("/etc/systemd/system/$name.service", unit)?
         let _ = deploy_run("/usr/bin/systemctl", ["daemon-reload"])?
     }
     if phase == "publish" {
-        deploy_publish("/etc/sr-demo.conf", "$value\n")?
+        deploy_publish("/etc/$name.conf", "$value\n")?
     } else {
         expect(plan.action == "start" || plan.action == "reload", "unexpected service action")?
-        let _ = deploy_run("/usr/bin/systemctl", [plan.action.clone(), "sr-demo.service"])?
+        let _ = deploy_run("/usr/bin/systemctl", [plan.action.clone(), "$name.service"])?
     }
-    let after = deploy_observe()?
+    let after = deploy_observe(grant)?
     if deploy_decision(after, phase, value).result != "current" || after.boot != before.boot ||
         after.archive != before.archive || after.program != before.program || after.unit != before.unit ||
         (phase == "publish" && (after.invocation != before.invocation || after.served != before.served)) ||
@@ -42,26 +44,34 @@ priv fn deploy_apply(before: Deployment, plan: DeployReply, phase: str, value: s
         (plan.action == "reload" && after.invocation != before.invocation) {
         return DeployReply { result: "incomplete", action: plan.action.clone() }
     }
-    std.sys.Fs.remove("pending")?
+    std.sys.Fs.remove("$slot/pending")?
     DeployReply { result: "verified", action: plan.action.clone(), next: "done" }
 }
 
 priv fn deploy_command(args: Vec<str>, helper: bool) -> DeployReply
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
-    deploy_guard(if helper { 0u32 } else { 1500u32 })?
-    expect((!helper && args.len() == 2 || helper && args.len() == 4 && args[2] == "--plan" &&
-        display_hex(args[3])) && (args[0] == "publish" || args[0] == "activate") &&
-        demo_color("${args[1]}\n"), "invalid deployment request")?
+    let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown operator" } }
+    expect((!helper && uid != 0 && args.len() == 3 || helper && uid == 0 && args.len() == 5 &&
+        args[3] == "--plan" && display_hex(args[4])) && (args[0] == "publish" || args[0] == "activate"),
+        "invalid deployment request")?
+    deploy_guard(uid)?
     let lock = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close(move lock)?
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
-    if !link_missing("pending")? { return DeployReply { result: "incomplete" } }
-    let before = deploy_observe()?
-    let plan = deploy_decision(before, args[0], args[1])
+    let grant = deploy_grant(args[1])?
+    expect(helper || uid == grant.uid, "wrong planner account")?
+    let allowed = false
+    for v in grant.values {
+        if v.config == args[2] { allowed = true }
+    }
+    if !allowed { return DeployReply { result: "refused" } }
+    if !link_missing("${grant.slot}/pending")? { return DeployReply { result: "incomplete" } }
+    let before = deploy_observe(grant)?
+    let plan = deploy_decision(before, args[0], args[2])
     if !helper || plan.next == "review" { return move plan }
-    if args[3] != plan.fingerprint { return DeployReply { result: "stale_plan", next: "plan" } }
-    deploy_apply(before, plan, args[0], args[1])?
+    if args[4] != plan.fingerprint { return DeployReply { result: "stale_plan", next: "plan" } }
+    deploy_apply(grant, before, plan, args[0], args[2])?
 }
 
 priv fn deploy_entry(args: Vec<str>, helper: bool)

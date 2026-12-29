@@ -1,16 +1,20 @@
 namespace example
 
 @derive(Copy)
-priv enum DeployPhase { Publish, Activate }
+priv enum DeployPhase { Publish, Activate, QueuePublish, QueueActivate }
 
 priv fn deploy_trial_call(step: DeployPhase, value: str, result: str, action: str = "", key: Option<str> = .None)
     -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
-    let phase = match step { .Publish => "publish", .Activate => "activate" }
+    let phase = match step { .Publish | .QueuePublish => "publish", .Activate | .QueueActivate => "activate" }
+    let (slot, user) = match step {
+        .Publish | .Activate => ("demo", "srguest")
+        .QueuePublish | .QueueActivate => ("queue", "srqueue")
+    }
     let raw = if key is .Some(approval) {
-        deploy_run("/trial/deploy-helper", [phase.clone(), value.clone(), "--plan", approval.clone()])?
+        deploy_run("/trial/deploy-helper", [phase.clone(), slot.clone(), value.clone(), "--plan", approval.clone()])?
     } else {
-        deploy_run("/usr/sbin/runuser", ["-u", "srguest", "--", "/trial/deploy-plan",
-            phase.clone(), value.clone()])?
+        deploy_run("/usr/sbin/runuser", ["-u", user, "--", "/trial/deploy-plan",
+            phase.clone(), slot.clone(), value.clone()])?
     }
     if result == "discard" { return "" }
     let decoded: Option<DeployReply> = try std.json.decode(raw)
@@ -18,10 +22,10 @@ priv fn deploy_trial_call(step: DeployPhase, value: str, result: str, action: st
     let next = match result {
         "change_required" => "apply"
         "stale_plan" => "plan"
-        "incomplete" => "review"
+        "incomplete" | "refused" => "review"
         _ => "done"
     }
-    std.sys.Stdio.write_out("$phase $value $raw")?
+    std.sys.Stdio.write_out("$slot $phase $value $raw")?
     expect(raw == "${std.json.encode(reply)}\n" && reply.result == result && reply.action == action &&
         reply.next == next && (if next == "apply" { display_hex(reply.fingerprint) }
         else { reply.fingerprint == "" }), "unexpected $phase $value reply; expected $result $action")?
@@ -32,12 +36,28 @@ priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.o
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     deploy_guard(0)?
     let install = deploy_trial_call(.Publish, "blue", "change_required", "install")?
+    let queue = deploy_trial_call(.QueuePublish, "workers=2", "change_required", "install")?
+    let _ = deploy_trial_call(.Publish, "blue", "stale_plan", "", .Some(queue.clone()))?
+    let _ = deploy_trial_call(.QueuePublish, "workers=2", "stale_plan", "", .Some(install.clone()))?
+    let _ = deploy_trial_call(.QueuePublish, "blue", "refused", "", .Some(install.clone()))?
+    for slot in ["demo", "queue"] {
+        expect(link_missing("/usr/bin/sr-$slot")? && link_missing("/etc/sr-$slot.conf")? &&
+            link_missing("/etc/systemd/system/sr-$slot.service")? && link_missing("$slot/pending")?,
+            "swapped approval wrote $slot")?
+    }
     let _ = deploy_trial_call(.Publish, "blue", "verified", "install", .Some(install.clone()))?
     let start = deploy_trial_call(.Activate, "blue", "change_required", "start")?
     let _ = deploy_trial_call(.Activate, "blue", "stale_plan", "", .Some(install))?
     let _ = deploy_trial_call(.Activate, "blue", "verified", "start", .Some(start))?
     let blue = deployment_witness("blue", "blue")?
     std.sys.Stdio.write_out("blue $blue\n")?
+    let _ = deploy_trial_call(.QueuePublish, "workers=2", "verified", "install", .Some(queue))?
+    let launch = deploy_trial_call(.QueueActivate, "workers=2", "change_required", "start")?
+    let _ = deploy_trial_call(.QueueActivate, "workers=2", "verified", "start", .Some(launch))?
+    let small = queue_witness(2)?
+    std.sys.Stdio.write_out("queue-two $small\n")?
+    expect(deployment_witness("blue", "blue")? == blue, "queue installation changed demo")?
+    let scale = deploy_trial_call(.QueuePublish, "workers=5", "change_required", "configure")?
     let update = deploy_trial_call(.Publish, "green", "change_required", "configure")?
     let _ = deploy_trial_call(.Publish, "green", "verified", "configure", .Some(update.clone()))?
     let waiting = deployment_witness("green", "blue")?
@@ -50,6 +70,14 @@ priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.o
     let _ = deploy_trial_call(.Publish, "green", "current")?
     let _ = deploy_trial_call(.Activate, "green", "current")?
     expect(deployment_witness("green", "green")? == green, "lost reply recovery changed deployment")?
+    expect(queue_witness(2)? == small, "demo update changed queue")?
+    let _ = deploy_trial_call(.QueuePublish, "workers=5", "verified", "configure", .Some(scale))?
+    let resize = deploy_trial_call(.QueueActivate, "workers=5", "change_required", "reload")?
+    let _ = deploy_trial_call(.QueueActivate, "workers=5", "stale_plan", "", .Some(reload.clone()))?
+    let _ = deploy_trial_call(.QueueActivate, "workers=5", "verified", "reload", .Some(resize))?
+    let large = queue_witness(5)?
+    std.sys.Stdio.write_out("queue-five $large\n")?
+    expect(deployment_witness("green", "green")? == green, "queue update changed demo")?
     let change = deploy_trial_call(.Publish, "red", "change_required", "configure")?
     let _ = deploy_trial_call(.Publish, "red", "verified", "configure", .Some(change))?
     let held = deployment_witness("red", "green")?
@@ -57,9 +85,12 @@ priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.o
     let _ = deploy_trial_call(.Activate, "red", "stale_plan", "", .Some(reload))?
     let _ = deploy_trial_call(.Activate, "red", "incomplete", "reload", .Some(false_ack))?
     let _ = deploy_trial_call(.Activate, "red", "incomplete")?
-    expect(deployment_witness("red", "green")? == held && !link_missing("pending")? &&
+    expect(deployment_witness("red", "green")? == held && !link_missing("demo/pending")? &&
         std.sys.Fs.read_regular_bounded_nofollow("/run/sr-demo/reloads", 32)?.to_str()? == "green\nred\n",
         "false acknowledgement lost evidence")?
+    let _ = deploy_trial_call(.QueuePublish, "workers=5", "current")?
+    let _ = deploy_trial_call(.QueueActivate, "workers=5", "current")?
+    expect(queue_witness(5)? == large && link_missing("queue/pending")?, "demo review affected queue")?
     std.sys.Stdio.write_out("red $held\nsetright-deploy verified\n")?
 }
 
