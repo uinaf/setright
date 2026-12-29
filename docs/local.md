@@ -445,6 +445,27 @@ lost output. Stop and preserve the sandbox on `review`. This experiment manages
 files, directories and [relative symlinks](cli.md#relative-links). It uses no
 network and starts no services.
 
+### Run two projects with the same controller
+
+The [gallery and queue](../examples/src/project_inputs.blood) each call
+their host `one`. The gallery manages a thumbnail directory and display
+settings. The queue manages worker settings and a JSON limit. Each has
+its own inventory root and ordered slots.
+
+```sh
+blood --db .lab/store build rollout.main -o .lab/rollout
+(cd examples && blood --db ../.lab/example-store build project_rollout.main -o ../.lab/project-rollout)
+.lab/project-rollout
+```
+
+The [trial](../examples/src/project_rollout.blood) swaps approvals before
+deployment. Both attempts must stop without writing. After deployment it
+changes the gallery column count, checks that the old approval fails and
+repairs the file with a fresh plan. The queue's approval must still work.
+The [disk check](../examples/src/project_disk.blood) compares file identities,
+metadata and content hashes. A final replacement with identical queue bytes
+must change the snapshot. Failed trials keep their printed evidence directory.
+
 ### Change one host at a time
 
 Use `--limit` with a value from `1` to `6` on both commands. Start with a

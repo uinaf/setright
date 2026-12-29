@@ -1,0 +1,106 @@
+namespace example
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DiskMember { name: str, group: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DiskInventory { hosts: Vec<DiskMember>, slots: Vec<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DiskDirectory { kind: str, name: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DiskConfig { kind: str, name: str, text: str }
+
+priv fn disk_record(path: str, stat: std.sys.Stat) -> str {
+    "$path:${stat.kind}:${stat.dev}:${stat.inode}:${stat.mode}:${stat.nlink}:${stat.len}:${stat.modified.ns}:${stat.changed.ns}"
+}
+
+// Rollout locks directory descriptors, so there are no lock entries to ignore.
+priv fn disk_directory(path: str, count: u64) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    let stat = directory(path)?
+    expect(std.sys.Fs.list(path)?.len() == count, "unexpected entries: $path")?
+    disk_record(path, stat)
+}
+
+priv fn disk_file(path: str, mut records: Vec<str>) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let stat = std.sys.Fs.lstat(path)?
+    expect(stat.kind == .File && stat.nlink == 1 && stat.file_id() is .Some(_) &&
+        (stat.mode & 4095u16) == 384u16, "file metadata: $path")?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4096)?
+    expect(bytes.len() == stat.len && std.sys.Fs.lstat(path)? == stat, "file changed: $path")?
+    let text = bytes.to_str()?
+    records.push("${disk_record(path, stat)}:${std.enc.hex_str(std.crypto.sha256(text))}")
+    text.clone()
+}
+
+priv fn disk_project(path: str, group: str, slots: Vec<str>) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let records: Vec<str> = [disk_directory(path, 2)?]
+    let raw = disk_file("$path/inventory.json", mut records)?
+    let decoded: Option<DiskInventory> = try std.json.decode(raw)
+    let .Some(inv) = move decoded else { fail Failed { reason: "invalid inventory: $path" } }
+    expect(inv.hosts.len() == 1 && inv.hosts[0].name == "one" && inv.hosts[0].group == group &&
+        inv.slots == slots, "wrong inventory: $path")?
+    records.push(disk_directory("$path/one", slots.len())?)
+    move records
+}
+
+priv fn disk_config(path: str, name: str, desired: str, installed: bool, mut records: Vec<str>,
+    drift: Option<str> = .None)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    records.push(disk_directory(path, if installed { 2u64 } else { 1u64 })?)
+    let raw = disk_file("$path/desired.json", mut records)?
+    let decoded: Option<DiskConfig> = try std.json.decode(raw)
+    let .Some(file) = move decoded else { fail Failed { reason: "invalid declaration: $path" } }
+    expect(file.kind == "file" && file.name == name && file.text == desired, "wrong declaration: $path")?
+    if installed {
+        let live = match drift { .Some(text) => text.clone(), .None => desired.clone() }
+        expect(disk_file("$path/$name", mut records)? == live, "wrong bytes: $path/$name")?
+    }
+}
+
+priv fn disk_gallery(path: str, state: ProjectState) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let records = disk_project(path, "gallery", ["images", "display"])?
+    let installed = state != .Empty
+    let images = "$path/one/images"
+    records.push(disk_directory(images, if installed { 2u64 } else { 1u64 })?)
+    let raw = disk_file("$images/desired.json", mut records)?
+    let decoded: Option<DiskDirectory> = try std.json.decode(raw)
+    let .Some(dir) = move decoded else { fail Failed { reason: "invalid declaration: $images" } }
+    expect(dir.kind == "directory" && dir.name == "thumbs", "wrong declaration: $images")?
+    if installed { records.push(disk_directory("$images/thumbs", 0)?) }
+    disk_config("$path/one/display", "gallery.conf", "columns=4", installed, mut records,
+        if state == .Drift { .Some("columns=9") } else { .None })?
+    std.json.encode(records)
+}
+
+priv fn disk_queue(path: str, installed: bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let records = disk_project(path, "queue", ["jobs", "limits"])?
+    disk_config("$path/one/jobs", "worker.conf", "parallel=3", installed, mut records)?
+    let limits = "{\"max\":12}"
+    disk_config("$path/one/limits", "limits.json", limits, installed, mut records)?
+    std.json.encode(records)
+}
+
+fn queue_disk(root: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let _ = directory(root)?
+    disk_queue("$root/queue", true)?
+}
+
+fn application_disk(root: str, state: ProjectState) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let _ = directory(root)?
+    let gallery = disk_gallery("$root/gallery", state)?
+    let queue = disk_queue("$root/queue", state == .Both || state == .Drift)?
+    "$gallery\n$queue"
+}
