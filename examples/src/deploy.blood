@@ -1,0 +1,131 @@
+namespace example
+
+@derive(std.Json)
+priv struct Deployment {
+    boot: str, archive: str, program: str, unit: str, files: str = "",
+    config: str = "", invocation: str = "", served: str = ""
+}
+
+@derive(std.Json)
+priv struct DeployReply {
+    result: str, action: str = "", fingerprint: str = "", next: str = "review"
+}
+
+priv fn deploy_decision(state: Deployment, phase: str, value: str) -> DeployReply {
+    let action = ""
+    if phase == "publish" {
+        if state.config == "" { action = "install" }
+        else if state.config != value { action = "configure" }
+    } else if phase == "activate" && state.config == value {
+        if state.invocation == "" { action = "start" }
+        else if state.served != value { action = "reload" }
+    } else { return DeployReply { result: "incomplete" } }
+    if action == "" { return DeployReply { result: "current", next: "done" } }
+    let fields: Vec<str> = ["deploy-v1", std.json.encode(state), phase.clone(), action.clone(), value.clone()]
+    DeployReply { result: "change_required", action: move action, next: "apply",
+        fingerprint: std.enc.hex_str(std.crypto.sha256(std.json.encode(fields))) }
+}
+
+priv fn deploy_run(program: str, args: Vec<str>, cwd: str = "/trial")
+    -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "SYSTEMD_COLORS=0"])
+    cmd.timeout_ns = 20_000_000_000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(out.spawn is .None && !out.timed_out && !out.truncated &&
+        out.status == .Code(0), "$program failed: ${out.status}")?
+    std.text.from_utf8(out.stdout)?
+}
+
+priv fn deploy_file(path: str, mode: u16, limit: u64) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Failed } {
+    let stat = std.sys.Fs.lstat(path)?
+    expect(stat.kind == .File && stat.nlink == 1 && stat.len > 0 && stat.len <= limit &&
+        (stat.mode & 4095u16) == mode, "unexpected deployment file: $path")?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    expect(std.sys.stat_uid(fd.fstat()?) == 0, "foreign deployment file: $path")?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+    expect(std.sys.Fs.lstat(path)? == stat && bytes.len() == stat.len, "unstable input: $path")?
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn deploy_guard(uid: u32) needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    expect(std.os.linux() && std.os.current_euid() == .Some(uid) &&
+        std.sys.Fs.resolve(".")? == "/trial", "requires disposable deployment guest")?
+    let root = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move root)?
+    expect(std.sys.stat_uid(root.fstat()?) == 0 && (std.sys.Fs.lstat(".")?.mode & 4095u16) == 493u16 &&
+        deploy_run("/usr/bin/cat", ["/proc/cmdline"])?.split(" ").contains("setright.deploy=disposable"),
+        "missing deployment guest marker")?
+}
+
+priv fn deploy_property(name: str) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    deploy_run("/usr/bin/systemctl", ["show", "--value", "--property=$name", "sr-demo.service"])?.trim().clone()
+}
+
+priv fn deploy_observe() -> Deployment needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let archive = deploy_file("demo.deb", 420, 16777216)?
+    let unit = deploy_file("sr-demo.service", 420, 4096)?
+    let program = std.sys.Fs.read_regular_bounded_nofollow("program.sha256", 65)?.to_str()?.trim().clone()
+    expect(display_hex(program) && std.sys.Fs.read_regular_bounded_nofollow("demo.sha256", 65)?.to_str()? ==
+        "$archive\n", "unapproved deployment inputs")?
+    let state = Deployment { boot: kernel_boot_id()?, archive: move archive, program: program.clone(), unit: unit.clone() }
+    let config = "/etc/sr-demo.conf"
+    let fragment = "/etc/systemd/system/sr-demo.service"
+    let binary = "/usr/bin/sr-demo"
+    if link_missing(binary)? {
+        expect(link_missing(config)? && link_missing(fragment)? && link_missing("/var/lib/dpkg/info/sr-demo.list")? &&
+            deploy_property("LoadState")? == "not-found", "partial installation")?
+        return move state
+    }
+    expect(deploy_run("/usr/bin/dpkg-query", ["-W", "-f=$${Status} $${Version} $${Architecture}", "sr-demo"])? ==
+        "install ok installed 1 amd64" && deploy_file(binary, 493, 16777216)? == program &&
+        deploy_file(fragment, 420, 4096)? == unit, "package or unit drift")?
+    let _ = deploy_file(config, 420, 64)?
+    let text = std.sys.Fs.read_regular_bounded_nofollow(config, 64)?.to_str()?
+    expect(text == "blue\n" || text == "green\n" || text == "red\n", "unknown configuration")?
+    state.config = text.trim().clone()
+    for path in [binary.clone(), fragment.clone(), config] {
+        state.files = "${state.files}${disk_record(path, std.sys.Fs.lstat(path)?)}\n"
+    }
+    expect(deploy_property("FragmentPath")? == fragment && deploy_property("DropInPaths")? == "" &&
+        deploy_property("NeedDaemonReload")? == "no", "unexpected service definition")?
+    let active = deploy_property("ActiveState")?
+    if active == "inactive" { return move state }
+    expect(active == "active", "uncertain service state")?
+    state.invocation = deploy_property("InvocationID")?
+    let reply = if std.os.current_euid() == .Some(0u32) {
+        deploy_run("/usr/sbin/runuser", ["-u", "srguest", "--", binary, "read"], "/run/sr-demo")?
+    } else { deploy_run(binary, ["read"], "/run/sr-demo")? }
+    expect((reply == "blue\n" || reply == "green\n" || reply == "red\n") &&
+        state.invocation.len() == 32 && deploy_property("InvocationID")? == state.invocation, "unstable service")?
+    state.served = reply.trim().clone()
+    move state
+}
+
+test "deployment approvals distinguish files, guest, process and served value" {
+    let state = Deployment { boot: "a", archive: "deb", program: "binary", unit: "unit" }
+    let install = deploy_decision(state, "publish", "blue")
+    assert install.action == "install" && deploy_decision(state, "activate", "blue").next == "review"
+    state.boot = "b"
+    assert deploy_decision(state, "publish", "blue").fingerprint != install.fingerprint
+    state.config = "blue"
+    assert deploy_decision(state, "activate", "blue").action == "start"
+    state.invocation = "one"
+    state.served = "green"
+    let reload = deploy_decision(state, "activate", "blue")
+    assert reload.action == "reload" && reload.fingerprint != install.fingerprint
+    state.files = "copy"
+    assert deploy_decision(state, "activate", "blue").fingerprint != reload.fingerprint
+    state.files = ""
+    state.invocation = "two"
+    assert deploy_decision(state, "activate", "blue").fingerprint != reload.fingerprint
+    state.served = "blue"
+    assert deploy_decision(state, "activate", "blue").result == "current"
+}

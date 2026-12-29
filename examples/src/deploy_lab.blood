@@ -1,0 +1,73 @@
+namespace example
+
+@derive(Copy)
+priv enum DeployPhase { Publish, Activate }
+
+priv fn deploy_trial_call(step: DeployPhase, value: str, result: str, action: str = "", key: Option<str> = .None)
+    -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let phase = match step { .Publish => "publish", .Activate => "activate" }
+    let raw = if key is .Some(approval) {
+        deploy_run("/trial/deploy-helper", [phase.clone(), value.clone(), "--plan", approval.clone()])?
+    } else {
+        deploy_run("/usr/sbin/runuser", ["-u", "srguest", "--", "/trial/deploy-plan",
+            phase.clone(), value.clone()])?
+    }
+    if result == "discard" { return "" }
+    let decoded: Option<DeployReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Failed { reason: "invalid deployment reply" } }
+    let next = match result {
+        "change_required" => "apply"
+        "stale_plan" => "plan"
+        "incomplete" => "review"
+        _ => "done"
+    }
+    std.sys.Stdio.write_out("$phase $value $raw")?
+    expect(raw == "${std.json.encode(reply)}\n" && reply.result == result && reply.action == action &&
+        reply.next == next && (if next == "apply" { display_hex(reply.fingerprint) }
+        else { reply.fingerprint == "" }), "unexpected $phase $value reply; expected $result $action")?
+    reply.fingerprint.clone()
+}
+
+priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    deploy_guard(0)?
+    let install = deploy_trial_call(.Publish, "blue", "change_required", "install")?
+    let _ = deploy_trial_call(.Publish, "blue", "verified", "install", .Some(install.clone()))?
+    let start = deploy_trial_call(.Activate, "blue", "change_required", "start")?
+    let _ = deploy_trial_call(.Activate, "blue", "stale_plan", "", .Some(install))?
+    let _ = deploy_trial_call(.Activate, "blue", "verified", "start", .Some(start))?
+    let blue = deployment_witness("blue", "blue")?
+    std.sys.Stdio.write_out("blue $blue\n")?
+    let update = deploy_trial_call(.Publish, "green", "change_required", "configure")?
+    let _ = deploy_trial_call(.Publish, "green", "verified", "configure", .Some(update.clone()))?
+    let waiting = deployment_witness("green", "blue")?
+    let _ = deploy_trial_call(.Publish, "green", "stale_plan", "", .Some(update))?
+    expect(deployment_witness("green", "blue")? == waiting, "stale apply wrote files")?
+    let reload = deploy_trial_call(.Activate, "green", "change_required", "reload")?
+    let _ = deploy_trial_call(.Activate, "green", "discard", "", .Some(reload.clone()))?
+    let green = deployment_witness("green", "green")?
+    std.sys.Stdio.write_out("green $green\n")?
+    let _ = deploy_trial_call(.Publish, "green", "current")?
+    let _ = deploy_trial_call(.Activate, "green", "current")?
+    expect(deployment_witness("green", "green")? == green, "lost reply recovery changed deployment")?
+    let change = deploy_trial_call(.Publish, "red", "change_required", "configure")?
+    let _ = deploy_trial_call(.Publish, "red", "verified", "configure", .Some(change))?
+    let held = deployment_witness("red", "green")?
+    let false_ack = deploy_trial_call(.Activate, "red", "change_required", "reload")?
+    let _ = deploy_trial_call(.Activate, "red", "stale_plan", "", .Some(reload))?
+    let _ = deploy_trial_call(.Activate, "red", "incomplete", "reload", .Some(false_ack))?
+    let _ = deploy_trial_call(.Activate, "red", "incomplete")?
+    expect(deployment_witness("red", "green")? == held && !link_missing("pending")? &&
+        std.sys.Fs.read_regular_bounded_nofollow("/run/sr-demo/reloads", 32)?.to_str()? == "green\nred\n",
+        "false acknowledgement lost evidence")?
+    std.sys.Stdio.write_out("red $held\nsetright-deploy verified\n")?
+}
+
+pub fn deploy_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        deploy_trial() catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}

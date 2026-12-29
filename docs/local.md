@@ -289,6 +289,34 @@ checking the new program's output. The other user checks its own workspace
 before and after each repair. The workflow removes both users and homes
 before discarding the container. The operating system enforces the boundary.
 
+## Deploy a service inside a fresh Debian guest
+
+Run this trial only through [Debian workspace](../.github/workflows/workspace.yml)
+on a GitHub-hosted KVM runner. Never run the helper on your workstation.
+The [image](../.github/deploy/Dockerfile) stages one locally built, script-free
+archive and its digests. The guest boots without a network adapter or host
+mounts. It has its own package database and system manager.
+
+The [coordinator](../examples/src/deploy_lab.blood) runs `deploy-plan` as
+`srguest`. Only the coordinator invokes `deploy-helper` as root. It approves
+`publish` and `activate` separately. The helper locks the operator directory,
+rechecks the plan and records intent before writing. A leftover `pending`
+file means stop for review. Never retry an uncertain operation blindly.
+
+| Request | Independent observation |
+| --- | --- |
+| Publish blue, then activate | Package version 1, root-owned `0644` configuration and unit, service running as UID 1500 and serving blue |
+| Publish green | File reads green, process still serves blue, stale approval refused |
+| Activate green and lose the reply | Fresh plans report current. Files, PID and invocation stay unchanged during inspection |
+| Publish red and approve reload | The service acknowledges reload but still serves green. Recovery stops for review |
+
+Inspect the `deploy-debian12` artifact for the serial log, package log,
+configuration, unit and final pending record. The [witness](../examples/src/deploy_witness.blood)
+checks the process executable and requests its in-memory value. The guest
+disk is discarded after evidence collection. This one-writer example
+supports one operator grant. It does not resolve dependencies, run package
+scripts or recover interrupted system package operations.
+
 ## Request a target-local input
 
 The [reference lab](../src/reference_lab.blood) uses synthetic values only.
