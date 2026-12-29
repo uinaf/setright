@@ -1,0 +1,86 @@
+namespace example
+
+priv fn deploy_publish(path: str, text: str) needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError } {
+    let pending = "$path.pending"
+    {
+        let fd = std.sys.Fs.open(pending, .CreateNew)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+        std.sys.set_file_mode(fd, 420)?
+    }
+    std.sys.Fs.rename(pending, path)?
+}
+
+// This guest has one operator grant. The caller cannot supply an executable,
+// a path, a package, a unit body or arguments for the service manager.
+priv fn deploy_apply(before: Deployment, plan: DeployReply, phase: str, value: str) -> DeployReply
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    {
+        let fd = std.sys.Fs.open("pending", .CreateNew)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(std.json.encode(plan)).view_of())?
+    }
+    if plan.action == "install" {
+        let _ = deploy_run("/usr/bin/dpkg", ["--install", "/trial/demo.deb"])?
+        let unit = std.sys.Fs.read_regular_bounded_nofollow("sr-demo.service", 4096)?.to_str()?
+        deploy_publish("/etc/systemd/system/sr-demo.service", unit)?
+        let _ = deploy_run("/usr/bin/systemctl", ["daemon-reload"])?
+    }
+    if phase == "publish" {
+        deploy_publish("/etc/sr-demo.conf", "$value\n")?
+    } else {
+        expect(plan.action == "start" || plan.action == "reload", "unexpected service action")?
+        let _ = deploy_run("/usr/bin/systemctl", [plan.action.clone(), "sr-demo.service"])?
+    }
+    let after = deploy_observe()?
+    if deploy_decision(after, phase, value).result != "current" || after.boot != before.boot ||
+        after.archive != before.archive || after.program != before.program || after.unit != before.unit ||
+        (phase == "publish" && (after.invocation != before.invocation || after.served != before.served)) ||
+        (phase == "activate" && after.files != before.files) ||
+        (plan.action == "reload" && after.invocation != before.invocation) {
+        return DeployReply { result: "incomplete", action: plan.action.clone() }
+    }
+    std.sys.Fs.remove("pending")?
+    DeployReply { result: "verified", action: plan.action.clone(), next: "done" }
+}
+
+priv fn deploy_command(args: Vec<str>, helper: bool) -> DeployReply
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    deploy_guard(if helper { 0u32 } else { 1500u32 })?
+    expect((!helper && args.len() == 2 || helper && args.len() == 4 && args[2] == "--plan" &&
+        display_hex(args[3])) && (args[0] == "publish" || args[0] == "activate") &&
+        demo_color("${args[1]}\n"), "invalid deployment request")?
+    let lock = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move lock)?
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    if !link_missing("pending")? { return DeployReply { result: "incomplete" } }
+    let before = deploy_observe()?
+    let plan = deploy_decision(before, args[0], args[1])
+    if !helper || plan.next == "review" { return move plan }
+    if args[3] != plan.fingerprint { return DeployReply { result: "stale_plan", next: "plan" } }
+    deploy_apply(before, plan, args[0], args[1])?
+}
+
+priv fn deploy_entry(args: Vec<str>, helper: bool)
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let reply = deploy_command(args, helper) catch {
+        Failed { reason } => {
+            std.sys.Stdio.eprintln(reason)
+            DeployReply { result: "incomplete" }
+        }
+        std.sys.IoError { .. } => DeployReply { result: "incomplete", action: "io_error" }
+        std.os.Errno { .. } => DeployReply { result: "incomplete", action: "metadata_error" }
+        std.Malformed { .. } => DeployReply { result: "incomplete", action: "malformed" }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
+}
+
+pub fn deploy_plan.main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } { deploy_entry(std.os.args(), false)? }
+}
+pub fn deploy_helper.main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } { deploy_entry(std.os.args(), true)? }
+}

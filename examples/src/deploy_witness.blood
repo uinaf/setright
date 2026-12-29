@@ -1,0 +1,76 @@
+namespace example
+
+priv fn deployment_text(path: str, expected: str) -> str
+    needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let stat = std.sys.Fs.lstat(path)?
+    expect(stat.kind == .File && stat.nlink == 1 && stat.file_id() is .Some(_) &&
+        (stat.mode & 4095u16) == 420u16, "expected regular 0644 file: $path")?
+    check_owner(path, false)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, expected.len())?
+    expect(bytes.to_str()? == expected && stat == std.sys.Fs.lstat(path)?,
+        "unexpected or changing deployment file: $path")?
+    std.json.encode(account_artifact(stat, std.enc.hex_str(std.crypto.sha256(expected))))
+}
+
+priv fn deployment_property(name: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    stage_read("/usr/bin/systemctl", ["--system", "--no-pager", "show",
+        "--property=$name", "--value", "sr-demo.service"])?
+}
+
+priv fn deployment_process(program: AccountArtifact) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let id = deployment_property("InvocationID")?
+    expect(valid_unit_invocation(id), "invalid sr-demo invocation")?
+    expect(deployment_property("ActiveState")? == "active\n" &&
+        deployment_property("FragmentPath")? == "/etc/systemd/system/sr-demo.service\n",
+        "inactive or unexpected sr-demo unit")?
+    let .Some(pid) = exporter_main_pid(deployment_property("MainPID")?) else {
+        fail Failed { reason: "invalid sr-demo MainPID" }
+    }
+    let exe = "/proc/$pid/exe"
+    expect(std.sys.Fs.read_link(exe)? == "/usr/bin/sr-demo" &&
+        stage_read("/usr/bin/stat", ["-L", "-c", "%d:%i", exe])? ==
+            "${program.device}:${program.inode}\n", "wrong sr-demo executable")?
+    let status = stage_read("/usr/bin/cat", ["/proc/$pid/status"])?
+    expect(status.lines().contains("Uid:\t1500\t1500\t1500\t1500"), "wrong sr-demo process uid")?
+    "$id$pid"
+}
+
+priv fn deployment_read() -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command("/usr/sbin/runuser")
+    cmd.args = ["-u", "srguest", "--", "/usr/bin/sr-demo", "read"]
+    cmd.cwd = "/run/sr-demo"
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = 5_000_000_000
+    let out = std.sys.run_bytes(cmd, 4096)?
+    expect(out.spawn is .None && out.status == .Code(0) && !out.timed_out &&
+        !out.truncated && out.stderr.len() == 0,
+        "sr-demo read: ${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr_bytes=${out.stderr.len()}")?
+    std.text.from_utf8(out.stdout)?
+}
+
+fn deployment_witness(config: str, served: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    expect(std.os.linux() && std.os.current_euid() == .Some(0u32) &&
+        std.sys.Fs.resolve(".")? == "/trial", "expected root deployment trial")?
+    let format = "--showformat=$${Package}|$${Status}|$${Version}|$${Architecture}\\n"
+    let database = stage_read("/usr/bin/dpkg-query", ["-W", format, "sr-demo"])?
+    expect(database == "sr-demo|install ok installed|1|amd64\n", "unexpected sr-demo package")?
+    check_owner("/usr/bin/sr-demo", false)?
+    let program = account_file_artifact("/usr/bin/sr-demo", "sr-demo", 134217728u64)?
+    expect(std.sys.Fs.read_text("/trial/program.sha256")? == "${program.digest}\n",
+        "unexpected sr-demo digest")?
+    let settings = deployment_text("/etc/sr-demo.conf", "$config\n")?
+    let unit = deployment_text("/etc/systemd/system/sr-demo.service",
+        std.sys.Fs.read_text("/trial/sr-demo.service")?)?
+    let process = deployment_process(program)?
+    let reply = deployment_read()?
+    expect(deployment_process(program)? == process, "sr-demo changed during read")?
+    expect(reply == "$served\n", "unexpected value served by sr-demo")?
+    let records: Vec<str> = [database, std.json.encode(program), settings, unit, process, reply]
+    std.json.encode(records)
+}

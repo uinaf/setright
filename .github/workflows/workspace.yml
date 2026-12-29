@@ -5,6 +5,7 @@ on:
     paths: &workspace
       - .github/workflows/workspace.yml
       - .github/workspace/Dockerfile
+      - .github/deploy/**
       - package.blood
       - src/**/*.blood
       - examples/package.blood
@@ -17,7 +18,7 @@ permissions:
 jobs:
   debian-workspace:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -27,6 +28,7 @@ jobs:
           docker build --target staged -t setright-prerequisites .github/workspace
           docker build --target builder -t setright-workspace .github/workspace
           mkdir -p .lab/compiler
+          cp -R .github/deploy .lab/deploy
           curl -fsSL --proto '=https' --retry 2 -o .lab/compiler.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
           echo 'e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  .lab/compiler.tar.gz' | sha256sum -c -
           tar xzf .lab/compiler.tar.gz -C .lab/compiler
@@ -65,9 +67,58 @@ jobs:
           rm -r .lab/deb-pair-stage
           test ! -e .lab/deb-pair-stage
           echo 'Dependency staging fixture removed'
+          cd examples
+          for entry in deploy_lab deploy_plan deploy_helper; do
+            blood --db ../.lab/example-store build "$entry.main" -o "../.lab/deploy/${entry//_/-}"
+          done
+          blood --db ../.lab/example-store build deploy_service.main -o ../.lab/deploy/sr-demo
           BUILD
           if compgen -G '.lab/workspace-[0-9]*'; then exit 1; fi
           if compgen -G '.lab/toolchain-[0-9]*'; then exit 1; fi
+      - name: Verify the package, configuration and served value inside an offline guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+          docker build -t setright-deploy .lab/deploy
+          mkdir -m 700 "$RUNNER_TEMP/deploy"
+          cd "$RUNNER_TEMP/deploy"
+          vm=$(docker run -d --network none --cap-drop ALL --security-opt no-new-privileges \
+            --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" setright-deploy sleep 300)
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            docker stop -t 2 "$vm" && docker rm "$vm" || status=1
+            remaining=$(docker ps -aq --filter "id=$vm") || status=1
+            test -z "$remaining" || status=1
+            if (( status == 0 )); then echo 'Deployment guest and writable disk removed'; fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          docker exec "$vm" timeout -k 5 180 qemu-system-x86_64 \
+            -accel kvm -cpu host -m 1536 -smp 2 -nic none -display none -serial stdio -monitor none -no-reboot \
+            -kernel kernel -initrd initrd -drive file=root.img,format=raw,if=virtio \
+            -append 'root=/dev/vda rw console=ttyS0 quiet systemd.show_status=no setright.deploy=disposable systemd.wants=setright-deploy.service' \
+            2>&1 | tr -d '\r' | tee guest.log
+          docker exec "$vm" e2fsck -fn root.img
+          for file in /trial/pending /etc/sr-demo.conf /etc/systemd/system/sr-demo.service /var/log/dpkg.log; do
+            docker exec "$vm" debugfs -R "cat $file" root.img > "${file##*/}"
+          done
+          grep -Fx 'setright-deploy verified' guest.log
+          grep -F 'status installed sr-demo:amd64 1' dpkg.log
+          grep -Fx red sr-demo.conf
+          cmp sr-demo.service "$GITHUB_WORKSPACE/.github/deploy/sr-demo.service"
+          jq -e '.action == "reload" and .result == "change_required"' pending
+      - name: Preserve deployment observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: deploy-debian12-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/deploy/
+          if-no-files-found: ignore
+          retention-days: 1
       - name: Approve offline prerequisites and build as two private Debian users
         shell: bash
         run: |
