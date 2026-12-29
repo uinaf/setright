@@ -1,0 +1,208 @@
+namespace example
+
+priv struct PairWitness {
+    program: AccountArtifact, settings: AccountArtifact, unit: AccountArtifact, invocation: str, pid: u64
+}
+
+priv fn pair_file(raw: str, mode: u64) -> Option<AccountArtifact> {
+    let decoded: Option<AccountArtifact> = try std.json.decode(raw)
+    let .Some(file) = move decoded else { return .None }
+    // Re-encoding rejects unknown fields, duplicates and alternate spellings.
+    if std.json.encode(file) != raw || file.kind != "file" || file.mode != mode || file.nlink != 1 ||
+        file.len == 0 || file.inode == 0 || !display_hex(file.digest) { return .None }
+    .Some(move file)
+}
+
+priv fn pair_witness(raw: str, expected: ParcelExpected) -> Option<PairWitness> {
+    if raw.len() > 4096 || !raw.ends_with("\n") { return .None }
+    let decoded: Option<Vec<str>> = try std.json.decode(raw)
+    let .Some(records) = move decoded else { return .None }
+    if records.len() != 7 || "${std.json.encode(records)}\n" != raw ||
+        records[0] != "sr-parcel|install ok installed|1|amd64\n" ||
+        records[5] != "${expected.served}\n" || records[6] != "${expected.quote}\n" { return .None }
+    let .Some(program) = pair_file(records[1], 493) else { return .None }
+    let .Some(settings) = pair_file(records[2], 420) else { return .None }
+    let .Some(unit) = pair_file(records[3], 420) else { return .None }
+    let config = "${expected.config}\n"
+    if settings.len != config.len() ||
+        settings.digest != std.enc.hex_str(std.crypto.sha256(config)) { return .None }
+    // The witness joins a 32-digit invocation, LF and the decimal MainPID.
+    let process = std.text.split(records[4], "\n")
+    if process.len() != 2 || !valid_unit_invocation("${process[0]}\n") { return .None }
+    let .Some(pid) = exporter_main_pid("${process[1]}\n") else { return .None }
+    .Some(PairWitness { program: move program, settings: move settings, unit: move unit,
+        invocation: process[0].clone(), pid })
+}
+
+priv fn pair_boot(raw: str, name: str) -> Option<str> {
+    let parts = std.text.split(raw, " ")
+    if parts.len() != 2 || parts[0] != name { return .None }
+    let boot = parts[1].trim().clone()
+    if !boot_uuid(boot) || raw != "$name $boot\n" { return .None }
+    .Some(move boot)
+}
+
+fn pair_identities(north: str, south: str) -> bool {
+    let .Some(first) = pair_boot(north, "north") else { return false }
+    let .Some(second) = pair_boot(south, "south") else { return false }
+    first != second
+}
+
+// Literal prices keep this check independent of the witness and the service's arithmetic.
+fn pair_transition(initial: str, published: str, restarted: str) -> bool {
+    let .Some(first) = pair_witness(initial,
+        ParcelExpected { config: "rate=7", served: "cents=21", quote: "cents=35" }) else { return false }
+    let .Some(waiting) = pair_witness(published,
+        ParcelExpected { config: "rate=11", served: "cents=21", quote: "cents=35" }) else { return false }
+    let .Some(last) = pair_witness(restarted,
+        ParcelExpected { config: "rate=11", served: "cents=33", quote: "cents=55" }) else { return false }
+    let program = std.json.encode(first.program)
+    let unit = std.json.encode(first.unit)
+    // Publication renames a new file over the old one, so both inodes exist at once.
+    program == std.json.encode(waiting.program) && program == std.json.encode(last.program) &&
+        unit == std.json.encode(waiting.unit) && unit == std.json.encode(last.unit) &&
+        first.settings.device == waiting.settings.device &&
+        (first.settings.inode != waiting.settings.inode ||
+            first.settings.inode_hi != waiting.settings.inode_hi) &&
+        std.json.encode(waiting.settings) == std.json.encode(last.settings) &&
+        first.invocation == waiting.invocation && first.pid == waiting.pid &&
+        last.invocation != waiting.invocation && last.pid != waiting.pid
+}
+
+priv fn pair_file_example(digest: str, mode: u64, len: u64, inode: u64) -> AccountArtifact {
+    AccountArtifact { kind: "file", digest: digest.clone(), mode, len, device: 65024, inode,
+        inode_hi: 0, nlink: 1, modified_ns: 100, changed_ns: 200 }
+}
+
+// Digests come from shasum, not the function under test.
+priv fn pair_records(step: u64) -> Vec<str> {
+    let settings = if step == 0 {
+        pair_file_example("b2331692e927564ca4fa15d25476b302214f66fc3e5108be6e02cdd34c195068", 420, 7, 31)
+    } else {
+        pair_file_example("cfd939f3529e349b217997d44dec49d0238dfeb51edd00fa5b9d6467af6a5f04", 420, 8, 32)
+    }
+    let process = if step == 2 { "fedcba9876543210fedcba9876543210\n512" }
+        else { "0123456789abcdef0123456789abcdef\n401" }
+    let served = if step == 2 { "cents=33\n" } else { "cents=21\n" }
+    let quote = if step == 2 { "cents=55\n" } else { "cents=35\n" }
+    ["sr-parcel|install ok installed|1|amd64\n",
+        std.json.encode(pair_file_example(std.text.repeat("a", 64), 493, 4096, 21)),
+        std.json.encode(settings),
+        std.json.encode(pair_file_example(std.text.repeat("b", 64), 420, 300, 41)),
+        process, served, quote]
+}
+
+priv fn pair_raw(records: Vec<str>) -> str { "${std.json.encode(records)}\n" }
+
+priv fn pair_with(step: u64, field: u64, value: str) -> str {
+    let records = pair_records(step)
+    records[field] = value.clone()
+    pair_raw(records)
+}
+
+test "pair identities require the expected labels and distinct kernel boots" {
+    let a = "01234567-89ab-4cde-8f01-23456789abcd"
+    let b = "11234567-89ab-4cde-8f01-23456789abcd"
+    assert pair_identities("north $a\n", "south $b\n")
+    assert !pair_identities("south $b\n", "north $a\n")
+    assert !pair_identities("north $a\n", "north $b\n")
+    assert !pair_identities("south $a\n", "south $b\n")
+    assert !pair_identities("north $a\n", "south $a\n")
+    for bad in ["", "\n", "north\n", "north \n", "north $a", "north $a\r\n", "north $a\n\n", "north  $a\n",
+        " north $a\n", "North $a\n", "north $a x\n", "north 01234567-89AB-4cde-8f01-23456789abcd\n",
+        "north 01234567-89ab-1cde-8f01-23456789abcd\n", "north 00000000-0000-0000-0000-000000000000\n"] {
+        assert !pair_identities(bad, "south $b\n")
+        assert !pair_identities("north $b\n", bad.replace("north", "south"))
+    }
+}
+
+test "pair transition follows one publication and one restart" {
+    let first = pair_raw(pair_records(0))
+    let waiting = pair_raw(pair_records(1))
+    let last = pair_raw(pair_records(2))
+    assert pair_transition(first, waiting, last)
+    assert !pair_transition(waiting, first, last)
+    assert !pair_transition(first, last, waiting)
+    assert !pair_transition(first, first, last)
+    assert !pair_transition(first, waiting, waiting)
+    assert !pair_transition(first, last, last)
+}
+
+test "pair transition rejects changed programs and units at every step" {
+    let raw = [pair_raw(pair_records(0)), pair_raw(pair_records(1)), pair_raw(pair_records(2))]
+    for field in [1u64, 3u64] {
+        let digest = if field == 1 { std.text.repeat("a", 64) } else { std.text.repeat("b", 64) }
+        let original = pair_records(0)[field].clone()
+        let edits = [original.replace(digest, std.text.repeat("c", 64)),
+            original.replace("\"changed_ns\":200", "\"changed_ns\":201"),
+            original.replace("\"device\":65024", "\"device\":65025")]
+        for edit in edits {
+            assert edit != original
+            assert !pair_transition(pair_with(0, field, edit), raw[1], raw[2])
+            assert !pair_transition(raw[0], pair_with(1, field, edit), raw[2])
+            assert !pair_transition(raw[0], raw[1], pair_with(2, field, edit))
+            // The same edit at every step is a consistent file and stays valid.
+            assert pair_transition(pair_with(0, field, edit), pair_with(1, field, edit), pair_with(2, field, edit))
+        }
+    }
+}
+
+test "pair transition requires replaced settings that survive the restart" {
+    let first = pair_raw(pair_records(0))
+    let waiting = pair_raw(pair_records(1))
+    let last = pair_raw(pair_records(2))
+    let settings = pair_records(1)[2].clone()
+    let reused = settings.replace("\"inode\":32", "\"inode\":31")
+    assert !pair_transition(first, pair_with(1, 2, reused), pair_with(2, 2, reused))
+    let moved = settings.replace("\"device\":65024", "\"device\":65025")
+    assert !pair_transition(first, pair_with(1, 2, moved), pair_with(2, 2, moved))
+    let rewritten = settings.replace("\"changed_ns\":200", "\"changed_ns\":201")
+    assert !pair_transition(first, waiting, pair_with(2, 2, rewritten))
+    let wrong = settings.replace("cfd939f3", "cfd939f4")
+    let initial = pair_records(0)[2].clone()
+    for bad in [wrong, initial, settings.replace("\"len\":8", "\"len\":9"),
+        settings.replace("\"mode\":420", "\"mode\":438"), settings.replace("\"nlink\":1", "\"nlink\":2"),
+        settings.replace("\"file\"", "\"symlink\""), settings.replace("{", "{ "), ""] {
+        assert bad != settings
+        assert !pair_transition(first, pair_with(1, 2, bad), pair_with(2, 2, bad))
+    }
+    assert !pair_transition(pair_with(0, 2, settings), waiting, last)
+}
+
+test "pair transition requires the same process until one full restart" {
+    let first = pair_raw(pair_records(0))
+    let waiting = pair_raw(pair_records(1))
+    let last = pair_raw(pair_records(2))
+    let before = "0123456789abcdef0123456789abcdef"
+    let after = "fedcba9876543210fedcba9876543210"
+    for early in ["$after\n401", "$before\n512", "$after\n512"] {
+        assert !pair_transition(first, pair_with(1, 4, early), last)
+    }
+    for late in ["$before\n401", "$after\n401", "$before\n512"] {
+        assert !pair_transition(first, waiting, pair_with(2, 4, late))
+    }
+    for bad in ["", "$after", "${after}512", "$after\n", "$after\n0", "$after\n0512", "$after\n512\n",
+        "$after\n4294967296", "${std.text.repeat("0", 32)}\n512"] {
+        assert !pair_transition(first, waiting, pair_with(2, 4, bad))
+    }
+}
+
+test "pair transition requires literal loaded prices and exact witness framing" {
+    let first = pair_raw(pair_records(0))
+    let waiting = pair_raw(pair_records(1))
+    let last = pair_raw(pair_records(2))
+    assert !pair_transition(first, pair_with(1, 5, "cents=33\n"), last)
+    assert !pair_transition(first, pair_with(1, 6, "cents=55\n"), last)
+    assert !pair_transition(first, waiting, pair_with(2, 5, "cents=21\n"))
+    assert !pair_transition(first, waiting, pair_with(2, 6, "cents=35\n"))
+    assert !pair_transition(first, waiting, pair_with(2, 6, "cents=55"))
+    assert !pair_transition(first, waiting, pair_with(2, 0, "sr-demo|install ok installed|1|amd64\n"))
+    let body = std.json.encode(pair_records(2))
+    let missing = pair_records(2).slice(0, 6).clone()
+    let extra = pair_records(2)
+    extra.push("cents=55\n")
+    for bad in ["", "\n", "[]\n", "null\n", body, " $body\n", "$body\n\n", "$body\r\n", "$body$body\n",
+        pair_raw(missing), pair_raw(extra), "$body${std.text.repeat(" ", 4096)}\n"] {
+        assert !pair_transition(first, waiting, bad)
+    }
+}
