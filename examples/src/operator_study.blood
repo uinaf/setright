@@ -1,0 +1,133 @@
+namespace example
+
+@derive(std.Json)
+priv struct StudyRecord {
+    step: u64 = 0, key: str = "", bytes: u64 = 0, evidence: str = ""
+}
+
+priv fn study_allowed(args: Vec<str>, state: StudyRecord) -> bool {
+    if args == ["--help"] { return true }
+    match state.step {
+        0 | 3 | 6 => args == ["inspect", "display"]
+        1 | 4 | 7 => args == ["plan", "display"]
+        2 | 5 => state.key != "" && args == ["apply", "display", "--plan", state.key.clone()]
+        _ => false
+    }
+}
+
+priv fn study_view(count: u64, amber: bool, missing: bool, mut evidence: Vec<str>) -> ActivationView
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let instance = display_message(".lab/ready")?
+    let disk = display_disk("display")?
+    let teal = "frame=wide;accent=teal"
+    let gold = "frame=wide;accent=amber"
+    let loaded = display_call("display", "read")?
+    expect(display_message("display/state/instance")? == instance && display_attempts("display")? == count &&
+        loaded == (if count == 1 { gold } else { teal }) &&
+        disk.desired == (if amber { gold } else { teal }), "unexpected running display or files")?
+    let receipt = ".lab/display-verified.json"
+    expect(link_missing("$receipt.pending")? && link_missing(receipt)? == (count == 0 || missing) &&
+        link_missing(".lab/held")? == !missing, "unexpected receipt files")?
+    if count > 0 {
+        let text = disk_file(if missing { ".lab/held" } else { receipt }, mut evidence)?
+        let parsed: Option<ServedRevision> = try std.json.decode(text)
+        let .Some(row) = move parsed else { fail Failed { reason: "invalid receipt" } }
+        expect(row.instance == instance && row.application == "display" && row.loaded == loaded &&
+            row.attempts == count, "wrong receipt")?
+    }
+    evidence.push(disk.published.clone())
+    ActivationView { application: "display", instance: move instance, published: disk.published,
+        loaded: move loaded, desired: disk.desired, attempts: count }
+}
+
+priv fn study_snapshot(step: u64) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let evidence: Vec<str> = []
+    let _ = study_view(step / 3, step < 3, step >= 7, mut evidence)?
+    std.json.encode(evidence)
+}
+
+priv fn study_command(args: Vec<str>)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let index = std.sys.Fs.list(".lab/trace")?.len()
+    let path = ".lab/attempt-$index"
+    expect(link_missing(path)?, "unfinished attempt")?
+    let score = args == ["score"]
+    if !score {
+        std.sys.Fs.create_dir_mode(path, 448)?
+        std.sys.write_text("$path/argv", std.json.encode(args))?
+    }
+    let state = StudyRecord {}
+    if index > 0 {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(".lab/trace/${index - 1}", 16384)?
+        let parsed: Option<StudyRecord> = try std.json.decode(raw.to_str()?)
+        let .Some(previous) = move parsed else { fail Failed { reason: "invalid study record" } }
+        state = move previous
+    }
+    let step = state.step
+    let before = study_snapshot(step)?
+    expect(index == 0 || before == state.evidence, "evidence changed between commands")?
+    if score {
+        expect(step == 8, "unfinished operator trial")?
+        std.sys.write_text(".lab/finish", "done")?
+        std.sys.Stdio.write_out("$index commands; ${state.bytes} visible bytes; two reloads, lost output and review verified\n")?
+        return
+    }
+    expect(index < 20 && study_allowed(args, state), "outside trial scope")?
+    let published = display_disk("display")?
+    let ini = std.sys.Fs.lstat("display/app/display.ini")?
+    let raw = reload_capture(args, "operator")?
+    std.sys.write_text("$path/reply", raw)?
+    let parsed: Option<ObservedReload> = try std.json.decode(raw)
+    let .Some(reply) = move parsed else { fail Failed { reason: "invalid operator reply" } }
+    let help = args == ["--help"]
+    if help {
+        expect(reply.result == "help", "missing help")?
+    } else {
+        let evidence: Vec<str> = []
+        let view = study_view((step + 1) / 3, step < 3, step == 7, mut evidence)?
+        expect(view.published == published.published, "reload rewrote the published files")?
+        if step == 6 { expect(std.json.encode(evidence) == before, "inspection changed the receipt")? }
+        let check: ReloadCheck = match step {
+            0 | 3 => .Drift
+            1 | 4 => .Plan
+            2 | 5 => .Verified
+            6 => .Current
+            _ => .Review
+        }
+        reload_expect(reply, "display", check, view, "operator")?
+        if check is .Plan {
+            state.key = reload_key_of(reply, "operator")?
+            expect(state.key == reload_key(view), "approval does not match the display")?
+        } else { state.key = "" }
+        if step == 2 {
+            display_palette("display", display_teal_palette())?
+            let key = display_plan("display", "return to teal", true)?
+            display_apply("display", "return to teal", key, true)?
+        }
+        if step == 6 { std.sys.Fs.rename(".lab/display-verified.json", ".lab/held")? }
+        state.step += 1
+    }
+    expect(std.sys.Fs.lstat("display/app/display.ini")? == ini, "frame changed")?
+    state.evidence = study_snapshot(state.step)?
+    if help || (step != 2 && step != 5 && step != 6) {
+        expect(before == state.evidence, "read changed evidence")?
+    }
+    let lost = !help && step == 5
+    if lost { std.sys.write_text("$path/discarded", "yes")? }
+    else { state.bytes += raw.len() }
+    std.sys.write_text(".lab/trace/$index", std.json.encode(state))?
+    if !lost { std.sys.Stdio.write_out(raw)? }
+}
+
+pub fn operator_study.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        study_command(std.os.args()) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}
