@@ -45,13 +45,19 @@ priv fn kiosk_instance(host: str) -> str needs { std.sys.Fs }
 priv layer OrchidNotice(discard: bool): ActivationTarget
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     fn observe() -> ActivationView fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
-        let disk = kiosk_disk(.Updated)?
+        let desired = load_kiosk_hours("orchid")?
+        let phase = match desired {
+            "10" => KioskPhase.Installed
+            "11" => KioskPhase.Updated
+            _ => fail Failed { reason: "unexpected orchid hours" }
+        }
+        let disk = kiosk_disk(phase)?
         let instance = kiosk_instance("orchid")?
         let loaded = kiosk_call("orchid", "read")?
         let log = std.sys.Fs.read_regular_bounded_nofollow(".lab/orchid/attempts", 64)?
         expect(log.to_str()?.replace("r", "") == "", "invalid kiosk reload log")?
         ActivationView { application: "kiosk:orchid:notice", instance: move instance,
-            published: std.json.encode(disk), desired: "11", loaded: move loaded, attempts: log.len() }
+            published: std.json.encode(disk), desired: move desired, loaded: move loaded, attempts: log.len() }
     }
 
     fn reload() -> ReloadReceipt fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
@@ -60,6 +66,37 @@ priv layer OrchidNotice(discard: bool): ActivationTarget
         expect(reply == "ok", "reload failed")?
         .Acknowledged
     }
+}
+
+priv fn second_kiosk(first: ActivationView, prior: KioskDisk, peer: str)
+    needs { ActivationTarget, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    kiosk_observe("11", "r")?
+    std.sys.write_text("kiosk/orchid/notice/desired.json",
+        r#"{"kind":"file","name":"hours.txt","text":"opens=10\n"}"#)?
+    let edited = kiosk_disk(.Returning)?
+    expect(edited.inputs == prior.inputs && edited.stable == prior.stable && edited.live == prior.live,
+        "second edit changed kiosk outputs or peers")?
+    let plan = rollout_reply(["plan", "kiosk", "host:orchid"], "second kiosk plan")?
+    kiosk_progress(plan, true, false, true)?
+    let publication = project_key(plan.fingerprint, "second kiosk plan")?
+    expect(kiosk_disk(.Returning)? == edited, "second plan changed kiosk")?
+    let applied = rollout_reply(["apply", "kiosk", "host:orchid", "--plan", publication.clone()],
+        "second kiosk apply")?
+    kiosk_progress(applied, true, true, true)?
+    expect(applied.fingerprint is .None, "second apply returned approval")?
+    let disk = kiosk_disk(.Installed)?
+    expect(disk.inputs == prior.inputs && disk.stable == prior.stable && disk.declaration == edited.declaration,
+        "second publication changed peers or inputs")?
+    kiosk_observe("11", "r")?
+    let second = ActivationTarget.observe()?
+    expect(second.instance == first.instance && kiosk_instance("cedar")? == peer &&
+        second.published == std.json.encode(disk) && second.desired == "10" &&
+        second.loaded == "11" && second.attempts == 1, "unexpected kiosk before second reload")?
+    second_journey("kiosk", first, second, publication)?
+    kiosk_observe("10", "rr")?
+    expect(kiosk_disk(.Installed)? == disk, "second activation changed disk")?
+    expect(kiosk_instance("orchid")? == first.instance && kiosk_instance("cedar")? == peer, "kiosk restarted")?
 }
 
 priv fn kiosk_trial(mode: str, cli: bool)
@@ -73,7 +110,8 @@ priv fn kiosk_trial(mode: str, cli: bool)
     let disk = kiosk_disk(.Updated)?
     kiosk_observe("10", "")?
     let view = ActivationTarget.observe()?
-    expect(view.instance == instance && view.loaded == "10" && view.attempts == 0, "unexpected kiosk state")?
+    expect(view.instance == instance && view.published == std.json.encode(disk) && view.desired == "11" &&
+        view.loaded == "10" && view.attempts == 0, "unexpected kiosk state")?
     let stale = view.clone()
     stale.published = std.json.encode(installed)
     let other = view.clone()
@@ -87,7 +125,8 @@ priv fn kiosk_trial(mode: str, cli: bool)
     }
     let approval = reload_key(view)
     if cli {
-        reload_journey("kiosk", mode, view, publication, reload_key(other))?
+        let first_mode = if mode == "successive" { "normal" } else { mode.clone() }
+        reload_journey("kiosk", first_mode, view, publication, reload_key(other))?
         kiosk_observe(if mode == "skip" { "10" } else { "11" }, "r")?
         repeat_kiosk()?
     } else if mode == "skip" {
@@ -113,14 +152,17 @@ priv fn kiosk_trial(mode: str, cli: bool)
     expect(kiosk_disk(.Updated)? == disk, "activation changed disk")?
     expect(kiosk_message(".lab/orchid/instance")? == instance &&
         kiosk_message(".lab/cedar/instance")? == peer, "kiosk restarted")?
+    if mode == "successive" { second_kiosk(view, disk, peer)? }
 }
 
 pub fn kiosk_activation.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     provide { std.sys.Host, std.os.Libc } {
         let args = std.os.args()
         let cli = args.len() == 2 && args[1] == "--cli"
-        expect((args.len() == 1 || cli) && (args[0] == "normal" || args[0] == "skip" || args[0] == "lost"),
-            "kiosk-activation normal|skip|lost [--cli]")?
+        let successive = args == ["successive", "--cli"]
+        expect(successive || ((args.len() == 1 || cli) &&
+            (args[0] == "normal" || args[0] == "skip" || args[0] == "lost")),
+            "kiosk-activation normal|skip|lost [--cli] or successive --cli")?
         let skip = args[0] == "skip"
         install_kiosk()?
         let cedar = kiosk_start("cedar", false)?
@@ -146,6 +188,7 @@ pub fn kiosk_activation.main() fails { std.sys.IoError, std.os.Errno, std.Malfor
             else if args == ["lost"] { "reload reply discarded; serving 11; repeat current" }
             else if !skip { "served 10 until activation, then 11; repeat current" }
             else { "false acknowledgement rejected; still serving 10" }
-        std.sys.Stdio.write_out("$result; reloads cedar/orchid 0/1; both exited\n")?
+        let reloads = if successive { "0/2" } else { "0/1" }
+        std.sys.Stdio.write_out("$result; reloads cedar/orchid $reloads; both exited\n")?
     }
 }
