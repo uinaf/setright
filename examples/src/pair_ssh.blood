@@ -1,0 +1,135 @@
+namespace example
+
+// The caller names a guest and a request. It cannot supply an address, a key,
+// an SSH option or a character the remote login shell would interpret.
+priv fn pair_ssh_args(host: str, request: str) -> Vec<str> fails { Failed } {
+    let port = if host == "north" { "2221" }
+        else if host == "south" { "2222" }
+        else { fail Failed { reason: "unknown pair host" } }
+    expect(request.len() > 0 && request.len() <= 128, "invalid pair request")?
+    for word in request.split(" ") { expect(!word.is_empty(), "invalid pair request")? }
+    for i in 0u64..request.len() {
+        let c = request.byte(i)
+        expect((c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 61u8 || c == 32u8,
+            "invalid pair request")?
+    }
+    ["-F", "/dev/null", "-n", "-T", "-p", port, "-o", "IdentityFile=/vm/client",
+        "-o", "BatchMode=yes", "-o", "LogLevel=ERROR",
+        "-o", "ConnectTimeout=4", "-o", "ConnectionAttempts=1",
+        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
+        "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=/vm/known_hosts",
+        "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no", "-o", "VerifyHostKeyDNS=no",
+        "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "PreferredAuthentications=publickey",
+        "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
+        "-o", "ControlMaster=no", "-o", "ControlPath=none",
+        "sroperator@127.0.0.1", "$host $request"]
+}
+
+// A failure here never proves the guest did nothing. Callers must replan.
+// Reasons carry counts and categories, never bytes received from the guest.
+priv fn pair_ssh_reply(host: str, move out: std.sys.BytesOutput) -> str fails { std.Malformed, Failed } {
+    expect(out.spawn is .None, "$host SSH did not start")?
+    expect(!out.timed_out, "$host SSH deadline: outcome unknown")?
+    expect(!out.truncated, "$host SSH output limit: outcome unknown")?
+    if out.status == .Code(255) {
+        let message: Option<str> = try std.text.from_utf8(out.stderr)
+        if message is .Some(text) && text.contains("Host key verification failed.") {
+            fail Failed { reason: "$host SSH host key refused" }
+        }
+        fail Failed { reason: "$host SSH transport failed: outcome unknown" }
+    }
+    expect(out.status == .Code(0), "$host agent failed: ${out.status} stderr_bytes=${out.stderr.len()}")?
+    expect(out.stderr.len() == 0, "$host agent wrote stderr: bytes=${out.stderr.len()}")?
+    let reply = std.text.from_utf8(out.stdout)?
+    expect(reply.len() > 1 && reply.ends_with("\n") && reply.split("\n").len() == 2,
+        "$host reply is not one line")?
+    move reply
+}
+
+fn pair_ssh(host: str, request: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command("/usr/bin/ssh")
+    cmd.args = pair_ssh_args(host, request)?
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = 30_000_000_000
+    pair_ssh_reply(host, std.sys.run_bytes(cmd, 8192)?)?
+}
+
+test "pair transport fixes the destination, pins and credentials for each guest" {
+    for (host, port) in [("north", "2221"), ("south", "2222")] {
+        let args = pair_ssh_args(host, "publish rate=7")?
+        let n = args.len()
+        assert args[n - 2] == "sroperator@127.0.0.1" && args[n - 1] == "$host publish rate=7"
+        let line = " ${std.text.join(args, " ")} "
+        for option in ["-F /dev/null", "-n", "-T", "-p $port", "-o IdentityFile=/vm/client", "-o BatchMode=yes",
+            "-o ConnectTimeout=4", "-o ConnectionAttempts=1", "-o StrictHostKeyChecking=yes",
+            "-o UserKnownHostsFile=/vm/known_hosts", "-o GlobalKnownHostsFile=/dev/null",
+            "-o UpdateHostKeys=no", "-o IdentitiesOnly=yes", "-o IdentityAgent=none",
+            "-o ForwardAgent=no", "-o ControlMaster=no", "-o ControlPath=none"] {
+            assert line.contains(" $option ")
+        }
+    }
+}
+
+test "pair transport sends an approval as one argument" {
+    let request = "activate rate=11 ${"0123456789abcdef".repeat(4)}"
+    let args = pair_ssh_args("south", request)?
+    assert args[args.len() - 1] == "south $request"
+}
+
+test "pair transport refuses unknown hosts and shell syntax" {
+    for host in ["", "east", "North", "north ", "-oProxyCommand=id", "127.0.0.1"] {
+        let args: Option<Vec<str>> = try pair_ssh_args(host, "identity")
+        assert args is .None
+    }
+    for request in ["", " identity", "identity ", "witness  11 7", "identity\n", "identity\tx", "identity;id",
+        "identity|id", "$$(id)", "publish 'rate=7'", "publish rate=7 --plan", "finish\0", "a".repeat(129)] {
+        let args: Option<Vec<str>> = try pair_ssh_args("north", request)
+        assert args is .None
+    }
+}
+
+priv fn pair_ssh_sample(status: std.sys.Exit, stdout: str, stderr: str = "") -> std.sys.BytesOutput {
+    std.sys.BytesOutput { status, stdout: std.bytes.of_str(stdout),
+        stderr: std.bytes.of_str(stderr), truncated: false, timed_out: false,
+        elapsed_ms: 1, spawn: .None }
+}
+
+priv fn pair_ssh_failure(move out: std.sys.BytesOutput) -> str fails { std.Malformed } {
+    let reply = pair_ssh_reply("north", move out) catch { Failed { reason } => return reason, _ => ? }
+    "accepted $reply"
+}
+
+test "pair replies keep their exact bytes" {
+    for raw in ["empty\n", "finished\n", "{\"result\":\"current\",\"next\":\"done\"}\n", "[\"a\\nb\"]\n"] {
+        assert pair_ssh_reply("north", pair_ssh_sample(.Code(0), raw))? == raw
+    }
+    for raw in ["", "\n", "empty", "empty\nempty\n", "\nempty\n", "empty\n\n"] {
+        assert pair_ssh_failure(pair_ssh_sample(.Code(0), raw))? == "north reply is not one line"
+    }
+}
+
+test "pair failures name the stage without repeating guest output" {
+    assert pair_ssh_failure(pair_ssh_sample(.Code(255), "", "Host key verification failed.\r\n"))? ==
+        "north SSH host key refused"
+    assert pair_ssh_failure(pair_ssh_sample(.Code(255), "", "secret"))? ==
+        "north SSH transport failed: outcome unknown"
+    let refused = pair_ssh_failure(pair_ssh_sample(.Code(1), "secret\n", "secret"))?
+    assert refused.starts_with("north agent failed: ") && refused.ends_with(" stderr_bytes=6") &&
+        !refused.contains("secret")
+    assert pair_ssh_failure(pair_ssh_sample(.Code(0), "empty\n", "secret"))? == "north agent wrote stderr: bytes=6"
+    assert pair_ssh_failure(pair_ssh_sample(.Signal(9), "empty\n"))?.starts_with("north agent failed: ")
+    let late = pair_ssh_sample(.Signal(9), "empty\n")
+    late.timed_out = true
+    assert pair_ssh_failure(move late)? == "north SSH deadline: outcome unknown"
+    let long = pair_ssh_sample(.Signal(9), "empty\n")
+    long.truncated = true
+    assert pair_ssh_failure(move long)? == "north SSH output limit: outcome unknown"
+}
+
+test "pair replies must be UTF-8" {
+    let out = pair_ssh_sample(.Code(0), "")
+    out.stdout = [255u8, 10u8]
+    let reply: Option<str> = try pair_ssh_reply("north", move out)
+    assert reply is .None
+}
