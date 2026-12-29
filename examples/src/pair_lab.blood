@@ -1,0 +1,133 @@
+namespace example
+
+priv fn pair_call(host: str, request: str) -> str needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let raw = pair_ssh(host, request)?
+    std.sys.Stdio.write_out("$host $request $raw")?
+    move raw
+}
+
+priv fn pair_reply(raw: str, result: str, action: str) -> Option<str> {
+    let decoded: Option<DeployReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { return .None }
+    let next = match result {
+        "change_required" => "apply"
+        "stale_plan" => "plan"
+        _ => "done"
+    }
+    if raw != "${std.json.encode(reply)}\n" || reply.result != result || reply.action != action ||
+        reply.next != next { return .None }
+    if next == "apply" {
+        if !display_hex(reply.fingerprint) { return .None }
+    } else if !reply.fingerprint.is_empty() { return .None }
+    .Some(reply.fingerprint.clone())
+}
+
+@derive(Copy)
+priv enum PairResult { Plan, Verified, Stale, Current }
+
+priv fn pair_expect(host: str, request: str, expected: PairResult, action: str = "") -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let result = match expected {
+        .Plan => "change_required"
+        .Verified => "verified"
+        .Stale => "stale_plan"
+        .Current => "current"
+    }
+    let raw = pair_call(host, request)?
+    let .Some(key) = pair_reply(raw, result, action) else {
+        fail Failed { reason: "$host $request expected $result $action" }
+    }
+    move key
+}
+
+priv fn pair_start(host: str, install: str) -> str needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let _ = pair_expect(host, "publish rate=7 $install", .Verified, "install")?
+    let start = pair_expect(host, "activate rate=7", .Plan, "start")?
+    let _ = pair_expect(host, "activate rate=7 $install", .Stale)?
+    let _ = pair_expect(host, "activate rate=7 $start", .Verified, "start")?
+    pair_call(host, "witness 7 7")?
+}
+
+priv fn pair_revise(host: str, initial: str, key: str, discard: bool) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let _ = pair_expect(host, "publish rate=11 $key", .Verified, "configure")?
+    let published = pair_call(host, "witness 11 7")?
+    let restart = pair_expect(host, "activate rate=11", .Plan, "restart")?
+    let request = "activate rate=11 $restart"
+    if discard {
+        // Drop the completed reply before decoding it. Never retry the mutation.
+        let _ = pair_ssh(host, request)?
+        std.sys.Stdio.write_out("$host $request discarded\n")?
+    } else {
+        let _ = pair_expect(host, request, .Verified, "restart")?
+    }
+    let live = pair_call(host, "witness 11 11")?
+    expect(pair_transition(initial, published, live), "$host unexpected deployment transition")?
+    let _ = pair_expect(host, "publish rate=11", .Current)?
+    let _ = pair_expect(host, "activate rate=11", .Current)?
+    expect(pair_call(host, "witness 11 11")? == live, "$host changed during recovery")?
+    move live
+}
+
+priv fn pair_trial() needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(std.os.linux() && std.os.current_euid() == .Some(1000u32) &&
+        std.sys.Fs.resolve(".")? == "/vm", "expected isolated guest controller")?
+    let north = pair_call("north", "identity")?
+    let south = pair_call("south", "identity")?
+    expect(pair_identities(north, south), "expected two distinct guests")?
+    expect(!pair_identities(south, north), "accepted swapped guest evidence")?
+    std.sys.Stdio.write_out("swapped guest evidence rejected\n")?
+    let first = pair_expect("north", "publish rate=7", .Plan, "install")?
+    let second = pair_expect("south", "publish rate=7", .Plan, "install")?
+    expect(first != second, "identical guest approvals")?
+    let _ = pair_expect("north", "publish rate=7 $second", .Stale)?
+    let _ = pair_expect("south", "publish rate=7 $first", .Stale)?
+    for host in ["north", "south"] {
+        expect(pair_call(host, "empty")? == "empty\n", "$host changed before approval")?
+    }
+    let left = pair_start("north", first)?
+    expect(pair_call("south", "empty")? == "empty\n", "north installation changed south")?
+    let right = pair_start("south", second)?
+    expect(pair_call("north", "witness 7 7")? == left, "south installation changed north")?
+
+    let edit = pair_expect("north", "publish rate=11", .Plan, "configure")?
+    let waiting = pair_expect("south", "publish rate=11", .Plan, "configure")?
+    let revised = pair_revise("north", left, edit, true)?
+    expect(pair_call("south", "witness 7 7")? == right, "north revision changed south")?
+    let fresh = pair_expect("south", "publish rate=11", .Plan, "configure")?
+    expect(fresh == waiting, "south plan changed between waves")?
+    let final_south = pair_revise("south", right, fresh, false)?
+    expect(pair_call("north", "witness 11 11")? == revised, "south revision changed north")?
+    expect(pair_call("south", "witness 11 11")? == final_south, "south repeat changed state")?
+    expect(pair_call("north", "identity")? == north && pair_call("south", "identity")? == south,
+        "guest changed during rollout")?
+    for host in ["north", "south"] {
+        expect(pair_call(host, "finish")? == "finished\n", "$host shutdown not scheduled")?
+    }
+    std.sys.Stdio.write_out("pair verified\n")?
+}
+
+pub fn pair_lab.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        pair_trial() catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+    }
+}
+
+test "pair controller refuses ambiguous replies before advancing" {
+    let current = "{\"result\":\"current\",\"action\":\"\",\"fingerprint\":\"\",\"next\":\"done\"}\n"
+    assert pair_reply(current, "current", "") == .Some("")
+    assert pair_reply("$current$current", "current", "") is .None
+    assert pair_reply(current, "verified", "restart") is .None
+    let invalid = DeployReply { result: "change_required", action: "restart", next: "apply" }
+    assert pair_reply("${std.json.encode(invalid)}\n", "change_required", "restart") is .None
+    invalid.fingerprint = std.enc.hex_str(std.crypto.sha256("plan"))
+    assert pair_reply("${std.json.encode(invalid)}\n", "change_required", "restart") == .Some(invalid.fingerprint.clone())
+    invalid.next = "review"
+    assert pair_reply("${std.json.encode(invalid)}\n", "change_required", "restart") is .None
+}

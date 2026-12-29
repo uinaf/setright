@@ -1,5 +1,43 @@
 # SSH experiments
 
+## Roll out a service to two Debian guests
+
+The [Debian workspace](../.github/workflows/workspace.yml) runs a separate
+two-guest trial after the [four-service trial](local.md#deploy-four-services-inside-a-fresh-debian-guest).
+Run it only in disposable hosted CI. The [controller](../examples/src/pair_lab.blood)
+shares an isolated container with two QEMU processes. Each guest boots its
+own disk. The workflow provisions disposable host keys and pins before
+boot. The two SSH endpoints listen on the container's loopback interface.
+Neither guest needs a compiler, a host mount or external network access.
+
+The operator selects `north` and `south`. The [guest command](../examples/src/pair_agent.blood)
+checks its own label before accepting a request. The controller requires
+different kernel boot IDs and checks that each guest refuses the other's
+install approval before either installation. The trial supplies one approval
+per change per guest, including separate decisions to start and restart.
+
+| Checkpoint | North quotes (3 and 5 units) | South quotes |
+|---|---|---|
+| Both started at rate 7 | 21 and 35 cents | 21 and 35 cents |
+| North published rate 11 | 21 and 35 cents | 21 and 35 cents |
+| North restarted, reply discarded | 33 and 55 cents | 21 and 35 cents |
+| South published rate 11 | 33 and 55 cents | 21 and 35 cents |
+| South restarted | 33 and 55 cents | 33 and 55 cents |
+
+The controller discards the completed north restart reply before decoding
+it. It checks the live process and asks for fresh plans. North must report
+`current` for both phases and keep its new invocation. South must still
+have the original files and process before its own revision. A failed SSH
+command stops the trial. It never automatically retries a mutation.
+
+Inspect `controller.log` and the two guest logs in the `pair-debian12`
+artifact. After shutdown the workflow checks each disk against the build
+and the observations. This exercises one writer on two virtual machines
+on the same runner. It permits mixed prices between waves. It does not
+simulate a network partition, controller death or independent physical hosts.
+
+## Container fixtures
+
 Run these commands only inside the disposable CI fixture. Never supply fleet credentials.
 Run `.lab/remote --help`, `.lab/remote-rollout --help`, `.lab/service --help`
 or `.lab/deb --help` for the JSON command reference. All four work offline
