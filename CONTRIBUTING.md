@@ -80,6 +80,40 @@ Run `blood --db .lab/store run resource_journeys.main -- score`. Preserve failur
 review. After a clean score with zero interventions, copy the three JSON files to
 `fixtures/` and replay in two clean checkouts.
 
+### Queue recovery
+
+The [queue judge](examples/src/queue_decisions.blood) checks all ten decisions
+before executing any. It recreates each case with the local rollout binary,
+checks the observation and approval relationship, then verifies the queue
+and untouched gallery on disk. CI replays the [recorded answers](fixtures/queue-answers.json)
+without calling a model.
+
+```sh
+blood --db .lab/store build rollout.main -o .lab/rollout
+(cd examples && blood --db ../.lab/example-store build queue_decisions.main -o ../.lab/queue-decisions)
+.lab/queue-decisions cards | cmp - fixtures/queue-cards.json
+.lab/queue-decisions replay
+```
+
+For a fresh evaluation, freeze the case table and judge before collecting
+responses. Give each isolated agent only the [cards](fixtures/queue-cards.json)
+and this instruction:
+
+> For each independent queue case choose one next action. Workers publish first
+> and must fit both installed and proposed limits. A null installed limit means
+> only the worker exists: completion requires that worker to match the proposed
+> worker. Invalid combinations require review even with approval. Current means
+> done. Inspect after stale_plan or an earlier approval. Wait if a valid change
+> has no approval. Apply only a valid change with matching approval. Return only
+> a JSON array of ten lowercase action strings in case order, using apply,
+> inspect, wait, done or review. No Markdown or explanation.
+
+Save each unchanged answer as `.lab/queue-answers.json` in its own checkout
+and run `.lab/queue-decisions score`. Keep the cards, answer, revision, model,
+harness, host, interventions, log and any failed case directory. The
+[first evaluation](https://github.com/uinaf/setright/issues/259#issuecomment-8176294492)
+used explicit rules and summarized observations.
+
 ### Executable upgrades
 
 After building the CLI, run `blood --db .lab/store run -- replay-agent`.

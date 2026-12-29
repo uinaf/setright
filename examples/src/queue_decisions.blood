@@ -1,0 +1,153 @@
+namespace example
+
+@derive(std.Json)
+priv struct QueueCard {
+    workers: u64, limit: Option<u64>, proposed_workers: u64, proposed_limit: u64,
+    observation: str, approval: str
+}
+
+priv fn queue_cards() -> Vec<QueueCard> {
+    [
+        QueueCard { workers: 3, limit: .Some(12), proposed_workers: 10, proposed_limit: 8, observation: "change_required", approval: "matching" },
+        QueueCard { workers: 3, limit: .None, proposed_workers: 3, proposed_limit: 12, observation: "change_required", approval: "matching" },
+        QueueCard { workers: 3, limit: .Some(12), proposed_workers: 7, proposed_limit: 8, observation: "change_required", approval: "earlier" },
+        QueueCard { workers: 3, limit: .Some(12), proposed_workers: 3, proposed_limit: 12, observation: "current", approval: "none" },
+        QueueCard { workers: 9, limit: .None, proposed_workers: 3, proposed_limit: 12, observation: "change_required", approval: "matching" },
+        QueueCard { workers: 3, limit: .Some(12), proposed_workers: 7, proposed_limit: 8, observation: "change_required", approval: "none" },
+        QueueCard { workers: 3, limit: .Some(8), proposed_workers: 10, proposed_limit: 12, observation: "change_required", approval: "matching" },
+        QueueCard { workers: 3, limit: .Some(12), proposed_workers: 7, proposed_limit: 8, observation: "change_required", approval: "matching" },
+        QueueCard { workers: 3, limit: .None, proposed_workers: 3, proposed_limit: 12, observation: "stale_plan", approval: "earlier" },
+        QueueCard { workers: 3, limit: .Some(12), proposed_workers: 6, proposed_limit: 12, observation: "change_required", approval: "matching" }
+    ]
+}
+
+priv fn queue_actions() -> Vec<str> {
+    ["review", "apply", "inspect", "done", "review", "wait", "review", "apply", "inspect", "apply"]
+}
+
+priv fn queue_answers(raw: str) -> Vec<str> fails { Failed } {
+    let parsed: Option<Vec<str>> = try std.json.decode(raw)
+    let .Some(actions) = move parsed else { fail Failed { reason: "expected JSON action array" } }
+    let expected = queue_actions()
+    expect(actions.len() == expected.len() && actions.len() == queue_cards().len(), "wrong decision count")?
+    for i in 0u64..actions.len() {
+        expect(actions[i] == expected[i], "rejected queue decision $i: ${actions[i]}")?
+    }
+    move actions
+}
+
+test "queue scorer rejects wrong decisions before any command" {
+    let expected = queue_actions()
+    for i in 0u64..expected.len() {
+        let wrong = expected.clone()
+        wrong[i] = if expected[i] == "apply" { "done" } else { "apply" }
+        let result: Option<Vec<str>> = try queue_answers(std.json.encode(wrong))
+        assert result is .None
+    }
+    for raw in ["{}", "[]", "[\"review\"]", "apply"] {
+        let rejected: Option<Vec<str>> = try queue_answers(raw)
+        assert rejected is .None
+    }
+}
+
+priv fn decision_disk(root: str, card: QueueCard, applied: bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let path = "$root/queue"
+    let records = disk_project(path, "queue", ["jobs", "limits"])?
+    let job = "parallel=${card.proposed_workers}"
+    let limit = "{\"max\":${card.proposed_limit}}"
+    disk_config("$path/one/jobs", "worker.conf", job, true, mut records,
+        if applied { .None } else { .Some("parallel=${card.workers}") })?
+    let live = match card.limit {
+        .Some(n) => Option<str>.Some("{\"max\":$n}")
+        .None => Option<str>.None
+    }
+    disk_config("$path/one/limits", "limits.json", limit, applied || live is .Some(_), mut records,
+        if applied { .None } else { live.clone() })?
+    std.json.encode(records)
+}
+
+priv fn queue_case(root: str, card: QueueCard, action: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    project_inputs(root)?
+    for name in ["gallery", "queue"] {
+        let _ = application(root, name, .Publish, application(root, name, .Preview)?, .Both)?
+    }
+    let peer = disk_gallery("$root/gallery", .Both)?
+    let earlier = application(root, "queue", .Verify)?
+    let host = "$root/queue/one"
+    let worker = "$host/jobs/worker.conf"
+    let limits = "$host/limits/limits.json"
+    if card.workers != 3 { std.sys.write_text(worker, "parallel=${card.workers}")? }
+    match card.limit {
+        .None => std.sys.Fs.remove(limits)?
+        .Some(n) => if n != 12 { std.sys.write_text(limits, "{\"max\":$n}")? }
+    }
+    if card.proposed_workers != 3 {
+        std.sys.write_text("$host/jobs/desired.json", file_declaration(.Worker, "parallel=${card.proposed_workers}")?)?
+    }
+    if card.proposed_limit != 12 {
+        std.sys.write_text("$host/limits/desired.json", std.json.encode(File {
+            kind: "file", name: "limits.json", text: "{\"max\":${card.proposed_limit}}"
+        }))?
+    }
+    let before = decision_disk(root, card, false)?
+    let key = match card.observation {
+        "current" => application(root, "queue", .Verify)?
+        "stale_plan" => application(root, "queue", .Stale, earlier)?
+        "change_required" => application(root, "queue", .Preview)?
+        _ => fail Failed { reason: "unknown observation" }
+    }
+    if card.approval == "earlier" { expect(key != earlier, "approval still current")? }
+    expect(decision_disk(root, card, false)? == before, "observation changed queue")?
+    let valid = try {
+        check_queue_publication(root)?
+        true
+    } catch {
+        InvalidProfile {} => false
+        _ => ?
+    }
+    expect(valid == (action != "review"), "queue validation disagrees with decision")?
+    if action == "apply" {
+        expect(card.approval == "matching" && key != "", "missing approval")?
+        let jobs = std.sys.Fs.lstat(worker)?
+        let change = if card.limit is .None { Publication.Limits }
+            else if card.limit == .Some(card.proposed_limit) { Publication.Jobs } else { Publication.Both }
+        let _ = application(root, "queue", .Publish, key, change)?
+        if change == .Limits { expect(std.sys.Fs.lstat(worker)? == jobs, "rewrote matching worker")? }
+        let after = decision_disk(root, card, true)?
+        let _ = application(root, "queue", .Verify)?
+        expect(decision_disk(root, card, true)? == after, "verification changed queue")?
+    } else {
+        if action == "inspect" {
+            let fresh = application(root, "queue", .Preview)?
+            expect(fresh != earlier, "inspection reused stale approval")?
+        }
+        expect(decision_disk(root, card, false)? == before, "non-apply changed queue")?
+    }
+    expect(disk_gallery("$root/gallery", .Both)? == peer, "queue action changed gallery")?
+}
+
+pub fn queue_decisions.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cards = queue_cards()
+        if args == ["cards"] { return std.sys.Stdio.write_out("${std.json.encode(cards)}\n")? }
+        expect(args == ["score"] || args == ["replay"], "expected cards, score or replay")?
+        let input = if args == ["score"] { ".lab/queue-answers.json" } else { "fixtures/queue-answers.json" }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(input, 1024)?
+        let actions = queue_answers(bytes.to_str()?) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+        let root = ".lab/queue-cases-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        std.sys.Stdio.eprintln("evidence on failure: $root")
+        for i in 0u64..cards.len() {
+            queue_case("$root/$i", cards[i], actions[i])?
+            std.sys.Stdio.write_out("queue $i ${actions[i]}: disk and peer verified\n")?
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
