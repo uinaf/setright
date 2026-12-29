@@ -1,10 +1,10 @@
 namespace example
 
 @derive(Copy, Eq, std.Show)
-enum ProjectState { Empty, Gallery, Both, Drift }
+enum ProjectState { Empty, Gallery, Both, Drift, GalleryPlanned, GalleryUpdated, QueuePlanned, Updated }
 
 @derive(Copy, Eq)
-priv enum Publication { Both, Display, Neither }
+priv enum Publication { Both, Display, Jobs, Neither }
 
 priv fn application(root: str, name: str, phase: RolloutPhase, key: str = "",
     publish: Publication = .Neither) -> str needs { std.sys.Process }
@@ -35,7 +35,8 @@ priv fn application(root: str, name: str, phase: RolloutPhase, key: str = "",
     for i in 0u64..2 {
         let step = batch.steps[i]
         let (slot, target) = slots[i]
-        let changed = publish == .Both || (publish == .Display && slot == "display")
+        let changed = publish == .Both || (publish == .Display && slot == "display") ||
+            (publish == .Jobs && slot == "jobs")
         expect(step.slot == slot && step.target == target && step.attempted == applied &&
             step.published == (if changed { "yes" } else { "no" }), "$name $phase: wrong step $slot")?
     }
@@ -44,8 +45,56 @@ priv fn application(root: str, name: str, phase: RolloutPhase, key: str = "",
     ""
 }
 
+priv fn validated_updates(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
+    let working = application_disk(root, .Both)?
+    let peer = queue_disk(root)?
+    let previous = application(root, "gallery", .Verify)?
+    let rejected = try {
+        update_gallery(root, 9)?
+        false
+    } catch {
+        InvalidProfile {} => true
+        _ => ?
+    }
+    expect(rejected && application_disk(root, .Both)? == working, "invalid gallery settings changed disk")?
+    update_gallery(root, 5)?
+    let pending = application_disk(root, .GalleryPlanned)?
+    let _ = application(root, "gallery", .Stale, previous)?
+    let fresh = application(root, "gallery", .Preview)?
+    expect(fresh != previous && application_disk(root, .GalleryPlanned)? == pending, "gallery published early")?
+    let _ = application(root, "gallery", .Publish, fresh, .Display)?
+    expect(queue_disk(root)? == peer, "gallery update changed queue")?
+    let updated = application_disk(root, .GalleryUpdated)?
+    let gallery = gallery_updated_disk(root)?
+    std.sys.Stdio.write_out("Gallery rejected 9 columns without writes; fresh approval published 5\n")?
+
+    let original = application(root, "queue", .Verify)?
+    let refused = try {
+        update_queue(root, 13)?
+        false
+    } catch {
+        InvalidProfile {} => true
+        _ => ?
+    }
+    expect(refused && application_disk(root, .GalleryUpdated)? == updated, "invalid queue settings changed disk")?
+    update_queue(root, 6)?
+    let staged = application_disk(root, .QueuePlanned)?
+    let _ = application(root, "queue", .Stale, original)?
+    let approved = application(root, "queue", .Preview)?
+    expect(approved != original && application_disk(root, .QueuePlanned)? == staged, "queue published early")?
+    let _ = application(root, "queue", .Publish, approved, .Jobs)?
+    expect(gallery_updated_disk(root)? == gallery, "queue update changed gallery")?
+    let final = application_disk(root, .Updated)?
+    for name in ["gallery", "queue"] {
+        let _ = application(root, name, .Repeat, application(root, name, .Verify)?)?
+    }
+    expect(application_disk(root, .Updated)? == final, "validated repeat changed disk")?
+    std.sys.Stdio.write_out("Queue rejected 13 above limit 12 without writes; fresh approval published 6; repeats unchanged\n")?
+}
+
 priv fn isolated_projects(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed, Failed } {
+    fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
     project_inputs(root)?
     let empty = application_disk(root, .Empty)?
     let gallery = application(root, "gallery", .Preview)?
@@ -88,9 +137,10 @@ priv fn isolated_projects(root: str) needs { std.sys.Fs, std.sys.Process, std.sy
     std.sys.Fs.rename("$root/replacement", file)?
     expect(queue_disk(root)? != saved, "missed identical-byte queue replacement")?
     std.sys.Stdio.write_out("Disk check detected an identical-byte replacement in the queue\n")?
+    validated_updates(root)?
 }
 
-pub fn project_rollout.main() fails { std.sys.IoError, std.Malformed, Failed } {
+pub fn project_rollout.main() fails { std.sys.IoError, std.Malformed, Failed, InvalidProfile } {
     provide { std.sys.Host } {
         let root = ".lab/projects-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
         std.sys.Fs.create_dir_mode(root, 448)?
