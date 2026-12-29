@@ -75,6 +75,52 @@ priv fn status_trial(foreign: str) -> str needs { std.sys.Fs, std.sys.Process, s
     move draining
 }
 
+priv fn check_history(key: str, pending: str, snapshot: str, repair: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let intent = std.json.encode(DeployReply { result: "change_required", action: "restore",
+        next: "apply", fingerprint: repair.clone() })
+    expect(std.sys.Fs.read_regular_bounded_nofollow("demo/repaired-reload-$key", pending.len())?.to_str()? == pending &&
+        std.sys.Fs.read_regular_bounded_nofollow("demo/failed-reload-$key", snapshot.len())?.to_str()? == snapshot &&
+        std.sys.Fs.read_regular_bounded_nofollow("demo/repair-intent-$key", intent.len())?.to_str()? == intent,
+        "repair lost reload evidence for $key")?
+}
+
+priv fn blue_repair_trial(prior: str, previous_reload: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let update = deploy_trial_call(.Publish, "blue", "change_required", "configure")?
+    let _ = deploy_trial_call(.Publish, "blue", "verified", "configure", .Some(update))?
+    let _ = deployment_witness("blue", "green")?
+    let reload = deploy_trial_call(.Activate, "blue", "change_required", "reload")?
+    let _ = deploy_trial_call(.Activate, "blue", "verified", "reload", .Some(reload))?
+    let _ = deployment_witness("blue", "blue")?
+    let change = deploy_trial_call(.Publish, "red", "change_required", "configure")?
+    let _ = deploy_trial_call(.Publish, "red", "verified", "configure", .Some(change))?
+    let held = deployment_witness("red", "blue")?
+    let false_ack = deploy_trial_call(.Activate, "red", "change_required", "reload")?
+    expect(false_ack != previous_reload, "second failure reused green reload history")?
+    let _ = deploy_trial_call(.Activate, "red", "incomplete", "reload", .Some(false_ack.clone()))?
+    let pending = std.sys.Fs.read_regular_bounded_nofollow("demo/pending", 8192)?.to_str()?
+    let failure = "demo/failed-reload-$false_ack"
+    let snapshot = std.sys.Fs.read_regular_bounded_nofollow(failure, 8192)?.to_str()?
+    let repair = deploy_trial_call(.Repair, "blue", "change_required", "restore")?
+    let _ = deploy_trial_call(.Repair, "blue", "stale_plan", "", .Some(prior.clone()))?
+    expect(deployment_witness("red", "blue")? == held && link_missing("demo/repaired-reload-$false_ack")? &&
+        link_missing("demo/repair-intent-$false_ack")? &&
+        std.sys.Fs.read_regular_bounded_nofollow("demo/pending", pending.len())?.to_str()? == pending &&
+        std.sys.Fs.read_regular_bounded_nofollow(failure, snapshot.len())?.to_str()? == snapshot,
+        "green approval changed blue deployment or evidence")?
+    let _ = deploy_trial_call(.Repair, "blue", "verified", "restore", .Some(repair.clone()))?
+    let second = deployment_witness("blue", "blue")?
+    let _ = deploy_trial_call(.Publish, "blue", "current")?
+    let _ = deploy_trial_call(.Activate, "blue", "current")?
+    expect(deployment_witness("blue", "blue")? == second && link_missing("demo/pending")? &&
+        std.sys.Fs.read_regular_bounded_nofollow("/run/sr-demo/reloads", 32)?.to_str()? == "green\nred\nblue\nred\n",
+        "blue repair or repeat changed demo or retried reload")?
+    check_history(false_ack, pending, snapshot, repair)?
+    move second
+}
+
 priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     deploy_guard(0)?
@@ -142,26 +188,28 @@ priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.o
     let pid = deployment_property("sr-demo", "MainPID")?
     let instance = deployment_property("sr-demo", "InvocationID")?
     let pending = std.sys.Fs.read_regular_bounded_nofollow("demo/pending", 8192)?.to_str()?
-    let snapshot = std.sys.Fs.read_regular_bounded_nofollow("demo/failed-reload", 8192)?.to_str()?
+    let failure = "demo/failed-reload-$false_ack"
+    let intent = "demo/repair-intent-$false_ack"
+    let snapshot = std.sys.Fs.read_regular_bounded_nofollow(failure, 8192)?.to_str()?
     let _ = deploy_trial_call(.Repair, "blue", "incomplete")?
     let _ = deploy_trial_call(.Repair, "green", "change_required", "restore")?
     {
-        std.sys.Fs.rename("demo/failed-reload", "demo/held-reload")?
-        defer std.sys.Fs.rename("demo/held-reload", "demo/failed-reload")?
+        std.sys.Fs.rename(failure, "demo/held-reload")?
+        defer std.sys.Fs.rename("demo/held-reload", failure)?
         let _ = deploy_trial_call(.Repair, "green", "incomplete")?
     }
     let repair = deploy_trial_call(.Repair, "green", "change_required", "restore")?
     {
-        let fd = std.sys.Fs.open("demo/repair-intent", .CreateNew)?
+        let fd = std.sys.Fs.open(intent, .CreateNew)?
         std.sys.Fs.close(move fd)?
         let _ = deploy_trial_call(.Repair, "green", "incomplete", "", .Some(repair.clone()))?
-        expect(std.sys.Fs.lstat("demo/repair-intent")?.len == 0, "interrupted repair overwritten")?
-        std.sys.Fs.remove("demo/repair-intent")?
+        expect(std.sys.Fs.lstat(intent)?.len == 0, "interrupted repair overwritten")?
+        std.sys.Fs.remove(intent)?
     }
-    let _ = deploy_trial_call(.Repair, "green", "stale_plan", "", .Some(false_ack))?
-    expect(deployment_witness("red", "green")? == held && link_missing("demo/repaired-reload")? &&
+    let _ = deploy_trial_call(.Repair, "green", "stale_plan", "", .Some(false_ack.clone()))?
+    expect(deployment_witness("red", "green")? == held && link_missing("demo/repaired-reload-$false_ack")? &&
         std.sys.Fs.read_regular_bounded_nofollow("demo/pending", pending.len())?.to_str()? == pending &&
-        std.sys.Fs.read_regular_bounded_nofollow("demo/failed-reload", snapshot.len())?.to_str()? == snapshot,
+        std.sys.Fs.read_regular_bounded_nofollow(failure, snapshot.len())?.to_str()? == snapshot,
         "stale repair changed deployment or evidence")?
     let _ = deploy_trial_call(.Repair, "green", "verified", "restore", .Some(repair.clone()))?
     let restored = deployment_witness("green", "green")?
@@ -169,18 +217,23 @@ priv fn deploy_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.o
         deployment_property("sr-demo", "InvocationID")? == instance, "repair replaced demo process")?
     let _ = deploy_trial_call(.Publish, "green", "current")?
     let _ = deploy_trial_call(.Activate, "green", "current")?
-    let _ = deploy_trial_call(.Repair, "green", "incomplete", "", .Some(repair))?
-    let _ = deploy_trial_call(.Publish, "red", "incomplete")?
-    let _ = deploy_trial_call(.Publish, "red", "incomplete", "", .Some(change))?
+    let _ = deploy_trial_call(.Repair, "green", "incomplete", "", .Some(repair.clone()))?
+    let _ = deploy_trial_call(.Publish, "red", "stale_plan", "", .Some(change))?
     expect(deployment_witness("green", "green")? == restored && link_missing("demo/pending")? &&
         std.sys.Fs.read_regular_bounded_nofollow("/run/sr-demo/reloads", 32)?.to_str()? == "green\nred\n",
         "repair or repeat changed demo or retried reload")?
-    expect(std.sys.Fs.read_regular_bounded_nofollow("demo/repaired-reload", pending.len())?.to_str()? == pending &&
-        std.sys.Fs.read_regular_bounded_nofollow("demo/failed-reload", snapshot.len())?.to_str()? == snapshot,
-        "repair lost reload evidence")?
+    check_history(false_ack, pending, snapshot, repair)?
     expect(queue_witness(5)? == large && link_missing("queue/pending")?, "demo repair affected queue")?
     expect(status_witness("maintenance", "draining")? == draining, "demo repair affected status")?
-    std.sys.Stdio.write_out("restored $restored\nsetright-deploy verified\n")?
+    std.sys.Stdio.write_out("restored $restored\n")?
+    let second = blue_repair_trial(repair, false_ack)?
+    check_history(false_ack, pending, snapshot, repair)?
+    expect(deployment_property("sr-demo", "MainPID")? == pid &&
+        deployment_property("sr-demo", "InvocationID")? == instance, "blue repair replaced demo process")?
+    expect(queue_witness(5)? == large && link_missing("queue/pending")?, "blue repair affected queue")?
+    expect(status_witness("maintenance", "draining")? == draining && link_missing("status/pending")?,
+        "blue repair affected status")?
+    std.sys.Stdio.write_out("restored-blue $second\nsetright-deploy verified\n")?
 }
 
 pub fn deploy_lab.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
