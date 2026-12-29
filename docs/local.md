@@ -493,6 +493,16 @@ If the installed worker matches the validated declaration, a fresh plan
 can publish just the missing limit. A mismatched worker stops the retry
 for review. This case plants the partial state without interrupting a process.
 
+To [raise capacity](../examples/src/queue_capacity.blood) from 7 workers
+to 10, first raise the limit from 8 to 12. A single plan for both changes
+would publish 10 workers while the limit is still 8. The caller refuses it.
+
+1. Keep 7 workers. Plan and approve only the new limit. Verify 7 workers
+   and a limit of 12 on disk before continuing.
+2. Set the worker count to 10. The combined plan and the earlier limit
+   approval are stale. Obtain a new approval and publish only the worker
+   file. Verify that the limit file and the gallery remain unchanged.
+
 This example assumes one controller and stable inputs during validation
 and apply. Invoking the generic file controller directly skips the caller's
 settings checks.
