@@ -1,0 +1,130 @@
+namespace example
+
+@derive(std.Json)
+priv struct AppsDeclaration { kind: str = "file", name: str, text: str, mode: str }
+
+/// `live` holds the bytes the judge expects on disk. Empty means unpublished.
+struct AppsFile { slot: str, name: str, mode: u16, text: str, live: str = "" }
+
+struct AppsHost { name: str, selected: bool, files: Vec<AppsFile> }
+
+struct AppsProject { root: str, into: str, selector: str, inventory: str, hosts: Vec<AppsHost> }
+
+struct AppsEntry { path: str, mode: u16, text: str = "", stat: Option<std.sys.Stat> = .None }
+
+fn apps_declaration(file: AppsFile) -> str {
+    let mode = if file.mode == 256u16 { "0400" } else { "0600" }
+    std.json.encode(AppsDeclaration { name: file.name.clone(), text: file.text.clone(), mode })
+}
+
+fn apps_note(project: AppsProject, host: str) -> str { "${project.into}/$host/notes.txt" }
+
+fn apps_prepare(project: AppsProject) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(project.root, 448)?
+    std.sys.Fs.create_dir_mode(project.into, 448)?
+    std.sys.write_text("${project.root}/inventory.json", project.inventory)?
+    for host in project.hosts {
+        std.sys.Fs.create_dir_mode("${project.root}/${host.name}", 448)?
+        for file in host.files {
+            let slot = "${project.root}/${host.name}/${file.slot}"
+            std.sys.Fs.create_dir_mode(slot, 448)?
+            std.sys.write_text("$slot/desired.json", apps_declaration(file))?
+        }
+        let app = "${project.into}/${host.name}"
+        std.sys.Fs.create_dir_mode(app, 448)?
+        std.sys.write_text(apps_note(project, host.name), "keep ${host.name}\n")?
+        std.sys.Fs.create_dir_mode("$app/cache", 448)?
+        std.sys.write_text("$app/cache/entry", "unmanaged\n")?
+    }
+}
+
+priv fn apps_expected(project: AppsProject) -> Vec<AppsEntry> {
+    let out: Vec<AppsEntry> = [
+        AppsEntry { path: project.root.clone(), mode: 448u16 },
+        AppsEntry { path: project.into.clone(), mode: 448u16 },
+        AppsEntry { path: "${project.root}/inventory.json", mode: 384u16, text: project.inventory.clone() }
+    ]
+    for host in project.hosts {
+        let app = "${project.into}/${host.name}"
+        out.push(AppsEntry { path: "${project.root}/${host.name}", mode: 448u16 })
+        out.push(AppsEntry { path: app.clone(), mode: 448u16 })
+        out.push(AppsEntry { path: apps_note(project, host.name), mode: 384u16, text: "keep ${host.name}\n" })
+        out.push(AppsEntry { path: "$app/cache", mode: 448u16 })
+        out.push(AppsEntry { path: "$app/cache/entry", mode: 384u16, text: "unmanaged\n" })
+        for file in host.files {
+            let slot = "${project.root}/${host.name}/${file.slot}"
+            out.push(AppsEntry { path: slot.clone(), mode: 448u16 })
+            out.push(AppsEntry { path: "$slot/desired.json", mode: 384u16, text: apps_declaration(file) })
+            if file.live != "" {
+                out.push(AppsEntry { path: "$app/${file.name}", mode: file.mode, text: file.live.clone() })
+            }
+        }
+    }
+    move out
+}
+
+priv fn apps_walk(path: str, mut out: Vec<AppsEntry>)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let stat = std.sys.Fs.lstat(path)?
+    expect((stat.kind == .Dir || (stat.kind == .File && stat.nlink == 1)) && stat.file_id() is .Some(_),
+        "unexpected entry: $path")?
+    check_owner(path, false)?
+    let text = if stat.kind == .File {
+        std.sys.Fs.read_regular_bounded_nofollow(path, 4096)?.to_str()?
+    } else { "" }
+    out.push(AppsEntry { path: path.clone(), mode: stat.mode & 4095u16, text, stat: .Some(stat) })
+    if stat.kind == .Dir {
+        for entry in std.sys.Fs.list(path)? { apps_walk("$path/${entry.name}", mut out)? }
+    }
+    expect(std.sys.Fs.lstat(path)? == stat, "changed while reading: $path")?
+}
+
+priv fn apps_find(entries: Vec<AppsEntry>, path: str) -> Option<u64> {
+    for i in 0u64..entries.len() { if entries[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Reads both projects and requires exactly the expected paths, modes and bytes.
+fn apps_disk(projects: Vec<AppsProject>) -> Vec<AppsEntry>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let actual: Vec<AppsEntry> = []
+    let expected = 0u64
+    for project in projects {
+        apps_walk(project.root, mut actual)?
+        apps_walk(project.into, mut actual)?
+        for want in apps_expected(project) {
+            expected += 1
+            let .Some(i) = apps_find(actual, want.path) else { fail Failed { reason: "missing: ${want.path}" } }
+            let got = actual[i]
+            let .Some(stat) = got.stat else { fail Failed { reason: "missing metadata: ${want.path}" } }
+            expect((stat.kind == .Dir) == (want.mode == 448u16) && got.mode == want.mode && got.text == want.text,
+                "wrong kind, mode or bytes: ${want.path}")?
+        }
+    }
+    for i in 0u64..actual.len() {
+        expect(apps_find(actual, actual[i].path) == .Some(i), "duplicate path: ${actual[i].path}")?
+    }
+    expect(actual.len() == expected, "unmanaged or missing entries: ${actual.len()} instead of $expected")?
+    move actual
+}
+
+/// Only `written` files may be new or replaced. Their `parents` must keep their identity.
+fn apps_changes(before: Vec<AppsEntry>, after: Vec<AppsEntry>, written: Vec<str>, parents: Vec<str>, label: str)
+    fails { Failed } {
+    for entry in after {
+        let .Some(now) = entry.stat else { fail Failed { reason: "missing metadata: ${entry.path}" } }
+        let old: Option<std.sys.Stat> = match apps_find(before, entry.path) {
+            .Some(i) => before[i].stat
+            .None => .None
+        }
+        if written.contains(entry.path) {
+            if old is .Some(stat) {
+                expect(stat.file_id() != now.file_id(), "$label: not replaced: ${entry.path}")?
+            }
+            continue
+        }
+        let .Some(stat) = old else { fail Failed { reason: "$label: unexpected file: ${entry.path}" } }
+        let kept = if parents.contains(entry.path) { stat.file_id() == now.file_id() } else { stat == now }
+        expect(kept, "$label: unexpected change: ${entry.path}")?
+    }
+}

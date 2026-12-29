@@ -160,6 +160,7 @@ If only one file changed, review a fresh plan before publishing it. The
 batch preflights every slot, then verifies each file separately. A failure
 after the first publication may leave that file in place. Stop on `review`.
 This local command does not reload an application.
+To publish to several hosts, use [`rollout --into`](#publish-several-files-into-each-hosts-application-directory).
 
 ## Order a worker and its monitoring file
 
@@ -638,6 +639,109 @@ To run the [three-host check](../examples/src/waves.blood) after building
 (cd examples && blood --db ../.lab/example-store build waves.main -o ../.lab/waves)
 .lab/waves
 ```
+
+### Publish several files into each host's application directory
+
+Use `--into APPS` when the application on each host reads its files from one
+directory. The controller publishes to `APPS/HOST/FILENAME` and leaves the
+declarations in `ROOT/HOST/SLOT/desired.json`. This walkthrough configures two
+weather stations. For another project, choose your own hosts, slots and filenames.
+
+From the root of a disposable checkout, build the controller. Then create the
+declarations and an empty application directory for each host:
+
+```sh
+blood --db .lab/store build rollout.main -o .lab/rollout
+mkdir -m 700 weather installed installed/fern installed/moss \
+  weather/fern weather/fern/station weather/fern/alerts \
+  weather/moss weather/moss/station weather/moss/alerts
+(umask 077
+ printf '%s\n' '{"hosts":[{"name":"fern","group":"coast"},{"name":"moss","group":"hill"}],"slots":["station","alerts"]}' > weather/inventory.json
+ printf '%s\n' '{"kind":"file","name":"station.conf","text":"interval=60\n"}' > weather/fern/station/desired.json
+ printf '%s\n' '{"kind":"file","name":"alerts.conf","text":"wind=50\n"}' > weather/fern/alerts/desired.json
+ printf '%s\n' '{"kind":"file","name":"station.conf","text":"interval=300\n"}' > weather/moss/station/desired.json
+ printf '%s\n' '{"kind":"file","name":"alerts.conf","text":"wind=80\n"}' > weather/moss/alerts/desired.json)
+```
+
+**Install the first host.** Plan with a limit of one changed host:
+
+```sh
+.lab/rollout plan weather all --into installed --limit 1
+```
+
+Expect `change_required`, `"into":"installed"` and four `create_file` steps.
+Review them against the declarations. If you approve, set `FINGERPRINT` to the
+top-level `fingerprint`, apply and inspect the disk:
+
+```sh
+.lab/rollout apply weather all --into installed --limit 1 --plan "$FINGERPRINT"
+ls -li installed/fern installed/moss
+cat installed/fern/station.conf installed/fern/alerts.conf
+ls -li installed/fern > .lab/fern.before
+```
+
+Expect `applied`, `next: plan` and `completed: 1`. `fern` has both files and
+`moss` is still empty.
+
+**Finish the rollout.** The first fingerprint is now stale. Run the same plan
+command again. `fern` should be `current`, with two `create_file` steps left on
+`moss`. Set `FINGERPRINT` to the new value and repeat the apply command. Expect
+`applied`, `next: done` and `completed: 2`. Then check that `fern` was left alone:
+
+```sh
+ls -li installed/fern | diff .lab/fern.before -
+```
+
+No output means the listing is unchanged. A different inode number (first
+column) means a file was replaced, even if its text is the same.
+
+**Repeat.** Plan once more. `current` with `next: done` means every file matches.
+Applying that plan's fingerprint also returns `current` and replaces nothing.
+
+**Revise one host.** Edit one declaration and select only its host:
+
+```sh
+ls -li installed/moss > .lab/moss.before
+printf '%s\n' '{"kind":"file","name":"alerts.conf","text":"wind=70\n"}' > weather/moss/alerts/desired.json
+.lab/rollout plan weather host:moss --into installed
+```
+
+Expect one `replace_file` for `alerts.conf` and `current` for `station.conf`.
+Approve the new fingerprint, then check both hosts:
+
+```sh
+.lab/rollout apply weather host:moss --into installed --plan "$FINGERPRINT"
+.lab/rollout plan weather all --into installed
+cat installed/moss/alerts.conf
+ls -li installed/fern | diff .lab/fern.before -
+ls -li installed/moss | diff .lab/moss.before -
+```
+
+The plan should report `current`. The first `diff` prints nothing. The second
+shows a change to `alerts.conf` only.
+
+Before adapting this to another project:
+
+- `ROOT` and `APPS` are separate paths relative to the checkout, without `./`,
+  a trailing slash or symlinks. Neither can contain the other. `APPS` can use
+  up to 256 bytes after JSON escaping, excluding the surrounding quotes.
+  `APPS` and every selected `APPS/HOST` must already exist with mode `0700`.
+- Every selected host needs every slot in the inventory. Each slot declares one
+  file, and filenames must be distinct within a host. Directories and links are
+  refused. The [resource limits](cli.md#resource-limits) and
+  [private modes](cli.md#private-file-modes) apply.
+- Put `--into` before `--limit` and use the same selector and options for plan
+  and apply. Changing or omitting any of them needs a new plan. Without
+  `--into`, the controller targets the slot directories instead.
+- The controller checks all selected hosts and destinations before writing. A
+  later failure can still leave earlier files in place. After a lost reply, plan
+  again. On `review`, stop and preserve both directories.
+- Undeclared files stay in place, including files whose slot you removed from the
+  inventory. [Reserved names and leftover staging files](#publish-files-into-one-directory)
+  can block a host for review.
+- Use one writer, keep parent directories stable and keep secrets out of
+  declarations. The controller doesn't
+  roll back or reload applications. SSH rollouts don't accept `--into`.
 
 ### Interrupt a rollout
 

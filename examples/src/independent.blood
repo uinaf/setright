@@ -1,0 +1,171 @@
+namespace example
+
+@derive(Copy, Eq)
+priv enum TrialPhase { Empty, Installed, Revised }
+
+struct TrialFile { name: str, text: str, mode: u16 = 384 }
+
+struct TrialHost { name: str, files: Vec<TrialFile> }
+
+@derive(std.Json, Eq)
+priv struct TrialHostDisk { name: str, directory: str, identity: str, unmanaged: Vec<str>, files: Vec<str> }
+
+@derive(std.Json, Eq)
+priv struct TrialDisk { apps: str, hosts: Vec<TrialHostDisk> }
+
+fn trial_hosts(project: str, revised: bool) -> Vec<TrialHost> fails { Failed } {
+    match project {
+        "press" => {
+            let reef = if revised { "copies=7\nduplex=no\n" } else { "copies=5\nduplex=no\n" }
+            [
+                TrialHost { name: "dune", files: [
+                    TrialFile { name: "press.conf", text: "copies=2\nduplex=yes\n" },
+                    TrialFile { name: "trays.txt", text: "a4\nletter\n", mode: 256 }
+                ] },
+                TrialHost { name: "reef", files: [
+                    TrialFile { name: "press.conf", text: move reef },
+                    TrialFile { name: "trays.txt", text: "a3\n", mode: 256 }
+                ] }
+            ]
+        }
+        "ferry" => {
+            let south = if revised { r#""08:20","19:05","21:30""# } else { r#""08:20","19:05""# }
+            let hosts: Vec<TrialHost> = []
+            for (name, times, fare, notice) in [
+                ("north", r#""07:10","18:40""#, "adult,4\nchild,2\n", "Board at pier 1.\n"),
+                ("south", south, "adult,5\nchild,3\n", "Board at pier 4.\n"),
+                ("island", r#""09:00""#, "adult,7\n", "No cars today.\n")
+            ] {
+                hosts.push(TrialHost { name: name.clone(), files: [
+                    TrialFile { name: "fares.csv", text: fare.clone() },
+                    TrialFile { name: "notice.txt", text: notice.clone() },
+                    TrialFile { name: "timetable.json", text: "{\"departures\":[$times]}\n", mode: 256 }
+                ] })
+            }
+            move hosts
+        }
+        _ => fail Failed { reason: "unknown project" }
+    }
+}
+
+// The only live file each revision may change.
+fn trial_change(project: str) -> (str, str) {
+    if project == "press" { ("reef", "press.conf") } else { ("south", "timetable.json") }
+}
+
+priv fn trial_read(path: str, file: TrialFile) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let stat = std.sys.Fs.lstat(path)?
+    expect(stat.kind == .File && stat.nlink == 1 && stat.file_id() is .Some(_) &&
+        (stat.mode & 4095u16) == file.mode, "file metadata: $path")?
+    check_owner(path, false)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4096)?
+    expect(bytes.to_str()? == file.text, "wrong bytes: $path")?
+    expect(std.sys.Fs.lstat(path)? == stat, "file changed: $path")?
+    disk_record(path, stat)
+}
+
+priv fn trial_disk(root: str, project: str, phase: TrialPhase) -> TrialDisk
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let expected = trial_hosts(project, phase == .Revised)?
+    let names = [host.name.clone() for host in expected]
+    names.sort()
+    let out = TrialDisk { apps: unaided_directory("$root/apps", names)?, hosts: [] }
+    for host in expected {
+        let path = "$root/apps/${host.name}"
+        let entries: Vec<str> = ["archive", "operator.txt"]
+        if phase != .Empty { for file in host.files { entries.push(file.name.clone()) } }
+        entries.sort()
+        let directory_record = unaided_directory(path, entries)?
+        let stat = directory(path)?
+        let unmanaged: Vec<str> = [
+            trial_read("$path/operator.txt", TrialFile { name: "", text: "keep ${host.name}\n" })?,
+            unaided_directory("$path/archive", ["last.txt"])?,
+            trial_read("$path/archive/last.txt", TrialFile { name: "", text: "previous ${host.name}\n" })?
+        ]
+        let files: Vec<str> = []
+        if phase != .Empty { for file in host.files { files.push(trial_read("$path/${file.name}", file)?) } }
+        out.hosts.push(TrialHostDisk { name: host.name.clone(), directory: move directory_record,
+            identity: "${stat.dev}:${stat.inode}:${stat.mode}", unmanaged: move unmanaged, files: move files })
+    }
+    move out
+}
+
+priv fn trial_prepare(root: str, project: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    let hosts = trial_hosts(project, false)?
+    std.sys.Fs.create_dir_mode("$root/apps", 448)?
+    for host in hosts {
+        let path = "$root/apps/${host.name}"
+        std.sys.Fs.create_dir_mode(path, 448)?
+        std.sys.Fs.create_dir_mode("$path/archive", 448)?
+        std.sys.write_text("$path/operator.txt", "keep ${host.name}\n")?
+        std.sys.write_text("$path/archive/last.txt", "previous ${host.name}\n")?
+    }
+}
+
+priv fn trial_compare(prior: TrialDisk, disk: TrialDisk, project: str, stage: str) fails { Failed } {
+    if stage != "installed" && stage != "revised" {
+        return expect(prior == disk, "$stage changed apps")?
+    }
+    expect(prior.apps == disk.apps && prior.hosts.len() == disk.hosts.len(), "apps directory changed")?
+    let files = trial_hosts(project, false)?
+    let (changed_host, changed_file) = trial_change(project)
+    for i in 0u64..disk.hosts.len() {
+        let before = prior.hosts[i]
+        let after = disk.hosts[i]
+        if stage == "revised" && after.name != changed_host {
+            expect(before == after, "peer changed: ${after.name}")?
+            continue
+        }
+        expect(before.identity == after.identity, "host directory replaced: ${after.name}")?
+        expect(before.unmanaged == after.unmanaged, "unmanaged entry changed: ${after.name}")?
+        if stage == "installed" { continue }
+        for j in 0u64..after.files.len() {
+            let name = files[i].files[j].name
+            expect(name == changed_file || before.files[j] == after.files[j],
+                "sibling changed: ${after.name}/$name")?
+        }
+    }
+}
+
+fn trial_score(root: str, project: str, stage: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let (phase, previous) = match stage {
+        "prepare" => (TrialPhase.Empty, "")
+        "proposed" => (TrialPhase.Empty, "prepare")
+        "installed" => (TrialPhase.Installed, "proposed")
+        "edited" => (TrialPhase.Installed, "installed")
+        "revised" => (TrialPhase.Revised, "edited")
+        "repeat" => (TrialPhase.Revised, "revised")
+        _ => fail Failed { reason: "unknown stage" }
+    }
+    let path = "$root/.lab/$project-$stage.disk"
+    expect(link_missing(path)?, "already scored: $stage")?
+    if stage == "prepare" { trial_prepare(root, project)? }
+    let disk = trial_disk(root, project, phase)?
+    if previous != "" {
+        let snapshot = "$root/.lab/$project-$previous.disk"
+        expect(!link_missing(snapshot)?, "missing stage: $previous")?
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(snapshot, 16384)?
+        let decoded: Option<TrialDisk> = try std.json.decode(raw.to_str()?)
+        let .Some(prior) = move decoded else { fail Failed { reason: "invalid snapshot: $previous" } }
+        trial_compare(prior, disk, project, stage)?
+    }
+    std.sys.write_text(path, std.json.encode(disk))?
+}
+
+pub fn independent.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: independent press|ferry prepare|proposed|installed|edited|revised|repeat")
+            fail Failed { reason: "invalid arguments" }
+        }
+        trial_score(".", args[0], args[1]) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            _ => ?
+        }
+        std.sys.Stdio.write_out("${args[0]} ${args[1]} verified\n")?
+    }
+}

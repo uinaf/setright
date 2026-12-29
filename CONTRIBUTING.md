@@ -55,6 +55,8 @@ Use `tar -cf` without `-h` to keep the links themselves.
 
 For a live two-host task, follow the [print project exercise](docs/unaided.md).
 It records commands as the agent works through real plan and apply replies.
+To test project authoring from application requirements, follow the
+[independent deployment trial](docs/independent.md).
 
 ### Resource changes
 

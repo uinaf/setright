@@ -1,0 +1,88 @@
+namespace example
+
+// Stands in for the controller so the judge is checked without it.
+priv fn trial_publish(root: str, path: str, file: TrialFile)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let staged = "$root/staged"
+    std.sys.write_text(staged, file.text)?
+    {
+        let fd = std.sys.Fs.open(staged, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, file.mode.to_u32())?
+    }
+    std.sys.Fs.rename(staged, path)?
+}
+
+// Returns the first rejection, or an empty string when every stage passes.
+priv fn trial_replay(project: str, fault: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let root = ".independent-${std.sys.Process.pid()}-$project-$fault"
+    std.sys.Fs.create_dir_mode(root, 448)?
+    defer std.sys.Fs.remove_tree(root)?
+    std.sys.Fs.create_dir_mode("$root/.lab", 448)?
+    let (host, name) = trial_change(project)
+    let first = trial_hosts(project, false)?
+    let peer = "$root/apps/${first[0].name}/${first[0].files[0].name}"
+    for stage in ["prepare", "proposed", "installed", "edited", "revised", "repeat"] {
+        if stage == "installed" {
+            for h in first { for f in h.files { trial_publish(root, "$root/apps/${h.name}/${f.name}", f)? } }
+        }
+        if stage == "revised" {
+            for h in trial_hosts(project, true)? {
+                for f in h.files {
+                    let sibling = fault == "sibling" && f.name != name
+                    if h.name == host && (f.name == name || sibling) {
+                        trial_publish(root, "$root/apps/$host/${f.name}", f)?
+                    }
+                }
+            }
+            if fault == "peer" { trial_publish(root, peer, first[0].files[0])? }
+            if fault == "sentinel" {
+                trial_publish(root, "$root/apps/$host/operator.txt", TrialFile { name: "", text: "keep $host\n" })?
+            }
+            if fault == "extra" { std.sys.write_text("$root/apps/$host/extra", "")? }
+        }
+        if stage == "repeat" && fault == "rewrite" { trial_publish(root, peer, first[0].files[0])? }
+        trial_score(root, project, stage) catch {
+            Failed { reason } => return "$stage: $reason"
+            _ => ?
+        }
+    }
+    ""
+}
+
+test "each revision changes exactly its documented file" {
+    for (project, text) in [("press", "copies=7\nduplex=no\n"),
+        ("ferry", "{\"departures\":[\"08:20\",\"19:05\",\"21:30\"]}\n")] {
+        let (host, name) = trial_change(project)
+        let before = trial_hosts(project, false)?
+        let after = trial_hosts(project, true)?
+        let changes = 0u64
+        for i in 0u64..after.len() {
+            for j in 0u64..after[i].files.len() {
+                let old = before[i].files[j]
+                let new = after[i].files[j]
+                assert old.name == new.name && old.mode == new.mode
+                if old.text == new.text { continue }
+                changes += 1
+                assert after[i].name == host && new.name == name && new.text == text
+            }
+        }
+        assert changes == 1
+    }
+}
+
+test "independent judge accepts both projects and rejects identical-byte replacements" {
+    provide { std.sys.Host, std.os.Libc } {
+        for project in ["press", "ferry"] {
+            let (host, _) = trial_change(project)
+            let first = trial_hosts(project, false)?
+            assert trial_replay(project, "")? == ""
+            assert trial_replay(project, "peer")? == "revised: peer changed: ${first[0].name}"
+            assert trial_replay(project, "sibling")?.starts_with("revised: sibling changed: $host/")
+            assert trial_replay(project, "sentinel")? == "revised: unmanaged entry changed: $host"
+            assert trial_replay(project, "extra")?.starts_with("revised: unexpected entries: ")
+            assert trial_replay(project, "rewrite")? == "repeat: repeat changed apps"
+        }
+    }
+}

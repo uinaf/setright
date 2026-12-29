@@ -20,7 +20,8 @@ struct HostProgress { name: str, attempted: bool = false, batch: BatchReply }
 @derive(std.Json)
 struct Rollout {
     version: u64 = 1, result: Status = .refused, cause: PlanCause = .none, next: PlanNext = .review,
-    fingerprint: Option<str> = .None, completed: u64 = 0, hosts: Vec<HostProgress> = [], help: str = ""
+    fingerprint: Option<str> = .None, completed: u64 = 0, hosts: Vec<HostProgress> = [], help: str = "",
+    @std.Json(omit_empty) into: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -31,11 +32,26 @@ struct RolloutPlan {
 @derive(std.Json)
 struct WaveApproval { plan: RolloutPlan, limit: u64 }
 
+@derive(std.Json)
+priv struct IntoApproval { schema: str = "setright.rollout-into.v1", into: str, rollout: str }
+
 struct RolloutOptions { approval: Option<str>, limit: Option<u64> }
 
 fn rollout_key(plan: RolloutPlan, limit: Option<u64>) -> str {
     if limit is .Some(n) { digest(std.json.encode(WaveApproval { plan: plan.clone(), limit: n })) }
     else { digest(std.json.encode(plan)) }
+}
+
+priv fn local_key(plan: RolloutPlan, limit: Option<u64>, into: str) -> str {
+    let key = rollout_key(plan, limit)
+    if into.is_empty() { return move key }
+    digest(std.json.encode(IntoApproval { into: into.clone(), rollout: move key }))
+}
+
+priv fn separate_apps(root: str, into: str) -> bool {
+    // Escaping can expand the path sixfold in the reply. Bound the encoded string.
+    !into.is_empty() && !into.starts_with("-") && std.json.encode(into).len() <= 258 &&
+        into != root && !into.starts_with("$root/") && !root.starts_with("$into/")
 }
 
 fn rollout_options(args: Vec<str>, selector: u64) -> Option<RolloutOptions> {
@@ -94,9 +110,10 @@ fn inventory_text(root: str) -> str needs { std.sys.Fs, std.os.Libc }
     }
 }
 
-priv fn host_batch(root: str, name: str, slots: Vec<str>, approval: Option<str>) -> BatchReply
+priv fn host_batch(root: str, name: str, slots: Vec<str>, approval: Option<str>, into: str = "") -> BatchReply
     needs { std.sys.Fs, std.os.Libc } {
-    batch_run(BatchRequest { host: "$root/$name", slots: slots.clone(), approval: approval.clone() })
+    batch_run(BatchRequest { host: "$root/$name", slots: slots.clone(), approval: approval.clone(),
+        destination: if into.is_empty() { "" } else { "$into/$name" } })
 }
 
 priv fn rollout_stop(mut out: Rollout, cause: PlanCause, next: PlanNext) {
@@ -125,7 +142,8 @@ priv fn confirm_inventory(lock: std.os.Fd, plan: RolloutPlan, mut out: Rollout) 
     matches
 }
 
-priv fn publish_hosts(lock: std.os.Fd, plan: RolloutPlan, slots: Vec<str>, mut out: Rollout, limit: Option<u64> = .None) needs { std.sys.Fs, std.os.Libc } {
+priv fn publish_hosts(lock: std.os.Fd, plan: RolloutPlan, slots: Vec<str>, mut out: Rollout,
+    limit: Option<u64> = .None, into: str = "") needs { std.sys.Fs, std.os.Libc } {
     out.fingerprint = .None
     out.result = .refused
     let changed = 0u64
@@ -136,7 +154,7 @@ priv fn publish_hosts(lock: std.os.Fd, plan: RolloutPlan, slots: Vec<str>, mut o
             out.next = .plan
             return
         }
-        let batch = host_batch(plan.root, out.hosts[i].name, slots, .Some(plan.keys[i].clone()))
+        let batch = host_batch(plan.root, out.hosts[i].name, slots, .Some(plan.keys[i].clone()), into)
         out.hosts[i].attempted = true
         out.hosts[i].batch = move batch
         let r = out.hosts[i].batch
@@ -152,10 +170,26 @@ priv fn publish_hosts(lock: std.os.Fd, plan: RolloutPlan, slots: Vec<str>, mut o
     out.next = .done
 }
 
-priv fn rollout(root: str, selector: str, approval: Option<str>, limit: Option<u64> = .None) -> Rollout
+priv fn rollout(root: str, selector: str, approval: Option<str>, limit: Option<u64> = .None, into: str = "") -> Rollout
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let lock = lock_root(root)?
     defer std.sys.close_quiet(move lock)
+    if into.is_empty() { return rollout_locked(lock, root, selector, approval, limit, into)? }
+    let apps = lock_root(into) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock { return Rollout { cause: .busy, next: .plan } }
+            if kind == .NotFound { return Rollout { cause: .missing_root, next: .help } }
+            return Rollout { cause: .io_error }
+        }
+        std.os.Errno { .. } => return Rollout { cause: .metadata_error }
+        Rejected { reason } => return Rollout { cause: local_rejection(into, reason) }
+    }
+    defer std.sys.close_quiet(move apps)
+    rollout_locked(lock, root, selector, approval, limit, into)?
+}
+
+priv fn rollout_locked(lock: std.os.Fd, root: str, selector: str, approval: Option<str>, limit: Option<u64>,
+    into: str) -> Rollout needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno, Rejected } {
     let raw = inventory_text(root) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .NotFound { return Rollout { cause: .missing_declaration, next: .help } }
@@ -170,7 +204,7 @@ priv fn rollout(root: str, selector: str, approval: Option<str>, limit: Option<u
     let out = Rollout {}
     let changed = false
     for name in project.names {
-        let batch = host_batch(root, name, project.slots, .None)
+        let batch = host_batch(root, name, project.slots, .None, into)
         let key = batch.fingerprint.clone()
         batch.fingerprint = .None
         if batch.result == .change_required { changed = true }
@@ -179,10 +213,10 @@ priv fn rollout(root: str, selector: str, approval: Option<str>, limit: Option<u
         let .Some(fp) = move key else { return move out }
         plan.keys.push(move fp)
     }
-    let key = rollout_key(plan, limit)
+    let key = local_key(plan, limit, into)
     if approval is .Some(expected) {
         if expected != key { rollout_stop(mut out, .stale_plan, .plan); return move out }
-        publish_hosts(lock, plan, project.slots, mut out, limit)
+        publish_hosts(lock, plan, project.slots, mut out, limit, into)
     } else {
         if !confirm_inventory(lock, plan, mut out) { return move out }
         out.result = if changed { .change_required } else { .current }
@@ -198,8 +232,19 @@ fn rollout_command(args: Vec<str>) -> Rollout needs { std.sys.Fs, std.os.Libc } 
     if args.len() < 3 || args[1].is_empty() || args[1].starts_with("-") || args[1].len() > 950 {
         return move invalid
     }
-    let .Some(options) = rollout_options(args, 2) else { return move invalid }
-    rollout(args[1], args[2], options.approval, options.limit) catch {
+    let request: Vec<str> = []
+    let into = ""
+    let rest = 3u64
+    if args.len() >= 5 && args[3] == "--into" {
+        if !separate_apps(args[1], args[4]) { return move invalid }
+        into = args[4].clone()
+        rest = 5
+    }
+    for i in 0u64..args.len() {
+        if i < 3 || i >= rest { request.push(args[i].clone()) }
+    }
+    let .Some(options) = rollout_options(request, 2) else { return move invalid }
+    let out = rollout(args[1], args[2], options.approval, options.limit, into) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock { return Rollout { cause: .busy, next: .plan } }
             if kind == .NotFound { return Rollout { cause: .missing_root, next: .help } }
@@ -208,13 +253,19 @@ fn rollout_command(args: Vec<str>) -> Rollout needs { std.sys.Fs, std.os.Libc } 
         std.os.Errno { .. } => Rollout { cause: .metadata_error }
         Rejected { reason } => Rollout { cause: local_rejection(args[1], reason) }
     }
+    if options.approval is .None && !into.is_empty() { out.into = .Some(move into) }
+    move out
+}
+
+priv fn rollout_usage() -> str {
+    "rollout plan ROOT SELECTOR [--into APPS] [--limit N] | rollout apply ROOT SELECTOR [--into APPS] [--limit N] --plan HEX. ROOT/inventory.json requires hosts and 1-8 distinct ordered slots. Select all, host:NAME or group:NAME. At most 18 selected host-slot pairs. --into publishes files to existing private APPS/HOST outside ROOT. N limits changed hosts to 1-6. Replan after lost output or next=plan. Stop on review."
 }
 
 pub fn rollout.main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
         let out = rollout_command(std.os.args())
         if out.result == .help || out.next == .help {
-            out.help = "rollout plan ROOT SELECTOR [--limit N] | rollout apply ROOT SELECTOR [--limit N] --plan HEX. ROOT/inventory.json requires hosts and 1-8 distinct ordered slots. Select all, host:NAME or group:NAME. At most 18 selected host-slot pairs. N limits changed hosts to 1-6. Replan after lost output or next=plan. Stop on review."
+            out.help = rollout_usage()
         }
         let text = std.json.encode(out)
         if text.len() >= 8192 {
@@ -265,7 +316,60 @@ test "eighteen maximum width steps fit the bounded rollout reply" {
         }
         out.hosts.push(HostProgress { name: "h".repeat(32), attempted: false, batch: move batch })
     }
-    assert std.json.encode(out).len() < 8192
+    assert std.json.encode(out).len() < 8192 && !std.json.encode(out).contains("\"into\"")
+    out.into = .Some("a".repeat(256))
+    out.help = rollout_usage()
+    assert "${std.json.encode(out)}\n".len() <= 8192
+}
+
+test "application roots are bounded by encoded width and separate from declarations" {
+    assert separate_apps("project/config", "a".repeat(256)) && !separate_apps("project/config", "a".repeat(257))
+    assert separate_apps("project/config", "\"".repeat(128)) && !separate_apps("project/config", "\"".repeat(129))
+    assert separate_apps("project/config", "project/config-apps")
+    for into in ["", "--limit", "project", "project/config", "project/config/", "project/config/apps"] {
+        assert !separate_apps("project/config", into)
+    }
+}
+
+test "approval names the application root even when every host key matches" {
+    let plan = RolloutPlan { root: "project", selector: "all", inventory: digest("inventory"), keys: [digest("host")] }
+    for limit in [Option<u64>.None, .Some(1)] {
+        assert local_key(plan, limit, "") == rollout_key(plan, limit)
+        assert local_key(plan, limit, "apps") != rollout_key(plan, limit)
+        assert local_key(plan, limit, "apps") != local_key(plan, limit, "other")
+    }
+    assert local_key(plan, .None, "apps") != local_key(plan, .Some(1), "apps")
+}
+
+test "a destination replaced after preflight stops before its host and keeps earlier progress" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = ".lab/into-late-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(base, 448)?
+        defer std.sys.Fs.remove_tree(base)?
+        let root = "$base/config"
+        let apps = "$base/apps"
+        for dir in [root.clone(), apps.clone()] { std.sys.Fs.create_dir_mode(dir, 448)? }
+        let slots: Vec<str> = ["web"]
+        let raw = "{\"hosts\":[{\"name\":\"a\",\"group\":\"g\"},{\"name\":\"b\",\"group\":\"g\"}],\"slots\":[\"web\"]}"
+        std.sys.write_text("$root/inventory.json", raw)?
+        let plan = RolloutPlan { root: root.clone(), selector: "all", inventory: digest(raw) }
+        for name in ["a", "b"] {
+            for dir in ["$root/$name", "$root/$name/web", "$apps/$name"] { std.sys.Fs.create_dir_mode(dir, 448)? }
+            std.sys.write_text("$root/$name/web/desired.json", "{\"kind\":\"file\",\"name\":\"app.ini\",\"text\":\"on\"}")?
+            let .Some(key) = host_batch(root, name, slots, .None, apps).fingerprint else { assert false; return }
+            plan.keys.push(key.clone())
+        }
+        let out = rollout(root, "all", .None, .None, apps)?
+        assert out.result == .change_required && out.hosts.len() == 2
+        std.sys.Fs.rename("$apps/b", "$base/previous")?
+        std.sys.Fs.create_dir_mode("$apps/b", 448)?
+        let lock = lock_root(root)?
+        defer std.sys.close_quiet(move lock)
+        publish_hosts(lock, plan, slots, mut out, .None, apps)
+        assert out.result == .incomplete && out.cause == .stale_plan && out.next == .plan && out.completed == 1
+        assert std.sys.Fs.read_text("$apps/a/app.ini")? == "on" && !std.sys.Fs.exists("$root/a/web/app.ini")?
+        assert std.sys.Fs.list("$apps/b")?.is_empty() && std.sys.Fs.list("$base/previous")?.is_empty()
+    }
 }
 
 test "a wave limit is a single digit in the inventory range" {
