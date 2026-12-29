@@ -1,0 +1,63 @@
+namespace example
+
+fn recovery_conflicts(app: str, second: ActivationView, after: ActivationView, key: str)
+    needs { std.sys.Process, std.sys.Fs, ActivationTarget }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    expect(app == "kiosk" || app == "display", "expected kiosk or display")?
+    let path = ".lab/$app-verified.json"
+    let pending = "$path.pending"
+    let saved = "$pending.saved"
+    expect(ActivationTarget.observe()? == after, "unexpected recovery process state")?
+    let prior = receipt_evidence(path, second)?
+    let original = receipt_evidence(pending, after)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(pending, 1024)?
+    expect(link_missing(saved)?, "unexpected saved pending receipt")?
+    std.sys.Fs.rename(pending, saved)?
+
+    for (state, malformed) in [("missing", false), ("malformed", true)] {
+        if malformed { std.sys.write_text(pending, "interrupted")? }
+        for op in ["recover-plan", "recover"] {
+            let args: Vec<str> = if op == "recover-plan" {
+                [op.clone(), app.clone()]
+            } else {
+                [op.clone(), app.clone(), "--plan", key.clone()]
+            }
+            let reply = reload_call(args, "$state $op")?
+            reload_expect(reply, app, .Review, after, "$state $op")?
+        }
+        expect(ActivationTarget.observe()? == after, "$state recovery changed served state")?
+        expect(receipt_evidence(path, second)? == prior, "$state recovery changed prior receipt")?
+        if malformed {
+            expect(std.sys.Fs.read_regular_bounded_nofollow(pending, 1024)?.to_str()? == "interrupted",
+                "$state recovery changed pending receipt")?
+        } else {
+            expect(link_missing(pending)?, "$state recovery created pending receipt")?
+        }
+    }
+
+    std.sys.Fs.remove(pending)?
+    {
+        let fd = std.sys.Fs.open(pending, .CreateNew)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 384)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(bytes.to_str()?).view_of())?
+    }
+    let replaced = receipt_evidence(pending, after)?
+    expect(replaced.file_id() != original.file_id(), "replacement kept pending inode")?
+    let stale = reload_call(["recover", app.clone(), "--plan", key.clone()], "replaced recover")?
+    expect(stale.version == 1 && stale.application == app && stale.result == "refused" &&
+        stale.cause == "stale_plan" && stale.next == "recover-plan" &&
+        stale.loaded == after.loaded && stale.desired == after.desired &&
+        stale.instance == after.instance && stale.attempts == after.attempts &&
+        stale.fingerprint is .None, "replaced recovery was not stale")?
+    expect(ActivationTarget.observe()? == after, "recovery refusal changed served state")?
+    expect(receipt_evidence(path, second)? == prior, "recovery refusal changed prior receipt")?
+    expect(receipt_evidence(pending, after)? == replaced, "recovery refusal changed pending receipt")?
+
+    std.sys.Fs.rename(saved, pending)?
+    expect(ActivationTarget.observe()? == after, "restore changed served state")?
+    expect(receipt_evidence(path, second)? == prior, "restore changed prior receipt")?
+    expect(receipt_evidence(pending, after)?.file_id() == original.file_id() &&
+        std.sys.Fs.read_regular_bounded_nofollow(pending, 1024)?.to_str()? == bytes.to_str()? &&
+        link_missing(saved)?, "restore changed pending receipt")?
+}
