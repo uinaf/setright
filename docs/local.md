@@ -463,8 +463,21 @@ deployment. Both attempts must stop without writing. After deployment it
 changes the gallery column count, checks that the old approval fails and
 repairs the file with a fresh plan. The queue's approval must still work.
 The [disk check](../examples/src/project_disk.blood) compares file identities,
-metadata and content hashes. A final replacement with identical queue bytes
+metadata and content hashes. Replacing a queue file with identical bytes
 must change the snapshot. Failed trials keep their printed evidence directory.
+
+The [project settings](../examples/src/project_settings.blood) validate
+proposals before writing `desired.json`. The gallery accepts 1–8 columns.
+The queue reads its installed `limits.json` and accepts a worker count
+between 1 and `max`, where `max` must be an integer from 1 to 64. The
+trial holds that limit at 12. These rules belong to the callers. The
+rollout binary only sees the resulting declarations.
+
+The trial rejects 9 columns and 13 workers, checking both projects for
+writes after each refusal. It then checks each correction separately:
+5 columns and 6 workers. The previous approval must fail while the live
+file still has its original contents. Only a fresh plan can publish the
+correction. Both projects must remain unchanged on repeat.
 
 ### Change one host at a time
 
