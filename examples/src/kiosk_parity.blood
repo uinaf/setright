@@ -1,0 +1,81 @@
+namespace example
+
+priv fn kiosk_refusal(reply: RolloutReply) fails { Failed } {
+    expect(reply.version == 1 && reply.result == "refused" && reply.cause == "invalid_declaration" &&
+        reply.next == "help" && reply.fingerprint is .None && reply.completed == 0 &&
+        reply.hosts.len() == 2, "expected group refusal")?
+    let cedar = reply.hosts[0]
+    expect(cedar.name == "cedar" && !cedar.attempted && cedar.batch.result == "change_required" &&
+        cedar.batch.completed == 0 && cedar.batch.steps.len() == 2 &&
+        cedar.batch.steps[0].target == "posters" && cedar.batch.steps[1].target == "hours.txt",
+        "missing pending cedar changes")?
+    let orchid = reply.hosts[1]
+    let batch = orchid.batch
+    expect(orchid.name == "orchid" && !orchid.attempted && batch.result == "refused" &&
+        batch.cause == "invalid_declaration" && batch.completed == 0 && batch.steps.len() == 2 &&
+        batch.steps[1].slot == "notice", "expected orchid refusal")?
+    for host in reply.hosts {
+        for step in host.batch.steps {
+            expect(!step.attempted && step.published == "no", "attempted invalid batch")?
+        }
+    }
+}
+
+priv fn kiosk_run(tools: str, stage: str)
+    needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    if tools != "" { kiosk_ansible(tools, stage)?; return }
+    let single = stage == "update"
+    let selector = if single { "host:orchid" } else { "group:lobby" }
+    let plan = rollout_reply(["plan", "kiosk", selector.clone()], stage)?
+    std.sys.write_text(".lab/$stage.plan", std.json.encode(plan))?
+    if stage == "invalid" { kiosk_refusal(plan)?; return }
+    kiosk_parity_progress(plan, stage, false)?
+    let key = project_key(plan.fingerprint, stage)?
+    let reply = rollout_reply(["apply", "kiosk", selector, "--plan", key], stage)?
+    std.sys.write_text(".lab/$stage.apply", std.json.encode(reply))?
+    kiosk_parity_progress(reply, stage, true)?
+    expect(reply.fingerprint is .None, "apply returned approval")?
+}
+
+priv fn kiosk_compare(tools: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    prepare_kiosk()?
+    let path = "kiosk/orchid/notice/desired.json"
+    std.sys.write_text(path, r#"{"kind":"file","name":"hours.txt","text":"opens=10\n","mode":"0644"}"#)?
+    let invalid = kiosk_disk(.Invalid)?
+    kiosk_run(tools, "invalid")?
+    expect(kiosk_disk(.Invalid)? == invalid, "invalid orchid input changed project")?
+    std.sys.write_text(path, r#"{"kind":"file","name":"hours.txt","text":"opens=10\n"}"#)?
+    let draft = kiosk_disk(.Draft)?
+    kiosk_run(tools, "install")?
+    let installed = kiosk_disk(.Installed)?
+    expect(draft.inputs == installed.inputs && draft.declaration == installed.declaration,
+        "installation changed inputs")?
+    std.sys.write_text(path, r#"{"kind":"file","name":"hours.txt","text":"opens=11\n"}"#)?
+    let edited = kiosk_disk(.Edited)?
+    expect(installed.inputs == edited.inputs && installed.stable == edited.stable &&
+        installed.live == edited.live, "edit changed live data")?
+    kiosk_run(tools, "update")?
+    let updated = kiosk_disk(.Updated)?
+    expect(edited.inputs == updated.inputs && edited.stable == updated.stable &&
+        edited.declaration == updated.declaration, "revision changed peer or inputs")?
+    kiosk_run(tools, "repeat")?
+    expect(kiosk_disk(.Updated)? == updated, "unchanged repeat touched kiosk")?
+    let name = if tools == "" { "Setright" } else { "Ansible" }
+    std.sys.Stdio.write_out("$name: invalid group unchanged; installed 09/10; revised 09/11; repeat unchanged\n")?
+}
+
+pub fn kiosk_parity.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        expect(args == ["setright"] || (args.len() == 2 && args[0] == "ansible" &&
+            args[1].starts_with("/")), "expected setright or ansible VENV")?
+        let tools = if args.len() == 2 { args[1].clone() } else { "" }
+        kiosk_compare(tools) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
+            _ => ?
+        }
+    }
+}

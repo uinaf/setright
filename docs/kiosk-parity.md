@@ -1,0 +1,47 @@
+# Compare two local kiosk rollouts
+
+The [judge](../examples/src/kiosk_parity.blood) gives Setright and Ansible
+separate copies of the [same project](author.md). Cedar and orchid are
+two directories on one machine. Ansible uses two local inventory aliases
+and one fork. This checks file outcomes only. It measures neither network
+behavior nor speed.
+
+| Request | Expected outcome |
+| --- | --- |
+| Install both with `0644` in orchid's notice declaration | Refuse before creating anything on cedar or orchid |
+| Remove the invalid mode and install both | Two empty `posters` directories and private notices reading `opens=09` and `opens=10` |
+| Update only orchid | Orchid reads `opens=11`. Cedar and both poster directories retain their identity and metadata |
+| Apply the group again | No changes or publications. The entire project snapshot matches |
+
+Setright refuses the first plan with `invalid_declaration` and no approval.
+For each valid request the judge checks the plan and passes its fingerprint
+to apply. The [Ansible play](../examples/src/kiosk_ansible.blood) uses fixed
+inventory and directory tasks and reads each notice from JSON. It explicitly
+requires the default mode for this exercise. A failed assertion exits with
+status 2. `any_errors_fatal` stops the whole group before the first write.
+Ansible has no fingerprint exchange in this play. The judge checks both the
+task recap and [disk state](../examples/src/author_disk.blood).
+
+## Replay
+
+From a disposable checkout with Blood and Python 3.12:
+
+```sh
+set -e
+blood --db .lab/store build rollout.main -o .lab/rollout
+(cd examples && blood --db ../.lab/example-store build kiosk_parity.main -o ../.lab/kiosk-parity)
+python3.12 -m venv .lab/tools
+.lab/tools/bin/pip install ansible-core==2.21.7
+tools="$PWD/.lab/tools"
+mkdir -m 700 .lab/sr .lab/sr/.lab .lab/ref .lab/ref/.lab
+cp .lab/rollout .lab/sr/.lab/
+(cd .lab/sr && ../kiosk-parity setright)
+(cd .lab/ref && ../kiosk-parity ansible "$tools")
+diff -r .lab/sr/kiosk .lab/ref/kiosk
+```
+
+Expect both arms to report `repeat unchanged` and an empty diff. Keep
+failed roots with their `.lab` replies. To check the refusal judge, set
+`any_errors_fatal` to `false` in the play generator and rebuild in a fresh
+checkout. Cedar then publishes both resources despite orchid's failure.
+The judge must reject the recap.
