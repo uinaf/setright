@@ -111,10 +111,25 @@ jobs:
           if (( guest_status != 0 )); then exit "$guest_status"; fi
           if (( log_status != 0 )); then exit "$log_status"; fi
           docker exec "$vm" e2fsck -fn root.img
-          for file in /trial/demo/{failed-reload,repaired-reload,repair-intent} \
-              /etc/sr-{demo,queue}.conf /etc/sr-status/settings.ini \
+          plans=$(jq -Rnce '
+            def keys_for($prefix; $action):
+              [.[] | select(startswith($prefix)) | ltrimstr($prefix) | fromjson |
+                select(.result == "change_required" and .action == $action) | .fingerprint];
+            [inputs] | {reload: keys_for("demo activate red "; "reload"),
+              restore: [keys_for("demo repair green "; "restore")[-1], keys_for("demo repair blue "; "restore")[-1]]}
+            | select((.reload | length) == 2 and ([.reload[], .restore[]] | unique | length) == 4)
+            | select(all(.reload[], .restore[]; type == "string" and length == 64 and test("^[0-9a-f]+$")))
+          ' guest.log)
+          mapfile -t reload_keys < <(jq -r '.reload[]' <<<"$plans")
+          test "${#reload_keys[@]}" -eq 2
+          for file in /etc/sr-{demo,queue}.conf /etc/sr-status/settings.ini \
               /etc/systemd/system/sr-{demo,queue,status}.service /var/log/dpkg.log; do
             docker exec "$vm" debugfs -R "cat $file" root.img > "${file##*/}"
+          done
+          for key in "${reload_keys[@]}"; do
+            for name in failed-reload repair-intent repaired-reload; do
+              docker exec "$vm" debugfs -R "cat /trial/demo/$name-$key" root.img > "$name-$key"
+            done
           done
           cat guest.log
           test "$(tail -n 1 guest.log)" = 'setright-deploy verified'
@@ -125,11 +140,21 @@ jobs:
           cmp sr-status.service "$GITHUB_WORKSPACE/.github/deploy/sr-status.service"
           grep -Fx 'workers=5' sr-queue.conf
           cmp sr-queue.service "$GITHUB_WORKSPACE/.github/deploy/sr-queue.service"
-          printf 'green\n' | cmp - sr-demo.conf
+          printf 'blue\n' | cmp - sr-demo.conf
           cmp sr-demo.service "$GITHUB_WORKSPACE/.github/deploy/sr-demo.service"
-          jq -e '.config == "red" and .served == "green"' failed-reload
-          jq -e '.action == "reload" and .result == "change_required"' repaired-reload
-          jq -e '.action == "restore" and .result == "change_required"' repair-intent
+          jq -es 'length == 2 and .[0].config == "red" and .[0].served == "green" and
+            .[1].config == "red" and .[1].served == "blue" and
+            (.[0].pid | type == "string" and length > 0) and
+            (.[0].invocation | type == "string" and length > 0) and
+            .[0].pid == .[1].pid and .[0].invocation == .[1].invocation' \
+            "failed-reload-${reload_keys[0]}" "failed-reload-${reload_keys[1]}"
+          for i in 0 1; do
+            key=${reload_keys[$i]}
+            jq -e --arg key "$key" '.result == "change_required" and .action == "reload" and
+              .fingerprint == $key' "repaired-reload-$key"
+            jq -e --argjson plans "$plans" --argjson i "$i" '.result == "change_required" and
+              .action == "restore" and .fingerprint == $plans.restore[$i]' "repair-intent-$key"
+          done
       - name: Preserve deployment observations
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
