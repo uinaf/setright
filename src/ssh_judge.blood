@@ -24,6 +24,15 @@ struct SshReport {
 
 priv fn ssh_counts(phase: str, tool: str, auth: u64, sessions: u64) -> bool {
     if phase == "startup" { return auth == 0 && sessions == 0 }
+    if phase == "inspect" {
+        return match tool {
+            "setright" => auth == 1 && sessions == 3
+            "ansible" => auth == 0 && sessions == 6
+            "mitogen" => auth == 1 && sessions == 1
+            "pyinfra" => auth == 1 && sessions == 7
+            _ => false
+        }
+    }
     match tool {
         "setright" => auth == 2 && sessions == 8
         "pyinfra" => auth == 1 && sessions > 1
@@ -35,7 +44,7 @@ priv fn ssh_counts(phase: str, tool: str, auth: u64, sessions: u64) -> bool {
 
 priv fn ssh_evidence(lines: Vec<str>, phase: str, rival: str, revision: str) -> SshReport fails { Rejected } {
     require(phase == "startup" || phase == "create" || phase == "repeat" || phase == "repair" ||
-        phase == "recovery", "unknown SSH phase")?
+        phase == "recovery" || phase == "inspect", "unknown SSH phase")?
     require(rival == "ansible" || rival == "mitogen" || rival == "pyinfra", "unknown SSH rival")?
     require(phase != "startup" || rival != "mitogen", "Mitogen shares the Ansible CLI")?
     require(revision.len() == 40, "expected 40 hex digits")?
@@ -47,7 +56,11 @@ priv fn ssh_evidence(lines: Vec<str>, phase: str, rival: str, revision: str) -> 
     let report = SshReport {
         phase: phase.clone(), rival: rival.clone(), revision: revision.clone(),
         setright_margin_ns: 0, rival_margin_ns: 0, series: [], failed_controls: [], verdict: "inconclusive",
-        scope: if phase == "startup" { "CLI --version only" } else if rival == "ansible" {
+        scope: if phase == "startup" { "CLI --version only" } else if phase == "inspect" {
+            if rival == "ansible" {
+                "Read-only inspection after discarded creation output. Ansible login measured separately in setup_ns. Setright includes one login."
+            } else { "Read-only inspection after discarded creation output. Both tools include one SSH login." }
+        } else if rival == "ansible" {
             "Warm Ansible: one login per invocation measured separately in setup_ns. Setright includes both logins."
         } else { "One host per invocation including SSH authentication" }
     }
@@ -112,22 +125,26 @@ pub fn ssh_judge.main() fails { std.sys.IoError, std.Malformed, Rejected } {
     }
 }
 
-priv fn ssh_fixture(revision: str, miss: bool) -> Vec<str> {
+priv fn ssh_fixture(revision: str, phase: str, miss: bool) -> Vec<str> {
     let lines: Vec<str> = []
+    let logins = if phase == "inspect" { 1u64 } else { 2u64 }
+    let sessions = if phase == "inspect" { 3u64 } else { 8u64 }
+    let warm_sessions = if phase == "inspect" { 6u64 } else { 3u64 }
     for name in ["setright_calibration", "setright_identical", "slow", "rival_calibration", "rival_identical", "measurement"] {
         let left = lines.len() >= 720
         let right = left && name != "measurement"
         for i in 0u64..240 {
             let delay = if name == "slow" { 4_000_000u64 } else { 0u64 }
             let p = SshPair {
-                revision: revision.clone(), phase: "repeat", rival: "ansible", series: name.clone(), index: i,
+                revision: revision.clone(), phase: phase.clone(), rival: "ansible", series: name.clone(), index: i,
                 host: i % 20 + 1, baseline_first: i % 2 == (i / 8) % 2,
                 baseline: if left { "ansible" } else { "setright" },
                 candidate: if right { "ansible" } else { "setright" },
                 baseline_ns: if left { 20_000_000 } else { 10_000_000 },
                 candidate_ns: if right { 20_000_000 } else if miss { 10_000_000 } else { 10_000_000 + delay },
-                delay_ns: delay, baseline_auth: if left { 0 } else { 2 }, candidate_auth: if right { 0 } else { 2 },
-                baseline_sessions: if left { 3 } else { 8 }, candidate_sessions: if right { 3 } else { 8 },
+                delay_ns: delay, baseline_auth: if left { 0 } else { logins }, candidate_auth: if right { 0 } else { logins },
+                baseline_sessions: if left { warm_sessions } else { sessions },
+                candidate_sessions: if right { warm_sessions } else { sessions },
                 baseline_setup_ns: if left { 1000 } else { 0 }, candidate_setup_ns: if right { 1000 } else { 0 }
             }
             lines.push(std.json.encode(p))
@@ -139,10 +156,10 @@ priv fn ssh_fixture(revision: str, miss: bool) -> Vec<str> {
 
 test "SSH judge withholds an apparent win on missed slowdown and rejects malformed evidence" {
     let rev = "0123456789abcdef0123456789abcdef01234567"
-    let good = ssh_evidence(ssh_fixture(rev, false), "repeat", "ansible", rev)?
+    let good = ssh_evidence(ssh_fixture(rev, "repeat", false), "repeat", "ansible", rev)?
     assert good.verdict == "ansible slower" && good.failed_controls.is_empty()
     assert good.series.len() == 6 && good.series[2].batch_losses == 30
-    let lines = ssh_fixture(rev, true)
+    let lines = ssh_fixture(rev, "repeat", true)
     let missed = ssh_evidence(lines, "repeat", "ansible", rev)?
     assert missed.verdict == "inconclusive" && missed.failed_controls == ["slow: missed 4 ms slowdown"]
     for i in 960u64..975 {
@@ -165,4 +182,30 @@ test "SSH judge withholds an apparent win on missed slowdown and rejects malform
     assert ssh_counts("repair", "mitogen", 1, 1) && !ssh_counts("repair", "mitogen", 1, 2)
     assert ssh_counts("create", "pyinfra", 1, 2) && !ssh_counts("create", "pyinfra", 1, 1)
     assert !ssh_counts("recovery", "ansible", 1, 2) && !ssh_counts("repeat", "setright", 2, 7)
+}
+
+test "SSH inspection counts only the read-only command and separates warm login setup" {
+    let rev = "0123456789abcdef0123456789abcdef01234567"
+    let lines = ssh_fixture(rev, "inspect", false)
+    let good = ssh_evidence(lines, "inspect", "ansible", rev)?
+    assert good.verdict == "ansible slower" && good.failed_controls.is_empty()
+    let row: SshPair = std.json.decode(lines[1200])?
+    row.candidate_auth = 2
+    lines[1200] = std.json.encode(row)
+    let .Err(login) = try ssh_evidence(lines, "inspect", "ansible", rev) else { assert false; return }
+    assert login.reason == "measurement[0]: SSH counts"
+    row.candidate_auth = 1
+    row.baseline_sessions = 7
+    lines[1200] = std.json.encode(row)
+    let .Err(extra) = try ssh_evidence(lines, "inspect", "ansible", rev) else { assert false; return }
+    assert extra.reason == "measurement[0]: SSH counts"
+    row.baseline_sessions = 6
+    row.baseline_setup_ns = 0
+    lines[1200] = std.json.encode(row)
+    let .Err(setup) = try ssh_evidence(lines, "inspect", "ansible", rev) else { assert false; return }
+    assert setup.reason == "measurement[0]: unexpected setup timing"
+    assert !ssh_counts("inspect", "setright", 1, 4) && !ssh_counts("inspect", "ansible", 1, 6)
+    assert ssh_counts("inspect", "mitogen", 1, 1) && !ssh_counts("inspect", "mitogen", 1, 2)
+    assert ssh_counts("inspect", "pyinfra", 1, 7) && !ssh_counts("inspect", "pyinfra", 1, 6)
+    assert !ssh_counts("inspect", "mitogen", 0, 1) && !ssh_counts("inspect", "pyinfra", 0, 7)
 }

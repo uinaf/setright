@@ -474,8 +474,22 @@ without SSH. Mitogen shares the Ansible CLI and has no separate startup job.
 
 Ansible uses a warm connection. Each invocation's setup time and one login
 are separate from the role timer. The other tools authenticate inside it.
-Setright requires a plan and approved apply. Each rival runs one command.
-For `full`, download `series.jsonl` and `report.txt` within 14 days. Replay a full job
+For convergence, Setright requires a plan and approved apply. Each rival runs one command.
+
+Choose `inspect` for three separate comparisons after a discarded creation
+reply. Before each sample the fixture removes both resources, recreates
+them and checks disk independently. The timer covers one read-only command
+and its reply check: Setright `remote plan`, Ansible or Mitogen `--check`,
+or pyinfra `--dry`. Approval, creation and both disk checks stay outside
+the timer. The file and cache must retain their contents, permissions,
+owner, identity, modification time and change time.
+
+The judge requires these authentication/session counts during inspection:
+Setright 1/3, Ansible 0/6, Mitogen 1/1 and pyinfra 1/7. Ansible reuses the
+connection opened before creation. This measures loopback inspection after
+successful creation. It cannot establish recovery from a network failure.
+
+For `full` or `inspect`, download `series.jsonl` and `report.txt` within 14 days. Replay a job
 with its `series.jsonl` under `.lab` in a disposable checkout:
 
 ```sh
