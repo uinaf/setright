@@ -18,7 +18,7 @@ struct BatchBinding {
     schema: str = "setright.batch.v1", slots: Vec<str>, fingerprints: Vec<str> = []
 }
 
-struct BatchRequest { host: str, slots: Vec<str>, approval: Option<str> }
+struct BatchRequest { host: str, slots: Vec<str>, approval: Option<str>, destination: str = "" }
 
 fn batch_slot(name: str) -> bool {
     if name.len() == 0 || name.len() > 32 { return false }
@@ -40,19 +40,30 @@ fn valid_slots(slots: Vec<str>) -> bool {
     true
 }
 
-priv fn batch_request(args: Vec<str>) -> Option<BatchRequest> {
+priv fn batch_request(args: Vec<str>, local: bool = false) -> Option<BatchRequest> {
     if args.len() < 3 || args[1].len() == 0 || args[1].len() > 990 || args[1].starts_with("-") { return .None }
     let apply = args[0] == "apply"
     if !apply && args[0] != "plan" { return .None }
     if apply && (args.len() < 5 || args[2] != "--plan" || !hex64(args[3])) { return .None }
     let start = if apply { 4u64 } else { 2u64 }
+    let destination = ""
+    if local && args[start] == "--into" {
+        if args.len() < start + 3 { return .None }
+        destination = args[start + 1].clone()
+        let host = args[1]
+        if destination.len() == 0 || destination.len() > 990 || destination.starts_with("-") ||
+            destination == host || destination.starts_with("$host/") || host.starts_with("$destination/") {
+            return .None
+        }
+        start += 2
+    }
     if args.len() > start + 8 { return .None }
     let slots: Vec<str> = []
     for i in start..args.len() {
         slots.push(args[i].clone())
     }
     if !valid_slots(slots) { return .None }
-    .Some(BatchRequest { host: args[1].clone(), slots: move slots,
+    .Some(BatchRequest { host: args[1].clone(), slots: move slots, destination: move destination,
         approval: if apply { .Some(args[3].clone()) } else { .None } })
 }
 
@@ -67,12 +78,18 @@ priv fn batch_stop(mut out: BatchReply, r: PlanReply) {
     out.next = r.next
 }
 
-priv fn batch_apply(host: str, plan: BatchBinding, mut out: BatchReply)
+priv fn batch_resource(slot: str, destination: str, request: ResourceRequest) -> PlanReply
+    needs { std.sys.Fs, std.os.Libc } {
+    if destination.is_empty() { return run_resource(slot, request) }
+    run_file_into(slot, destination, request)
+}
+
+priv fn batch_apply(host: str, plan: BatchBinding, mut out: BatchReply, destination: str = "")
     needs { std.sys.Fs, std.os.Libc } {
     let changed = false
     for i in 0u64..plan.slots.len() {
         let slot = plan.slots[i]
-        let r = run_resource("$host/$slot", .Approved(plan.fingerprints[i].clone()))
+        let r = batch_resource("$host/$slot", destination, .Approved(plan.fingerprints[i].clone()))
         out.steps[i] = batch_step(slot, r)
         out.steps[i].attempted = true
         if r.cause != .none || (r.result != .current && r.result != .applied) {
@@ -115,12 +132,21 @@ fn batch_run(req: BatchRequest) -> BatchReply needs { std.sys.Fs, std.os.Libc } 
     let out = BatchReply {}
     let plan = BatchBinding { slots: req.slots.clone() }
     let changed = false
+    let targets: Vec<str> = []
     for slot in req.slots {
-        let r = run_resource("${req.host}/$slot", .Plan)
+        let r = batch_resource("${req.host}/$slot", req.destination, .Plan)
         out.steps.push(batch_step(slot, r))
         let .Some(fp) = r.fingerprint else {
             batch_stop(mut out, r)
             return move out
+        }
+        if !req.destination.is_empty() {
+            if targets.contains(r.target) {
+                out.cause = .invalid_input
+                out.next = .help
+                return move out
+            }
+            targets.push(r.target.clone())
         }
         plan.fingerprints.push(fp.clone())
         if r.result == .change_required { changed = true }
@@ -132,7 +158,7 @@ fn batch_run(req: BatchRequest) -> BatchReply needs { std.sys.Fs, std.os.Libc } 
             out.next = .plan
             return move out
         }
-        batch_apply(req.host, plan, mut out)
+        batch_apply(req.host, plan, mut out, req.destination)
     } else {
         out.result = if changed { .change_required } else { .current }
         out.next = if changed { .apply } else { .done }
@@ -142,11 +168,11 @@ fn batch_run(req: BatchRequest) -> BatchReply needs { std.sys.Fs, std.os.Libc } 
 }
 
 priv fn batch_command(args: Vec<str>) -> BatchReply needs { std.sys.Fs, std.os.Libc } {
-    let usage = "batch plan HOST SLOT... | batch apply HOST --plan FINGERPRINT SLOT... . Use a private relative host and 1-8 distinct slots in plan order. Each slot needs desired.json. To update SLOT/desired.json only, pipe a file declaration to batch revision-plan HOST SLOT or batch revision-apply HOST SLOT --plan FINGERPRINT. Plan again after lost output. Stop on review."
+    let usage = "batch plan HOST [--into DEST] SLOT... | batch apply HOST --plan FINGERPRINT [--into DEST] SLOT... . Use a private relative host and 1-8 distinct slots in plan order. Each slot needs desired.json. Use --into with distinct file names and a separate existing private relative directory. To update SLOT/desired.json only, pipe a file declaration to batch revision-plan HOST SLOT or batch revision-apply HOST SLOT --plan FINGERPRINT. Plan again after lost output. Stop on review."
     if args.len() == 1 && args[0] == "--help" {
         return BatchReply { result: .help, next: .done, help: usage }
     }
-    let .Some(req) = batch_request(args) else {
+    let .Some(req) = batch_request(args, true) else {
         return BatchReply { cause: .invalid_input, next: .help, help: usage }
     }
     let reply = batch_run(req)
@@ -173,6 +199,44 @@ pub fn batch.main() fails { std.sys.IoError } {
             return std.sys.Stdio.write_out("${std.json.encode(limit)}\n")?
         }
         std.sys.Stdio.write_out("$text\n")?
+    }
+}
+
+test "only local batches accept a separate destination outside the declaration tree" {
+    let args: Vec<str> = ["plan", "project/config", "--into", "project/app", "settings"]
+    assert batch_request(args) is .None
+    let .Some(req) = batch_request(args, true) else { assert false; return }
+    assert req.destination == "project/app" && req.slots == ["settings"]
+    for dest in ["", "--plan", "project", "project/config", "project/config/sub"] {
+        assert batch_request(["plan", "project/config", "--into", dest.clone(), "settings"], true) is .None
+    }
+    assert batch_request(["plan", "host", "--into", "app"], true) is .None
+    assert batch_request(["apply", "host", "--into", "app", "settings"], true) is .None
+}
+
+test "identical file declarations cannot transfer approval between projects or destinations" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".lab/binding-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        defer std.sys.Fs.remove_tree(root)?
+        for name in ["a", "b", "app", "other"] {
+            std.sys.Fs.create_dir_mode("$root/$name", 448)?
+        }
+        for host in ["a", "b"] {
+            std.sys.Fs.create_dir_mode("$root/$host/settings", 448)?
+            std.sys.write_text("$root/$host/settings/desired.json",
+                "{\"kind\":\"file\",\"name\":\"settings.ini\",\"text\":\"enabled=true\"}")?
+        }
+        let plan = batch_command(["plan", "$root/a", "--into", "$root/app", "settings"])
+        let .Some(key) = plan.fingerprint else { assert false; return }
+        for host in ["a", "b"] {
+            let dest = if host == "a" { "other" } else { "app" }
+            let reply = batch_command(["apply", "$root/$host", "--plan", key.clone(), "--into", "$root/$dest", "settings"])
+            assert reply.cause == .stale_plan && reply.completed == 0
+            assert std.sys.Fs.list("$root/$dest")?.is_empty()
+        }
+        let local = batch_command(["apply", "$root/a", "--plan", key.clone(), "settings"])
+        assert local.cause == .stale_plan && !std.sys.Fs.exists("$root/a/settings/settings.ini")?
     }
 }
 
