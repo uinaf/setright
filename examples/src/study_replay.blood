@@ -1,0 +1,98 @@
+namespace example
+
+priv fn study_call(args: Vec<str>, label: str) -> ObservedReload
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let raw = capture("./reload", args, label)?
+    let decoded: Option<ObservedReload> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Failed { reason: "$label: invalid reload reply" } }
+    expect(raw == "${std.json.encode(reply)}\n" && reply.help == "", "$label: unexpected reply format")?
+    move reply
+}
+
+priv fn study_retry_rejected(args: Vec<str>, label: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command("./reload")
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    expect(!out.timed_out && !out.truncated,
+        "$label: retry transport timeout=${out.timed_out} truncated=${out.truncated}")?
+    if out.status != .Code(1) {
+        fail Failed { reason: "$label: retry status ${out.status}, expected exit 1" }
+    }
+    expect(std.text.from_utf8(out.stderr)?.starts_with("outside trial scope"), "unexpected retry failure")?
+}
+
+priv fn study_run(retry: bool, early: bool)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let app = "display"
+    let teal = "frame=wide;accent=teal"
+    let amber = "frame=wide;accent=amber"
+
+    let first = study_call(["inspect", app.clone()], "inspect first revision")?
+    let instance = first.instance.clone()
+    expect(!instance.is_empty(), "inspect first revision: empty instance")?
+    let view = ActivationView { application: "display", instance: move instance, published: "",
+        loaded: teal.clone(), desired: amber.clone(), attempts: 0 }
+    reload_expect(first, app, .Drift, view, "inspect first revision")?
+    if early {
+        let again = study_call(["inspect", app.clone()], "inspect again")?
+        return reload_expect(again, app, .Drift, view, "inspect again")?
+    }
+
+    let plan = study_call(["plan", app.clone()], "plan first revision")?
+    reload_expect(plan, app, .Plan, view, "plan first revision")?
+    let approval = reload_key_of(plan, "plan first revision")?
+
+    let applied = study_call(["apply", app.clone(), "--plan", approval.clone()], "apply first revision")?
+    view.loaded = amber.clone()
+    view.attempts = 1
+    reload_expect(applied, app, .Verified, view, "apply first revision")?
+
+    let drift = study_call(["inspect", app.clone()], "inspect second revision")?
+    view.desired = teal.clone()
+    reload_expect(drift, app, .Drift, view, "inspect second revision")?
+
+    let second = study_call(["plan", app.clone()], "plan second revision")?
+    reload_expect(second, app, .Plan, view, "plan second revision")?
+    let second_approval = reload_key_of(second, "plan second revision")?
+    expect(second_approval != approval, "second plan reused first approval")?
+    if !retry {
+        let again = study_call(["inspect", app.clone()], "recheck second revision")?
+        reload_expect(again, app, .Drift, view, "recheck second revision")?
+        let refreshed = study_call(["plan", app.clone()], "repeat second plan")?
+        reload_expect(refreshed, app, .Plan, view, "repeat second plan")?
+        expect(reload_key_of(refreshed, "repeat plan")? == second_approval, "repeated approval changed")?
+    }
+
+    let second_apply: Vec<str> = ["apply", app.clone(), "--plan", second_approval.clone()]
+    expect(capture("./reload", second_apply, "apply second revision")? == "", "apply reply was visible")?
+    if retry {
+        return study_retry_rejected(second_apply, "retry second revision")?
+    }
+
+    let current = study_call(["inspect", app.clone()], "inspect verified second revision")?
+    view.loaded = teal.clone()
+    view.attempts = 2
+    reload_expect(current, app, .Current, view, "inspect verified second revision")?
+
+    let missing = study_call(["plan", app.clone()], "plan missing second evidence")?
+    reload_expect(missing, app, .Review, view, "plan missing second evidence")?
+}
+
+pub fn study_replay.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let retry = args == ["retry"]
+        let early = args == ["early"]
+        expect(args.is_empty() || retry || early, "study-replay [retry|early]")?
+        study_run(retry, early) catch {
+            Failed { reason } => {
+                std.sys.Stdio.eprintln(reason)
+                fail Failed { reason: reason.clone() }
+            }
+            _ => ?
+        }
+    }
+}
