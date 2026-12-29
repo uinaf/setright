@@ -1,4 +1,4 @@
-FROM debian:12-slim AS staged
+FROM debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS staged
 WORKDIR /trial
 RUN apt-get update && apt-get --download-only --no-install-recommends --no-remove -y install \
     clang-16 lld-16 libc6-dev && test -n "$(find /var/cache/apt/archives -name '*.deb' -print -quit)" \
