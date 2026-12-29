@@ -1,0 +1,109 @@
+namespace example
+
+priv fn recovery_reply(reply: ObservedReload, app: str, after: ActivationView,
+    result: str, cause: str, next: str) fails { Failed } {
+    expect(reply.version == 1 && reply.application == app && reply.result == result &&
+        reply.cause == cause && reply.next == next && reply.help == "" &&
+        reply.instance == after.instance && reply.attempts == after.attempts &&
+        reply.loaded == after.loaded && reply.desired == after.desired,
+        "$app: expected $result/$cause/$next during recovery")?
+    if result != "recovery_required" {
+        expect(reply.fingerprint is .None, "$app: unexpected fingerprint on $result")?
+    }
+}
+
+priv fn recovery_unchanged(path: str, second: ActivationView, after: ActivationView,
+    prior: std.sys.Stat, staged: std.sys.Stat)
+    needs { std.sys.Fs, ActivationTarget }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    expect(ActivationTarget.observe()? == after, "recovery preview or refusal changed process")?
+    expect(receipt_evidence(path, second)? == prior, "recovery changed prior receipt")?
+    expect(receipt_evidence("$path.pending", after)? == staged, "recovery changed pending receipt")?
+}
+
+priv fn recovery_approval(app: str, after: ActivationView, unrelated: Vec<str>) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let plan = reload_call(["recover-plan", app.clone()], "recover-plan")?
+    recovery_reply(plan, app, after, "recovery_required", "none", "recover")?
+    let key = reload_key_of(plan, "recover-plan")?
+    for wrong in unrelated {
+        expect(key != wrong, "recovery reused an unrelated approval")?
+    }
+    move key
+}
+
+fn recover_journey(app: str, second: ActivationView, after: ActivationView, publication: str)
+    needs { std.sys.Process, std.sys.Fs, ActivationTarget }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let path = ".lab/$app-verified.json"
+    let pending = "$path.pending"
+    let prior = receipt_evidence(path, second)?
+    let staged = receipt_evidence(pending, after)?
+    let foreign = second.clone()
+    foreign.application = "other"
+    let unrelated: Vec<str> = [publication.clone(), reload_key(second), reload_key(after), reload_key(foreign)]
+    let key = recovery_approval(app, after, unrelated)?
+    recovery_unchanged(path, second, after, prior, staged)?
+    for wrong in unrelated {
+        let refused = reload_call(["recover", app.clone(), "--plan", wrong.clone()], "unrelated recovery key")?
+        recovery_reply(refused, app, after, "refused", "stale_plan", "recover-plan")?
+        recovery_unchanged(path, second, after, prior, staged)?
+    }
+    let apply = reload_call(["apply", app.clone(), "--plan", key.clone()], "recovery key on apply")?
+    recovery_reply(apply, app, after, "refused", "stale_plan", "plan")?
+    recovery_unchanged(path, second, after, prior, staged)?
+
+    recovery_conflicts(app, second, after, key)?
+    // Restoring the original files can change their ctime. Approve the new observation.
+    let restored = receipt_evidence(path, second)?
+    let ready = receipt_evidence(pending, after)?
+    expect(restored.file_id() == prior.file_id() && ready.file_id() == staged.file_id(),
+        "conflict trials did not restore the original receipts")?
+    let fresh = recovery_approval(app, after, unrelated)?
+    expect(fresh != key, "recovery approval survived changed receipt metadata")?
+    recovery_unchanged(path, second, after, restored, ready)?
+
+    let recovered = reload_call(["recover", app.clone(), "--plan", fresh.clone()], "recover")?
+    recovery_reply(recovered, app, after, "recovered", "none", "done")?
+    let final_stat = receipt_evidence(path, after)?
+    expect(final_stat.file_id() == staged.file_id() && link_missing(pending)? && link_missing("$path.previous")?,
+        "recovery did not publish the original pending receipt")?
+    expect(ActivationTarget.observe()? == after, "recovery changed process")?
+    let inspect = reload_call(["inspect", app.clone()], "inspect recovered")?
+    recovery_reply(inspect, app, after, "current", "none", "done")?
+    let repeat = reload_call(["recover", app.clone(), "--plan", fresh], "repeat recovery")?
+    recovery_reply(repeat, app, after, "incomplete", "mismatch", "review")?
+    expect(receipt_evidence(path, after)? == final_stat && link_missing(pending)?,
+        "inspection or repeat recovery changed receipts")?
+    expect(ActivationTarget.observe()? == after, "inspection or repeat recovery changed process")?
+}
+
+priv layer ChangedInstance(pending: str): ActivationTarget needs { ActivationTarget, std.sys.Fs } {
+    fn observe() -> ActivationView fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+        let view = ActivationTarget.observe()?
+        if link_missing(pending)? { view.instance = "replacement" }
+        move view
+    }
+    fn reload() -> ReloadReceipt fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+        fail Failed { reason: "recovery sent a reload" }
+    }
+}
+
+fn recovery_restart(app: str, second: ActivationView, after: ActivationView)
+    needs { std.sys.Process, std.sys.Fs, ActivationTarget, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let path = ".lab/$app-verified.json"
+    let pending = "$path.pending"
+    let prior = receipt_evidence(path, second)?
+    let staged = receipt_evidence(pending, after)?
+    let key = recovery_approval(app, after, [])?
+    let cmd = ReloadCommand { app: app.clone(), action: "recover", key: move key }
+    let result = provide { ChangedInstance(pending) } { run_reload(cmd)? }
+    expect(result.next == "review" && result.instance == "replacement", "missed changed instance")?
+    require_reload_review(app, reload_key(after), after)?
+    let plan = reload_call(["recover-plan", app.clone()], "interrupted recovery")?
+    reload_expect(plan, app, .Review, after, "interrupted recovery")?
+    expect(receipt_evidence("$path.previous", second)?.file_id() == prior.file_id() &&
+        receipt_evidence(path, after)?.file_id() == staged.file_id() && link_missing(pending)? &&
+        ActivationTarget.observe()? == after, "lost evidence on process change")?
+}

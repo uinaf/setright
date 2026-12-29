@@ -240,3 +240,49 @@ and preserve the first receipt and any pending file. The `early` control
 terminates before the second reload and must fail with one attempt.
 Keep all six directories for inspection. This tests process interruption
 on a private local filesystem. It makes no claim about power loss.
+
+### Approve receipt recovery
+
+In a fresh single-writer trial, a verified reload can leave a complete
+pending receipt beside the previous one. Keep the application running.
+After reviewing the interruption, inspect both receipts and the published
+files. Check the same process serves the requested value and recorded
+exactly one additional attempt. Only the operator can approve recovery.
+
+```text
+.lab/reload recover-plan display
+.lab/reload recover display --plan RECOVERY_FINGERPRINT
+.lab/reload inspect display
+```
+
+`recover-plan` returns `recovery_required` with a separate fingerprint
+only when the pending receipt matches the interrupted reload approval,
+previous receipt, files and running process. `recover` rechecks them and
+keeps the prior receipt at `.previous` while publishing the pending file
+without sending a reload. If `.previous` remains, preserve both files and
+stop for review. After `recovered` or
+lost output, inspect again. Stop on `review` and preserve the directory.
+First reloads without a predecessor, legacy receipts without a proof,
+and missing or conflicting evidence require manual review. A fingerprint
+does not authenticate the operator.
+
+To replay both applications, build the binaries above and use fresh roots:
+
+```sh
+set -e
+for app in kiosk display; do
+  controller=rollout
+  if [ "$app" = display ]; then controller=batch; fi
+  root=".lab/operator-$app-recover"
+  mkdir -m 700 "$root" "$root/.lab"
+  cp .lab/reload .lab/receipt-cut ".lab/$controller" ".lab/$app-process" "$root/.lab/"
+  (cd "$root" && "../$app-activation" successive --cli recover)
+done
+```
+
+The [replay](../examples/src/recover_lab.blood) checks both directions of
+approval misuse and replaces the pending receipt after planning. Only a
+fresh approval may publish the restored receipt. Expect two reloads total.
+For a separate control use `restart` in place of `recover` in both the
+directory name and the last argument. This simulates a changed process
+identity on the final read. Both original receipts must survive.
