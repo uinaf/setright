@@ -336,8 +336,8 @@ process before offering `restore`. Approve its own fingerprint separately.
 The helper records `repair-intent`, replaces the configuration and checks
 the files and live service before archiving `pending` as `repaired-reload`.
 It sends no service command. Missing evidence or an interrupted repair
-requires review. This trial keeps one repair history per slot and refuses
-to overwrite it.
+requires review. This trial keeps one repair history per slot. After repair
+you can check the current state, but another change requires operator review.
 
 Inspect the `deploy-debian12` artifact for the serial log, package log,
 configurations, units and all three repair records. The [witness](../examples/src/deploy_witness.blood)
