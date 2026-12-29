@@ -1,0 +1,112 @@
+namespace example
+
+priv fn kiosk_start(host: str, skip: bool) -> std.sys.IoChild
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(".lab/$host", 448)?
+    std.sys.write_text(".lab/$host/attempts", "")?
+    let cmd = std.sys.command(std.sys.Fs.resolve(".lab/kiosk-process")?)
+    cmd.args = if skip { [host.clone(), "skip"] } else { [host.clone()] }
+    cmd.env = .Some([])
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+}
+
+priv fn kiosk_ready(mut child: std.sys.IoChild) fails { std.sys.IoError, std.Malformed, Failed } {
+    let ready = std.bytes.Bytes.with_capacity(1)
+    expect(child.read_stdout_within(mut ready, 2_000_000_000)? == 1 &&
+        ready.to_str()? == "R", "kiosk startup")?
+}
+
+priv fn kiosk_observe(hours: str, attempts: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(kiosk_call("cedar", "read")? == "09" && kiosk_call("orchid", "read")? == hours,
+        "unexpected served hours")?
+    for (host, expected) in [("cedar", ""), ("orchid", attempts.clone())] {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(".lab/$host/attempts", 64)?
+        expect(raw.to_str()? == expected, "unexpected reload count: $host")?
+    }
+}
+
+priv fn kiosk_key(disk: KioskDisk, loaded: str, instance: str) -> str {
+    std.enc.hex_str(std.crypto.sha256("reload:kiosk:orchid:notice:$instance:$loaded:${std.json.encode(disk)}"))
+}
+
+@derive(Copy, Eq)
+priv enum Activation { Refused, Current, Verified, Mismatch }
+
+priv fn kiosk_activate(key: str) -> Activation
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let loaded = kiosk_call("orchid", "read")?
+    let disk = kiosk_disk(.Updated)?
+    let instance = kiosk_message(".lab/orchid/instance")?
+    if key != kiosk_key(disk, loaded, instance) { return .Refused }
+    if loaded == "11" { return .Current }
+    expect(kiosk_call("orchid", "reload")? == "ok", "reload failed")?
+    if kiosk_call("orchid", "read")? != "11" { return .Mismatch }
+    .Verified
+}
+
+priv fn kiosk_trial(skip: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    kiosk_observe("10", "")?
+    let instance = kiosk_message(".lab/orchid/instance")?
+    let peer = kiosk_message(".lab/cedar/instance")?
+    let stale = kiosk_key(kiosk_disk(.Installed)?, "10", instance)
+    let publication = revise_kiosk(false)?
+    let disk = kiosk_disk(.Updated)?
+    kiosk_observe("10", "")?
+    for key in [publication, stale, kiosk_key(disk, "10", peer)] {
+        expect(kiosk_activate(key)? == .Refused, "accepted unrelated approval")?
+        kiosk_observe("10", "")?
+        expect(kiosk_disk(.Updated)? == disk, "refusal changed kiosk")?
+    }
+    let approval = kiosk_key(disk, "10", instance)
+    let outcome = kiosk_activate(approval)?
+    if skip {
+        expect(outcome == .Mismatch, "trusted false reload acknowledgement")?
+        kiosk_observe("10", "r")?
+    } else {
+        expect(outcome == .Verified, "activation failed")?
+        kiosk_observe("11", "r")?
+        expect(kiosk_activate(approval)? == .Refused, "reused pre-activation state")?
+        repeat_kiosk()?
+        expect(kiosk_activate(kiosk_key(disk, "11", instance))? == .Current, "repeat activation")?
+        kiosk_observe("11", "r")?
+    }
+    expect(kiosk_disk(.Updated)? == disk, "activation changed disk")?
+    expect(kiosk_message(".lab/orchid/instance")? == instance &&
+        kiosk_message(".lab/cedar/instance")? == peer, "kiosk restarted")?
+}
+
+pub fn kiosk_activation.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        expect(args == ["normal"] || args == ["skip"], "expected normal or skip")?
+        let skip = args == ["skip"]
+        install_kiosk()?
+        let cedar = kiosk_start("cedar", false)?
+        defer cedar.abort()
+        let orchid = kiosk_start("orchid", skip)?
+        defer orchid.abort()
+        kiosk_ready(mut cedar)?
+        kiosk_ready(mut orchid)?
+        // A timed-out request can still be pending. Abort on failure instead of
+        // sending another request that would obscure the original diagnostic.
+        kiosk_trial(skip) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason: reason.clone() } }
+            _ => ?
+        }
+        for host in ["cedar", "orchid"] {
+            expect(kiosk_call(host, "stop")? == "ok", "kiosk stop")?
+        }
+        expect(cedar.wait_within(2_000_000_000)? == .Some(.Code(0)) &&
+            orchid.wait_within(2_000_000_000)? == .Some(.Code(0)), "kiosk exit")?
+        let result = if !skip { "served 10 until activation, then 11; repeat current" }
+            else { "false acknowledgement rejected; still serving 10" }
+        std.sys.Stdio.write_out("$result; reloads cedar/orchid 0/1; both exited\n")?
+    }
+}
