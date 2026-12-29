@@ -57,6 +57,43 @@ COPY --from=guest / /guest
 RUN cp -L /guest/boot/vmlinuz /kernel && cp -L /guest/boot/initrd.img /initrd \
     && mkfs.ext4 -q -d /guest /root.img 2G
 
+FROM guest AS pair-guest
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server sudo \
+    && rm -rf /var/lib/apt/lists/* && rm -f /etc/ssh/ssh_host_* \
+    && for unit in ssh.service ssh.socket serial-getty@ttyS0.service; do \
+        ln -sfn /dev/null "/etc/systemd/system/$unit"; \
+    done \
+    && getent passwd sshd systemd-network \
+    && useradd --create-home --uid 1504 --user-group --shell /bin/sh --password '*' sroperator \
+    && chmod 700 /home/sroperator \
+    && : > /etc/machine-id
+COPY --chown=0:0 --chmod=0644 pair-sshd_config /etc/ssh/setright-pair.conf
+COPY --chown=0:0 --chmod=0440 pair-sudoers /etc/sudoers.d/setright-pair
+COPY --chown=0:0 --chmod=0644 pair.network /etc/systemd/network/10-setright-pair.network
+COPY --chown=0:0 --chmod=0644 setright-pair.service /etc/systemd/system/setright-pair.service
+COPY --chown=0:0 --chmod=0755 pair-agent /trial/
+RUN visudo -c
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS pair-disk
+RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs
+COPY --from=pair-guest / /guest
+# Docker mounts its own hostname and hosts files during RUN, so set the guest's copies here.
+RUN printf 'setright-pair\n' > /guest/etc/hostname \
+    && printf '127.0.0.1 localhost setright-pair\n::1 localhost setright-pair\n' > /guest/etc/hosts \
+    && test -u /guest/usr/bin/sudo \
+    && test -z "$(find /guest/etc/ssh /guest/trial -name '*host*key*' -o -name authorized_keys)" \
+    && cp -L /guest/boot/vmlinuz /kernel && cp -L /guest/boot/initrd.img /initrd \
+    && mkfs.ext4 -q -d /guest /root.img 2G
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS pair
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    qemu-system-x86 seabios e2fsprogs openssh-client && rm -rf /var/lib/apt/lists/* \
+    && getent passwd 1000 && install -d -m 0700 -o 1000 -g 1000 /vm
+COPY --from=pair-disk --chown=1000:1000 --chmod=0600 /kernel /initrd /root.img /vm/
+COPY --chown=1000:1000 --chmod=0700 pair-lab /vm/
+USER 1000:1000
+WORKDIR /vm
+
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     qemu-system-x86 seabios e2fsprogs && rm -rf /var/lib/apt/lists/*
