@@ -3,7 +3,7 @@ namespace example
 @derive(std.Json)
 priv struct Deployment {
     boot: str, archive: str, program: str, unit: str, files: str = "",
-    config: str = "", invocation: str = "", served: str = ""
+    grant: str, config: str = "", invocation: str = "", served: str = ""
 }
 
 @derive(std.Json)
@@ -63,56 +63,70 @@ priv fn deploy_guard(uid: u32) needs { std.sys.Fs, std.os.Libc, std.sys.Process 
         "missing deployment guest marker")?
 }
 
-priv fn deploy_property(name: str) -> str needs { std.sys.Process }
+priv fn deploy_property(service: str, name: str) -> str needs { std.sys.Process }
     fails { std.sys.IoError, std.Malformed, Failed } {
-    deploy_run("/usr/bin/systemctl", ["show", "--value", "--property=$name", "sr-demo.service"])?.trim().clone()
+    deploy_run("/usr/bin/systemctl", ["show", "--value", "--property=$name", "$service.service"])?.trim().clone()
 }
 
-priv fn deploy_observe() -> Deployment needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+priv fn deploy_observe(grant: DeployGrant) -> Deployment needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
-    let archive = deploy_file("demo.deb", 420, 16777216)?
-    let unit = deploy_file("sr-demo.service", 420, 4096)?
-    let program = std.sys.Fs.read_regular_bounded_nofollow("program.sha256", 65)?.to_str()?.trim().clone()
-    expect(display_hex(program) && std.sys.Fs.read_regular_bounded_nofollow("demo.sha256", 65)?.to_str()? ==
+    let slot = grant.slot.clone()
+    let name = grant.name.clone()
+    let archive = deploy_file("$slot/package.deb", 420, 16777216)?
+    let unit = deploy_file("$slot/unit.service", 420, 4096)?
+    let program = std.sys.Fs.read_regular_bounded_nofollow("$slot/program.sha256", 65)?.to_str()?.trim().clone()
+    expect(display_hex(program) && std.sys.Fs.read_regular_bounded_nofollow("$slot/package.sha256", 65)?.to_str()? ==
         "$archive\n", "unapproved deployment inputs")?
-    let state = Deployment { boot: kernel_boot_id()?, archive: move archive, program: program.clone(), unit: unit.clone() }
-    let config = "/etc/sr-demo.conf"
-    let fragment = "/etc/systemd/system/sr-demo.service"
-    let binary = "/usr/bin/sr-demo"
+    let state = Deployment { boot: kernel_boot_id()?, archive: move archive, program: program.clone(),
+        unit: unit.clone(), grant: std.json.encode(grant) }
+    let config = "/etc/$name.conf"
+    let fragment = "/etc/systemd/system/$name.service"
+    let binary = "/usr/bin/$name"
     if link_missing(binary)? {
-        expect(link_missing(config)? && link_missing(fragment)? && link_missing("/var/lib/dpkg/info/sr-demo.list")? &&
-            deploy_property("LoadState")? == "not-found", "partial installation")?
+        let format = "--showformat=$${Package}|$${Version}|$${Architecture}"
+        expect(deploy_run("/usr/bin/dpkg-deb", ["--show", format, "$slot/package.deb"])? ==
+            "$name|1|amd64", "package does not match operator grant")?
+        expect(link_missing(config)? && link_missing(fragment)? && link_missing("/var/lib/dpkg/info/$name.list")? &&
+            deploy_property(name, "LoadState")? == "not-found", "partial installation")?
         return move state
     }
-    expect(deploy_run("/usr/bin/dpkg-query", ["-W", "-f=$${Status} $${Version} $${Architecture}", "sr-demo"])? ==
+    expect(deploy_run("/usr/bin/dpkg-query", ["-W", "-f=$${Status} $${Version} $${Architecture}", name.clone()])? ==
         "install ok installed 1 amd64" && deploy_file(binary, 493, 16777216)? == program &&
         deploy_file(fragment, 420, 4096)? == unit, "package or unit drift")?
     let _ = deploy_file(config, 420, 64)?
     let text = std.sys.Fs.read_regular_bounded_nofollow(config, 64)?.to_str()?
-    expect(text == "blue\n" || text == "green\n" || text == "red\n", "unknown configuration")?
-    state.config = text.trim().clone()
+    for v in grant.values {
+        if text == "${v.config}\n" { state.config = v.config.clone() }
+    }
+    expect(!state.config.is_empty(), "unknown configuration")?
     for path in [binary.clone(), fragment.clone(), config] {
         state.files = "${state.files}${disk_record(path, std.sys.Fs.lstat(path)?)}\n"
     }
-    expect(deploy_property("FragmentPath")? == fragment && deploy_property("DropInPaths")? == "" &&
-        deploy_property("NeedDaemonReload")? == "no", "unexpected service definition")?
-    let active = deploy_property("ActiveState")?
+    expect(deploy_property(name, "FragmentPath")? == fragment && deploy_property(name, "DropInPaths")? == "" &&
+        deploy_property(name, "NeedDaemonReload")? == "no" && deploy_property(name, "User")? == grant.user,
+        "unexpected service definition")?
+    let active = deploy_property(name, "ActiveState")?
     if active == "inactive" { return move state }
     expect(active == "active", "uncertain service state")?
-    state.invocation = deploy_property("InvocationID")?
+    state.invocation = deploy_property(name, "InvocationID")?
     let reply = if std.os.current_euid() == .Some(0u32) {
-        deploy_run("/usr/sbin/runuser", ["-u", "srguest", "--", binary, "read"], "/run/sr-demo")?
-    } else { deploy_run(binary, ["read"], "/run/sr-demo")? }
-    expect((reply == "blue\n" || reply == "green\n" || reply == "red\n") &&
-        state.invocation.len() == 32 && deploy_property("InvocationID")? == state.invocation, "unstable service")?
-    state.served = reply.trim().clone()
+        deploy_run("/usr/sbin/runuser", ["-u", grant.user.clone(), "--", binary, "read"], "/run/$name")?
+    } else { deploy_run(binary, ["read"], "/run/$name")? }
+    for v in grant.values {
+        if reply == "${v.served}\n" { state.served = v.config.clone() }
+    }
+    expect(!state.served.is_empty() && valid_unit_invocation("${state.invocation}\n") &&
+        deploy_property(name, "InvocationID")? == state.invocation, "unstable service")?
     move state
 }
 
 test "deployment approvals distinguish files, guest, process and served value" {
-    let state = Deployment { boot: "a", archive: "deb", program: "binary", unit: "unit" }
+    let state = Deployment { boot: "a", archive: "deb", program: "binary", unit: "unit", grant: "first" }
     let install = deploy_decision(state, "publish", "blue")
     assert install.action == "install" && deploy_decision(state, "activate", "blue").next == "review"
+    state.grant = "second"
+    assert deploy_decision(state, "publish", "blue").fingerprint != install.fingerprint
+    state.grant = "first"
     state.boot = "b"
     assert deploy_decision(state, "publish", "blue").fingerprint != install.fingerprint
     state.config = "blue"

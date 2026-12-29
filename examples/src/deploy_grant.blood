@@ -1,0 +1,56 @@
+namespace example
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeployValue { config: str, served: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeployGrant { slot: str, name: str, user: str, uid: u32, values: Vec<DeployValue> }
+
+priv fn deploy_literal(text: str) -> bool {
+    !text.is_empty() && text.len() < 64 && text.trim() == text && !text.contains("\n") && !text.contains("\r")
+}
+
+priv fn deploy_decode(slot: str, raw: str) -> Option<DeployGrant> {
+    let decoded: Option<DeployGrant> = try std.json.decode(raw)
+    let .Some(grant) = move decoded else { return .None }
+    if !inventory_name(slot) || grant.slot != slot || !inventory_name(grant.name) ||
+        !grant.name.starts_with("sr-") || !inventory_name(grant.user) || grant.uid < 1000 ||
+        grant.values.is_empty() || grant.values.len() > 8 { return .None }
+    let configs: Vec<str> = []
+    let replies: Vec<str> = []
+    for v in grant.values {
+        if !deploy_literal(v.config) || !deploy_literal(v.served) ||
+            configs.contains(v.config) || replies.contains(v.served) { return .None }
+        configs.push(v.config.clone())
+        replies.push(v.served.clone())
+    }
+    .Some(move grant)
+}
+
+priv fn deploy_grant(slot: str) -> DeployGrant needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    expect(inventory_name(slot) && std.sys.Fs.lstat(slot)?.kind == .Dir, "invalid operator slot")?
+    let dir = std.sys.Fs.open(slot, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move dir)?
+    expect(std.sys.stat_uid(dir.fstat()?) == 0 && (std.sys.Fs.stat_fd(dir)?.mode & 4095u16) == 493u16,
+        "expected operator-owned inputs")?
+    let path = "$slot/grant.json"
+    let _ = deploy_file(path, 420, 4096)?
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 4096)?.to_str()?
+    let .Some(grant) = deploy_decode(slot, raw) else { fail Failed { reason: "invalid deployment grant" } }
+    expect(deploy_run("/usr/bin/id", ["-u", grant.user.clone()])? == "${grant.uid}\n",
+        "unexpected service account")?
+    move grant
+}
+
+test "deployment grants bind a slot and distinguish the live answers" {
+    let raw = r#"{"slot":"job","name":"sr-job","user":"worker","uid":1502,"values":[{"config":"one","served":"1"},{"config":"two","served":"2"}]}"#
+    assert deploy_decode("job", raw) is .Some(_)
+    assert deploy_decode("other", raw) is .None
+    assert deploy_decode("job", raw.replace("sr-job", "../job")) is .None
+    assert deploy_decode("job", raw.replace("1502", "0")) is .None
+    assert deploy_decode("job", raw.replace("two", "one")) is .None
+    assert deploy_decode("job", raw.replace("\"2\"", "\"1\"")) is .None
+}

@@ -9,31 +9,39 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && ln -sfn "$(basename "$(ls /boot/initrd.img-* | head -n 1)")" /boot/initrd.img \
     && test -s /boot/initrd.img && test -s /boot/vmlinuz
 RUN useradd --create-home --uid 1500 --user-group --shell /usr/sbin/nologin srguest \
-    && chmod 700 /home/srguest \
+    && useradd --create-home --uid 1501 --user-group --shell /usr/sbin/nologin srqueue \
+    && chmod 700 /home/srguest /home/srqueue \
     && printf '/dev/vda / ext4 defaults 0 1\n' > /etc/fstab \
     && : > /etc/machine-id \
-    && install -d -m 755 -o root -g root /trial
+    && install -d -m 755 -o root -g root /trial /trial/demo /trial/queue
 COPY --chown=0:0 --chmod=0644 setright-deploy.service /etc/systemd/system/setright-deploy.service
 COPY --chown=0:0 --chmod=0755 deploy-lab deploy-plan deploy-helper /trial/
-COPY --chown=0:0 --chmod=0644 sr-demo.service /trial/sr-demo.service
-COPY --chown=0:0 --chmod=0755 sr-demo /tmp/sr-demo
-RUN install -d -m 755 -o root -g root /pkg/DEBIAN /pkg/usr/bin \
-    && install -m 0755 -o root -g root /tmp/sr-demo /pkg/usr/bin/sr-demo \
-    && printf '%s\n' \
-        'Package: sr-demo' \
-        'Version: 1' \
-        'Architecture: amd64' \
-        'Maintainer: Setright <setright@example.invalid>' \
-        'Description: Disposable demo service for Setright deployment checks' \
-        > /pkg/DEBIAN/control \
-    && chmod 0644 /pkg/DEBIAN/control \
-    && dpkg-deb --root-owner-group --build /pkg /trial/demo.deb \
-    && chmod 0644 /trial/demo.deb \
-    && sha256sum /trial/demo.deb | cut -d' ' -f1 > /trial/demo.sha256 \
-    && sha256sum /pkg/usr/bin/sr-demo | cut -d' ' -f1 > /trial/program.sha256 \
-    && chmod 0644 /trial/demo.sha256 /trial/program.sha256 \
-    && rm -rf /pkg /tmp/sr-demo \
-    && test ! -e /usr/bin/sr-demo
+COPY --chown=0:0 --chmod=0644 sr-demo.service /trial/demo/unit.service
+COPY --chown=0:0 --chmod=0644 sr-queue.service /trial/queue/unit.service
+COPY --chown=0:0 --chmod=0644 demo.json /trial/demo/grant.json
+COPY --chown=0:0 --chmod=0644 queue.json /trial/queue/grant.json
+COPY --chown=0:0 --chmod=0755 sr-demo sr-queue /tmp/
+RUN set -eu \
+    && for name in demo queue; do \
+        install -d -m 755 -o root -g root "/pkg/$name/DEBIAN" "/pkg/$name/usr/bin"; \
+        install -m 0755 -o root -g root "/tmp/sr-$name" "/pkg/$name/usr/bin/sr-$name"; \
+        printf '%s\n' \
+            "Package: sr-$name" \
+            'Version: 1' \
+            'Architecture: amd64' \
+            'Maintainer: Setright <setright@example.invalid>' \
+            "Description: Disposable $name service for Setright deployment checks" \
+            > "/pkg/$name/DEBIAN/control"; \
+        chmod 0644 "/pkg/$name/DEBIAN/control"; \
+        dpkg-deb --root-owner-group --build "/pkg/$name" "/trial/$name/package.deb"; \
+        chmod 0644 "/trial/$name/package.deb"; \
+        sha256sum "/trial/$name/package.deb" | cut -d' ' -f1 > "/trial/$name/package.sha256"; \
+        sha256sum "/pkg/$name/usr/bin/sr-$name" | cut -d' ' -f1 > "/trial/$name/program.sha256"; \
+        chmod 0644 "/trial/$name/package.sha256" "/trial/$name/program.sha256"; \
+    done \
+    && rm -rf /pkg /tmp/sr-demo /tmp/sr-queue \
+    && test ! -e /usr/bin/sr-demo \
+    && test ! -e /usr/bin/sr-queue
 
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS disk
 RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs
