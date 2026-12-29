@@ -79,3 +79,34 @@ cp .lab/rollout .lab/kiosk/.lab/rollout
 Expect six verified stages. In a separate fresh directory, pass `replace-peer`
 to replace cedar's installed hours with identical bytes during the orchid edit.
 The judge must stop at `cedar or media changed`. Keep failed runs for inspection.
+
+## Check what a running kiosk serves
+
+The [activation trial](../examples/src/kiosk_activation.blood) starts one
+[consumer](../examples/src/kiosk_process.blood) per host after the initial
+apply. Each answers requests from memory through private files. Publishing
+`opens=11` leaves orchid serving `10`. The trial refuses the file approval,
+an earlier activation approval and an approval for the wrong process.
+
+The example acts as the operator. It approves a reload for the expected disk
+snapshot, orchid process and served hours. A fresh request must return `11`.
+In `skip` mode the consumer acknowledges the reload but still returns `10`.
+The trial succeeds only if it detects that mismatch. Both modes require one
+reload on orchid, none on cedar and a clean exit from both processes.
+This single-writer exercise adds no activation command to the controller.
+
+With `.lab/rollout` built, run from the disposable checkout:
+
+```sh
+set -e
+(cd examples && blood --db ../.lab/example-store build kiosk_process.main -o ../.lab/kiosk-process)
+(cd examples && blood --db ../.lab/example-store build kiosk_activation.main -o ../.lab/kiosk-activation)
+for mode in normal skip; do
+  root=".lab/kiosk-$mode"
+  mkdir -m 700 "$root" "$root/.lab"
+  cp .lab/rollout .lab/kiosk-process "$root/.lab/"
+  (cd "$root" && ../kiosk-activation "$mode")
+  rm -r "$root"
+  test ! -e "$root"
+done
+```

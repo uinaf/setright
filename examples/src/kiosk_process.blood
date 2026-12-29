@@ -1,0 +1,80 @@
+namespace example
+
+priv fn kiosk_message(path: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 96)?
+    expect(bytes.len() > 0, "empty kiosk message: $path")?
+    bytes.to_str()?
+}
+
+priv fn load_kiosk_hours(host: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let text = kiosk_message("kiosk/$host/notice/hours.txt")?
+    for hour in ["09", "10", "11"] {
+        if text == "opens=$hour\n" { return hour.clone() }
+    }
+    fail Failed { reason: "invalid kiosk hours: $host" }
+}
+
+fn kiosk_call(host: str, action: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(host == "cedar" || host == "orchid", "unknown kiosk host")?
+    expect(action == "read" || action == "reload" || action == "stop", "unknown kiosk action")?
+    let root = ".lab/$host"
+    let lock = std.sys.Fs.open("$root/attempts", .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let previous = kiosk_message("$root/request")?
+    expect(kiosk_message("$root/reply")?.starts_with("$previous "), "kiosk request pending")?
+    let start = std.sys.Clock.now()
+    let token = "$action ${std.sys.Process.pid()}-$start"
+    std.sys.Fs.write_atomic("$root/request", token)?
+    while std.sys.Clock.now() - start < 3_000_000_000 {
+        let answer = kiosk_message("$root/reply")?
+        if action == "read" {
+            for hour in ["09", "10", "11"] {
+                if answer == "$token $hour" { return hour.clone() }
+            }
+        } else if answer == "$token ok" { return "ok" }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail Failed { reason: "kiosk reply deadline: $host $action" }
+}
+
+pub fn kiosk_process.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let start = std.sys.Clock.now()
+        let args = std.os.args()
+        expect(args.len() == 1 || (args.len() == 2 && args[1] == "skip"), "kiosk-process HOST [skip]")?
+        let host = args[0].clone()
+        expect(host == "cedar" || host == "orchid", "unknown kiosk host")?
+        let skip = args.len() == 2
+        let root = ".lab/$host"
+        let attempts = std.sys.Fs.lstat("$root/attempts")?
+        expect(attempts.kind == .File && attempts.nlink == 1 && attempts.len == 0, "invalid kiosk attempts")?
+        let loaded = load_kiosk_hours(host)?
+        std.sys.Fs.write_atomic("$root/instance", "${std.sys.Process.pid()}-$start")?
+        let last = "idle"
+        std.sys.Fs.write_atomic("$root/request", last)?
+        std.sys.Fs.write_atomic("$root/reply", "$last ok")?
+        std.sys.Stdio.write_out("R")?
+        while std.sys.Clock.now() - start < 30_000_000_000 {
+            let token = kiosk_message("$root/request")?
+            if token == last { std.sys.Clock.sleep(std.time.millis(2)); continue }
+            last = token.clone()
+            if token.starts_with("reload ") {
+                let fd = std.sys.Fs.open("$root/attempts", .Append)?
+                defer std.sys.Fs.close(move fd)?
+                std.sys.Fs.write_all(fd, b"r")?
+                if !skip { loaded = load_kiosk_hours(host)? }
+            } else {
+                expect(token.starts_with("read ") || token.starts_with("stop "), "invalid kiosk request")?
+            }
+            let result = if token.starts_with("read ") { loaded.clone() } else { "ok" }
+            std.sys.Fs.write_atomic("$root/reply", "$token $result")?
+            if token.starts_with("stop ") { return }
+        }
+        fail Failed { reason: "kiosk lifetime exceeded: $host" }
+    }
+}
