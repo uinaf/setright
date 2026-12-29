@@ -56,3 +56,22 @@ separately. Record interventions, command count and visible reply bytes.
 `.lab/attempt-*` and `.lab/trace` with the revision and binary checksums.
 Preserve failed trials. Remove successful disposable directories only after
 checking the archived copies.
+
+## Replay the command sequence
+
+The [replay](../examples/src/unaided_replay.blood) runs four plan/apply
+pairs against a fresh fixture. Each apply uses the fingerprint returned by
+its own plan. The first reply must report refusal, the second must be empty,
+the third must report publication and the fourth must report current state.
+CI runs this sequence without calling a model.
+
+```sh
+(cd examples && blood --db ../.lab/example-store build unaided_replay.main -o ../.lab/unaided-replay)
+mkdir -m 700 .lab/print .lab/print/.lab
+cp .lab/rollout .lab/print/.lab/rollout
+cp .lab/unaided .lab/print/rollout
+(cd .lab/print && ../unaided-replay)
+```
+
+Keep `.lab/print` on failure. On success, the last line reports eight
+commands and confirms both waves, the peer and the repeat.
