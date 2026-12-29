@@ -38,21 +38,27 @@ priv fn deployment_process(app: str, uid: u64, program: AccountArtifact) -> str
     "$id$pid"
 }
 
-priv fn deployment_read(app: str, user: str) -> str
+priv fn deployment_command(app: str, user: str, args: Vec<str>) -> str
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let cmd = std.sys.command("/usr/sbin/runuser")
-    cmd.args = ["-u", user.clone(), "--", "/usr/bin/$app", "read"]
+    cmd.args = ["-u", user.clone(), "--", "/usr/bin/$app"]
+    for arg in args { cmd.args.push(arg.clone()) }
     cmd.cwd = "/run/$app"
     cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
     cmd.timeout_ns = 5_000_000_000
     let out = std.sys.run_bytes(cmd, 4096)?
     expect(out.spawn is .None && out.status == .Code(0) && !out.timed_out &&
         !out.truncated && out.stderr.len() == 0,
-        "${app} read: ${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr_bytes=${out.stderr.len()}")?
+        "${app} ${args[0]}: ${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr_bytes=${out.stderr.len()}")?
     std.text.from_utf8(out.stdout)?
 }
 
-priv fn deployment_snapshot(fixture: str, user: str, uid: u64, config: str, served: str) -> str
+priv fn deployment_read(app: str, user: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    deployment_command(app, user, ["read"])?
+}
+
+priv fn deployment_snapshot(fixture: str, user: str, uid: u64, config: str, served: str, quote: str = "") -> str
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
     expect(std.os.linux() && std.os.current_euid() == .Some(0u32) &&
@@ -65,7 +71,7 @@ priv fn deployment_snapshot(fixture: str, user: str, uid: u64, config: str, serv
     let program = account_file_artifact("/usr/bin/$app", app, 134217728u64)?
     expect(std.sys.Fs.read_text("/trial/$fixture/program.sha256")? == "${program.digest}\n",
         "unexpected $app digest")?
-    let path = if fixture == "status" { "/etc/sr-status/settings.ini" } else { "/etc/${app}.conf" }
+    let path = if fixture == "status" || fixture == "parcel" { "/etc/$app/settings.ini" } else { "/etc/${app}.conf" }
     let settings = deployment_text(path, "$config\n")?
     let unit = deployment_text("/etc/systemd/system/${app}.service",
         std.sys.Fs.read_text("/trial/$fixture/unit.service")?)?
@@ -76,6 +82,9 @@ priv fn deployment_snapshot(fixture: str, user: str, uid: u64, config: str, serv
         }
         stage_read("/usr/sbin/runuser", ["-u", user.clone(), "--", "/trial/deploy-probe", "$pid"])?
     } else { deployment_read(app, user)? }
+    if !quote.is_empty() {
+        expect(deployment_command(app, user, ["quote", "5"])? == "$quote\n", "unexpected quote from $app")?
+    }
     expect(deployment_process(app, uid, program)? == process, "$app changed during read")?
     expect(reply == "$served\n", "unexpected value served by $app")?
     let records: Vec<str> = [database, std.json.encode(program), settings, unit, process, reply]
@@ -101,4 +110,42 @@ fn queue_witness(workers: u64) -> str
     expect(workers == 2 || workers == 5, "unexpected queue worker count")?
     let served = if workers == 2 { "admitted=2;waiting=2" } else { "admitted=4;waiting=0" }
     deployment_snapshot("queue", "srqueue", 1501, "workers=$workers", served)?
+}
+
+priv struct ParcelExpected { config: str, served: str, quote: str }
+
+// Literal prices keep the witness independent of the service's arithmetic.
+priv fn parcel_expected(config_rate: u64, loaded_rate: u64) -> ParcelExpected fails { Failed } {
+    expect((config_rate == 7 || config_rate == 11) && (loaded_rate == 7 || loaded_rate == 11),
+        "unexpected parcel rate")?
+    let config = if config_rate == 7 { "rate=7" } else { "rate=11" }
+    if loaded_rate == 7 { return ParcelExpected { config, served: "cents=21", quote: "cents=35" } }
+    ParcelExpected { config, served: "cents=33", quote: "cents=55" }
+}
+
+fn parcel_witness(config_rate: u64, loaded_rate: u64) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let expected = parcel_expected(config_rate, loaded_rate)?
+    expect(link_missing("/etc/sr-parcel.conf")? && link_missing("parcel/pending")?, "unexpected parcel file")?
+    deployment_snapshot("parcel", "srparcel", 1503, expected.config, expected.served, expected.quote)?
+}
+
+test "parcel witness keeps the loaded prices separate from the configured rate" {
+    let first = parcel_expected(7, 7)?
+    assert first.config == "rate=7" && first.served == "cents=21" && first.quote == "cents=35"
+    let waiting = parcel_expected(11, 7)?
+    assert waiting.config == "rate=11" && waiting.served == "cents=21" && waiting.quote == "cents=35"
+    let restarted = parcel_expected(11, 11)?
+    assert restarted.config == "rate=11" && restarted.served == "cents=33" && restarted.quote == "cents=55"
+    let reverted = parcel_expected(7, 11)?
+    assert reverted.config == "rate=7" && reverted.served == "cents=33" && reverted.quote == "cents=55"
+}
+
+test "parcel witness refuses rates outside the grant" {
+    for bad in [0u64, 3u64, 5u64, 8u64, 21u64] {
+        let configured: Option<ParcelExpected> = try parcel_expected(bad, 7)
+        let loaded: Option<ParcelExpected> = try parcel_expected(7, bad)
+        assert configured is .None && loaded is .None
+    }
 }
