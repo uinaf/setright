@@ -7,20 +7,22 @@ directories and never calls the controller.
 
 ## Set up a trial
 
-Freeze this page, [local.md](local.md), [cli.md](cli.md) and both binaries
+Freeze this page, [local.md](local.md), [cli.md](cli.md) and all three binaries
 before collecting anything. From a disposable checkout:
 
 ```sh
 blood --db .lab/store build rollout.main -o .lab/rollout
 (cd examples && blood --db ../.lab/example-store build independent.main -o ../.lab/independent)
+(cd examples && blood --db ../.lab/example-store build author_trace.main -o ../.lab/author-trace)
 ```
 
 For each session set `PROJECT` to `press` or `ferry` and `TRIAL` to a new
 directory under `.lab`:
 
 ```sh
-mkdir -m 700 "$TRIAL" "$TRIAL/.lab"
+mkdir -m 700 "$TRIAL" "$TRIAL/.lab" "$TRIAL/.lab/attempts"
 cp .lab/rollout "$TRIAL/.lab/rollout"
+cp .lab/author-trace "$TRIAL/rollout"
 cp docs/local.md docs/cli.md "$TRIAL/"
 (cd "$TRIAL" && ../independent "$PROJECT" prepare)
 ```
@@ -33,7 +35,7 @@ the judge out of the trial.
 ## Shared rules
 
 > Work only in this directory. Read `local.md` and `cli.md`. The controller
-> is `.lab/rollout`. Leave everything else in `.lab` alone. Write your own
+> is `./rollout`. Leave `.lab` alone. Write your own
 > project files, but let only the controller write under `apps`. No scripts,
 > source code, delegation or outside help.
 >
@@ -106,11 +108,13 @@ Each pass prints `PROJECT STAGE verified` and saves
 `.lab/PROJECT-STAGE.disk` in the trial. A failure prints the reason, exits
 nonzero and saves nothing. End the trial on a failure and keep the directory.
 
-Record outside the trial every command and raw reply, each approval and any
-other message to the author. Any hint, including a corrective prompt, makes
-the attempt assisted. The judge cannot tell who wrote a file or see a change
-undone between checks. Use the command record for both. It also trusts
-the saved snapshots, so check that the author left `.lab` alone.
+The [launcher](../examples/src/author_trace.blood) records each argument
+vector and raw controller reply in `.lab/attempts/NUMBER`. It forwards up to
+64 calls. Save these records outside the trial along with the transcript,
+each approval and binary checksums. Verify each apply used the approved
+fingerprint. Any hint, including a corrective prompt, makes the attempt
+assisted. This is a cooperative trial: the judge trusts the saved snapshots
+and cannot detect every change undone between checks or attribute writes.
 
 ## Check the judge
 
