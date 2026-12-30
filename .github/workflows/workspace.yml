@@ -68,8 +68,6 @@ jobs:
           test ! -e .lab/deb-pair-stage
           echo 'Dependency staging fixture removed'
           (cd examples && blood --db ../.lab/example-store build deb_interrupt.main -o ../.lab/deb-interrupt-lab)
-          mkdir -m 700 .lab/deb-interrupt
-          (cd .lab/deb-interrupt && ../deb-interrupt-lab)
           cd examples
           for entry in deploy_lab deploy_plan deploy_helper deploy_probe deploy_repair_cut pair_agent pair_lab; do
             blood --db ../.lab/example-store build "$entry.main" -o "../.lab/deploy/${entry//_/-}"
@@ -79,34 +77,58 @@ jobs:
           blood --db ../.lab/example-store build deploy_status.main -o ../.lab/deploy/sr-status
           blood --db ../.lab/example-store build deploy_parcel.main -o ../.lab/deploy/sr-parcel
           BUILD
-      - name: Keep the interrupted private root and the independent observations
+          if compgen -G '.lab/workspace-[0-9]*'; then exit 1; fi
+          if compgen -G '.lab/toolchain-[0-9]*'; then exit 1; fi
+      - name: Interrupt an unprivileged unpack and preserve the stopped container's private roots
         id: unpack
-        if: always()
         shell: bash
         run: |
-          if [[ -d .lab/deb-interrupt && ! -L .lab/deb-interrupt ]]; then
-            tar -cf "$RUNNER_TEMP/unpack.tar" -C .lab/deb-interrupt .
-            tar -df "$RUNNER_TEMP/unpack.tar" -C .lab/deb-interrupt
-            echo "saved=true" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          archive="$RUNNER_TEMP/unpack.tar"
+          vm=$(docker create --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" --workdir /tmp setright-workspace \
+            bash -euc 'mkdir -m 700 deb-interrupt && cd deb-interrupt && exec ../deb-interrupt-lab')
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            # The partial file has mode 000. Copy the stopped filesystem without chmod.
+            docker cp "$vm:/tmp/deb-interrupt" - > "$archive" &&
+              docker cp "$vm:/tmp/deb-interrupt" - | cmp - "$archive" &&
+              tar -tf "$archive" > "$RUNNER_TEMP/unpack.list" &&
+              test -s "$RUNNER_TEMP/unpack.list" || status=1
+            docker rm -f "$vm" || status=1
+            remaining=$(docker ps -aq --filter "id=$vm") || status=1
+            test -z "$remaining" || status=1
+            if (( status == 0 )); then echo 'Private unpack container removed'; fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          for tool in deb-runner deb-interrupt-lab; do
+            docker cp -a ".lab/$tool" "$vm:/tmp/$tool"
+          done
+          docker start -a "$vm"
+          test "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$vm")" = 'exited 0'
       - name: Save the private unpack evidence
-        if: always() && steps.unpack.outputs.saved == 'true'
+        if: always() && (steps.unpack.outcome == 'success' || steps.unpack.outcome == 'failure')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: unpack-debian12-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/unpack.tar
           if-no-files-found: error
           retention-days: 7
-      - name: Remove the archived private roots
+      - name: Check the archived bytes and the unchanged snapshots
         shell: bash
-        env:
-          SAVED: ${{ steps.unpack.outputs.saved }}
         run: |
-          test "$SAVED" = true
-          rm -r .lab/deb-interrupt
-          test ! -e .lab/deb-interrupt
-          if compgen -G '.lab/workspace-[0-9]*'; then exit 1; fi
-          if compgen -G '.lab/toolchain-[0-9]*'; then exit 1; fi
+          archive="$RUNNER_TEMP/unpack.tar"
+          tar -xOf "$archive" deb-interrupt/cut/deb/root/usr/share/setright-demo/block.dpkg-new |
+            .lab/deb-interrupt-lab prefix
+          for name in interrupted after peer peer-after; do
+            tar -xOf "$archive" "deb-interrupt/$name" > "$RUNNER_TEMP/$name"
+            test -s "$RUNNER_TEMP/$name"
+          done
+          cmp "$RUNNER_TEMP/interrupted" "$RUNNER_TEMP/after"
+          cmp "$RUNNER_TEMP/peer" "$RUNNER_TEMP/peer-after"
       - name: Verify the package, configuration and served value inside an offline guest
         shell: bash
         run: |

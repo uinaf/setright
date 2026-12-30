@@ -6,8 +6,8 @@ priv fn interrupt_unpack() needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, Failed } {
     let root = std.sys.Fs.resolve("cut/deb/root")?
     let deb = std.sys.Fs.resolve("cut/deb/v2.deb")?
-    expect(root == "/trial/.lab/deb-interrupt/cut/deb/root" &&
-        deb == "/trial/.lab/deb-interrupt/cut/deb/v2.deb" &&
+    expect(root == "/tmp/deb-interrupt/cut/deb/root" &&
+        deb == "/tmp/deb-interrupt/cut/deb/v2.deb" &&
         std.sys.Fs.read_text("$root/var/lib/dpkg/status")? == "" &&
         std.sys.Fs.list("$root/var/lib/dpkg/updates")?.is_empty(), "expected fresh private root")?
     let cmd = std.sys.command("/usr/bin/prlimit")
@@ -24,7 +24,7 @@ priv fn interrupt_unpack() needs { std.sys.Fs, std.sys.Process }
         "expected SIGXFSZ during unpack, got ${out.status}")?
 }
 
-priv fn interrupt_evidence(update: str, prefix: str) fails { Failed } {
+priv fn interrupt_update(update: str) fails { Failed } {
     let identity: Vec<str> = []
     for line in update.lines() {
         if line.starts_with("Package:") || line.starts_with("Status:") || line.starts_with("Version:") {
@@ -33,7 +33,21 @@ priv fn interrupt_evidence(update: str, prefix: str) fails { Failed } {
     }
     expect(identity == ["Package: setright-demo", "Status: install reinstreq half-installed", "Version: 2"],
         "missing half-installed update")?
+}
+
+priv fn interrupt_prefix(prefix: str) fails { Failed } {
     expect(prefix == "x".repeat(65536), "wrong unpublished prefix")?
+}
+
+// dpkg leaves the partial file unreadable. Verify the archived bytes without
+// granting the runner extra permissions or changing the file's mode or ctime.
+priv fn archived_prefix() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let bytes = std.bytes.Bytes.with_capacity(65537)
+    while bytes.len() <= 65536 {
+        if std.sys.Stdio.read_in(mut bytes)? == 0 { break }
+    }
+    interrupt_prefix(bytes.to_str()?)?
+    std.sys.Stdio.write_out("Verified the unpublished 65536-byte prefix in the stopped container archive\n")?
 }
 
 priv fn interrupt_snapshot() -> str needs { std.sys.Fs, std.sys.Process }
@@ -45,19 +59,24 @@ priv fn interrupt_snapshot() -> str needs { std.sys.Fs, std.sys.Process }
     let records = tree.split("\n")
     records.sort()
     let files: Vec<str> = []
+    let found = false
     for line in records {
         if line == "" { continue }
         let fields = line.split(" ")
         expect(fields.len() == 10 && "${fields[2]}\n" == uid, "unexpected owner or entry: $line")?
         if fields[1] == "d" { continue }
         expect(fields[1] == "f" && fields[5] == "1", "unexpected private file: $line")?
+        if fields[0] == "$dir/block.dpkg-new" {
+            expect(fields[4] == "0" && fields[6] == "65536", "unexpected unpublished file: $line")?
+            found = true
+            continue
+        }
         files.push(fields[0].clone())
     }
-    expect(link_missing("$dir/block")? && link_missing("$dir/version")? &&
+    expect(found && link_missing("$dir/block")? && link_missing("$dir/version")? &&
         std.sys.Fs.read_text("$db/status")? == "", "publication before the cut")?
     let update = std.sys.Fs.read_regular_bounded_nofollow("$db/updates/0000", 4096)?.to_str()?
-    let prefix = std.sys.Fs.read_regular_bounded_nofollow("$dir/block.dpkg-new", 131072)?.to_str()?
-    interrupt_evidence(update, prefix)?
+    interrupt_update(update)?
     let hashes = stage_read("/usr/bin/sha256sum", files)?
     "${std.json.encode(records)}\n$hashes"
 }
@@ -78,7 +97,7 @@ priv fn interrupt_runner(root: str, args: Vec<str>, expected: str) needs { std.s
 priv fn interrupt_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.Malformed, Failed } {
     let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown uid" } }
-    expect(std.os.linux() && uid != 0 && std.sys.Fs.resolve(".")? == "/trial/.lab/deb-interrupt" &&
+    expect(std.os.linux() && uid != 0 && std.sys.Fs.resolve(".")? == "/tmp/deb-interrupt" &&
         std.sys.Fs.exists("/.dockerenv")?, "expected unprivileged Debian workspace")?
     for dir in [".lab", "deb", "cut", "cut/deb", "control", "control/deb"] {
         std.sys.Fs.create_dir_mode(dir, 448)?
@@ -128,12 +147,21 @@ priv fn interrupt_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, st
         let action = if args[1] == "apply" { "apply ${args[2]}" } else { args[1].clone() }
         std.sys.Stdio.write_out("$action: incomplete; interrupted root, peer and system status unchanged\n")?
     }
-    std.sys.Stdio.write_out("SIGXFSZ: half-installed update and unpublished 65536-byte prefix preserved\n")?
+    std.sys.write_text("after", interrupt_snapshot()?)?
+    std.sys.write_text("peer-after", stage_disk(.Base)?)?
+    std.sys.Stdio.write_out("SIGXFSZ: half-installed update and unpublished file preserved\n")?
 }
 
 pub fn deb_interrupt.main() fails { std.sys.IoError, std.Malformed, Failed } {
     provide { std.sys.Host, std.os.Libc } {
-        interrupt_trial() catch {
+        try {
+            let args = std.os.args()
+            if args == ["prefix"] { archived_prefix()? }
+            else {
+                expect(args.is_empty(), "expected no arguments or prefix")?
+                interrupt_trial()?
+            }
+        } catch {
             Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); fail std.sys.IoError { kind, path } }
             _ => ?
@@ -144,12 +172,13 @@ pub fn deb_interrupt.main() fails { std.sys.IoError, std.Malformed, Failed } {
 test "interrupted unpack requires the half-installed record and exact unpublished prefix" {
     let update = "Package: setright-demo\nStatus: install reinstreq half-installed\nVersion: 2\n"
     let bytes = "x".repeat(65536)
-    interrupt_evidence(update, bytes)?
+    interrupt_update(update)?
+    interrupt_prefix(bytes)?
     for bad in ["", update.replace("setright-demo", "setright-addon"), update.replace("Version: 2", "Version: 1"),
         update.replace("reinstreq half-installed", "ok unpacked"), "$update$update", "${update}Status: install ok installed\n"] {
-        assert (try interrupt_evidence(bad, bytes)) is .Err(_)
+        assert (try interrupt_update(bad)) is .Err(_)
     }
     for bad in ["", "$bytes$bytes", "x".repeat(65535), "y".repeat(65536)] {
-        assert (try interrupt_evidence(update, bad)) is .Err(_)
+        assert (try interrupt_prefix(bad)) is .Err(_)
     }
 }
