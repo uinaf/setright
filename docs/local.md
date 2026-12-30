@@ -118,6 +118,10 @@ apply, including unchanged ones. Steps with `attempted: false` show only preflig
 observations. Read `result` and `next` even on exit 0. After lost output, plan again.
 On `review`, preserve the host and stop.
 
+If a [directory sync](cli.md#confirm-a-directory-after-interruption) fails, the
+batch stops before counting that slot. A fresh plan can see the directory.
+With fresh approval, apply syncs its parent again before continuing to later slots.
+
 Use a single controller and trusted, stable parent directories. Keep declarations
 free of secrets. This experiment runs locally, does not start the configured service
 and cannot roll back a whole host.
@@ -789,4 +793,5 @@ The archive trial kills the same controller after `beacon` creates `blobs/object
 It checks that fresh approval publishes only `pages/index.html` and leaves
 the excluded host untouched.
 This tests process death on a local filesystem.
-It gives no power-loss guarantee.
+The [guest power trial](../CONTRIBUTING.md#guest-power-trial) interrupts the
+same archive while the whole guest loses memory.

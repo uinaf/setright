@@ -1,0 +1,121 @@
+namespace lab
+
+// Only the lab writer reports these boundaries. The serial port is independent
+// of the data disk: a marker must never flush the operation under test.
+priv fn power_hold(point: str, wait_ms: i64) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("power: hold $point\n")?
+    std.sys.Clock.sleep(std.time.millis(wait_ms))
+    std.sys.Stdio.write_out("power: expired $point\n")?
+    fail std.sys.io(.TimedOut, "guest power cut did not arrive")
+}
+
+priv fn power_entry(op: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    std.sys.Stdio.write_out("power: $op $path ${st.inode}:${st.modified.ns}:${st.changed.ns}\n")?
+}
+
+priv layer PowerGate(host: str, point: str, wait_ms: i64): std.sys.Fs
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        if how is .Stable { std.sys.Stdio.write_out("power: stable\n")? }
+    }
+
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if point == "staged" && to.display_safe() == "$host/catalog/manifest.txt" {
+            power_entry("staged", from.display_safe())?
+            power_hold(point, wait_ms)?
+        }
+        std.sys.Fs.rename_os(from, to)?
+        power_entry("rename", to.display_safe())?
+    }
+
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        std.sys.Stdio.write_out("power: sync ${dir.display_safe()}\n")?
+    }
+
+    fn create_dir_mode(path: str, bits: u32) fails { std.sys.IoError } {
+        if point == "catalog" && path == "$host/blobs/objects" { power_hold(point, wait_ms)? }
+        std.sys.Fs.create_dir_mode(path, bits)?
+        power_entry("mkdir", path)?
+        if point == "mkdir" && path == "$host/blobs/objects" { power_hold(point, wait_ms)? }
+    }
+
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, bits: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if point == "blobs" && how is .CreateNew && path.display_safe().starts_with("$host/pages/") {
+            power_hold(point, wait_ms)?
+        }
+        std.sys.Fs.open_mode_os(path, how, bits)?
+    }
+    ..
+}
+
+priv fn power_apply(req: BatchRequest, point: str, wait_ms: i64)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Rejected } {
+    let .Some(key) = req.approval else { fail Rejected { reason: "missing archive approval" } }
+    std.sys.Stdio.write_out("power: apply $key\n")?
+    let reply = provide { PowerGate(req.host, point, wait_ms) } { batch_run(req) }
+    if point == "pages" && reply.result == .applied && reply.completed == 3 {
+        power_hold(point, wait_ms)?
+    }
+    fail Rejected { reason: "archive writer returned before guest power cut" }
+}
+
+pub fn power_gate.main() fails { std.sys.IoError, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        require(std.os.linux() && std.os.current_euid() == .Some(1500u32), "expected disposable guest user")?
+        if args == ["seed"] {
+            require(std.sys.Fs.resolve(".")? == "/tmp" && std.sys.Fs.exists("/guest/home/srguest/.lab/power-gate")?,
+                "expected offline image build")?
+            std.sys.Fs.create_dir_mode("seed", 448)?
+            for name in ["archive", "peer"] {
+                stage_archive_batch(BatchRequest { host: "seed/$name", slots: ["catalog", "blobs", "pages"], approval: .None })?
+            }
+            return
+        }
+        let points: Vec<str> = ["staged", "catalog", "mkdir", "blobs", "pages"]
+        require(args.len() == 2 && points.contains(args[0]) && hex64(args[1]) &&
+            std.sys.Fs.resolve(".")? == "/home/srguest" && std.sys.Fs.resolve("data")? == "/home/srguest/data" &&
+            std.sys.Fs.lstat("data")?.dev != std.sys.Fs.lstat(".")?.dev, "expected mounted disposable archive")?
+        let req = BatchRequest { host: "data/archive", slots: ["catalog", "blobs", "pages"], approval: .Some(args[1].clone()) }
+        power_apply(req, args[0], 30_000)?
+    }
+}
+
+priv layer PowerLog(path: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let line = std.text.from_utf8_slice(bytes) catch { _ => fail std.sys.io(.Invalid, path) }
+        append(path, line)?
+    }
+    ..
+}
+
+test "each power gate stops at the selected operation and cannot return a successful reply on timeout" {
+    provide { std.sys.Host, std.os.Libc } {
+        for point in ["staged", "catalog", "mkdir", "blobs", "pages"] {
+            let root = ".lab/power-$point-${std.sys.Process.pid()}"
+            std.sys.Fs.create_dir_mode(root, 448)?
+            defer std.sys.Fs.remove_tree(root)?
+            let host = "$root/archive"
+            let req = BatchRequest { host: host.clone(), slots: ["catalog", "blobs", "pages"], approval: .None }
+            stage_archive_batch(req)?
+            req.approval = batch_run(req).fingerprint.clone()
+            let returned: Option<()> = try {
+                provide { PowerLog("$root/serial") } { power_apply(req, point, 0)? }
+                .Some(())
+            } catch { Rejected { .. } => .None, std.sys.IoError { kind: .TimedOut, .. } => .None, _ => ? }
+            let log = std.sys.Fs.read_text("$root/serial")?
+            assert returned is .None && log.ends_with("power: hold $point\npower: expired $point\n")
+            assert log.contains("power: stable\n") && !log.contains("\"result\"")
+            assert log.contains("power: staged $host/catalog/.manifest.txt.blood-tmp-") == (point == "staged")
+            assert log.contains("power: sync $host/catalog\n") == (point != "staged")
+            assert log.contains("power: sync $host/blobs\n") == (point == "blobs" || point == "pages")
+            assert log.contains("power: sync $host/pages\n") == (point == "pages")
+            assert std.sys.Fs.exists("$host/catalog/manifest.txt")? == (point != "staged")
+            assert std.sys.Fs.exists("$host/blobs/objects")? == (point != "staged" && point != "catalog")
+            assert std.sys.Fs.exists("$host/pages/index.html")? == (point == "pages")
+        }
+    }
+}

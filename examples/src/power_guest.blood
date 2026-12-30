@@ -1,0 +1,110 @@
+namespace example
+
+priv fn power_guest_tree(root: str) -> PowerTree
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let layout = PowerLayout { prefix: 0 }
+    for slot in ["catalog", "blobs", "pages"] {
+        if !link_missing("$root/archive/$slot/${project_target(slot)}")? { layout.prefix += 1 }
+    }
+    for entry in std.sys.Fs.list("$root/archive/catalog")? {
+        if power_residue(entry.name) { layout.staged = entry.name.clone() }
+    }
+    expect(layout.staged.is_empty() || layout.prefix == 0, "mixed archive and staged file")?
+    let tree = PowerTree { layout: layout.clone() }
+    expect(std.sys.Fs.list(root)?.len() == 3 && std.sys.Fs.lstat("$root/lost+found")?.kind == .Dir,
+        "unexpected data disk root")?
+    for item in power_paths(layout) {
+        let path = "$root/${item.path}"
+        let st = if item.text.is_empty() {
+            let dir = directory(path)?
+            expect(std.sys.Fs.list(path)?.len() == item.children.len(), "extra entry in $path")?
+            dir
+        } else { read_file(path, item.text)? }
+        check_owner(path, false)?
+        tree.rows.push("${item.path} ${st.inode}:${st.modified.ns}:${st.changed.ns}")
+    }
+    move tree
+}
+
+priv fn power_call(root: str, verb: str, key: str, request: PowerRequest, before: PowerTree) -> (str, PowerTree)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let args: Vec<str> = if key == "-" { ["plan", "$root/archive"] }
+        else { ["apply", "$root/archive", "--plan", key.clone()] }
+    for slot in ["catalog", "blobs", "pages"] { args.push(slot.clone()) }
+    let raw = capture(".lab/batch", args, verb)?
+    let after = power_guest_tree(root)?
+    std.sys.Stdio.write_out("power: $verb $key ${power_digest(after)} $raw")?
+    let next = power_reply(raw, request, before.layout.prefix)?
+    if request == .Apply && before.layout.prefix < 3 {
+        expect(after.layout == PowerLayout { prefix: 3 }, "archive still incomplete")?
+        power_preserved(before, after)?
+    } else {
+        expect(before == after, "$verb changed the archive")?
+    }
+    (move next, move after)
+}
+
+priv fn power_recover(root: str, point: str, old: str, before: PowerTree)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    expect(power_boundary(point, before.layout), "wrong recovered prefix: $point")?
+    if point == "staged" {
+        let _ = power_call(root, "observe", "-", .Review, before)?
+        let _ = power_call(root, "original", old, .Review, before)?
+        return
+    }
+    let (key, _) = power_call(root, "observe", "-", .Plan, before)?
+    expect(key != old, "old approval still valid")?
+    let _ = power_call(root, "original", old, .Stale, before)?
+    let completed = if before.layout.prefix < 3 {
+        let (fresh, _) = power_call(root, "fresh", "-", .Plan, before)?
+        expect(fresh == key, "refusal changed the plan")?
+        let (_, tree) = power_call(root, "finish", fresh, .Apply, before)?
+        move tree
+    } else { before.clone() }
+    let (current, _) = power_call(root, "verify", "-", .Plan, completed)?
+    expect(current != old && (current == key) == (before.layout.prefix == 3), "wrong completed plan")?
+    let _ = power_call(root, "repeat", current, .Apply, completed)?
+    let (again, _) = power_call(root, "again", "-", .Plan, completed)?
+    expect(current == again, "repeat changed the plan")?
+}
+
+priv fn power_guest(args: Vec<str>)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    expect(std.os.linux() && std.os.current_euid() == .Some(1500u32) &&
+        std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted") &&
+        std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") && std.sys.Fs.resolve(".")? == "/home/srguest" &&
+        std.sys.Fs.resolve("data")? == "/home/srguest/data" && std.sys.Fs.lstat("data")?.dev != directory(".")?.dev,
+        "expected networkless guest with a separate data disk")?
+    expect(args.len() == 1, "expected one guest instance")?
+    let parts = args[0].split("_")
+    expect((parts.len() == 2 || parts.len() == 4) && power_points().contains(parts[1]), "wrong archive cut")?
+    let id = kernel_boot_id()?
+    let tree = power_guest_tree("data")?
+    std.sys.Stdio.write_out("power: boot ${args[0]} $id ${power_digest(tree)}\n")?
+    if parts[0] == "cut" {
+        expect(parts.len() == 2 && tree.layout == PowerLayout { prefix: 0 }, "archive not empty")?
+        let (key, _) = power_call("data", "preview", "-", .Plan, tree)?
+        let argv: Vec<std.bytes.Bytes> = [argument(".lab/power-gate"), argument(parts[1]), argument(key)]
+        let _ = std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true
+        })?
+        fail Failed { reason: "writer escaped the cut" }
+    }
+    expect(parts[0] == "recover" && parts.len() == 4 && boot_uuid(parts[2]) && parts[2] != id, "wrong recovery boot")?
+    let old = project_key(.Some(parts[3].clone()), "interrupted approval")?
+    power_recover("data", parts[1], old, tree)?
+    std.sys.Stdio.write_out("power: done ${parts[1]} $id\n")?
+}
+
+pub fn power_guest.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        power_guest(std.os.args()) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln("power: failed $reason"); fail Failed { reason } }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("power: failed $path: $kind"); fail std.sys.IoError { kind, path } }
+            _ => ?
+        }
+    }
+}

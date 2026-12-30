@@ -287,6 +287,120 @@ test "a lost publication result cannot assert that nothing changed" {
     }
 }
 
+priv layer FailParentSync(parent: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if dir.display_safe() == parent && std.sys.Fs.exists("$parent/objects")? {
+            fail std.sys.io(.Other { code: 5 }, parent)
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+priv layer SwapOnSync(parent: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        if dir.display_safe() == parent {
+            std.sys.Fs.rename("$parent/objects", "$parent/original")?
+            std.sys.Fs.create_dir_mode("$parent/objects", 448)?
+        }
+    }
+    ..
+}
+
+test "a directory replaced during parent sync cannot satisfy the approved observation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = ".lab/parent-swap-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.sys.Fs.remove_tree(dir)?
+        std.sys.write_text("$dir/desired.json", r#"{"kind":"directory","name":"objects"}"#)?
+        std.sys.Fs.create_dir_mode("$dir/objects", 448)?
+        let original = std.sys.Fs.lstat("$dir/objects")?.file_id()
+        let .Some(key) = run_resource(dir, .Plan).fingerprint else { assert false; return }
+        let reply = provide { SwapOnSync(dir) } { run_resource(dir, .Approved(key)) }
+        assert reply.result == .refused && reply.cause == .stale_plan && reply.next == .plan &&
+            reply.published == .no && reply.fingerprint is .None
+        assert std.sys.Fs.lstat("$dir/original")?.file_id() == original &&
+            std.sys.Fs.lstat("$dir/objects")?.file_id() != original
+    }
+}
+
+test "a created directory with an unconfirmed parent flush asks for a new observation" {
+    provide { std.sys.Host, std.os.Libc } {
+        for approved in [false, true] {
+            let dir = ".lab/parent-sync-$approved-${std.sys.Process.pid()}"
+            std.sys.Fs.create_dir_mode(dir, 448)?
+            defer std.sys.Fs.remove_tree(dir)?
+            std.sys.write_text("$dir/desired.json", r#"{"kind":"directory","name":"objects"}"#)?
+            let .Some(key) = run_resource(dir, .Plan).fingerprint else { assert false; return }
+            let request = if approved { ResourceRequest.Approved(key.clone()) } else { ResourceRequest.Apply }
+            let reply = provide { FailParentSync(dir) } { run_resource(dir, request) }
+            assert reply.result == .incomplete && reply.phase == .publish && reply.published == .yes &&
+                reply.cause == .io_error && reply.fingerprint is .None && reply.next == .plan
+            let legacy = legacy_reply(reply)
+            assert legacy.result == .incomplete && legacy.cause == .io_error && legacy.next == .check
+            let st = std.sys.Fs.lstat("$dir/objects")?
+            assert st.kind == .Dir
+            let plan = provide { FailParentSync(dir) } {
+                assert run_resource(dir, .Approved(key)).cause == .stale_plan
+                assert run_resource(dir, .Check).result == .current
+                run_resource(dir, .Plan)
+            }
+            assert plan.result == .current && std.sys.Fs.lstat("$dir/objects")? == st
+            let .Some(fresh) = plan.fingerprint else { assert false; return }
+            let confirm = if approved { ResourceRequest.Approved(fresh) } else { ResourceRequest.Apply }
+            let blocked = provide { FailParentSync(dir) } { run_resource(dir, confirm) }
+            assert blocked.result == .incomplete && blocked.phase == .verify && blocked.published == .no &&
+                blocked.cause == .io_error && blocked.fingerprint is .None && blocked.next == .plan
+            assert legacy_reply(blocked).next == .check && std.sys.Fs.lstat("$dir/objects")? == st
+            let .Some(again) = run_resource(dir, .Plan).fingerprint else { assert false; return }
+            let done = run_resource(dir, if approved { ResourceRequest.Approved(again) } else { ResourceRequest.Apply })
+            assert done.result == .current && done.published == .no && done.next == .done &&
+                std.sys.Fs.lstat("$dir/objects")? == st
+        }
+    }
+}
+
+test "directory sync failure reports a visible entry without confirming the slot or publishing its successor" {
+    provide { std.sys.Host, std.os.Libc } {
+        let host = ".lab/directory-sync-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(host, 448)?
+        defer std.sys.Fs.remove_tree(host)?
+        let dir = "$host/blobs"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        std.sys.Fs.create_dir_mode("$host/pages", 448)?
+        std.sys.write_text("$dir/desired.json", r#"{"kind":"directory","name":"objects"}"#)?
+        std.sys.write_text("$host/pages/desired.json", r#"{"kind":"file","name":"index.html","text":"harbor"}"#)?
+        let req = BatchRequest { host: host.clone(), slots: ["blobs", "pages"], approval: .None }
+        let .Some(key) = batch_run(req).fingerprint else { assert false; return }
+        req.approval = .Some(key.clone())
+        let failed = provide { FailParentSync(dir) } { batch_run(req) }
+        assert failed.result == .incomplete && failed.cause == .io_error && failed.next == .plan
+        assert failed.fingerprint is .None && failed.completed == 0 && failed.steps.len() == 2
+        let first = failed.steps[0]
+        assert first.attempted && first.phase == .publish && first.published == .yes &&
+            first.result == .incomplete && first.cause == .io_error
+        assert !failed.steps[1].attempted && !std.sys.Fs.exists("$host/pages/index.html")?
+        let entry = std.sys.Fs.lstat("$dir/objects")?
+        assert entry.kind == .Dir && batch_run(req).cause == .stale_plan
+        req.approval = .None
+        let plan = batch_run(req)
+        assert plan.steps[0].result == .current && plan.steps[1].result == .change_required
+        req.approval = plan.fingerprint.clone()
+        let blocked = provide { FailParentSync(dir) } { batch_run(req) }
+        assert blocked.result == .incomplete && blocked.cause == .io_error && blocked.next == .plan &&
+            blocked.fingerprint is .None && blocked.completed == 0 && blocked.steps.len() == 2
+        assert blocked.steps[0].attempted && blocked.steps[0].phase == .verify && blocked.steps[0].published == .no &&
+            blocked.steps[0].result == .incomplete && blocked.steps[0].action == .none
+        assert !blocked.steps[1].attempted && !std.sys.Fs.exists("$host/pages/index.html")?
+        req.approval = .None
+        req.approval = batch_run(req).fingerprint.clone()
+        let done = batch_run(req)
+        assert done.result == .applied && done.completed == 2 && done.steps[0].published == .no
+        assert std.sys.Fs.lstat("$dir/objects")? == entry && std.sys.Fs.read_text("$host/pages/index.html")? == "harbor"
+    }
+}
+
 test "approval rechecks identity before staging and separates publication from durability" {
     provide { std.sys.Host, std.os.Libc } {
         let dir = ".lab/revalidate-${std.sys.Process.pid()}"

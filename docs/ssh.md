@@ -182,7 +182,8 @@ Inspect `trial.log` and `proof/` for each case in the `archive-partitions`
 artifact. Compare the controller's `interrupted.json` with the writer's
 `outcome.json`, publication records and disk snapshots. The repeated apply
 and the peer `atlas` must leave their trees unchanged. All containers share
-one physical runner. This trial does not cover power loss.
+one physical runner. The [guest power trial](../CONTRIBUTING.md#guest-power-trial)
+checks the same archive after an abrupt guest stop.
 
 ## Check drift without requesting approval
 
