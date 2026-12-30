@@ -85,12 +85,49 @@ RUN printf 'setright-pair\n' > /guest/etc/hostname \
     && cp -L /guest/boot/vmlinuz /kernel && cp -L /guest/boot/initrd.img /initrd \
     && mkfs.ext4 -q -d /guest /root.img 2G
 
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS pair
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS pair-base
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     qemu-system-x86 seabios e2fsprogs openssh-client && rm -rf /var/lib/apt/lists/* \
     && getent passwd 1000 && install -d -m 0700 -o 1000 -g 1000 /vm
+
+FROM pair-base AS pair
 COPY --from=pair-disk --chown=1000:1000 --chmod=0600 /kernel /initrd /root.img /vm/
 COPY --chown=1000:1000 --chmod=0700 pair-lab /vm/
+USER 1000:1000
+WORKDIR /vm
+
+FROM pair-guest AS comparison-guest
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    python3 python3-apt xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 1505 --user-group --shell /bin/sh --password '*' srbench \
+    && chmod 700 /home/srbench \
+    && printf '\nInclude /etc/ssh/setright-comparison.conf\n' >> /etc/ssh/setright-pair.conf \
+    && : > /etc/machine-id
+COPY --chown=0:0 --chmod=0644 comparison-sshd_config /etc/ssh/setright-comparison.conf
+COPY --chown=0:0 --chmod=0440 comparison-sudoers /etc/sudoers.d/setright-comparison
+RUN visudo -c
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS comparison-disk
+RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs
+COPY --from=comparison-guest / /guest
+# Docker mounts its own hostname and hosts files during RUN, so set the guest's copies here.
+RUN printf 'setright-pair\n' > /guest/etc/hostname \
+    && printf '127.0.0.1 localhost setright-pair\n::1 localhost setright-pair\n' > /guest/etc/hosts \
+    && test -u /guest/usr/bin/sudo && test ! -s /guest/etc/machine-id \
+    && test -z "$(find /guest/etc/ssh /guest/trial /guest/home /guest/root -name '*host*key*' -o -name authorized_keys -o -name bench.pub)" \
+    && cp -L /guest/boot/vmlinuz /kernel && cp -L /guest/boot/initrd.img /initrd \
+    && mkfs.ext4 -q -d /guest /root.img 2G
+
+# Start from pair-base so this image carries one guest disk, not two.
+FROM pair-base AS comparison
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    python3-venv ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/tools \
+    && /opt/tools/bin/pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: ansible-core==2.21.7
+COPY --from=comparison-disk --chown=1000:1000 --chmod=0600 /kernel /initrd /root.img /vm/
+COPY --chown=1000:1000 --chmod=0700 parcel-study parcel-phase /vm/
+COPY --chown=1000:1000 --chmod=0600 parcel.yml parcel.ini parcel.cfg sr-parcel sr-parcel.service /vm/
 USER 1000:1000
 WORKDIR /vm
 
