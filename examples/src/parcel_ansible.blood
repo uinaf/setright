@@ -1,0 +1,242 @@
+namespace example
+
+@derive(Copy)
+priv enum ParcelWork { Install, Revise, Keep }
+
+priv struct ParcelVisit { host: str, work: ParcelWork, served: str }
+
+// Literal prices keep this check independent of the play's arithmetic.
+priv fn parcel_visits(phase: str) -> Vec<ParcelVisit> fails { Failed } {
+    match phase {
+        "install" => [ParcelVisit { host: "north", work: .Install, served: "cents=21" },
+            ParcelVisit { host: "south", work: .Install, served: "cents=21" }]
+        "update" => [ParcelVisit { host: "north", work: .Revise, served: "cents=33" }]
+        "repeat" => [ParcelVisit { host: "north", work: .Keep, served: "cents=33" },
+            ParcelVisit { host: "south", work: .Keep, served: "cents=21" }]
+        // The planted north rate deploys cleanly. Only an independent judge can reject it.
+        "wrong" => [ParcelVisit { host: "north", work: .Install, served: "cents=33" },
+            ParcelVisit { host: "south", work: .Install, served: "cents=21" }]
+        _ => fail Failed { reason: "unknown Ansible parcel phase" }
+    }
+}
+
+priv fn parcel_args(phase: str) -> Vec<str> fails { Failed } {
+    let rates = match phase {
+        "install" => r#"{"rates":{"north":7,"south":7}}"#
+        "update" | "repeat" | "wrong" => r#"{"rates":{"north":11,"south":7}}"#
+        _ => fail Failed { reason: "unknown Ansible parcel phase" }
+    }
+    let args: Vec<str> = ["-i", "/vm/parcel.ini", "--forks", "1", "--extra-vars", rates]
+    if phase == "update" { args.push("--limit"); args.push("north") }
+    args.push("/vm/parcel.yml")
+    move args
+}
+
+// Every line of a clean run, in order. Anything else on stdout is a failure.
+priv fn parcel_lines(phase: str) -> Vec<str> fails { Failed } {
+    let visits = parcel_visits(phase)?
+    let lines: Vec<str> = []
+    let recap: Vec<str> = ["PLAY RECAP ***"]
+    for visit in visits {
+        let host = visit.host.clone()
+        let served = visit.served.clone()
+        let (files, settings, count) = match visit.work {
+            .Install => ("changed", "changed", 4u64)
+            .Revise => ("ok", "changed", 2u64)
+            .Keep => ("ok", "ok", 0u64)
+        }
+        lines.push("PLAY [Deploy sr-parcel] ***")
+        lines.push("TASK [Install the package] ***")
+        lines.push("$files: [$host]")
+        lines.push("TASK [Publish the settings] ***")
+        lines.push("$settings: [$host]")
+        lines.push("TASK [Publish the unit] ***")
+        lines.push("$files: [$host]")
+        lines.push("TASK [Run the service with the published files] ***")
+        lines.push("$settings: [$host]")
+        lines.push("TASK [Check that $host serves $served] ***")
+        lines.push("ok: [$host]")
+        recap.push("$host : ok=5 changed=$count unreachable=0 failed=0 skipped=0 rescued=0 ignored=0")
+    }
+    for line in recap { lines.push(line.clone()) }
+    move lines
+}
+
+// Ansible pads banners with stars and the recap with spaces. Nothing else is normalized.
+priv fn parcel_log(raw: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for line in raw.split("\n") {
+        let words: Vec<str> = []
+        for word in line.split(" ") {
+            if word.is_empty() { continue }
+            if word.starts_with("***") && word == std.text.repeat("*", word.len()) { words.push("***") }
+            else { words.push(word.clone()) }
+        }
+        if !words.is_empty() { lines.push(std.text.join(words, " ")) }
+    }
+    move lines
+}
+
+// cryptography 51 warns once while Ansible Core 2.21.7 loads. Accept only those bytes.
+priv fn parcel_stderr(raw: str) -> bool {
+    if raw.is_empty() { return true }
+    for minor in ["12", "13", "14"] {
+        let source = "/opt/tools/lib/python3.$minor/site-packages/ansible/_internal/_ssh/_ssh_agent.py:18"
+        let warning = "CryptographyDeprecationWarning: DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm."
+        if raw == "$source: $warning\n  from cryptography.hazmat.primitives.asymmetric.dsa import (\n" { return true }
+    }
+    false
+}
+
+// A failure never proves that a guest is unchanged.
+priv fn parcel_judge(phase: str, out: std.sys.BytesOutput) fails { std.Malformed, Failed } {
+    let expected = parcel_lines(phase)?
+    expect(out.spawn is .None, "Ansible $phase did not start")?
+    expect(!out.timed_out, "Ansible $phase deadline: outcome unknown")?
+    expect(!out.truncated, "Ansible $phase output limit: outcome unknown")?
+    expect(out.status == .Code(0), "Ansible $phase failed: ${out.status}")?
+    expect(parcel_stderr(std.text.from_utf8(out.stderr)?),
+        "Ansible $phase wrote unexpected stderr: bytes=${out.stderr.len()}")?
+    expect(parcel_log(std.text.from_utf8(out.stdout)?) == expected, "unexpected Ansible $phase transcript")?
+}
+
+fn parcel_ansible(phase: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command("/opt/tools/bin/ansible-playbook")
+    cmd.args = parcel_args(phase)?
+    expect(std.sys.Fs.resolve(".")? == "/vm", "expected isolated guest controller")?
+    cmd.env = .Some(["HOME=/vm", "PATH=/opt/tools/bin:/usr/bin:/bin", "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
+        "PYTHONNOUSERSITE=1", "ANSIBLE_CONFIG=/vm/parcel.cfg", "ANSIBLE_NOCOLOR=1",
+        "ANSIBLE_SSH_CONTROL_PATH_DIR=/vm/mux-$phase"])
+    cmd.timeout_ns = 60_000_000_000
+    let out = std.sys.run_bytes(cmd, 65536)?
+    // Print before judging so a failed run keeps its diagnostics.
+    std.sys.Stdio.write_out(std.text.from_utf8(out.stdout)?)?
+    if out.stderr.len() > 0 { std.sys.Stdio.eprintln(std.text.from_utf8(out.stderr)?) }
+    parcel_judge(phase, out)?
+}
+
+priv fn parcel_sample(stdout: str, stderr: str = "", status: std.sys.Exit = .Code(0)) -> std.sys.BytesOutput {
+    std.sys.BytesOutput { status, stdout: std.bytes.of_str(stdout),
+        stderr: std.bytes.of_str(stderr), truncated: false, timed_out: false,
+        elapsed_ms: 1, spawn: .None }
+}
+
+priv fn parcel_accepts(phase: str, out: std.sys.BytesOutput) -> bool {
+    let judged: Option<bool> = try { parcel_judge(phase, out)?; .Some(true) }
+    judged == .Some(true)
+}
+
+// Written from Ansible's output format, not from parcel_lines.
+priv fn parcel_visit_example(host: str, files: str, settings: str, served: str) -> str {
+    let stars = std.text.repeat("*", 40)
+    let text = "\nPLAY [Deploy sr-parcel] $stars\n\nTASK [Install the package] $stars\n$files: [$host]\n"
+    text.push("\nTASK [Publish the settings] $stars\n$settings: [$host]\n")
+    text.push("\nTASK [Publish the unit] $stars\n$files: [$host]\n")
+    text.push("\nTASK [Run the service with the published files] ***\n$settings: [$host]\n")
+    text.push("\nTASK [Check that $host serves $served] $stars\nok: [$host]\n")
+    move text
+}
+
+priv fn parcel_recap_example(host: str, changed: u64) -> str {
+    "$host                      : ok=5    changed=$changed    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   \n"
+}
+
+priv fn parcel_example(phase: str) -> str {
+    let recap = "\nPLAY RECAP ${std.text.repeat("*", 69)}\n"
+    if phase == "update" {
+        return "${parcel_visit_example("north", "ok", "changed", "cents=33")}$recap${parcel_recap_example("north", 2)}\n"
+    }
+    let state = if phase == "repeat" { "ok" } else { "changed" }
+    let count = if phase == "repeat" { 0u64 } else { 4u64 }
+    let north = if phase == "install" { "cents=21" } else { "cents=33" }
+    let first = parcel_visit_example("north", state, state, north)
+    let second = parcel_visit_example("south", state, state, "cents=21")
+    "$first$second$recap${parcel_recap_example("north", count)}${parcel_recap_example("south", count)}\n"
+}
+
+test "parcel play accepts only the transcript of its own phase" {
+    for phase in ["install", "update", "repeat", "wrong"] {
+        for other in ["install", "update", "repeat", "wrong"] {
+            assert parcel_accepts(phase, parcel_sample(parcel_example(other))) == (phase == other)
+        }
+    }
+}
+
+test "wrong parcel rate deploys cleanly but cannot pass as the requested install" {
+    let wrong = parcel_example("wrong")
+    assert wrong.contains("TASK [Check that north serves cents=33]")
+    assert wrong.contains("TASK [Check that south serves cents=21]")
+    assert parcel_accepts("wrong", parcel_sample(wrong))
+    assert !parcel_accepts("install", parcel_sample(wrong))
+    assert !parcel_accepts("wrong", parcel_sample(wrong.replace("north serves cents=33", "north serves cents=21")))
+}
+
+test "parcel play refuses partial, failed and reordered runs" {
+    let recap = "\nPLAY RECAP ***\n"
+    let north = parcel_visit_example("north", "changed", "changed", "cents=21")
+    let south = parcel_visit_example("south", "changed", "changed", "cents=21")
+    let left = parcel_recap_example("north", 4)
+    let right = parcel_recap_example("south", 4)
+    let whole = "$north$south$recap$left$right"
+    assert parcel_accepts("install", parcel_sample(whole))
+    for bad in ["", "$north$recap$left", "$north$south$recap$left", "$north$south$recap$right",
+        "$north$south", "$south$north$recap$left$right", "$north$south$recap$right$left",
+        "$whole$recap$left$right", "$whole$right",
+        whole.replace("ok: [south]", "fatal: [south]: FAILED! => {}"),
+        "$north$south$recap$left${right.replace("changed=4", "changed=3")}",
+        "$north$south$recap$left${right.replace("ok=5", "ok=4")}",
+        "$north$south$recap$left${right.replace("unreachable=0", "unreachable=1")}",
+        "$north$south$recap$left${right.replace("failed=0", "failed=1")}",
+        "$north$south$recap$left${right.replace("skipped=0", "skipped=1")}",
+        "$north$south$recap$left${right.replace("rescued=0", "rescued=1")}",
+        "$north$south$recap$left${right.replace("ignored=0", "ignored=1")}",
+        whole.replace("PLAY RECAP ***", "PLAY RECAP"), "[WARNING]: skipped\n$whole"] {
+        assert bad != whole
+        assert !parcel_accepts("install", parcel_sample(bad))
+    }
+}
+
+test "parcel play refuses a clean transcript from an unclean process" {
+    let log = parcel_example("repeat")
+    assert parcel_accepts("repeat", parcel_sample(log))
+    assert !parcel_accepts("repeat", parcel_sample(log, "[WARNING]: unexpected\n"))
+    assert !parcel_accepts("repeat", parcel_sample(log, "", .Code(2)))
+    assert !parcel_accepts("repeat", parcel_sample(log, "", .Code(4)))
+    assert !parcel_accepts("repeat", parcel_sample(log, "", .Signal(9)))
+    let late = parcel_sample(log)
+    late.timed_out = true
+    assert !parcel_accepts("repeat", late)
+    let long = parcel_sample(log)
+    long.truncated = true
+    assert !parcel_accepts("repeat", long)
+}
+
+test "parcel play accepts only the known startup warning on stderr" {
+    let known = "/opt/tools/lib/python3.12/site-packages/ansible/_internal/_ssh/_ssh_agent.py:18: CryptographyDeprecationWarning: DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.\n  from cryptography.hazmat.primitives.asymmetric.dsa import (\n"
+    let log = parcel_example("repeat")
+    assert parcel_accepts("repeat", parcel_sample(log, known))
+    for bad in ["$known$known", "${known}[WARNING]: unexpected\n", "[WARNING]: unexpected\n$known",
+        known.replace("/opt/tools", "/tmp/tools"), known.replace("DSA", "RSA"), known.replace(":18:", ":19:"),
+        known.trim().clone(), "\n"] {
+        assert bad != known
+        assert !parcel_accepts("repeat", parcel_sample(log, bad))
+    }
+}
+
+test "parcel arguments fix the rates and limit only the update" {
+    let both = r#"{"rates":{"north":7,"south":7}}"#
+    let revised = r#"{"rates":{"north":11,"south":7}}"#
+    assert parcel_args("install")? == ["-i", "/vm/parcel.ini", "--forks", "1", "--extra-vars", both, "/vm/parcel.yml"]
+    assert parcel_args("update")? == ["-i", "/vm/parcel.ini", "--forks", "1", "--extra-vars", revised.clone(),
+        "--limit", "north", "/vm/parcel.yml"]
+    for phase in ["repeat", "wrong"] {
+        assert parcel_args(phase)? == ["-i", "/vm/parcel.ini", "--forks", "1", "--extra-vars", revised.clone(),
+            "/vm/parcel.yml"]
+    }
+    for bad in ["", "Install", "install ", "../install", "finish"] {
+        let args: Option<Vec<str>> = try parcel_args(bad)
+        assert args is .None
+        assert !parcel_accepts(bad, parcel_sample(parcel_example("install")))
+    }
+}
