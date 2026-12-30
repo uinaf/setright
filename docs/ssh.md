@@ -68,7 +68,7 @@ trusted programs. It gives no isolation from the container administrator.
 ## Distribute a native runner over SSH
 
 The [SSH lab](../.github/workflows/verify.yml) runs on a disposable Ubuntu 24.04
-runner. It starts [eight Linux containers](../.github/ssh/Dockerfile) with separate
+runner. It starts [Linux containers](../.github/ssh/Dockerfile) with separate
 host keys. All publish SSH only on loopback. The targets need OpenSSH with
 SFTP, a shell, coreutils and a compatible Linux runtime. They need no Blood
 compiler. Use only disposable targets with a trusted home directory and one writer.
@@ -155,6 +155,33 @@ The [independent judge](../examples/src/ssh_lab.blood) reads files through Docke
 It checks isolation, ownership, permissions, unchanged repeat applies and
 refusal of a wrong host key, stale plan, foreign approval or modified runner.
 This lab measures neither network latency nor fleet throughput.
+
+## Recover after SSH connectivity drops
+
+If an approved apply returns `incomplete` with `cause: transport` and
+`next: review`, preserve the evidence. A host can finish its work even when
+the controller reports zero confirmed hosts. Check the original writer
+and the target before requesting another plan.
+
+The [network trial](../examples/src/partition_lab.blood) runs three cases in
+parallel. Each has its own server pinned as `beacon`. The [test runner](../src/partition_gate.blood)
+holds the batch lock after publishing `manifest.txt`. With both processes
+alive, the lab disconnects the server from its only Docker network. It
+checks that the SSH greeting disappears and the writer answers a new
+challenge through Docker. The controller must stop for review within
+30 seconds, return no approval and remove its SSH clients and socket.
+
+| What happened while disconnected | What the lab checks after reconnecting |
+| --- | --- |
+| The writer finished | A fresh plan reports `current`. No file is published again. |
+| A simulated write error stopped the writer after the catalog | The old approval fails. A fresh approval adds only `objects` and `index.html`. |
+| The writer still holds the lock | A plan and an apply both stop at `busy`. Once the original writer finishes, a fresh plan reports `current`. |
+
+Inspect `trial.log` and `proof/` for each case in the `archive-partitions`
+artifact. Compare the controller's `interrupted.json` with the writer's
+`outcome.json`, publication records and disk snapshots. The repeated apply
+and the peer `atlas` must leave their trees unchanged. All containers share
+one physical runner. This trial does not cover power loss.
 
 ## Check drift without requesting approval
 

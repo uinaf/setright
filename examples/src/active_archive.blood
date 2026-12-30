@@ -12,13 +12,13 @@ priv fn archive_children(raw: str) -> Vec<str> fails { Failed } {
     move children
 }
 
-priv fn archive_marker(name: str) -> str needs { std.sys.Process, std.sys.Clock }
+priv fn archive_marker(name: str, host: str = "beacon", gate: str = "archive-gate") -> str needs { std.sys.Process, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, Failed } {
     let start = std.sys.Clock.now()
     while std.sys.Clock.now() - start < 5_000_000_000 {
-        let found = docker("beacon", ["/usr/bin/find", "archive-gate", "-maxdepth", "1", "-type", "f",
+        let found = docker(host, ["/usr/bin/find", gate.clone(), "-maxdepth", "1", "-type", "f",
             "-name", name.clone(), "-printf", "%f"])?
-        if found == name { return docker("beacon", ["/usr/bin/cat", "archive-gate/$name"])? }
+        if found == name { return docker(host, ["/usr/bin/cat", "$gate/$name"])? }
         std.sys.Clock.sleep(std.time.millis(20))
     }
     fail Failed { reason: "archive runner did not reach $name" }
@@ -79,15 +79,26 @@ priv fn archive_completion(before: str, after: str) -> bool {
 
 // Use the local test container's process namespace for the runner. No PID read
 // from a marker is ever passed to a signal operation.
-priv fn archive_exited(runner: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+priv fn archive_exited(runner: str, host: str = "beacon") -> bool needs { std.sys.Process } fails { std.sys.IoError, Failed } {
     let cmd = std.sys.command("/usr/bin/docker")
-    cmd.args = ["exec", "-u", "tester", "setright-beacon", "/usr/bin/test", "-d", "/proc/$runner"]
+    cmd.args = ["exec", "-u", "tester", "setright-$host", "/usr/bin/test", "-d", "/proc/$runner"]
     cmd.env = .Some([])
     cmd.timeout_ns = 2_000_000_000
     let out = std.sys.run_bytes(cmd, 128)?
     expect(out.spawn is .None && !out.truncated && !out.timed_out && out.stdout.len() == 0 &&
         out.stderr.len() == 0 && (out.status == .Code(0) || out.status == .Code(1)), "runner exit unknown")?
     out.status == .Code(1)
+}
+
+priv fn archive_connection(pid: u64) -> (Vec<str>, str) needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let children = archive_children(capture("/usr/bin/cat", ["/proc/$pid/task/$pid/children"], "controller children")?)?
+    for child in children {
+        expect(capture("/usr/bin/cat", ["/proc/$child/comm"], "SSH child")? == "ssh\n", "unexpected child")?
+    }
+    let mux = archive_mux()?
+    let _ = capture("/usr/bin/test", ["-S", "$mux/control"], "active socket")?
+    (move children, move mux)
 }
 
 priv fn archive_interrupt(key: str) -> str
@@ -106,12 +117,7 @@ priv fn archive_interrupt(key: str) -> str
     let held = archive_tree("beacon", "setright")?
     std.sys.write_text("proof/held", held)?
     let pid = controller.pid().to_u64()
-    let children = archive_children(capture("/usr/bin/cat", ["/proc/$pid/task/$pid/children"], "controller children")?)?
-    for child in children {
-        expect(capture("/usr/bin/cat", ["/proc/$child/comm"], "SSH child")? == "ssh\n", "unexpected child")?
-    }
-    let mux = archive_mux()?
-    let _ = capture("/usr/bin/test", ["-S", "$mux/control"], "active socket")?
+    let (children, mux) = archive_connection(pid)?
     expect(controller.wait_within(1_000_000)? is .None, "controller already stopped")?
     std.sys.Process.kill(pid, 9)?
     expect(controller.wait_within(2_000_000_000)? == .Some(.Signal(9)) && link_missing("/proc/$pid")?,
