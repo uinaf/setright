@@ -181,7 +181,7 @@ The fixture appends two-byte versions to `live`. Each probe appends one byte to 
 The judge reads both histories, checks the directory, and compares file identities and metadata.
 It counts version records, probe markers and their payload bytes. These counts exclude judge setup,
 reporting and allocations. They cannot count arbitrary system calls. Crash cases exercise supervision at three fixture phases.
-Power loss and live machines remain untested.
+For abrupt stops of the archive writer's guest, see the [guest power trial](#guest-power-trial).
 
 ## Recovery lab
 
@@ -219,6 +219,51 @@ They measure different work: the filesystem run also hashes executables,
 locks the directory and publishes records. Treat these as cost measurements, not a regression gate.
 The standard Blood `fstat` binding needs the package FFI capability for owner checks.
 The package declares no external symbols.
+
+## Guest power trial
+
+The [guest workflow](.github/workflows/boot.yml) gives a networkless Ubuntu
+guest a private ext4 data disk. An unprivileged [writer](src/power_gate.blood)
+runs the approved archive batch and reports filesystem operations over serial.
+The [controller](examples/src/power_vm.blood) sends `SIGKILL` only to its own
+QEMU child and waits for it to exit. The host and storage stay powered.
+This tests loss of guest memory. It cannot establish physical power-loss
+durability or detect a device that falsely reports a completed flush.
+
+| Stop | Expected after journal replay |
+| --- | --- |
+| Before the catalog rename | The staged file remains. Both plan and the original approval stop for review. |
+| After the catalog | Only `manifest.txt` is published. |
+| After `mkdir`, before syncing its parent | `objects` may survive or disappear. Record which happened. |
+| After verifying the directory | Both `manifest.txt` and `objects` survive. |
+| Before acknowledging the completed batch | All three entries survive, including `index.html`. |
+
+The controller replays the journal on an inspection copy and boots another
+copy of the interrupted image. The guest checks the original approval,
+uses fresh approval for missing work and repeats the completed request.
+The [disk check](examples/src/power_disk.blood) reads bytes, ownership, modes,
+inodes and timestamps independently of the [serial records](examples/src/power_serial.blood).
+Earlier publications and the peer must stay unchanged.
+
+To replay a completed `archive-power` artifact, extract it into a fresh
+`.lab/power` in a disposable Linux x86_64 checkout with `e2fsprogs`, `gzip`
+and `cmp`. Use an unprivileged account. From the checkout root:
+
+```sh
+(cd examples && blood --db ../.lab/example-store build power_vm.main -o ../.lab/power-vm)
+(
+  set -eu
+  cd .lab/power
+  gzip -dk proof/*.img.gz proof/*/*.img.gz
+  sha256sum -c SHA256SUMS
+  ../power-vm replay
+)
+```
+
+Expect ten distinct kernel boot IDs. Replay checks the saved exits and
+rebuilds the observations from disk without starting QEMU. For a failed
+trial, preserve the artifact and inspect the last serial log and data image.
+Never mount the interrupted image or repair it in place.
 
 ## Synthetic timing controls
 

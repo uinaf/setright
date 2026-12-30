@@ -789,4 +789,5 @@ The archive trial kills the same controller after `beacon` creates `blobs/object
 It checks that fresh approval publishes only `pages/index.html` and leaves
 the excluded host untouched.
 This tests process death on a local filesystem.
-It gives no power-loss guarantee.
+The [guest power trial](../CONTRIBUTING.md#guest-power-trial) interrupts the
+same archive while the whole guest loses memory.

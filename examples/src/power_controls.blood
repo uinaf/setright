@@ -1,0 +1,126 @@
+namespace example
+
+// Change one observation at a time, keeping the real disk and other boot fixed.
+priv fn power_controls(point: str, cut: PowerCut, id: str, serial: str, recovery: str,
+    initial: PowerTree, interrupted: PowerTree, final_disk: PowerTree) -> u64 fails { Failed } {
+    let cuts: Vec<str> = [
+        serial.replace("power: stable", ""),
+        serial.replace("power: apply ${cut.key}", "power: apply 0"),
+        serial.replace("power: hold $point", "power: expired $point"),
+        "${serial}power: hold $point\n",
+        "$serial{\"version\":1,\"result\":\"applied\"}\n"
+    ]
+    if point == "staged" {
+        cuts.push(serial.replace(interrupted.layout.staged, ".manifest.txt.blood-tmp-0-0"))
+    } else {
+        cuts.push(serial.replace("power: sync data/archive/catalog", ""))
+    }
+    if point == "mkdir" {
+        cuts.push(serial.replace("power: mkdir", "power: skipped"))
+        cuts.push(serial.replace("power: hold", "power: sync data/archive/blobs\npower: hold"))
+    }
+    if point == "blobs" || point == "pages" {
+        cuts.push(serial.replace("power: sync data/archive/blobs", ""))
+    }
+    for lie in cuts {
+        let accepted: Option<PowerCut> = try power_cut(point, lie, initial, interrupted)
+        expect(lie != serial && accepted is .None, "misleading $point cut accepted")?
+    }
+    let restarts: Vec<str> = [
+        recovery.replace(id, cut.id),
+        recovery.replace("power: original ${cut.key}", "power: original -"),
+        recovery.replace("power: observe -", "power: observe ${cut.key}"),
+        recovery.replace("\"attempted\":false", "\"attempted\":true"),
+        recovery.replace("\"published\":\"no\"", "\"published\":\"yes\""),
+        recovery.replace("\"result\":\"refused\"", "\"result\":\"current\""),
+        recovery.replace(power_digest(interrupted), power_digest(initial))
+    ]
+    if point == "staged" {
+        restarts.push(recovery.replace("\"review\"", "\"apply\""))
+    } else {
+        restarts.push(recovery.replace("\"stale_plan\"", "\"none\""))
+        restarts.push(recovery.replace("power: repeat ", "power: repeat ${cut.key} "))
+        if interrupted.layout.prefix < 3 {
+            restarts.push(recovery.replace("power: finish ", "power: finish ${cut.key} "))
+            restarts.push(recovery.replace("\"published\":\"yes\"", "\"published\":\"no\""))
+        }
+    }
+    for lie in restarts {
+        let accepted: Option<str> = try power_restart(point, cut, lie, interrupted, final_disk)
+        expect(lie != recovery && accepted is .None, "misleading $point recovery accepted")?
+    }
+    cuts.len() + restarts.len()
+}
+
+test "only an unflushed mkdir can disappear, and a staged file must survive for review" {
+    for point in power_points() {
+        for prefix in 0u64..5u64 {
+            let layout = PowerLayout { prefix }
+            assert power_boundary(point, layout) == ((point == "catalog" && prefix == 1) ||
+                (point == "mkdir" && (prefix == 1 || prefix == 2)) || (point == "blobs" && prefix == 2) ||
+                (point == "pages" && prefix == 3))
+            layout.staged = ".manifest.txt.blood-tmp-42-0"
+            assert power_boundary(point, layout) == (point == "staged" && prefix == 0)
+        }
+    }
+    for name in ["", ".other.blood-tmp-1-2", ".manifest.txt.blood-tmp-0-0", ".manifest.txt.blood-tmp-1-00",
+        ".manifest.txt.blood-tmp-1-1/extra", ".manifest.txt.blood-tmp-1-2-3"] {
+        assert !power_residue(name)
+    }
+}
+
+test "a clean exit, unrelated instance or unreaped child cannot prove a forced power cut" {
+    let killed = std.sys.Exit.Signal(9)
+    let valid = "cut_pages 41 $killed reaped=true\n"
+    assert power_exit(valid, "cut_pages", killed)? == 41
+    for wrong in [valid.replace("pages", "blobs"), valid.replace("41", "1"), valid.replace("true", "false"),
+        valid.replace("$killed", "${std.sys.Exit.Code(0)}"), valid.replace("$killed", "${std.sys.Exit.Signal(15)}"),
+        "$valid$valid", ""] {
+        let accepted: Option<u64> = try power_exit(wrong, "cut_pages", killed)
+        assert accepted is .None
+    }
+}
+
+test "the unsynced control needs a new directory identity before the cut" {
+    let tree = PowerTree { layout: PowerLayout { prefix: 1 }, rows: ["archive/catalog/manifest.txt 26:1:1"] }
+    let event = "power: mkdir data/archive/blobs/objects"
+    assert power_missing_mkdir("$event 27:2:2", tree)
+    for mark in ["26:2:2", "11:2:2", "27:0:0", "27:2:3", "27:2", "027:2:2", "27:2:2:2"] {
+        assert !power_missing_mkdir("$event $mark", tree)
+    }
+}
+
+test "disk comparison detects a replacement or rewrite even when both guests report success" {
+    let before = PowerTree { layout: PowerLayout { prefix: 1 } }
+    let after = PowerTree { layout: PowerLayout { prefix: 3 } }
+    for item in power_paths(before.layout) { before.rows.push("${item.path} 20:1:1") }
+    for item in power_paths(after.layout) {
+        if item.path == "archive/blobs" || item.path == "archive/pages" { after.rows.push("${item.path} 20:2:2") }
+        else { after.rows.push("${item.path} 20:1:1") }
+    }
+    power_preserved(before, after)?
+    for path in ["peer", "peer/pages/desired.json", "archive/catalog", "archive/catalog/manifest.txt",
+        "archive/blobs/desired.json", "archive/pages/desired.json", "archive/blobs", "archive/pages"] {
+        for edit in ["21:1:1", "20:2:1", "20:1:2"] {
+            if edit != "21:1:1" && (path == "archive/blobs" || path == "archive/pages") { continue }
+            let bad = after.clone()
+            for i in 0u64..bad.rows.len() {
+                if bad.rows[i].starts_with("$path ") { bad.rows[i] = "$path $edit" }
+            }
+            let accepted: Option<()> = try power_preserved(before, bad)
+            assert accepted is .None
+        }
+    }
+}
+
+test "offline inspection checks ext4 type, permissions, owner, links and nanosecond timestamps" {
+    let file = PowerPath { path: "archive/catalog/manifest.txt", text: "tidepool" }
+    let raw = "Inode: 16   Type: regular    Mode:  0600   Flags: 0x80000\nUser:  1500   Group:  1500\nLinks: 1\n ctime: 0x00000002:00000008 -- t\n mtime: 0x00000001:00000004 -- t\n"
+    assert power_inode(file, raw)? == "archive/catalog/manifest.txt 16:1000000001:2000000002"
+    for bad in [raw.replace("16 ", "0 "), raw.replace("regular", "directory"), raw.replace("0600", "0644"),
+        raw.replace("1500", "0"), raw.replace("Links: 1", "Links: 2"), raw.replace("ctime:", "atime:"),
+        raw.replace("00000004", "ffffffff")] {
+        let accepted: Option<str> = try power_inode(file, bad)
+        assert accepted is .None
+    }
+}

@@ -92,6 +92,10 @@ nothing. Plan again and get fresh approval before applying. Never fall back to v
 
 Read the single JSON line (8192 bytes maximum). `phase` identifies the last step.
 `published` is `no`, `yes` or `unknown`. Publication alone does not confirm verification.
+After creating a directory, Setright asks the filesystem to sync its parent.
+If that sync fails, `published: yes` means the entry became visible. The result
+is `incomplete`, and the directory may disappear on restart. If the creation
+itself returned an error, `published` is `unknown`.
 After lost output or `incomplete`, plan again unless `next` says `review`. Stop on
 `current` or `review`. Preserve the root for review. Only a successful plan returns a
 fingerprint.

@@ -1,0 +1,105 @@
+namespace example
+
+priv fn power_lines(serial: str) -> Vec<str> fails { Failed } {
+    let lines: Vec<str> = []
+    let records = serial.replace("\r\n", "\n").split("\n")
+    for i in 0u64..records.len() {
+        let line = records[i]
+        if line.starts_with("power: ") {
+            expect(lines.len() < 12 && i + 1 < records.len() && !line.contains("\r"), "extra or partial serial record")?
+            lines.push(line.clone())
+        } else {
+            expect(!line.contains("power:") && !line.contains("\"version\":"), "unexpected serial reply")?
+        }
+    }
+    move lines
+}
+
+priv fn power_boot_id(line: str, instance: str, tree: PowerTree) -> str fails { Failed } {
+    let fields = line.split(" ")
+    expect(fields.len() == 5 && boot_uuid(fields[3]) &&
+        line == "power: boot $instance ${fields[3]} ${power_digest(tree)}", "unexpected boot or disk: $instance")?
+    fields[3].clone()
+}
+
+priv fn power_record(line: str, verb: str, key: str, tree: PowerTree, request: PowerRequest, prefix: u64)
+    -> str fails { Failed } {
+    let raw: Option<str> = try std.text.strip_prefix(line, "power: $verb $key ${power_digest(tree)} ")
+    let .Some(reply) = move raw else { fail Failed { reason: "wrong request or disk after $verb" } }
+    power_reply("$reply\n", request, prefix)?
+}
+
+priv fn power_missing_mkdir(line: str, disk: PowerTree) -> bool {
+    let fields = line.split(" ")
+    if fields.len() != 4 || !line.starts_with("power: mkdir data/archive/blobs/objects ") { return false }
+    let mark = fields[3].split(":")
+    if mark.len() != 3 || mark[1] != mark[2] { return false }
+    let inode = power_number(mark[0]) catch { Failed { .. } => return false }
+    if inode <= 11 { return false }
+    let _ = power_number(mark[1]) catch { Failed { .. } => return false }
+    for row in disk.rows { if row.contains(" $inode:") { return false } }
+    true
+}
+
+priv struct PowerCut { id: str, key: str }
+
+priv fn power_cut(point: str, serial: str, initial: PowerTree, disk: PowerTree) -> PowerCut fails { Failed } {
+    let lines = power_lines(serial)?
+    expect(lines.len() >= 6 && initial.layout == PowerLayout { prefix: 0 } && power_boundary(point, disk.layout),
+        "inconclusive $point cut: wrong prefix or missing trace")?
+    power_preserved(initial, disk)?
+    let id = power_boot_id(lines[0], "cut_$point", initial)?
+    let key = power_record(lines[1], "preview", "-", initial, .Plan, 0)?
+    let expected: Vec<str> = [lines[0].clone(), lines[1].clone(), "power: apply $key", "power: stable"]
+    if point == "staged" {
+        expected.push("power: staged data/${power_mark(disk, "archive/catalog/${disk.layout.staged}")?}")
+    } else {
+        expected.push("power: rename data/${power_mark(disk, "archive/catalog/manifest.txt")?}")
+        expected.push("power: sync data/archive/catalog")
+        if point == "mkdir" && disk.layout.prefix == 1 {
+            expect(lines.len() > 6 && power_missing_mkdir(lines[6], disk), "missing successful mkdir before cut")?
+            expected.push(lines[6].clone())
+        } else if disk.layout.prefix >= 2 {
+            expected.push("power: mkdir data/${power_mark(disk, "archive/blobs/objects")?}")
+        }
+        if point == "blobs" || point == "pages" { expected.push("power: sync data/archive/blobs") }
+        if point == "pages" {
+            expected.push("power: stable")
+            expected.push("power: rename data/${power_mark(disk, "archive/pages/index.html")?}")
+            expected.push("power: sync data/archive/pages")
+        }
+    }
+    expected.push("power: hold $point")
+    expect(lines == expected, "wrong publication or sync order: $point")?
+    PowerCut { id: move id, key: move key }
+}
+
+priv fn power_restart(point: str, cut: PowerCut, serial: str, before: PowerTree, after: PowerTree)
+    -> str fails { Failed } {
+    let lines = power_lines(serial)?
+    let prefix = before.layout.prefix
+    let size = if point == "staged" { 4u64 } else if prefix == 3 { 7u64 } else { 9u64 }
+    expect(lines.len() == size && power_boundary(point, before.layout), "unexpected recovery history: $point")?
+    let id = power_boot_id(lines[0], "recover_${point}_${cut.id}_${cut.key}", before)?
+    expect(id != cut.id && lines[size - 1] == "power: done $point $id", "missing distinct completed restart")?
+    if point == "staged" {
+        expect(before == after, "altered residue")?
+        let _ = power_record(lines[1], "observe", "-", before, .Review, 0)?
+        let _ = power_record(lines[2], "original", cut.key, before, .Review, 0)?
+        return move id
+    }
+    expect(after.layout == PowerLayout { prefix: 3 }, "incomplete final image")?
+    power_preserved(before, after)?
+    let key = power_record(lines[1], "observe", "-", before, .Plan, prefix)?
+    expect(key != cut.key, "old approval survived publication")?
+    let _ = power_record(lines[2], "original", cut.key, before, .Stale, prefix)?
+    if prefix < 3 {
+        expect(power_record(lines[3], "fresh", "-", before, .Plan, prefix)? == key, "plan changed after refusal")?
+        let _ = power_record(lines[4], "finish", key, after, .Apply, prefix)?
+    }
+    let current = power_record(lines[size - 4], "verify", "-", after, .Plan, 3)?
+    expect(current != cut.key && (current == key) == (prefix == 3), "wrong repeat approval")?
+    let _ = power_record(lines[size - 3], "repeat", current, after, .Apply, 3)?
+    expect(power_record(lines[size - 2], "again", "-", after, .Plan, 3)? == current, "repeat changed approval")?
+    move id
+}

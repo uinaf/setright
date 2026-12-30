@@ -27,6 +27,7 @@ jobs:
       - name: Verify the compiler
         uses: ./.github/actions/blood
       - name: Build the guest and native user fixtures
+        id: fixtures
         shell: bash
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -35,13 +36,58 @@ jobs:
           cp .github/boot/* .lab/boot/
           export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
           blood --db .lab/store build agent.main -o .lab/boot/setright
+          blood --db .lab/store build batch.main -o .lab/boot/batch
+          blood --db .lab/store build power_gate.main -o .lab/boot/power-gate
           cd examples
           blood --db ../.lab/example-store build boot_wait.main -o ../.lab/boot-wait
-          for entry in cycle_job persistent_timer boot_trial; do
+          for entry in cycle_job persistent_timer boot_trial power_guest power_vm; do
             blood --db ../.lab/example-store build "$entry.main" -o "../.lab/boot/${entry//_/-}"
           done
           docker build -t setright-boot ../.lab/boot
+      - name: Cut power to the archive writer and restart from each interrupted disk
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/power"
+          git rev-parse HEAD 'HEAD^{tree}' > "$RUNNER_TEMP/power/revision"
+          cd "$RUNNER_TEMP/power"
+          vm=$(docker run -d --network none --cap-drop ALL --security-opt no-new-privileges \
+            --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" -w /vm/power \
+            -e GITHUB_ACTIONS -e RUNNER_ENVIRONMENT setright-boot sleep 840)
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            if ! (docker exec "$vm" sh -ec 'find proof -type f -exec sha256sum {} +' > SHA256SUMS &&
+                  docker cp "$vm:/vm/power/proof" . && sha256sum --check SHA256SUMS); then
+              status=1
+              if ! docker cp "$vm:/vm/power/proof" - > rescue.tar || ! tar -tf rescue.tar >/dev/null; then
+                docker stop -t 2 "$vm"
+                echo 'Evidence transfer failed; retaining stopped container'
+                exit 1
+              fi
+            fi
+            sha256sum revision controller.log >> SHA256SUMS || status=1
+            docker stop -t 2 "$vm" && docker rm "$vm" || status=1
+            remaining=$(docker ps -aq --filter "id=$vm") || status=1
+            test -z "$remaining" || status=1
+            if (( status == 0 )); then echo 'Power trial container and writable disks removed'; fi
+            find proof -name '*.img' -type f -exec gzip -1 {} + || status=1
+            exit "$status"
+          }
+          trap cleanup EXIT
+          docker exec "$vm" /vm/power-vm run 2>&1 | tee controller.log
+          docker exec "$vm" /vm/power-vm replay 2>&1 | tee -a controller.log
+      - name: Preserve interrupted archive disks, serial output and observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: archive-power-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/power/
+          if-no-files-found: error
+          retention-days: 7
       - name: Check one and three missed deadlines on separate guest disks
+        if: ${{ !cancelled() && steps.fixtures.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -53,7 +99,8 @@ jobs:
             if (( status != 0 )); then
               docker exec "$vm" sh -ec 'mkdir /tmp/home
                 debugfs -R "rdump /home/srguest /tmp/home" root.img
-                tar -C /tmp/home --exclude=setright --exclude=persistent-timer --exclude=cycle-job --exclude=boot-trial -cf - srguest' \
+                tar -C /tmp/home --exclude=setright --exclude=persistent-timer --exclude=cycle-job --exclude=boot-trial \
+                  --exclude=batch --exclude=power-guest --exclude=power-gate -cf - srguest' \
                 > home.tar && tar -tf home.tar >/dev/null || status=1
             fi
             docker stop -t 2 "$vm" && docker rm "$vm" || status=1

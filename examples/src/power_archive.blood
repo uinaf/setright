@@ -1,0 +1,137 @@
+namespace example
+
+priv fn power_points() -> Vec<str> { ["staged", "catalog", "mkdir", "blobs", "pages"] }
+
+priv fn power_number(raw: str) -> u64 fails { Failed } {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(n) = parsed else { fail Failed { reason: "invalid numeric archive record" } }
+    expect(n > 0 && raw == "$n", "noncanonical archive number")?
+    n
+}
+
+priv fn power_residue(name: str) -> bool {
+    let parts = name.split("-")
+    if parts.len() != 4 || parts[0] != ".manifest.txt.blood" || parts[1] != "tmp" { return false }
+    let pid: Option<u64> = try std.num.parse_u64(parts[2])
+    let seed: Option<u64> = try std.num.parse_u64(parts[3])
+    let .Some(p) = pid else { return false }
+    let .Some(n) = seed else { return false }
+    p > 0 && name == ".manifest.txt.blood-tmp-$p-$n"
+}
+
+@derive(Eq, std.Json)
+priv struct PowerLayout { prefix: u64, staged: str = "" }
+
+priv fn power_boundary(point: str, layout: PowerLayout) -> bool {
+    if point == "staged" { return layout.prefix == 0 && power_residue(layout.staged) }
+    layout.staged.is_empty() && match point {
+        "catalog" => layout.prefix == 1
+        // The journal is free to commit an unflushed mkdir before the cut.
+        "mkdir" => layout.prefix == 1 || layout.prefix == 2
+        "blobs" => layout.prefix == 2
+        "pages" => layout.prefix == 3
+        _ => false
+    }
+}
+
+// Each directory has an exact set of children; there are no empty files.
+priv struct PowerPath { path: str, text: str = "", children: Vec<str> = [] }
+
+priv fn power_paths(layout: PowerLayout) -> Vec<PowerPath> {
+    let items: Vec<PowerPath> = []
+    let slots: Vec<str> = ["catalog", "blobs", "pages"]
+    for host in ["archive", "peer"] {
+        items.push(PowerPath { path: host.clone(), children: slots.clone() })
+        for i in 0u64..slots.len() {
+            let slot = slots[i]
+            let dir = "$host/$slot"
+            let names: Vec<str> = ["desired.json"]
+            if host == "archive" {
+                if i < layout.prefix { names.push(project_target(slot)) }
+                if i == 0 && !layout.staged.is_empty() { names.push(layout.staged.clone()) }
+            }
+            items.push(PowerPath { path: dir.clone(), children: names.clone() })
+            items.push(PowerPath { path: "$dir/desired.json", text: project_desired(slot) })
+            if names.len() == 2 {
+                items.push(PowerPath { path: "$dir/${names[1]}", text: if slot == "blobs" { "" } else { project_text(slot) } })
+            }
+        }
+    }
+    move items
+}
+
+@derive(Eq, std.Json)
+priv struct PowerTree { layout: PowerLayout, rows: Vec<str> = [] }
+
+priv fn power_digest(tree: PowerTree) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.json.encode(tree)))
+}
+
+priv fn power_mark(tree: PowerTree, path: str) -> str fails { Failed } {
+    for row in tree.rows {
+        if row.starts_with("$path ") { return row.clone() }
+    }
+    fail Failed { reason: "missing power trial entry: $path" }
+}
+
+// Publishing a new child may change its parent's times. All other records,
+// including initial declarations, earlier targets and the entire peer, stay put.
+priv fn power_preserved(before: PowerTree, after: PowerTree) fails { Failed } {
+    let paths = power_paths(after.layout)
+    for item in power_paths(before.layout) {
+        let old = power_mark(before, item.path)?
+        let new = power_mark(after, item.path)?
+        let grew = false
+        for next in paths {
+            if next.path == item.path && next.children.len() > item.children.len() { grew = true }
+        }
+        expect(if grew { old.split(":")[0] == new.split(":")[0] } else { old == new },
+            "changed existing archive entry: ${item.path}")?
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PowerRequest { Plan, Stale, Apply, Review }
+
+// Reconstruct the entire batch line from the independently observed prefix.
+// Only a successful plan contributes a caller-supplied fingerprint.
+priv fn power_reply(raw: str, request: PowerRequest, prefix: u64) -> str fails { Failed } {
+    expect(raw.len() <= 8192 && prefix <= 3, "invalid power trial reply size or prefix")?
+    let apply = request == .Apply
+    let reply = PartitionBatch { result: "current", cause: "none", next: "done",
+        completed: if apply { 3 } else { 0 }, steps: [] }
+    let key = ""
+    if request == .Review {
+        reply.result = "refused"
+        reply.cause = "unsafe_state"
+        reply.next = "review"
+        reply.steps.push(PartitionStep { slot: "catalog", target: "", action: "none", phase: "root",
+            result: "refused", cause: "unsafe_state", published: "no", attempted: false })
+    } else {
+        if request == .Stale {
+            reply.result = "refused"
+            reply.cause = "stale_plan"
+            reply.next = "plan"
+        } else if request == .Plan {
+            let parsed: Option<RemoteReply> = try std.json.decode(raw)
+            let .Some(plan) = move parsed else { fail Failed { reason: "invalid archive plan" } }
+            key = project_key(plan.fingerprint, "archive plan")?
+            reply.fingerprint = .Some(key.clone())
+            if prefix < 3 { reply.result = "change_required"; reply.next = "apply" }
+        } else if prefix < 3 { reply.result = "applied" }
+        for slot in ["catalog", "blobs", "pages"] {
+            let current = reply.steps.len() < prefix
+            let step = partition_step(slot, if slot == "blobs" { "create_directory" } else { "create_file" })
+            if current || !apply {
+                step.phase = "approval"
+                step.published = "no"
+                step.result = if current { "current" } else { "change_required" }
+                step.attempted = apply
+                if current { step.action = "none" }
+            }
+            reply.steps.push(move step)
+        }
+    }
+    expect(raw == "${std.json.encode(reply)}\n", "unexpected archive reply: ${reply.result} at prefix $prefix")?
+    move key
+}
