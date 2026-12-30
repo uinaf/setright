@@ -166,9 +166,10 @@ and the target before requesting another plan.
 The [network trial](../examples/src/partition_lab.blood) runs three cases in
 parallel. Each has its own server pinned as `beacon`. The [test runner](../src/partition_gate.blood)
 holds the batch lock after publishing `manifest.txt`. With both processes
-alive, the lab disconnects the server from its only Docker network. It
-checks that the SSH greeting disappears and the writer answers a new
-challenge through Docker. The controller must stop for review within
+alive, a short-lived helper brings down `eth0` in the server's network
+namespace. The port mapping stays in place. The lab checks that the SSH
+greeting disappears, both SSH clients stay alive and the writer answers
+a new challenge through Docker. The controller must stop for review within
 30 seconds, return no approval and remove its SSH clients and socket.
 
 | What happened while disconnected | What the lab checks after reconnecting |
