@@ -1,0 +1,245 @@
+name: Parcel comparison
+on:
+  pull_request:
+    paths: &parcel
+      - .github/workflows/parcel.yml
+      - .github/workspace/Dockerfile
+      - .github/deploy/**
+      - examples/package.blood
+      - examples/src/**/*.blood
+      - reference/ansible/parcel.*
+      - package.blood
+      - src/parcel_judge.blood
+      - src/kiosk_judge.blood
+      - src/cost_policy.blood
+      - src/timing.blood
+  push:
+    branches: [main]
+    paths: *parcel
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        required: true
+        default: parity
+        options: [parity, smoke, full]
+permissions:
+  contents: read
+jobs:
+  parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      MODE: ${{ inputs.mode == 'smoke' && 'smoke' || 'parity' }}
+      SHARD: '0'
+    outputs:
+      archive: ${{ steps.freeze.outputs.archive }}
+      image: ${{ steps.freeze.outputs.image }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - &compiler
+        name: Check the revision and Linux toolchain
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p .lab/compiler
+          curl -fsSL --proto '=https' --retry 2 -o .lab/compiler.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
+          echo 'e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  .lab/compiler.tar.gz' | sha256sum -c -
+          tar xzf .lab/compiler.tar.gz -C .lab/compiler
+      - name: Build the Debian guests and the comparison controller
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+          docker build --target builder -t setright-builder .github/workspace
+          cp -R .github/deploy .lab/deploy
+          cp reference/ansible/parcel.{cfg,ini,yml} .lab/deploy/
+          docker run --rm -i --network none --user "$(id -u):$(id -g)" \
+            --mount "type=bind,src=$PWD,dst=/trial,readonly" \
+            --mount "type=bind,src=$PWD/.lab,dst=/trial/.lab" \
+            setright-builder bash -euo pipefail <<'BUILD'
+          test "$(id -u)" -ne 0
+          mkdir -m 700 "$HOME"
+          blood --version
+          cd examples
+          for entry in deploy_lab deploy_plan deploy_helper deploy_probe deploy_repair_cut pair_agent parcel_phase parcel_study; do
+            blood --db ../.lab/example-store build "$entry.main" -o "../.lab/deploy/${entry//_/-}"
+          done
+          for name in demo queue status parcel; do
+            entry=$name
+            if [[ $name == demo ]]; then entry=service; fi
+            blood --db ../.lab/example-store build "deploy_$entry.main" -o "../.lab/deploy/sr-$name"
+          done
+          BUILD
+          docker build --target comparison -t setright-comparison .lab/deploy
+      - &trial
+        name: Check both deployments and reject a healthy service at the wrong rate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+          mkdir -m 700 "$RUNNER_TEMP/parcel"
+          cd "$RUNNER_TEMP/parcel"
+          vm=$(docker run -d --init --network none --cap-drop ALL --security-opt no-new-privileges \
+            --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" setright-comparison sleep 17400)
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            # docker cp can still read evidence after a controller timeout or exit.
+            docker stop -t 2 "$vm" || status=1
+            copied=1
+            archive="$RUNNER_TEMP/trials.tar"
+            docker cp "$vm:/vm/evidence/trials" - > "$archive" &&
+              zstd -q -T2 "$archive" -o trials.tar.zst &&
+              zstd -qdc trials.tar.zst | cmp - "$archive" &&
+              tar -tf "$archive" > manifest && test -s manifest || copied=0
+            if [[ $MODE != parity ]] && grep -Fxq 'both journeys verified; wrong north installation rejected' controller.log; then
+              rows="shard-$SHARD.jsonl"
+              if [[ $MODE == smoke ]]; then rows=smoke.jsonl; fi
+              docker cp "$vm:/vm/evidence/$rows" - | tar -xOf - > "$rows" &&
+                docker cp "$vm:/vm/evidence/$rows" - | tar -xOf - | cmp - "$rows" || copied=0
+            fi
+            if (( copied == 0 )); then
+              status=1
+              echo 'Could not verify the evidence copy; trying the entire evidence directory'
+              # Preserve partial output without exporting disks or disposable keys.
+              docker cp "$vm:/vm/evidence" - > partial.tar &&
+                tar -tf partial.tar > partial.manifest && test -s partial.manifest ||
+                echo 'Could not recover a complete evidence archive'
+            fi
+            # Even an early exit before evidence creation must remove the container.
+            docker rm -f "$vm" || status=1
+            if remaining=$(docker ps -aq --filter "id=$vm") && [[ -z "$remaining" ]]; then
+              echo 'Comparison controller, guests, disks and disposable keys removed'
+            else
+              echo 'Could not verify comparison container removal'
+              status=1
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          test "$(docker inspect --format '{{len .Mounts}}' "$vm")" = 0
+          test "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$vm")" = none
+          {
+            echo "$GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $MODE $SHARD"
+            uname -srmo
+            lscpu
+            free -h
+            docker inspect --format '{{.Image}}' "$vm"
+            docker exec "$vm" sha256sum root.img kernel initrd parcel-phase parcel-study parcel.{yml,cfg,ini} \
+              deploy-plan deploy-helper pair-agent sr-parcel sr-parcel.service
+            docker exec "$vm" /opt/tools/bin/python --version
+            docker exec "$vm" /opt/tools/bin/pip freeze
+            docker exec "$vm" ssh -V 2>&1
+            docker exec "$vm" qemu-system-x86_64 --version
+          } | tee environment
+          test "$(grep -c '^ansible-core==2\.21\.7$' environment)" = 1
+          timeout -k 5s 270m docker exec "$vm" ./parcel-study "$MODE" "$GITHUB_SHA" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$SHARD" 2>&1 | tee controller.log
+          grep -Fx "setright refused north with south's key" controller.log
+          grep -Fx "ansible refused north with south's key" controller.log
+          grep -Fx 'both journeys verified; wrong north installation rejected' controller.log
+          if [[ $MODE == full ]]; then grep -Fx "shard-$SHARD: 96 verified pairs" controller.log; fi
+          if [[ $MODE == smoke ]]; then grep -Fx 'smoke: 12 verified pairs' controller.log; fi
+      - &evidence
+        name: Preserve observations, including partial runs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: parcel-${{ env.MODE }}-${{ env.SHARD }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parcel/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Read the 12 smoke pairs with the same judge as the full run
+        if: inputs.mode == 'smoke'
+        shell: bash
+        run: |
+          export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
+          blood --db .lab/store build parcel_judge.main -o .lab/parcel-judge
+          mkdir -p .lab/parcel
+          cp "$RUNNER_TEMP/parcel/smoke.jsonl" .lab/parcel/
+          .lab/parcel-judge "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" smoke
+      - name: Freeze the verified image before collecting pairs
+        id: freeze
+        if: inputs.mode == 'full'
+        shell: bash
+        run: |
+          docker save setright-comparison | zstd -q -T2 -o "$RUNNER_TEMP/controller.tar.zst"
+          digest=$(sha256sum "$RUNNER_TEMP/controller.tar.zst")
+          echo "archive=${digest%% *}" >> "$GITHUB_OUTPUT"
+          echo "image=$(docker image inspect --format '{{.Id}}' setright-comparison)" >> "$GITHUB_OUTPUT"
+      - name: Share the image without any runtime keys
+        if: inputs.mode == 'full'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: parcel-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/controller.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  collect:
+    if: inputs.mode == 'full'
+    needs: parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    env:
+      MODE: full
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: parcel-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - name: Require the exact image that passed both deployments
+        shell: bash
+        env:
+          ARCHIVE: ${{ needs.parity.outputs.archive }}
+          IMAGE: ${{ needs.parity.outputs.image }}
+        run: |
+          echo "$ARCHIVE  $RUNNER_TEMP/controller.tar.zst" | sha256sum -c -
+          zstd -qdc "$RUNNER_TEMP/controller.tar.zst" | docker load
+          test "$(docker image inspect --format '{{.Id}}' setright-comparison)" = "$IMAGE"
+      - *trial
+      - *evidence
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: samples-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/parcel/shard-*.jsonl
+          if-no-files-found: error
+          retention-days: 14
+
+  replay:
+    needs: collect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *compiler
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          pattern: samples-${{ github.run_attempt }}-*
+          merge-multiple: true
+          path: .lab/parcel
+      - name: Check 1,440 pairs and replay each phase
+        shell: bash
+        run: |
+          export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
+          blood --db .lab/store build parcel_judge.main -o .lab/parcel-judge
+          .lab/parcel-judge "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | tee .lab/parcel/report.jsonl
+          (cd .lab/parcel && sha256sum -- *.jsonl > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: parcel-report-${{ github.run_attempt }}
+          path: .lab/parcel/
+          if-no-files-found: error
+          retention-days: 14

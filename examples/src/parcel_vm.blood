@@ -1,0 +1,134 @@
+namespace example
+
+// Only the controller's private directory is writable. Never copy an image,
+// a key, or a key-generation transcript into the evidence directory.
+priv fn parcel_command(program: str, args: Vec<str>, limit: u64 = 65536) -> Vec<u8>
+    needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(["HOME=/vm", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = 45_000_000_000
+    let out = std.sys.run_bytes(cmd, limit)?
+    expect(out.spawn is .None && out.status == .Code(0) && !out.timed_out && !out.truncated,
+        "$program failed: ${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr_bytes=${out.stderr.len()}")?
+    move out.stdout
+}
+
+priv fn parcel_key(name: str) -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let _ = parcel_command("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", name.clone()])?
+    let text = std.sys.Fs.read_regular_bounded_nofollow("$name.pub", 4096)?.to_str()?
+    expect(text.starts_with("ssh-ed25519 ") && text.ends_with("\n") && text.lines().len() == 1,
+        "invalid disposable public key")?
+    move text
+}
+
+priv fn parcel_keys() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let client = parcel_key("client")?
+    let bench = parcel_key("bench")?
+    let north = parcel_key("north.key")?
+    let south = parcel_key("south.key")?
+    expect(client != bench && north != south, "duplicate disposable identities")?
+    std.sys.write_text("known_hosts", "[127.0.0.1]:2221 $north[127.0.0.1]:2222 $south")?
+}
+
+priv fn parcel_wrong_pin(admin: bool) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let pins = std.sys.Fs.read_regular_bounded_nofollow("known_hosts", 8192)?.to_str()?
+    let other = std.sys.Fs.read_regular_bounded_nofollow("south.key.pub", 4096)?.to_str()?
+    std.sys.write_text("known_hosts", "[127.0.0.1]:2221 $other")?
+    defer std.sys.write_text("known_hosts", pins)?
+    if admin { return parcel_ansible_pin()? }
+    let reply = pair_ssh("north", "identity") catch {
+        Failed { reason } => {
+            expect(reason == "north SSH host key refused", "unexpected wrong-pin failure: $reason")?
+            return
+        }
+        _ => ?
+    }
+    fail Failed { reason: "wrong pin accepted: ${reply.len()} bytes" }
+}
+
+priv fn parcel_key_script(host: str, admin: bool) -> str {
+    let script = ""
+    for (source, target, mode) in [("$host.key", "host_key", "0600"),
+        ("client.pub", "authorized_keys", "0644"), ("bench.pub", "bench.pub", "0644")] {
+        if target == "bench.pub" && !admin { continue }
+        let path = "/trial/$target"
+        script.push("write $source $path\nset_inode_field $path uid 0\nset_inode_field $path gid 0\n")
+        script.push("set_inode_field $path mode 010$mode\n")
+    }
+    move script
+}
+
+priv fn parcel_image(host: str, admin: bool) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let disk = "$host.img"
+    expect(link_missing(disk)?, "refusing to reuse $disk")?
+    let _ = parcel_command("/usr/bin/cp", ["--sparse=always", "root.img", disk.clone()])?
+    std.sys.write_text("$host.keys", parcel_key_script(host, admin))?
+    let _ = parcel_command("/usr/sbin/debugfs", ["-w", "-f", "$host.keys", disk.clone()])?
+    // debugfs can exit successfully when an individual write failed. Check each
+    // entry, then authenticate the server against the pins made before boot.
+    for (file, mode, source) in [("host_key", "0600", "$host.key"),
+        ("authorized_keys", "0644", "client.pub"), ("bench.pub", "0644", "bench.pub")] {
+        let stat = std.text.from_utf8(parcel_command("/usr/sbin/debugfs", ["-R", "stat /trial/$file", disk.clone()])?)?
+        if file == "bench.pub" && !admin {
+            expect(stat.is_empty(), "unexpected administrator key")?
+            continue
+        }
+        let words: Vec<str> = []
+        for line in stat.lines() {
+            for word in line.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+        }
+        let fields = " ${std.text.join(words, " ")} "
+        expect(fields.contains(" Type: regular Mode: $mode ") && fields.contains(" User: 0 Group: 0 "),
+            "$host invalid $file metadata")?
+        let actual = parcel_command("/usr/sbin/debugfs", ["-R", "cat /trial/$file", disk.clone()], 4096)?
+        let expected = std.sys.Fs.read_regular_bounded_nofollow(source, 4096)?
+        expect(std.text.from_utf8(actual)? == expected.to_str()?, "$host invalid $file contents")?
+    }
+    // Finish copying the disk before a timed guest operation can force writeback.
+    let fd = std.sys.Fs.open(disk, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn parcel_boot(root: str, host: str, port: u64) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/qemu-system-x86_64")
+    let boot = "root=/dev/vda rw console=ttyS0 quiet systemd.show_status=no setright.deploy=disposable"
+    cmd.args = ["-accel", "kvm", "-cpu", "host", "-m", "1536", "-smp", "2", "-display", "none",
+        "-serial", "file:$root/$host.serial", "-monitor", "none", "-no-reboot",
+        "-nic", "user,model=virtio-net-pci,restrict=on,hostfwd=tcp:127.0.0.1:$port-:22",
+        "-kernel", "kernel", "-initrd", "initrd", "-drive", "file=$host.img,format=raw,if=virtio",
+        "-append", "$boot setright.pair=$host systemd.wants=setright-pair.service"]
+    cmd.env = .Some(["HOME=/vm", "PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = 240_000_000_000
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+}
+
+priv fn parcel_ready(mut guest: std.sys.IoChild, path: str) needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 60_000_000_000 {
+        expect(guest.wait_within(100_000_000)? == .None, "guest stopped before readiness: $path")?
+        if !std.sys.Fs.exists(path)? { continue }
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 262144)?
+        if raw.to_str()?.replace("\r", "").lines().contains("SETRIGHT_PAIR_READY") { return }
+    }
+    fail Failed { reason: "guest boot deadline: $path" }
+}
+
+test "the comparison grants a separate disposable key only to the Ansible arm" {
+    let common = parcel_key_script("north", false)
+    assert common.contains("write north.key /trial/host_key\n")
+    assert common.contains("set_inode_field /trial/host_key mode 0100600\n")
+    assert common.contains("write client.pub /trial/authorized_keys\n")
+    assert !common.contains("bench")
+    let admin = parcel_key_script("north", true)
+    assert admin.starts_with(common) && admin.contains("write bench.pub /trial/bench.pub\n")
+    assert !admin.contains("south.key") && !admin.contains("write bench.pub /trial/authorized_keys")
+}

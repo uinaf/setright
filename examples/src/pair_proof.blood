@@ -69,6 +69,39 @@ fn pair_transition(initial: str, published: str, restarted: str) -> bool {
         last.invocation != waiting.invocation && last.pid != waiting.pid
 }
 
+priv fn pair_phase(raw: str, stage: str, expected: ParcelExpected) -> PairWitness fails { Failed } {
+    let .Some(witness) = pair_witness(raw, expected) else { fail Failed { reason: "$stage outcome" } }
+    move witness
+}
+
+// Each vector holds one host's raw witnesses: installed, north revised, repeated.
+// Call after each phase with everything so far. Reasons never include guest bytes.
+fn parcel_outcomes(north: Vec<str>, south: Vec<str>) fails { Failed } {
+    expect(north.len() == south.len() && north.len() >= 1 && north.len() <= 3, "phase evidence incomplete")?
+    let first = pair_phase(north[0], "north install",
+        ParcelExpected { config: "rate=7", served: "cents=21", quote: "cents=35" })?
+    let peer = pair_phase(south[0], "south install",
+        ParcelExpected { config: "rate=7", served: "cents=21", quote: "cents=35" })?
+    expect(first.program.digest == peer.program.digest, "hosts run different programs")?
+    expect(first.unit.digest == peer.unit.digest, "hosts use different units")?
+    if north.len() == 1 { return }
+
+    let last = pair_phase(north[1], "north revision",
+        ParcelExpected { config: "rate=11", served: "cents=33", quote: "cents=55" })?
+    expect(std.json.encode(first.program) == std.json.encode(last.program), "north revision changed program")?
+    expect(std.json.encode(first.unit) == std.json.encode(last.unit), "north revision changed unit")?
+    // A rename over the old settings keeps the device and changes the inode.
+    expect(first.settings.device == last.settings.device &&
+        (first.settings.inode != last.settings.inode ||
+            first.settings.inode_hi != last.settings.inode_hi), "north settings not replaced")?
+    expect(first.invocation != last.invocation && first.pid != last.pid, "north service not restarted")?
+    expect(south[1] == south[0], "north revision changed south")?
+    if north.len() == 2 { return }
+
+    expect(north[2] == north[1], "repeat changed north")?
+    expect(south[2] == south[1], "repeat changed south")?
+}
+
 priv fn pair_file_example(digest: str, mode: u64, len: u64, inode: u64) -> AccountArtifact {
     AccountArtifact { kind: "file", digest: digest.clone(), mode, len, device: 65024, inode,
         inode_hi: 0, nlink: 1, modified_ns: 100, changed_ns: 200 }
@@ -204,5 +237,142 @@ test "pair transition requires literal loaded prices and exact witness framing" 
     for bad in ["", "\n", "[]\n", "null\n", body, " $body\n", "$body\n\n", "$body\r\n", "$body$body\n",
         pair_raw(missing), pair_raw(extra), "$body${std.text.repeat(" ", 4096)}\n"] {
         assert !pair_transition(first, waiting, bad)
+    }
+}
+
+priv fn parcel_verdict(north: Vec<str>, south: Vec<str>) -> str {
+    try { parcel_outcomes(north, south)?; "accepted" } catch { Failed { reason } => reason.clone() }
+}
+
+// South shares the package bytes but has its own inodes and process.
+priv fn parcel_south(step: u64 = 0) -> Vec<str> {
+    let records = pair_records(step)
+    for field in [1u64, 2u64, 3u64] {
+        let moved = records[field].replace("\"inode\":", "\"inode\":9")
+        records[field] = move moved
+    }
+    records[4] = "89abcdef0123456789abcdef01234567\n733"
+    records
+}
+
+priv fn parcel_south_with(field: u64, value: str) -> str {
+    let records = parcel_south()
+    records[field] = value.clone()
+    pair_raw(records)
+}
+
+test "parcel outcomes accept each phase of a north revision and repeat" {
+    let first = pair_raw(pair_records(0))
+    let last = pair_raw(pair_records(2))
+    let peer = pair_raw(parcel_south())
+    assert first != peer
+    assert parcel_verdict([first.clone()], [peer.clone()]) == "accepted"
+    assert parcel_verdict([first.clone(), last.clone()], [peer.clone(), peer.clone()]) == "accepted"
+    assert parcel_verdict([first.clone(), last.clone(), last.clone()],
+        [peer.clone(), peer.clone(), peer.clone()]) == "accepted"
+}
+
+test "parcel outcomes reject a valid deployment of the wrong rate" {
+    let first = pair_raw(pair_records(0))
+    let last = pair_raw(pair_records(2))
+    let peer = pair_raw(parcel_south())
+    // The planted control: a healthy north service at the wrong rate.
+    let healthy = pair_witness(last, ParcelExpected { config: "rate=11", served: "cents=33", quote: "cents=55" })
+    assert !(healthy is .None)
+    assert parcel_verdict([last.clone()], [peer.clone()]) == "north install outcome"
+    assert parcel_verdict([pair_raw(pair_records(1))], [peer.clone()]) == "north install outcome"
+    assert parcel_verdict([first.clone()], [pair_raw(parcel_south(2))]) == "south install outcome"
+    // Later evidence cannot excuse a wrong install.
+    assert parcel_verdict([last.clone(), last.clone(), last.clone()],
+        [peer.clone(), peer.clone(), peer.clone()]) == "north install outcome"
+    // An update that never happened or never restarted leaves the old price.
+    assert parcel_verdict([first.clone(), first.clone()], [peer.clone(), peer.clone()]) == "north revision outcome"
+    assert parcel_verdict([first.clone(), pair_raw(pair_records(1))], [peer.clone(), peer.clone()]) ==
+        "north revision outcome"
+}
+
+test "parcel outcomes require the same program and unit on both hosts" {
+    let first = pair_raw(pair_records(0))
+    let program = parcel_south()[1].replace(std.text.repeat("a", 64), std.text.repeat("c", 64))
+    let unit = parcel_south()[3].replace(std.text.repeat("b", 64), std.text.repeat("c", 64))
+    assert parcel_verdict([first.clone()], [parcel_south_with(1, program)]) == "hosts run different programs"
+    assert parcel_verdict([first.clone()], [parcel_south_with(3, unit)]) == "hosts use different units"
+}
+
+test "parcel outcomes reject any south change during the north revision" {
+    let first = pair_raw(pair_records(0))
+    let last = pair_raw(pair_records(2))
+    let peer = pair_raw(parcel_south())
+    let changed = [pair_raw(parcel_south(2)), parcel_south_with(4, "89abcdef0123456789abcdef01234567\n734"),
+        parcel_south_with(4, "79abcdef0123456789abcdef01234567\n733"), "", "$peer\n"]
+    for bad in changed {
+        assert parcel_verdict([first.clone(), last.clone()], [peer.clone(), bad.clone()]) ==
+            "north revision changed south"
+    }
+    for field in [1u64, 2u64, 3u64] {
+        let touched = parcel_south()[field].replace("\"changed_ns\":200", "\"changed_ns\":201")
+        assert touched != parcel_south()[field]
+        assert parcel_verdict([first.clone(), last.clone()], [peer.clone(), parcel_south_with(field, touched)]) ==
+            "north revision changed south"
+    }
+}
+
+test "parcel outcomes require replaced north settings and a new process" {
+    let first = pair_raw(pair_records(0))
+    let peer = pair_raw(parcel_south())
+    let settings = pair_records(2)[2].clone()
+    for bad in [settings.replace("\"inode\":32", "\"inode\":31"),
+        settings.replace("\"device\":65024", "\"device\":65025")] {
+        assert parcel_verdict([first.clone(), pair_with(2, 2, bad)], [peer.clone(), peer.clone()]) ==
+            "north settings not replaced"
+    }
+    let high = settings.replace("\"inode\":32,\"inode_hi\":0", "\"inode\":31,\"inode_hi\":1")
+    assert high != settings
+    assert parcel_verdict([first.clone(), pair_with(2, 2, high)], [peer.clone(), peer.clone()]) == "accepted"
+    for bad in ["0123456789abcdef0123456789abcdef\n401", "fedcba9876543210fedcba9876543210\n401",
+        "0123456789abcdef0123456789abcdef\n512"] {
+        assert parcel_verdict([first.clone(), pair_with(2, 4, bad)], [peer.clone(), peer.clone()]) ==
+            "north service not restarted"
+    }
+    let program = pair_records(2)[1].replace("\"changed_ns\":200", "\"changed_ns\":201")
+    let unit = pair_records(2)[3].replace("\"changed_ns\":200", "\"changed_ns\":201")
+    assert parcel_verdict([first.clone(), pair_with(2, 1, program)], [peer.clone(), peer.clone()]) ==
+        "north revision changed program"
+    assert parcel_verdict([first.clone(), pair_with(2, 3, unit)], [peer.clone(), peer.clone()]) ==
+        "north revision changed unit"
+}
+
+test "parcel outcomes reject a repeat that rewrites or restarts" {
+    let first = pair_raw(pair_records(0))
+    let last = pair_raw(pair_records(2))
+    let peer = pair_raw(parcel_south())
+    let rewritten = pair_records(2)[2].replace("\"changed_ns\":200", "\"changed_ns\":201")
+    for bad in [pair_with(2, 2, rewritten), pair_with(2, 4, "0123456789abcdef0123456789abcdef\n600"),
+        first.clone(), ""] {
+        assert parcel_verdict([first.clone(), last.clone(), bad.clone()],
+            [peer.clone(), peer.clone(), peer.clone()]) == "repeat changed north"
+    }
+    let touched = parcel_south()[2].replace("\"changed_ns\":200", "\"changed_ns\":201")
+    for bad in [parcel_south_with(2, touched), parcel_south_with(4, "0123456789abcdef0123456789abcdef\n734"), ""] {
+        assert parcel_verdict([first.clone(), last.clone(), last.clone()],
+            [peer.clone(), peer.clone(), bad.clone()]) == "repeat changed south"
+    }
+}
+
+test "parcel outcomes reject missing, extra and malformed evidence" {
+    let first = pair_raw(pair_records(0))
+    let last = pair_raw(pair_records(2))
+    let peer = pair_raw(parcel_south())
+    assert parcel_verdict([], []) == "phase evidence incomplete"
+    assert parcel_verdict([first.clone()], []) == "phase evidence incomplete"
+    assert parcel_verdict([], [peer.clone()]) == "phase evidence incomplete"
+    assert parcel_verdict([first.clone(), last.clone()], [peer.clone()]) == "phase evidence incomplete"
+    assert parcel_verdict([first.clone(), last.clone(), last.clone(), last.clone()],
+        [peer.clone(), peer.clone(), peer.clone(), peer.clone()]) == "phase evidence incomplete"
+    for bad in ["", "\n", "empty\n", std.json.encode(pair_records(0)), "$first$first",
+        pair_raw(pair_records(0).slice(0, 6).clone())] {
+        assert parcel_verdict([bad.clone()], [peer.clone()]) == "north install outcome"
+        assert parcel_verdict([first.clone()], [bad.clone()]) == "south install outcome"
+        assert parcel_verdict([first.clone(), bad.clone()], [peer.clone(), peer.clone()]) == "north revision outcome"
     }
 }
