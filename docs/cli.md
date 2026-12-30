@@ -30,10 +30,13 @@ Version 1 reads the latest declaration on each invocation. A check does not bind
 ```
 
 `observed` describes the initial target: `missing`, `file`, `directory` or `symlink`.
-Check and unchanged apply only read. Apply replaces changed files atomically and verifies
-the result from disk. It leaves directory contents alone. See `.lab/setright resource --help`.
+Check only reads. Apply replaces changed files atomically and verifies the result
+from disk. It leaves matching entries and directory contents alone. For a directory,
+apply also asks the filesystem to sync its parent. See `.lab/setright resource --help`.
 
 After lost output or `incomplete`, run `resource check` again unless `next` says `review`.
+If you need to confirm a directory sync, inspect the latest declaration before
+running `resource apply` again. A check can only tell you what is visible.
 Apply reserves `--plan` and paths starting with `--plan=` to prevent an unapproved write.
 
 ### Private file modes
@@ -92,13 +95,21 @@ nothing. Plan again and get fresh approval before applying. Never fall back to v
 
 Read the single JSON line (8192 bytes maximum). `phase` identifies the last step.
 `published` is `no`, `yes` or `unknown`. Publication alone does not confirm verification.
-After creating a directory, Setright asks the filesystem to sync its parent.
-If that sync fails, `published: yes` means the entry became visible. The result
-is `incomplete`, and the directory may disappear on restart. If the creation
-itself returned an error, `published` is `unknown`.
-After lost output or `incomplete`, plan again unless `next` says `review`. Stop on
-`current` or `review`. Preserve the root for review. Only a successful plan returns a
-fingerprint.
+After lost output or `incomplete`, plan again unless `next` says `review`.
+On `review`, stop and preserve the root. On `current`, no change is needed.
+Only a successful plan returns a fingerprint.
+
+### Confirm a directory after interruption
+
+If `mkdir` succeeds but syncing the parent fails, apply reports `incomplete`
+with `published: yes`. The directory became visible and may disappear on restart.
+If `mkdir` itself returned an error, `published` is `unknown`.
+
+`current` from a plan means the directory matches now. The plan cannot confirm
+an earlier sync. To confirm it, get fresh approval for that plan, even when the
+action is `none`. Apply syncs the parent under lock and checks the directory
+identity again. If the sync still fails, the reply says `incomplete` with
+`phase: verify` and `published: no`. This attempt created nothing.
 
 ### Resource limits
 
