@@ -426,6 +426,18 @@ assumes one writer, a trusted home and locally built archives.
 Never substitute third-party packages. This fixture does not resolve
 dependencies or manage system packages.
 
+The offline [interruption trial](../examples/src/deb_interrupt.blood) limits
+the file size of a single unprivileged `dpkg --unpack` child on Debian 12.
+It requires `SIGXFSZ`, a half-installed update and the first 65,536 bytes of
+an unpublished 131,072-byte file. A separate control installs the same
+archive without the limit. Applying either version, removing the package,
+planning configuration or trying to configure must return `incomplete` and
+preserve the interrupted tree, a separately installed peer and the system
+status file. The partial file has mode `000`. The trial checks its identity,
+size and timestamps on every refusal, then verifies its bytes in a copy from
+the stopped container. Inspect the `unpack-debian12` artifact for the private
+roots and process result. The trial stops for review without attempting repair.
+
 For a single-package installation, the runner writes the approved archive
 bytes to `deb/.install.deb` under the private lock. It verifies the copy and
 checks the source digest again before handing the copy to `dpkg`. A changed
