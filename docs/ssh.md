@@ -36,6 +36,12 @@ and the observations. This exercises one writer on two virtual machines
 on the same runner. It permits mixed prices between waves. It does not
 simulate a network partition, controller death or independent physical hosts.
 
+## Compare the same deployment with Ansible
+
+The [parcel comparison](parcel-comparison.md) installs both guests, revises
+north alone and repeats the group. It checks an independent Ansible playbook
+and the Setright controller against the same prices, processes and files.
+
 ## Container fixtures
 
 Run these commands only inside the disposable CI fixture. Never supply fleet credentials.

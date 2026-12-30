@@ -1,0 +1,211 @@
+namespace example
+
+@derive(Copy, Eq)
+priv enum ParcelMode { Parity, Wrong, Timed, Slow }
+
+priv struct ParcelSide { times: KioskSample, north: str, south: str }
+
+@derive(std.Json)
+priv struct ParcelPair {
+    revision: str, series: str, index: u64, baseline_first: bool
+    baseline: str, candidate: str, left: KioskSample, right: KioskSample
+}
+
+@derive(std.Json)
+priv struct ParcelRow { run: str, shard: u64, pair: ParcelPair, boots: Vec<str> }
+
+priv struct ParcelRun { mode: str, revision: str, run: str, shard: u64 }
+
+priv fn parcel_operation(root: str, tool: str, phase: str, mode: ParcelMode) -> (u64, u64, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command("/vm/parcel-phase")
+    cmd.args = [tool.clone(), phase.clone()]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 61_000_000_000
+    let timed = mode == .Timed || mode == .Slow
+    let start = if timed { std.sys.Clock.now() } else { 0u64 }
+    let delay = plant(mode == .Slow)
+    let out = std.sys.run_bytes(cmd, 131072)?
+    let log = std.text.from_utf8(out.stdout)?
+    std.sys.write_text("$root/$phase.stdout", log)?
+    std.sys.write_text("$root/$phase.stderr", std.text.from_utf8(out.stderr)?)?
+    // The child has already checked the play transcript or every plan/apply reply.
+    expect(out.spawn is .None && out.status == .Code(0) && !out.truncated && !out.timed_out &&
+        (tool == "ansible" || out.stderr.len() == 0) && log.ends_with("$tool $phase verified\n"),
+        "$root/$phase: ${out.status} timeout=${out.timed_out} truncated=${out.truncated}")?
+    let elapsed = if timed { std.sys.Clock.now() - start } else { 0u64 }
+    (elapsed, delay, move log)
+}
+
+priv fn parcel_sequence(root: str, tool: str, mode: ParcelMode, mut north: ParcelGuest, mut south: ParcelGuest)
+    -> KioskSample needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let times = KioskSample { install: 0, update: 0, repeat: 0, install_delay: 0, update_delay: 0, repeat_delay: 0 }
+    let phases: Vec<str> = if mode == .Wrong { ["wrong"] } else { ["install", "update", "repeat"] }
+    for phase in phases {
+        let (elapsed, delay, transcript) = parcel_operation(root, tool, phase, mode)?
+        if tool == "setright" {
+            expect(parcel_schedule(phase, transcript), "$phase: incomplete Setright requests")?
+            parcel_requests(mut north, transcript)
+            parcel_requests(mut south, transcript)
+        }
+        parcel_observe(mut north, phase)?
+        parcel_observe(mut south, phase)?
+        std.sys.write_text("$root/north.expected", north.expected)?
+        std.sys.write_text("$root/south.expected", south.expected)?
+        if mode == .Wrong { parcel_wrong(north.observed, south.observed)? }
+        else { parcel_outcomes(north.observed, south.observed)? }
+        match phase {
+            "install" => { times.install = elapsed; times.install_delay = delay }
+            "update" => { times.update = elapsed; times.update_delay = delay }
+            "repeat" => { times.repeat = elapsed; times.repeat_delay = delay }
+            _ => {}
+        }
+    }
+    times
+}
+
+priv fn parcel_side(label: str, tool: str, mode: ParcelMode) -> ParcelSide
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let root = "evidence/trials/$label"
+    let admin = tool == "ansible"
+    std.sys.Stdio.write_out("$label: $tool\n")?
+    std.sys.Fs.create_dir_mode(root, 448)?
+    parcel_image("north", admin)?
+    parcel_image("south", admin)?
+    errdefer parcel_diagnostics(root)
+    let first = parcel_boot(root, "north", 2221)?
+    defer first.abort()
+    let second = parcel_boot(root, "south", 2222)?
+    defer second.abort()
+    parcel_ready(mut first, "$root/north.serial")?
+    parcel_ready(mut second, "$root/south.serial")?
+    let north = parcel_guest("north")?
+    let south = parcel_guest("south")?
+    expect(north.boot != south.boot, "expected distinct guests")?
+    let times = parcel_sequence(root, tool, mode, mut north, mut south)?
+    parcel_finish(mut north)?
+    parcel_finish(mut south)?
+    expect(first.wait_within(30_000_000_000)? == .Some(.Code(0)), "north shutdown failed")?
+    expect(second.wait_within(30_000_000_000)? == .Some(.Code(0)), "south shutdown failed")?
+    let result = ParcelSide { times, north: north.boot.clone(), south: south.boot.clone() }
+    for guest in [north, south] {
+        std.sys.write_text("$root/${guest.name}.expected", guest.expected)?
+        parcel_disk(root, guest, admin)?
+    }
+    // Retain both disks until the two independent inspections have succeeded.
+    for disk in ["north.img", "south.img"] {
+        std.sys.Fs.remove(disk)?
+        expect(link_missing(disk)?, "$disk still present")?
+    }
+    move result
+}
+
+priv fn parcel_order(series: str, i: u64) -> (str, str, bool) {
+    let baseline = if series.starts_with("setright_") || series == "slow" { "setright" } else { "ansible" }
+    let candidate = if series == "measurement" { "setright" } else { baseline.clone() }
+    (move baseline, move candidate, (i / 8 + i % 8) % 2 == 0)
+}
+
+priv fn parcel_pair(run: ParcelRun, series: str, i: u64) -> ParcelRow
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let (a, b, ab) = parcel_order(series, i)
+    let mode = if series == "slow" { ParcelMode.Slow } else { ParcelMode.Timed }
+    let (left, right) = if ab {
+        let x = parcel_side("$series-$i-baseline", a, .Timed)?
+        (move x, parcel_side("$series-$i-candidate", b, mode)?)
+    } else {
+        let y = parcel_side("$series-$i-candidate", b, mode)?
+        (parcel_side("$series-$i-baseline", a, .Timed)?, move y)
+    }
+    let pair = ParcelPair { revision: run.revision.clone(), series: series.clone(), index: i, baseline_first: ab,
+        baseline: move a, candidate: move b, left: left.times, right: right.times }
+    ParcelRow { run: run.run.clone(), shard: run.shard, pair: move pair,
+        boots: [left.north.clone(), left.south.clone(), right.north.clone(), right.south.clone()] }
+}
+
+priv fn parcel_plan(args: Vec<str>) -> ParcelRun fails { Failed } {
+    expect(args.len() == 4 && (args[0] == "parity" || args[0] == "smoke" || args[0] == "full"),
+        "expected parity|smoke|full REVISION RUN SHARD")?
+    expect(args[1].len() == 40, "expected a 40-digit revision")?
+    for i in 0u64..40 {
+        let c = args[1].byte(i)
+        expect((c >= 48 && c <= 57) || (c >= 97 && c <= 102), "invalid revision")?
+    }
+    let id: Option<u64> = try std.num.parse_u64(args[2])
+    let index: Option<u64> = try std.num.parse_u64(args[3])
+    expect(id is .Some(n) && n > 0 && "$n" == args[2], "invalid run ID")?
+    let .Some(shard) = index else { fail Failed { reason: "invalid shard" } }
+    expect("$shard" == args[3] && shard < 15 && (args[0] == "full" || shard == 0), "invalid shard")?
+    ParcelRun { mode: args[0].clone(), revision: args[1].clone(), run: args[2].clone(), shard }
+}
+
+priv fn parcel_study(run: ParcelRun)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    parcel_controller()?
+    std.sys.Fs.create_dir_mode("evidence", 448)?
+    std.sys.Fs.create_dir_mode("evidence/trials", 448)?
+    parcel_keys()?
+    for tool in ["setright", "ansible"] {
+        let _ = parcel_side("proof-$tool", tool, .Parity)?
+    }
+    let _ = parcel_side("proof-wrong", "ansible", .Wrong)?
+    std.sys.Stdio.write_out("both journeys verified; wrong north installation rejected\n")?
+    if run.mode == "parity" { return }
+    let smoke = run.mode == "smoke"
+    let name = if smoke { "smoke" } else { "shard-${run.shard}" }
+    let file = std.sys.Fs.open("evidence/$name.jsonl", .CreateNew)?
+    defer std.sys.Fs.close(move file)?
+    let count = if smoke { 2u64 } else { 16u64 }
+    for series in ["setright_calibration", "setright_identical", "slow", "rival_calibration", "rival_identical", "measurement"] {
+        for local in 0u64..count {
+            let row = parcel_pair(run, series, run.shard * 16 + local)?
+            std.sys.Fs.write_all(file, "${std.json.encode(row)}\n")?
+            std.sys.Fs.sync(file, .Stable)?
+        }
+    }
+    std.sys.Stdio.write_out("$name: ${count * 6} verified pairs\n")?
+}
+
+pub fn parcel_study.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        try {
+            let run = parcel_plan(std.os.args())?
+            parcel_study(run)?
+        } catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                fail std.sys.IoError { kind, path }
+            }
+            _ => ?
+        }
+    }
+}
+
+test "parcel study preserves alternating pairs within and across batches" {
+    for i in 0u64..240 {
+        let (a, b, ab) = parcel_order("measurement", i)
+        assert a == "ansible" && b == "setright" && ab == (i % 2 == (i / 8) % 2)
+        let (x, y, slow) = parcel_order("slow", i)
+        assert x == "setright" && x == y && slow == ab
+    }
+}
+
+test "smoke cannot produce a full shard and invalid collection names are refused" {
+    let rev = "ab".repeat(20)
+    assert parcel_plan(["full", rev.clone(), "1", "14"])?.shard == 14
+    for mode in ["parity", "smoke"] {
+        assert parcel_plan([mode.clone(), rev.clone(), "1", "0"])?.shard == 0
+        assert (try parcel_plan([mode.clone(), rev.clone(), "1", "1"])) is .Err(_)
+    }
+    for bad in ["-1", "01", "15", "0\n", "../0"] {
+        assert (try parcel_plan(["full", rev.clone(), "1", bad.clone()])) is .Err(_)
+    }
+    assert (try parcel_plan(["full", "main", "1", "0"])) is .Err(_)
+    assert (try parcel_plan(["full", rev.clone(), "0", "0"])) is .Err(_)
+    assert (try parcel_plan([])) is .Err(_)
+}

@@ -1,0 +1,189 @@
+namespace example
+
+priv struct ParcelGuest { name: str, boot: str, expected: str, observed: Vec<str> }
+
+priv fn parcel_call(mut guest: ParcelGuest, request: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let raw = pair_ssh(guest.name, request)?
+    guest.expected.push("${guest.name} ${guest.boot} $request $raw")
+    move raw
+}
+
+priv fn parcel_guest(host: str) -> ParcelGuest needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let raw = pair_ssh(host, "identity")?
+    let .Some(id) = pair_boot(raw, host) else { fail Failed { reason: "$host boot identity" } }
+    let guest = ParcelGuest { name: host.clone(), boot: id.clone(),
+        expected: "$host $id identity $raw", observed: [] }
+    expect(parcel_call(mut guest, "empty")? == "empty\n", "expected empty $host")?
+    move guest
+}
+
+// Unchanged witnesses alone cannot distinguish a repeat from a skipped command.
+priv fn parcel_schedule(phase: str, transcript: str) -> bool {
+    let requests: Vec<str> = []
+    let lines = transcript.lines()
+    if lines.is_empty() || lines[lines.len() - 1] != "setright $phase verified" { return false }
+    for i in 0u64..(lines.len() - 1) {
+        let fields = lines[i].split(" ")
+        if fields.len() != 4 && fields.len() != 5 { return false }
+        let request = "${fields[0]} ${fields[1]} ${fields[2]}"
+        if fields.len() == 5 {
+            if !display_hex(fields[3]) { return false }
+            requests.push("$request apply")
+        } else { requests.push(move request) }
+    }
+    match phase {
+        "install" => requests == ["north publish rate=7", "north publish rate=7 apply",
+            "north activate rate=7", "north activate rate=7 apply",
+            "south publish rate=7", "south publish rate=7 apply",
+            "south activate rate=7", "south activate rate=7 apply"]
+        "update" => requests == ["north publish rate=11", "north publish rate=11 apply",
+            "north activate rate=11", "north activate rate=11 apply"]
+        "repeat" => requests == ["north publish rate=11", "north activate rate=11",
+            "south publish rate=7", "south activate rate=7"]
+        _ => false
+    }
+}
+
+// Ansible uses a separate account. Only the operator requests go into pair.log.
+priv fn parcel_requests(mut guest: ParcelGuest, transcript: str) {
+    for line in transcript.lines() {
+        let rest: Option<str> = try std.text.strip_prefix(line, "${guest.name} ")
+        if rest is .Some(body) { guest.expected.push("${guest.name} ${guest.boot} $body\n") }
+    }
+}
+
+priv fn parcel_observe(mut guest: ParcelGuest, phase: str) needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let request = if guest.name == "south" || phase == "install" { "witness 7 7" } else { "witness 11 11" }
+    let raw = parcel_call(mut guest, request)?
+    guest.observed.push(move raw)
+}
+
+priv fn parcel_wrong(north: Vec<str>, south: Vec<str>) fails { Failed } {
+    expect(north.len() == 1 && south.len() == 1, "missing control installation")?
+    let _ = pair_phase(north[0], "planted north",
+        ParcelExpected { config: "rate=11", served: "cents=33", quote: "cents=55" })?
+    let _ = pair_phase(south[0], "control south",
+        ParcelExpected { config: "rate=7", served: "cents=21", quote: "cents=35" })?
+    let .Err(e) = try parcel_outcomes(north, south) else { fail Failed { reason: "accepted wrong price" } }
+    expect(e.reason == "north install outcome", "unexpected control refusal")?
+}
+
+priv fn parcel_finish(mut guest: ParcelGuest) needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(parcel_call(mut guest, "identity")? == "${guest.name} ${guest.boot}\n", "guest changed")?
+    expect(parcel_call(mut guest, "finish")? == "finished\n", "shutdown was not scheduled")?
+}
+
+priv fn parcel_disk_text(host: str, path: str, output: str) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let data = parcel_command("/usr/sbin/debugfs", ["-R", "cat $path", "$host.img"], 1_048_576)?
+    let text = std.text.from_utf8(data)?
+    std.sys.write_text(output, text)?
+    move text
+}
+
+// Called only after reaping both QEMU processes. Logs from an unclean shutdown
+// help diagnose failures but never count as observations for a timed pair.
+priv fn parcel_diagnostics(root: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    for host in ["north", "south"] {
+        for name in ["pair", "sshd"] {
+            let log: Option<str> = try parcel_disk_text(host, "/trial/$name.log", "$root/$host.$name.failed")
+            if log is .None { std.sys.Stdio.eprintln("could not recover $host $name log") }
+        }
+    }
+}
+
+priv fn parcel_logins(text: str, admin: bool, requests: u64) -> bool {
+    let operators = 0u64
+    let admins = 0u64
+    for line in text.lines() {
+        if line.contains("Accepted publickey for sroperator from ") { operators += 1 }
+        if line.contains("Accepted publickey for srbench from ") { admins += 1 }
+    }
+    operators == requests && requests > 0 && (admins > 0) == admin
+}
+
+priv fn parcel_installed(text: str) -> bool {
+    let count = 0u64
+    for line in text.lines() {
+        if line.contains(" status installed sr-parcel:") {
+            if !line.ends_with(" status installed sr-parcel:amd64 1") { return false }
+            count += 1
+        }
+    }
+    count == 1
+}
+
+// Read the powered-off disk from the controller. The executable and unit
+// references come directly from the build context, outside the guest.
+priv fn parcel_disk(root: str, guest: ParcelGuest, admin: bool)
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let host = guest.name
+    let prefix = "$root/$host"
+    let fsck = parcel_command("/usr/sbin/e2fsck", ["-fn", "$host.img"])?
+    std.sys.write_text("$prefix.fsck", std.text.from_utf8(fsck)?)?
+    let agent = parcel_disk_text(host, "/trial/pair.log", "$prefix.log")?
+    let sshd = parcel_disk_text(host, "/trial/sshd.log", "$prefix.sshd")?
+    let dpkg = parcel_disk_text(host, "/var/log/dpkg.log", "$prefix.dpkg")?
+    let unit = parcel_disk_text(host, "/etc/systemd/system/sr-parcel.service", "$prefix.service")?
+    let config = parcel_disk_text(host, "/etc/sr-parcel/settings.ini", "$prefix.ini")?
+    let binary = parcel_command("/usr/sbin/debugfs", ["-R", "cat /usr/bin/sr-parcel", "$host.img"], 16777216)?
+    let digest = std.enc.hex_str(std.crypto.sha256(binary))
+    std.sys.write_text("$prefix.sha256", "$digest  sr-parcel\n")?
+    expect(agent == guest.expected, "$prefix: operator transcript differs from disk")?
+    expect(parcel_logins(sshd, admin, agent.lines().len()), "$prefix: unexpected SSH logins")?
+    expect(parcel_installed(dpkg), "$prefix: expected one installation")?
+    expect(unit == std.sys.Fs.read_regular_bounded_nofollow("sr-parcel.service", 4096)?.to_str()?,
+        "$prefix: unit differs from build")?
+    expect(config == (if host == "north" { "rate=11\n" } else { "rate=7\n" }), "$prefix: wrong final settings")?
+    let built = std.sys.Fs.read_regular_bounded_nofollow("sr-parcel", 16777216)?
+    expect(digest == std.enc.hex_str(std.crypto.sha256(built.view_of())), "$prefix: program differs from build")?
+}
+
+test "the planted failure is a complete successful deployment of the wrong price" {
+    let first = pair_raw(pair_records(0))
+    let last = pair_raw(pair_records(2))
+    parcel_wrong([last.clone()], [first.clone()])?
+    assert (try parcel_wrong([first.clone()], [first.clone()])) is .Err(_)
+    assert (try parcel_wrong(["broken"], [first.clone()])) is .Err(_)
+    assert (try parcel_wrong([last.clone()], [last.clone()])) is .Err(_)
+}
+
+test "the controller joins each host's own requests to the expected boot" {
+    let guest = ParcelGuest { name: "north", boot: "id", expected: "before\n", observed: [] }
+    parcel_requests(mut guest, "north publish rate=7 plan\nsouth publish rate=7 plan\nnorth activate rate=7 start\n")
+    assert guest.expected == "before\nnorth id publish rate=7 plan\nnorth id activate rate=7 start\n"
+}
+
+test "a skipped or misdirected current check is not an unchanged group repeat" {
+    let north = "north publish rate=11 {}\nnorth activate rate=11 {}\n"
+    let south = "south publish rate=7 {}\nsouth activate rate=7 {}\n"
+    let done = "setright repeat verified\n"
+    assert parcel_schedule("repeat", "$north$south$done")
+    assert !parcel_schedule("repeat", done)
+    assert !parcel_schedule("repeat", "$north$done")
+    assert !parcel_schedule("repeat", "$south$north$done")
+    assert !parcel_schedule("repeat", "$north${south.replace("=7", "=11")}$done")
+    let key = "f".repeat(64)
+    let update = "north publish rate=11 {}\nnorth publish rate=11 $key {}\n"
+    let proof = "$update${update.replace("publish", "activate")}setright update verified\n"
+    assert parcel_schedule("update", proof)
+    assert !parcel_schedule("update", proof.replace(key, "invalid"))
+    assert !parcel_schedule("update", proof.replace("north", "south"))
+}
+
+test "the disk must show one package installation and the expected accounts" {
+    let installed = "2026-01-01 12:00:00 status installed sr-parcel:amd64 1\n"
+    assert parcel_installed(installed)
+    assert !parcel_installed("$installed$installed")
+    assert !parcel_installed(installed.replace("amd64 1", "amd64 10"))
+    assert !parcel_installed("")
+    let client = "Accepted publickey for sroperator from 10.0.2.2\n"
+    let admin = "Accepted publickey for srbench from 10.0.2.2\n"
+    assert parcel_logins(client, false, 1) && parcel_logins("$client$admin", true, 1)
+    assert !parcel_logins(client, true, 1) && !parcel_logins("$client$admin", false, 1)
+    assert !parcel_logins("$client$client", false, 1)
+}

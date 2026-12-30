@@ -103,6 +103,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && useradd --create-home --uid 1505 --user-group --shell /bin/sh --password '*' srbench \
     && chmod 700 /home/srbench \
     && printf '\nInclude /etc/ssh/setright-comparison.conf\n' >> /etc/ssh/setright-pair.conf \
+    && : > /var/log/dpkg.log \
     && : > /etc/machine-id
 COPY --chown=0:0 --chmod=0644 comparison-sshd_config /etc/ssh/setright-comparison.conf
 COPY --chown=0:0 --chmod=0440 comparison-sudoers /etc/sudoers.d/setright-comparison
