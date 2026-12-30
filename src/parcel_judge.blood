@@ -1,0 +1,277 @@
+namespace lab
+
+// `boots` holds baseline north, baseline south, candidate north and candidate south, whichever side opened.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ParcelRow { run: str, attempt: u64, shard: u64, pair: KioskPair, boots: Vec<str> }
+
+priv fn parcel_run(run: str) fails { Rejected } {
+    let parsed: Option<u64> = try std.num.parse_u64(run)
+    require(parsed is .Some(id) && id > 0 && "$id" == run, "invalid run ID")?
+}
+
+priv fn parcel_boot(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0u64..36 {
+        let c = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45u8 { return false }
+        } else if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) {
+            return false
+        }
+    }
+    // Linux generates an RFC 4122 version 4 boot ID.
+    let variant = id.byte(19)
+    id.byte(14) == 52u8 && (variant == 56u8 || variant == 57u8 || variant == 97u8 || variant == 98u8)
+}
+
+priv fn parcel_row(line: str, run: str, attempt: u64, name: str, i: u64) -> ParcelRow fails { Rejected } {
+    let decoded: Option<ParcelRow> = try std.json.decode(line)
+    let .Some(row) = move decoded else { fail Rejected { reason: "$name[$i]: malformed JSON row" } }
+    require(std.json.encode(row) == line, "$name[$i]: noncanonical JSON row")?
+    require(row.run == run && row.shard == i / 16, "$name[$i]: unexpected run or shard")?
+    require(row.attempt == attempt && attempt > 0, "$name[$i]: unexpected run attempt")?
+    require(row.pair.series == name && row.pair.index == i, "$name[$i]: misplaced pair")?
+    require(row.boots.len() == 4, "$name[$i]: expected four boot IDs")?
+    for id in row.boots { require(parcel_boot(id), "$name[$i]: invalid boot ID")? }
+    move row
+}
+
+priv fn parcel_unique(move boots: Vec<str>) fails { Rejected } {
+    boots.sort()
+    for i in 1u64..boots.len() { require(boots[i] != boots[i - 1], "reused boot ID: ${boots[i]}")? }
+}
+
+// Exercise the actual collector/reader boundary before scheduling a full run.
+// A smoke file has no batches, so it can never reach the timing judge.
+priv fn parcel_smoke(text: str, revision: str, run: str, attempt: u64) fails { Rejected } {
+    kiosk_revision(revision)?
+    parcel_run(run)?
+    let lines = text.split("\n")
+    require(lines.len() == 13 && lines[12] == "", "expected 12 newline-terminated smoke pairs")?
+    let boots: Vec<str> = []
+    for name in paired_series() {
+        for i in 0u64..2 {
+            let row = parcel_row(lines[boots.len() / 4], run, attempt, name, i)?
+            paired_check(row.pair, revision, name, i)?
+            for id in row.boots { boots.push(id.clone()) }
+        }
+    }
+    parcel_unique(move boots)?
+}
+
+priv fn parcel_evidence(shards: Vec<str>, revision: str, run: str, attempt: u64) -> Vec<KioskReport> fails { Rejected } {
+    kiosk_revision(revision)?
+    parcel_run(run)?
+    require(shards.len() == 15, "expected 15 shards")?
+    let lines: Vec<str> = []
+    for shard in 0u64..15 {
+        let rows = std.text.split(shards[shard], "\n")
+        require(rows.len() == 97 && rows[96] == "", "shard-$shard: expected 96 newline-terminated pairs")?
+        for i in 0u64..96 { lines.push(rows[i].clone()) }
+    }
+    let pairs: Vec<KioskPair> = []
+    let boots: Vec<str> = []
+    for name in paired_series() {
+        let offset = pairs.len() / 240 * 16
+        for i in 0u64..240 {
+            let row = parcel_row(lines[i / 16 * 96 + offset + i % 16], run, attempt, name, i)?
+            for id in row.boots { boots.push(id.clone()) }
+            pairs.push(move row.pair)
+        }
+    }
+    parcel_unique(move boots)?
+    paired_reports(pairs, revision)?
+}
+
+priv fn parcel_read(path: str) -> str needs { std.sys.Fs, std.os.Libc } fails { Rejected } {
+    let bytes = read_input(path, 131_072) catch {
+        Rejected { reason } => fail Rejected { reason: "$path: $reason" }
+        std.sys.IoError { kind, .. } => fail Rejected { reason: "$path: $kind" }
+        std.os.Errno { code } => fail Rejected { reason: "$path: errno $code" }
+    }
+    let text = std.text.from_utf8(bytes) catch { _ => fail Rejected { reason: "$path: invalid UTF-8" } }
+    move text
+}
+
+priv fn parcel_replay(args: Vec<str>) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio }
+    fails { std.sys.IoError, Rejected } {
+    require(args.len() == 3 || (args.len() == 4 && args[3] == "smoke"), "parcel_judge REVISION RUN ATTEMPT [smoke]")?
+    let parsed: Option<u64> = try std.num.parse_u64(args[2])
+    let .Some(attempt) = parsed else { fail Rejected { reason: "invalid run attempt" } }
+    require(attempt > 0 && "$attempt" == args[2], "invalid run attempt")?
+    if args.len() == 4 {
+        parcel_smoke(parcel_read(".lab/parcel/smoke.jsonl")?, args[0], args[1], attempt)?
+        std.sys.Stdio.write_out("12 smoke pairs and 48 boot IDs verified; no verdict\n")?
+        return
+    }
+    let files = 0u64
+    for entry in std.sys.Fs.list(".lab/parcel")? {
+        if entry.name.starts_with("shard-") && entry.name.ends_with(".jsonl") { files += 1 }
+    }
+    require(files == 15, "expected 15 shard files, found $files")?
+    let shards: Vec<str> = []
+    for shard in 0u64..15 { shards.push(parcel_read(".lab/parcel/shard-$shard.jsonl")?) }
+    let reports = parcel_evidence(shards, args[0], args[1], attempt)?
+    for report in reports { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? }
+}
+
+pub fn parcel_judge.main() fails { std.sys.IoError, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        parcel_replay(std.os.args()) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason: reason.clone() } }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                fail std.sys.IoError { kind, path }
+            }
+        }
+    }
+}
+
+priv fn parcel_fixture(revision: str, run: str) -> Vec<str> fails { std.json.Bad } {
+    let source = kiosk_fixture(revision)
+    let lines: Vec<str> = []
+    for shard in 0u64..15 {
+        for series in 0u64..6 {
+            for local in 0u64..16 {
+                let pair: KioskPair = std.json.decode(source[series * 240 + shard * 16 + local])?
+                let n = 100_000_000_000 + lines.len() * 4
+                let boots: Vec<str> = []
+                for host in 0u64..4 { boots.push("00000000-0000-4000-8000-${n + host}") }
+                lines.push(std.json.encode(ParcelRow { run: run.clone(), attempt: 1, shard, pair: move pair, boots: move boots }))
+            }
+        }
+    }
+    move lines
+}
+
+priv fn parcel_shards(lines: Vec<str>) -> Vec<str> {
+    let shards: Vec<str> = []
+    for shard in 0u64..15 {
+        let text = ""
+        for i in 0u64..96 { text.push("${lines[shard * 96 + i]}\n") }
+        shards.push(move text)
+    }
+    move shards
+}
+
+priv fn parcel_refusal(shards: Vec<str>, revision: str, run: str) -> str {
+    let .Err(e) = try parcel_evidence(shards, revision, run, 1) else { return "accepted" }
+    e.reason.clone()
+}
+
+test "parcel replay joins shards in order and keeps the kiosk gates" {
+    let rev = "0123456789abcdef0123456789abcdef01234567"
+    let lines = parcel_fixture(rev, "12345678901")?
+    let last: ParcelRow = std.json.decode(lines[1439])?
+    assert last.shard == 14 && last.pair.series == "measurement" && last.pair.index == 239
+    last.pair.right.install = 19_000_000
+    lines[1439] = std.json.encode(last)
+    let reports = parcel_evidence(parcel_shards(lines), rev, "12345678901", 1)?
+    assert reports.len() == 3
+    assert reports[0].phase == "install" && reports[0].verdict == "ansible slower"
+    assert reports[0].series[5].raw_candidate_ns.high == 19_000_000
+    assert reports[1].phase == "update" && reports[1].verdict == "inconclusive"
+    assert reports[1].failed_controls == ["slow: missed 4 ms slowdown"]
+    assert reports[2].phase == "repeat" && reports[2].verdict == "setright slower"
+}
+
+test "parcel replay rejects missing, extra and unterminated rows" {
+    let rev = "0123456789abcdef0123456789abcdef01234567"
+    let good = parcel_shards(parcel_fixture(rev, "7")?)
+    let expected = "shard-14: expected 96 newline-terminated pairs"
+    let shards = good.clone()
+    shards[14] = "${good[14]}extra\n"
+    assert parcel_refusal(shards, rev, "7") == expected
+    shards[14] = "${good[14]}extra"
+    assert parcel_refusal(shards, rev, "7") == expected
+    shards[14] = "${good[14]}\n"
+    assert parcel_refusal(shards, rev, "7") == expected
+    let rows = std.text.split(good[14], "\n")
+    let short = ""
+    for i in 0u64..95 { short.push("${rows[i]}\n") }
+    shards[14] = short.clone()
+    assert parcel_refusal(shards, rev, "7") == expected
+    shards[14] = "$short${rows[95]}"
+    assert parcel_refusal(shards, rev, "7") == expected
+    let few: Vec<str> = []
+    for i in 0u64..14 { few.push(good[i].clone()) }
+    assert parcel_refusal(few, rev, "7") == "expected 15 shards"
+    shards[14] = good[0].clone()
+    assert parcel_refusal(shards, rev, "7") == "setright_calibration[224]: unexpected run or shard"
+}
+
+test "parcel replay rejects malformed, duplicate, misplaced and cross-run rows" {
+    let rev = "0123456789abcdef0123456789abcdef01234567"
+    let lines = parcel_fixture(rev, "7")?
+    let first = lines[0].clone()
+    for line in ["{", first.replace("{\"run\"", "{\"extra\":0,\"run\"")] {
+        lines[0] = line.clone()
+        assert parcel_refusal(parcel_shards(lines), rev, "7") == "setright_calibration[0]: malformed JSON row"
+    }
+    for line in [first.replace("\"shard\":0", "\"shard\": 0"),
+        first.replace("\"run\":\"7\",\"attempt\":1", "\"attempt\":1,\"run\":\"7\"")] {
+        lines[0] = line.clone()
+        assert parcel_refusal(parcel_shards(lines), rev, "7") == "setright_calibration[0]: noncanonical JSON row"
+    }
+    lines[0] = lines[1].clone()
+    assert parcel_refusal(parcel_shards(lines), rev, "7") == "setright_calibration[0]: misplaced pair"
+    lines[0] = first.replace("\"attempt\":1", "\"attempt\":2")
+    assert parcel_refusal(parcel_shards(lines), rev, "7") == "setright_calibration[0]: unexpected run attempt"
+    lines[0] = first.clone()
+    lines[1] = first.clone()
+    assert parcel_refusal(parcel_shards(lines), rev, "7") == "setright_calibration[1]: misplaced pair"
+    let fresh = parcel_shards(parcel_fixture(rev, "7")?)
+    assert parcel_refusal(fresh, rev, "8") == "setright_calibration[0]: unexpected run or shard"
+    let other = "1123456789abcdef0123456789abcdef01234567"
+    assert parcel_refusal(fresh, other, "7") == "setright_calibration[0]: unexpected pair"
+    assert parcel_refusal(fresh, "main", "7") == "expected 40 hex digits"
+    for run in ["", "0", "07", "+7", "-7", "7\n", "7a", "18446744073709551616"] {
+        assert parcel_refusal(fresh, rev, run) == "invalid run ID"
+    }
+}
+
+test "parcel smoke reads all series, rejects mixed attempts and cannot replace a full shard" {
+    let rev = "0123456789abcdef0123456789abcdef01234567"
+    let lines = parcel_fixture(rev, "9")?
+    let text = ""
+    for series in 0u64..6 {
+        text.push("${lines[series * 16]}\n${lines[series * 16 + 1]}\n")
+    }
+    parcel_smoke(text, rev, "9", 1)?
+    assert (try parcel_smoke(text, rev, "9", 2)) is .Err(_)
+    assert (try parcel_smoke(text.replace("measurement", "slow"), rev, "9", 1)) is .Err(_)
+    assert (try parcel_smoke("$text\n", rev, "9", 1)) is .Err(_)
+    let shards = parcel_shards(lines)
+    shards[0] = text.clone()
+    assert parcel_refusal(shards, rev, "9") == "shard-0: expected 96 newline-terminated pairs"
+    shards[0] = parcel_shards(lines)[0].replace("\"attempt\":1", "\"attempt\":2")
+    assert parcel_refusal(shards, rev, "9") == "setright_calibration[0]: unexpected run attempt"
+}
+
+test "parcel replay rejects invalid boot IDs and reuse within or across shards" {
+    let rev = "0123456789abcdef0123456789abcdef01234567"
+    let lines = parcel_fixture(rev, "7")?
+    let first: ParcelRow = std.json.decode(lines[0])?
+    let last: ParcelRow = std.json.decode(lines[1439])?
+    let original = last.boots.clone()
+    let reused = "reused boot ID: ${first.boots[0]}"
+    last.boots = [original[0].clone(), original[1].clone(), original[2].clone(), first.boots[0].clone()]
+    lines[1439] = std.json.encode(last)
+    assert parcel_refusal(parcel_shards(lines), rev, "7") == reused
+    last.boots = [original[0].clone(), original[1].clone(), original[2].clone(), original[0].clone()]
+    lines[1439] = std.json.encode(last)
+    assert parcel_refusal(parcel_shards(lines), rev, "7") == "reused boot ID: ${original[0]}"
+    last.boots = [original[0].clone(), original[1].clone(), original[2].clone()]
+    lines[1439] = std.json.encode(last)
+    assert parcel_refusal(parcel_shards(lines), rev, "7") == "measurement[239]: expected four boot IDs"
+    last.boots = [original[0].clone(), original[1].clone(), original[2].clone(), "unknown"]
+    lines[1439] = std.json.encode(last)
+    assert parcel_refusal(parcel_shards(lines), rev, "7") == "measurement[239]: invalid boot ID"
+    assert parcel_boot("12345678-1234-4abc-8def-123456789abc")
+    for id in ["12345678-1234-4ABC-8def-123456789abc", "12345678-1234-1abc-8def-123456789abc",
+        "12345678-1234-4abc-cdef-123456789abc", "12345678_1234-4abc-8def-123456789abc",
+        "12345678-1234-4abc-8def-123456789abc\n"] {
+        assert !parcel_boot(id)
+    }
+}
