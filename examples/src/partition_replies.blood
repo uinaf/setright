@@ -1,0 +1,151 @@
+namespace example
+
+// The step and batch fields follow the product's reply order. Comparing whole
+// encoded lines leaves no field, extra key or trailing byte unchecked.
+@derive(std.Json)
+priv struct PartitionStep {
+    slot: str, target: str, action: str, phase: str, result: str, cause: str, published: str, attempted: bool
+}
+
+@derive(std.Json)
+priv struct PartitionBatch {
+    version: u64 = 1, result: str, cause: str, next: str, fingerprint: Option<str> = .None,
+    completed: u64, steps: Vec<PartitionStep>, help: str = ""
+}
+
+priv fn partition_fleet(result: str, cause: str, next: str, attempted: bool) -> str {
+    let reply = RemoteRolloutReply {
+        version: 1, result: result.clone(), cause: cause.clone(), next: next.clone(), fingerprint: .None, completed: 0,
+        hosts: [RemoteHostReply { name: "beacon", attempted, result: result.clone(), cause: cause.clone() }]
+    }
+    "${std.json.encode(reply)}\n"
+}
+
+priv fn partition_step(slot: str, action: str) -> PartitionStep {
+    PartitionStep { slot: slot.clone(), target: project_target(slot), action: action.clone(), phase: "verify",
+        result: "applied", cause: "none", published: "yes", attempted: true }
+}
+
+// The apply was sent and its reply lost. The controller cannot know what reached disk.
+fn partition_interrupted(raw: str) -> bool {
+    raw == partition_fleet("incomplete", "transport", "review", true)
+}
+
+// A new plan and an apply with the old approval both stop at the preview.
+// The host entry shows that the remote writer refused. A busy local controller lists no hosts.
+fn partition_busy(raw: str) -> bool {
+    raw == partition_fleet("refused", "busy", "plan", false)
+}
+
+// Judge the runner's own record, which never crossed the lost connection.
+fn partition_outcome(raw: str, partial: bool) -> bool {
+    let reply = PartitionBatch { result: "applied", cause: "none", next: "done", completed: 3,
+        steps: [partition_step("catalog", "create_file"), partition_step("blobs", "create_directory"),
+            partition_step("pages", "create_file")] }
+    if partial {
+        reply.result = "incomplete"
+        reply.cause = "io_error"
+        reply.next = "plan"
+        reply.completed = 1
+        reply.steps[1].phase = "publish"
+        reply.steps[1].result = "incomplete"
+        reply.steps[1].cause = "io_error"
+        reply.steps[1].published = "unknown"
+        reply.steps[2].phase = "approval"
+        reply.steps[2].result = "change_required"
+        reply.steps[2].published = "no"
+        reply.steps[2].attempted = false
+    }
+    raw == "${std.json.encode(reply)}\n"
+}
+
+// Each lie edits a literal reply. An edit that changes nothing is a broken test.
+priv fn partition_lies(raw: str, edits: Vec<(str, str)>) -> Vec<str> fails { Failed } {
+    let key = "0123456789abcdef".repeat(4)
+    let lies: Vec<str> = ["", "\n", "null\n", raw.trim().clone(), "$raw\n", "$raw$raw", " $raw", raw.replace("\n", "\r\n"),
+        raw.replace(":", ": "), raw.replace("\"version\":1", "\"version\":2"), raw.replace("{\"version\":1,", "{"),
+        raw.replace("{\"version\":1,", "{\"version\":1,\"version\":1,"),
+        raw.replace("\"fingerprint\":null", "\"fingerprint\":\"$key\""), raw.replace("\"fingerprint\":null,", ""),
+        raw.replace("}\n", ",\"note\":\"${"x".repeat(8192)}\"}\n")]
+    for edit in edits {
+        let (old, new) = edit
+        lies.push(raw.replace(old, new))
+    }
+    for lie in lies { expect(lie != raw, "a planted lie left the reply unchanged")? }
+    move lies
+}
+
+test "a lost apply reply stays uncertain and names only the attempted host" {
+    let raw = r#"{"version":1,"result":"incomplete","cause":"transport","next":"review","fingerprint":null,"completed":0,"hosts":[{"name":"beacon","attempted":true,"result":"incomplete","cause":"transport"}],"stopped_batch":null}"#
+    raw.push("\n")
+    assert partition_interrupted(raw) && !partition_busy(raw)
+    assert !partition_outcome(raw, false) && !partition_outcome(raw, true)
+    for lie in partition_lies(raw, [
+        ("1,\"result\":\"incomplete\"", "1,\"result\":\"applied\""), ("1,\"result\":\"incomplete\"", "1,\"result\":\"refused\""),
+        ("\"transport\",\"next\"", "\"none\",\"next\""), ("\"transport\"", "\"cleanup\""), ("\"transport\"", "\"host_key\""),
+        ("\"review\"", "\"plan\""), ("\"review\"", "\"done\""), ("\"completed\":0", "\"completed\":1"),
+        ("beacon", "atlas"), ("\"attempted\":true", "\"attempted\":false"),
+        ("true,\"result\":\"incomplete\"", "true,\"result\":\"applied\""), ("\"transport\"}", "\"none\"}"),
+        ("}],", "},{\"name\":\"atlas\",\"attempted\":false,\"result\":\"change_required\",\"cause\":\"none\"}],"),
+        ("{\"name\":\"beacon\",\"attempted\":true,\"result\":\"incomplete\",\"cause\":\"transport\"}", ""),
+        ("\"transport\"}", "\"transport\",\"audit\":{\"declaration\":\"current\",\"resources\":\"current\"}}"),
+        ("\"transport\"}", "\"transport\",\"facts\":{\"system\":\"Linux\",\"architecture\":\"x86_64\"}}"),
+        ("\"stopped_batch\":null", "\"stopped_batch\":{\"version\":1,\"result\":\"applied\",\"cause\":\"none\",\"next\":\"done\",\"fingerprint\":null,\"completed\":3,\"steps\":[],\"help\":\"\"}"),
+        ("null}", "null,\"stopped_revision\":null}"), ("null}", "null,\"help\":\"retry\"}")
+    ])? { assert !partition_interrupted(lie) }
+}
+
+test "a busy writer refuses at the preview without an approval or attempt" {
+    let raw = r#"{"version":1,"result":"refused","cause":"busy","next":"plan","fingerprint":null,"completed":0,"hosts":[{"name":"beacon","attempted":false,"result":"refused","cause":"busy"}],"stopped_batch":null}"#
+    raw.push("\n")
+    assert partition_busy(raw) && !partition_interrupted(raw)
+    assert !partition_outcome(raw, false) && !partition_outcome(raw, true)
+    // With no host entry, the local controller was busy and never asked the remote writer.
+    for lie in partition_lies(raw, [
+        ("{\"name\":\"beacon\",\"attempted\":false,\"result\":\"refused\",\"cause\":\"busy\"}", ""),
+        ("\"attempted\":false", "\"attempted\":true"), ("\"completed\":0", "\"completed\":1"),
+        ("\"refused\"", "\"incomplete\""), ("1,\"result\":\"refused\"", "1,\"result\":\"change_required\""),
+        ("\"refused\"", "\"current\""), ("\"busy\"", "\"stale_plan\""), ("\"busy\"", "\"transport\""),
+        ("\"busy\",\"next\"", "\"none\",\"next\""), ("\"busy\"}", "\"none\"}"),
+        ("\"plan\"", "\"apply\""), ("\"plan\"", "\"review\""), ("\"plan\"", "\"done\""), ("beacon", "atlas"),
+        ("}],", "},{\"name\":\"atlas\",\"attempted\":false,\"result\":\"refused\",\"cause\":\"busy\"}],"),
+        ("\"stopped_batch\":null", "\"stopped_batch\":{}"), ("null}", "null,\"help\":\"retry\"}")
+    ])? { assert !partition_busy(lie) }
+}
+
+test "a finished writer must report three new publications in order" {
+    let raw = r#"{"version":1,"result":"applied","cause":"none","next":"done","fingerprint":null,"completed":3,"steps":[{"slot":"catalog","target":"manifest.txt","action":"create_file","phase":"verify","result":"applied","cause":"none","published":"yes","attempted":true},{"slot":"blobs","target":"objects","action":"create_directory","phase":"verify","result":"applied","cause":"none","published":"yes","attempted":true},{"slot":"pages","target":"index.html","action":"create_file","phase":"verify","result":"applied","cause":"none","published":"yes","attempted":true}],"help":""}"#
+    raw.push("\n")
+    assert partition_outcome(raw, false) && !partition_outcome(raw, true)
+    assert !partition_interrupted(raw) && !partition_busy(raw)
+    for lie in partition_lies(raw, [
+        ("1,\"result\":\"applied\"", "1,\"result\":\"current\""), ("null,\"completed\":3", "null,\"completed\":2"),
+        ("\"done\"", "\"plan\""), ("\"none\",\"next\"", "\"io_error\",\"next\""),
+        ("\"catalog\"", "\"pages\""), ("manifest.txt", "index.html"), ("\"objects\"", "\"cache\""),
+        ("\"create_file\"", "\"replace_file\""), ("\"create_directory\"", "\"create_file\""), ("\"create_directory\"", "\"none\""),
+        ("\"verify\"", "\"publish\""), ("\"verify\",\"result\":\"applied\"", "\"approval\",\"result\":\"current\""),
+        ("\"none\",\"published\"", "\"io_error\",\"published\""), ("\"yes\"", "\"no\""), ("\"yes\"", "\"unknown\""),
+        ("true}]", "false}]"), ("true}]", "true},{\"slot\":\"extra\"}]"), ("\"help\":\"\"", "\"help\":\"retry\""),
+        (",\"help\":\"\"", "")
+    ])? { assert !partition_outcome(lie, false) && !partition_outcome(lie, true) }
+}
+
+test "a stopped writer must report one publication, one uncertain directory and an untouched page" {
+    let raw = r#"{"version":1,"result":"incomplete","cause":"io_error","next":"plan","fingerprint":null,"completed":1,"steps":[{"slot":"catalog","target":"manifest.txt","action":"create_file","phase":"verify","result":"applied","cause":"none","published":"yes","attempted":true},{"slot":"blobs","target":"objects","action":"create_directory","phase":"publish","result":"incomplete","cause":"io_error","published":"unknown","attempted":true},{"slot":"pages","target":"index.html","action":"create_file","phase":"approval","result":"change_required","cause":"none","published":"no","attempted":false}],"help":""}"#
+    raw.push("\n")
+    assert partition_outcome(raw, true) && !partition_outcome(raw, false)
+    assert !partition_interrupted(raw) && !partition_busy(raw)
+    for lie in partition_lies(raw, [
+        ("1,\"result\":\"incomplete\"", "1,\"result\":\"applied\""), ("1,\"result\":\"incomplete\"", "1,\"result\":\"refused\""),
+        ("\"io_error\",\"next\"", "\"none\",\"next\""), ("\"io_error\"", "\"stale_plan\""), ("\"plan\"", "\"review\""),
+        ("\"plan\"", "\"done\""), ("null,\"completed\":1", "null,\"completed\":0"), ("null,\"completed\":1", "null,\"completed\":2"),
+        ("\"yes\"", "\"no\""), ("\"yes\"", "\"unknown\""),
+        ("\"verify\",\"result\":\"applied\"", "\"approval\",\"result\":\"current\""),
+        ("\"unknown\"", "\"yes\""), ("\"unknown\"", "\"no\""), ("\"unknown\",\"attempted\":true", "\"unknown\",\"attempted\":false"),
+        ("\"publish\"", "\"verify\""), ("\"publish\"", "\"approval\""), ("\"io_error\",\"published\"", "\"none\",\"published\""),
+        ("\"create_directory\"", "\"none\""), ("\"objects\"", "\"index.html\""), ("\"attempted\":false", "\"attempted\":true"),
+        ("\"published\":\"no\"", "\"published\":\"yes\""), ("\"change_required\"", "\"current\""), ("\"approval\"", "\"verify\""),
+        (",{\"slot\":\"pages\",\"target\":\"index.html\",\"action\":\"create_file\",\"phase\":\"approval\",\"result\":\"change_required\",\"cause\":\"none\",\"published\":\"no\",\"attempted\":false}", ""),
+        ("\"help\":\"\"", "\"help\":\"retry\"")
+    ])? { assert !partition_outcome(lie, true) && !partition_outcome(lie, false) }
+}
