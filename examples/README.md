@@ -2,7 +2,7 @@
 
 Use a clean checkout in a disposable Debian 12 x86_64 sandbox with `clang-16`, `lld-16`
 and `libc6-dev`. Use a local filesystem and one writer. Set `BLOOD_ARCHIVE` to the
-[Blood v0.0.24 Linux x86_64 release tarball](https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz).
+[Blood v0.0.27 Linux x86_64 release tarball](https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz).
 From the checkout root:
 
 ```sh
@@ -10,7 +10,8 @@ From the checkout root:
 set -eu
 uname -srm
 stat -f -c %T .
-printf '%s  %s\n' e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94 "$BLOOD_ARCHIVE" | sha256sum -c -
+digest=$(awk '/linux-x86_64/ { print $1 }' .github/blood.sha256)
+printf '%s  %s\n' "$digest" "$BLOOD_ARCHIVE" | sha256sum -c -
 mkdir -p .lab/compiler
 tar -xzf "$BLOOD_ARCHIVE" -C .lab/compiler
 export PATH="$PWD/.lab/compiler:/usr/lib/llvm-16/bin:$PATH"
