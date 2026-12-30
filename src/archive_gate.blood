@@ -1,0 +1,49 @@
+namespace lab
+
+// Only the archive trial installs this runner. Hold the second slot until the
+// judge has reaped its own controller. Neither release nor timeout may publish.
+priv layer ArchiveGate: std.sys.Fs needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn create_dir_mode(path: str, bits: u32) fails { std.sys.IoError } {
+        if path != "setright/blobs/objects" || std.sys.Fs.exists("archive-gate/stopped")? {
+            return std.sys.Fs.create_dir_mode(path, bits)?
+        }
+        let pid = "${std.sys.Process.pid()}"
+        std.sys.write_text("archive-gate/pid", pid)?
+        std.sys.Fs.rename("archive-gate/pid", "archive-gate/ready")?
+        let answered = false
+        let start = std.sys.Clock.now()
+        while std.sys.Clock.now() - start < 10_000_000_000 {
+            if !answered && std.sys.Fs.exists("archive-gate/challenge")? {
+                std.sys.write_text("archive-gate/pid", pid)?
+                std.sys.Fs.rename("archive-gate/pid", "archive-gate/answer")?
+                answered = true
+            }
+            if answered && std.sys.Fs.exists("archive-gate/release")? {
+                fail std.sys.io(.Other { code: 5 }, "archive publication held")
+            }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        fail std.sys.io(.TimedOut, "archive judge absent")
+    }
+    ..
+}
+
+pub fn archive_gate.main() fails { std.sys.IoError, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        let .Some(req) = batch_request(std.os.args()) else { fail Rejected { reason: "expected archive request" } }
+        require(std.os.linux() && std.sys.Fs.resolve(".")? == "/home/tester" &&
+            std.sys.Fs.exists("/.dockerenv")? && std.sys.Fs.lstat("archive-gate")?.kind == .Dir &&
+            req.host == "setright" && req.slots == ["catalog", "blobs", "pages"], "wrong archive fixture")?
+        let reply = provide { ArchiveGate } { batch_run(req) }
+        let line = "${std.json.encode(reply)}\n"
+        if reply.result == .incomplete && reply.completed == 1 && std.sys.Fs.exists("archive-gate/release")? {
+            require(reply.steps.len() == 3 && reply.steps[0].result == .applied &&
+                reply.steps[0].published == .yes && reply.steps[1].attempted && !reply.steps[2].attempted &&
+                std.sys.Fs.exists("archive-gate/answer")?, "unexpected archive stop")?
+            // The SSH client may already be gone. Save the outcome in the fixture.
+            std.sys.write_text("archive-gate/result", line)?
+            std.sys.Fs.rename("archive-gate/result", "archive-gate/stopped")?
+        }
+        std.sys.Stdio.write_out(line)?
+    }
+}
