@@ -12,9 +12,9 @@ priv struct ParcelPair {
 }
 
 @derive(std.Json)
-priv struct ParcelRow { run: str, shard: u64, pair: ParcelPair, boots: Vec<str> }
+priv struct ParcelRow { run: str, attempt: u64, shard: u64, pair: ParcelPair, boots: Vec<str> }
 
-priv struct ParcelRun { mode: str, revision: str, run: str, shard: u64 }
+priv struct ParcelRun { mode: str, revision: str, run: str, attempt: u64, shard: u64 }
 
 priv fn parcel_operation(root: str, tool: str, phase: str, mode: ParcelMode) -> (u64, u64, str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
@@ -33,6 +33,7 @@ priv fn parcel_operation(root: str, tool: str, phase: str, mode: ParcelMode) -> 
     expect(out.spawn is .None && out.status == .Code(0) && !out.truncated && !out.timed_out &&
         (tool == "ansible" || out.stderr.len() == 0) && log.ends_with("$tool $phase verified\n"),
         "$root/$phase: ${out.status} timeout=${out.timed_out} truncated=${out.truncated}")?
+    if tool == "setright" { expect(parcel_schedule(phase, log), "$phase: incomplete Setright requests")? }
     let elapsed = if timed { std.sys.Clock.now() - start } else { 0u64 }
     (elapsed, delay, move log)
 }
@@ -45,7 +46,6 @@ priv fn parcel_sequence(root: str, tool: str, mode: ParcelMode, mut north: Parce
     for phase in phases {
         let (elapsed, delay, transcript) = parcel_operation(root, tool, phase, mode)?
         if tool == "setright" {
-            expect(parcel_schedule(phase, transcript), "$phase: incomplete Setright requests")?
             parcel_requests(mut north, transcript)
             parcel_requests(mut south, transcript)
         }
@@ -55,6 +55,8 @@ priv fn parcel_sequence(root: str, tool: str, mode: ParcelMode, mut north: Parce
         std.sys.write_text("$root/south.expected", south.expected)?
         if mode == .Wrong { parcel_wrong(north.observed, south.observed)? }
         else { parcel_outcomes(north.observed, south.observed)? }
+        // Connection teardown and independent observations are outside the clock.
+        if tool == "ansible" { parcel_disconnected()? }
         match phase {
             "install" => { times.install = elapsed; times.install_delay = delay }
             "update" => { times.update = elapsed; times.update_delay = delay }
@@ -81,6 +83,10 @@ priv fn parcel_side(label: str, tool: str, mode: ParcelMode) -> ParcelSide
     defer second.abort()
     parcel_ready(mut first, "$root/north.serial")?
     parcel_ready(mut second, "$root/south.serial")?
+    if mode == .Parity {
+        parcel_wrong_pin(admin)?
+        std.sys.Stdio.write_out("$tool refused north with south's key\n")?
+    }
     let north = parcel_guest("north")?
     let south = parcel_guest("south")?
     expect(north.boot != south.boot, "expected distinct guests")?
@@ -122,24 +128,27 @@ priv fn parcel_pair(run: ParcelRun, series: str, i: u64) -> ParcelRow
     }
     let pair = ParcelPair { revision: run.revision.clone(), series: series.clone(), index: i, baseline_first: ab,
         baseline: move a, candidate: move b, left: left.times, right: right.times }
-    ParcelRow { run: run.run.clone(), shard: run.shard, pair: move pair,
+    ParcelRow { run: run.run.clone(), attempt: run.attempt, shard: run.shard, pair: move pair,
         boots: [left.north.clone(), left.south.clone(), right.north.clone(), right.south.clone()] }
 }
 
 priv fn parcel_plan(args: Vec<str>) -> ParcelRun fails { Failed } {
-    expect(args.len() == 4 && (args[0] == "parity" || args[0] == "smoke" || args[0] == "full"),
-        "expected parity|smoke|full REVISION RUN SHARD")?
+    expect(args.len() == 5 && (args[0] == "parity" || args[0] == "smoke" || args[0] == "full"),
+        "expected parity|smoke|full REVISION RUN ATTEMPT SHARD")?
     expect(args[1].len() == 40, "expected a 40-digit revision")?
     for i in 0u64..40 {
         let c = args[1].byte(i)
         expect((c >= 48 && c <= 57) || (c >= 97 && c <= 102), "invalid revision")?
     }
     let id: Option<u64> = try std.num.parse_u64(args[2])
-    let index: Option<u64> = try std.num.parse_u64(args[3])
+    let number: Option<u64> = try std.num.parse_u64(args[3])
+    let index: Option<u64> = try std.num.parse_u64(args[4])
     expect(id is .Some(n) && n > 0 && "$n" == args[2], "invalid run ID")?
+    let .Some(attempt) = number else { fail Failed { reason: "invalid run attempt" } }
+    expect(attempt > 0 && "$attempt" == args[3], "invalid run attempt")?
     let .Some(shard) = index else { fail Failed { reason: "invalid shard" } }
-    expect("$shard" == args[3] && shard < 15 && (args[0] == "full" || shard == 0), "invalid shard")?
-    ParcelRun { mode: args[0].clone(), revision: args[1].clone(), run: args[2].clone(), shard }
+    expect("$shard" == args[4] && shard < 15 && (args[0] == "full" || shard == 0), "invalid shard")?
+    ParcelRun { mode: args[0].clone(), revision: args[1].clone(), run: args[2].clone(), attempt, shard }
 }
 
 priv fn parcel_study(run: ParcelRun)
@@ -197,15 +206,19 @@ test "parcel study preserves alternating pairs within and across batches" {
 
 test "smoke cannot produce a full shard and invalid collection names are refused" {
     let rev = "ab".repeat(20)
-    assert parcel_plan(["full", rev.clone(), "1", "14"])?.shard == 14
+    assert parcel_plan(["full", rev.clone(), "1", "2", "14"])?.shard == 14
     for mode in ["parity", "smoke"] {
-        assert parcel_plan([mode.clone(), rev.clone(), "1", "0"])?.shard == 0
-        assert (try parcel_plan([mode.clone(), rev.clone(), "1", "1"])) is .Err(_)
+        assert parcel_plan([mode.clone(), rev.clone(), "1", "2", "0"])?.shard == 0
+        assert (try parcel_plan([mode.clone(), rev.clone(), "1", "2", "1"])) is .Err(_)
     }
     for bad in ["-1", "01", "15", "0\n", "../0"] {
-        assert (try parcel_plan(["full", rev.clone(), "1", bad.clone()])) is .Err(_)
+        assert (try parcel_plan(["full", rev.clone(), "1", "1", bad.clone()])) is .Err(_)
     }
-    assert (try parcel_plan(["full", "main", "1", "0"])) is .Err(_)
-    assert (try parcel_plan(["full", rev.clone(), "0", "0"])) is .Err(_)
+    for bad in ["-1", "01", "0", "2\n", ""] {
+        assert (try parcel_plan(["full", rev.clone(), "1", bad.clone(), "0"])) is .Err(_)
+    }
+    assert (try parcel_plan(["full", "main", "1", "1", "0"])) is .Err(_)
+    assert (try parcel_plan(["full", rev.clone(), "0", "1", "0"])) is .Err(_)
+    assert (try parcel_plan(["full", rev.clone(), "1", "0"])) is .Err(_)
     assert (try parcel_plan([])) is .Err(_)
 }

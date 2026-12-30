@@ -21,8 +21,9 @@ request opens an SSH connection.
 
 The [Ansible Core 2.21.7 play](../reference/ansible/parcel.yml) runs once per
 request with one fork. It uses `apt`, `copy` and `systemd_service`, then
-asks the service for a three-unit quote. It can reuse SSH connections
-within that invocation. Only the Ansible guest copies receive the public
+checks and reports a three-unit quote. It uses one SSH connection per
+selected guest per invocation. The trial waits for the connection sockets
+to disappear before the next request. Only the Ansible guest copies receive the public
 key for a separate account with unrestricted guest sudo. The play trusts
 the staged package and checks its installed version. It has no fingerprint
 exchange, locked recheck or interrupted-change recovery. This comparison
@@ -30,7 +31,8 @@ covers successful operations with one writer.
 
 ## Verify the outcome
 
-The [observer](../examples/src/deploy_witness.blood) uses the restricted
+Before collecting pairs, both tools must refuse north when given south's
+host key. The [observer](../examples/src/deploy_witness.blood) uses the restricted
 login for both tools. After each request it checks both packages, files,
 systemd invocations, executable identities, process owners and live quotes.
 The [judge](../examples/src/pair_proof.blood) compares the observations with
@@ -41,8 +43,10 @@ and answers. On a separate fresh pair the play deliberately installs
 the healthy service for serving the wrong initial price.
 
 After shutdown, the [disk checks](../examples/src/parcel_evidence.blood)
-compare the unit and executable with the build, check settings and the
-package log, and match the recorded operator requests to each boot.
+compare the unit, service, planner, helper and guest command with the build,
+check settings and the package log, and match the recorded operator requests
+and SSH logins to each boot. These checks cover the listed paths. The
+process observations cannot count intermediate restarts.
 Inspect `trials.tar.zst` in the workflow artifacts for the serial output,
 controller replies and disk evidence. A failed command, observation or
 cleanup fails the job. The trial never retries a mutation.
@@ -51,11 +55,12 @@ cleanup fails the job. The trial never retries a mutation.
 
 Use the **Parcel comparison** workflow only on disposable hosted CI.
 Pull requests and pushes run the untimed proof. Manual `smoke` adds
-two pairs per series to exercise collection without a verdict. Manual
+two pairs per series and checks all 12 with the reader, without a verdict. Manual
 `full` distributes the verified image to 15 runners. Each repeats the proof
 before collecting two batches of eight pairs per series. Each pair runs
 both sides serially on one runner. The opening side alternates within a
-batch and reverses at the next batch.
+batch and reverses at the next batch. The two batches on a runner share
+its load and caches. Each runner collects the series in the same order.
 
 The [clock](../examples/src/parcel_study.blood) runs from controller startup
 through SSH, automatic approvals, tool checks and reply logging for each
@@ -64,10 +69,12 @@ human review, independent observations and teardown. Caches and runner
 load can vary. The results cannot predict performance on a fleet.
 
 Each request has 240 measurement pairs, separate calibration and identical
-series for each tool, and a series with a planted 4 ms delay on Setright.
+series for each tool, and a series with a planted delay of at least 4 ms
+on Setright. Each row records the actual delay.
 The [timing policy](../src/timing.blood) evaluates 30 batches of eight.
 A failed control makes that request inconclusive. Keep the raw rows even
-then. The [reader](../src/parcel_judge.blood) checks the revision, run,
+then. A successful replay can return three inconclusive results. The
+[reader](../src/parcel_judge.blood) checks the revision, run, attempt,
 shard, order and distinct boot IDs before applying the same gates as
 the [local comparison](kiosk-parity.md#time-the-three-successful-operations).
 
@@ -79,6 +86,6 @@ set -e
 gh run download "$RUN" -n "parcel-report-$ATTEMPT" -D .lab/parcel
 (cd .lab/parcel && shasum -a 256 -c SHA256SUMS)
 blood --db .lab/store build parcel_judge.main -o .lab/parcel-judge
-.lab/parcel-judge "$(git rev-parse HEAD)" "$RUN" > .lab/replayed.jsonl
+.lab/parcel-judge "$(git rev-parse HEAD)" "$RUN" "$ATTEMPT" > .lab/replayed.jsonl
 cmp .lab/parcel/report.jsonl .lab/replayed.jsonl
 ```

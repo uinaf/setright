@@ -32,6 +32,23 @@ priv fn parcel_keys() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoEr
     std.sys.write_text("known_hosts", "[127.0.0.1]:2221 $north[127.0.0.1]:2222 $south")?
 }
 
+priv fn parcel_wrong_pin(admin: bool) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let pins = std.sys.Fs.read_regular_bounded_nofollow("known_hosts", 8192)?.to_str()?
+    let other = std.sys.Fs.read_regular_bounded_nofollow("south.key.pub", 4096)?.to_str()?
+    std.sys.write_text("known_hosts", "[127.0.0.1]:2221 $other")?
+    defer std.sys.write_text("known_hosts", pins)?
+    if admin { return parcel_ansible_pin()? }
+    let reply = pair_ssh("north", "identity") catch {
+        Failed { reason } => {
+            expect(reason == "north SSH host key refused", "unexpected wrong-pin failure: $reason")?
+            return
+        }
+        _ => ?
+    }
+    fail Failed { reason: "wrong pin accepted: ${reply.len()} bytes" }
+}
+
 priv fn parcel_key_script(host: str, admin: bool) -> str {
     let script = ""
     for (source, target, mode) in [("$host.key", "host_key", "0600"),
@@ -53,7 +70,8 @@ priv fn parcel_image(host: str, admin: bool) needs { std.sys.Fs, std.sys.Process
     let _ = parcel_command("/usr/sbin/debugfs", ["-w", "-f", "$host.keys", disk.clone()])?
     // debugfs can exit successfully when an individual write failed. Check each
     // entry, then authenticate the server against the pins made before boot.
-    for (file, mode) in [("host_key", "0600"), ("authorized_keys", "0644"), ("bench.pub", "0644")] {
+    for (file, mode, source) in [("host_key", "0600", "$host.key"),
+        ("authorized_keys", "0644", "client.pub"), ("bench.pub", "0644", "bench.pub")] {
         let stat = std.text.from_utf8(parcel_command("/usr/sbin/debugfs", ["-R", "stat /trial/$file", disk.clone()])?)?
         if file == "bench.pub" && !admin {
             expect(stat.is_empty(), "unexpected administrator key")?
@@ -66,7 +84,14 @@ priv fn parcel_image(host: str, admin: bool) needs { std.sys.Fs, std.sys.Process
         let fields = " ${std.text.join(words, " ")} "
         expect(fields.contains(" Type: regular Mode: $mode ") && fields.contains(" User: 0 Group: 0 "),
             "$host invalid $file metadata")?
+        let actual = parcel_command("/usr/sbin/debugfs", ["-R", "cat /trial/$file", disk.clone()], 4096)?
+        let expected = std.sys.Fs.read_regular_bounded_nofollow(source, 4096)?
+        expect(std.text.from_utf8(actual)? == expected.to_str()?, "$host invalid $file contents")?
     }
+    // Finish copying the disk before a timed guest operation can force writeback.
+    let fd = std.sys.Fs.open(disk, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.sync(fd, .Stable)?
 }
 
 priv fn parcel_boot(root: str, host: str, port: u64) -> std.sys.IoChild

@@ -54,9 +54,13 @@ priv fn parcel_lines(phase: str) -> Vec<str> fails { Failed } {
         lines.push("$files: [$host]")
         lines.push("TASK [Run the service with the published files] ***")
         lines.push("$settings: [$host]")
-        lines.push("TASK [Check that $host serves $served] ***")
+        lines.push("TASK [Check a three-unit quote] ***")
         lines.push("ok: [$host]")
-        recap.push("$host : ok=5 changed=$count unreachable=0 failed=0 skipped=0 rescued=0 ignored=0")
+        lines.push("TASK [Report the observed quote] ***")
+        lines.push("ok: [$host] => {")
+        lines.push("\"msg\": \"$host serves $served\"")
+        lines.push("}")
+        recap.push("$host : ok=6 changed=$count unreachable=0 failed=0 skipped=0 rescued=0 ignored=0")
     }
     for line in recap { lines.push(line.clone()) }
     move lines
@@ -100,22 +104,54 @@ priv fn parcel_judge(phase: str, out: std.sys.BytesOutput) fails { std.Malformed
     expect(parcel_log(std.text.from_utf8(out.stdout)?) == expected, "unexpected Ansible $phase transcript")?
 }
 
-fn parcel_ansible(phase: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed, Failed } {
+priv fn parcel_play(phase: str, check: bool) -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, Failed } {
     let cmd = std.sys.command("/opt/tools/bin/ansible-playbook")
     cmd.args = parcel_args(phase)?
+    if check { cmd.args.push("--check") }
     expect(std.sys.Fs.resolve(".")? == "/vm", "expected isolated guest controller")?
-    let mux = "/vm/mux-$phase"
+    let mux = if check { "/vm/mux-check" } else { "/vm/mux-$phase" }
     expect(link_missing(mux)? || std.sys.Fs.list(mux)?.is_empty(), "prior Ansible connection still present")?
     cmd.env = .Some(["HOME=/vm", "PATH=/opt/tools/bin:/usr/bin:/bin", "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
         "PYTHONNOUSERSITE=1", "ANSIBLE_CONFIG=/vm/parcel.cfg", "ANSIBLE_NOCOLOR=1",
         "ANSIBLE_SSH_CONTROL_PATH_DIR=$mux"])
     cmd.timeout_ns = 60_000_000_000
-    let out = std.sys.run_bytes(cmd, 65536)?
+    std.sys.run_bytes(cmd, 65536)?
+}
+
+priv fn parcel_pin_refused(out: std.sys.BytesOutput) -> bool fails { std.Malformed } {
+    let log = std.text.from_utf8(out.stdout)?
+    // Ansible also prints the failure context to stderr. Only its result for
+    // the selected host can establish the reason for the refusal.
+    out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Code(4) &&
+        log.contains("fatal: [north]: UNREACHABLE!") && log.contains("Host key verification failed.")
+}
+
+fn parcel_ansible_pin() needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    // The update selection addresses north alone. Check mode cannot publish.
+    let out = parcel_play("update", true)?
+    expect(parcel_pin_refused(out)?, "Ansible did not confirm wrong-pin refusal: ${out.status}")?
+}
+
+fn parcel_ansible(phase: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let out = parcel_play(phase, false)?
     // Print before judging so a failed run keeps its diagnostics.
     std.sys.Stdio.write_out(std.text.from_utf8(out.stdout)?)?
     if out.stderr.len() > 0 { std.sys.Stdio.eprintln(std.text.from_utf8(out.stderr)?) }
     parcel_judge(phase, out)?
+}
+
+priv fn parcel_disconnected() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Failed } {
+    let start = std.sys.Clock.now()
+    for phase in ["check", "install", "update", "repeat", "wrong"] {
+        let mux = "/vm/mux-$phase"
+        while !link_missing(mux)? && !std.sys.Fs.list(mux)?.is_empty() {
+            expect(std.sys.Clock.now() - start < 8_000_000_000, "Ansible connection remained after $phase")?
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
 }
 
 priv fn parcel_sample(stdout: str, stderr: str = "", status: std.sys.Exit = .Code(0)) -> std.sys.BytesOutput {
@@ -129,6 +165,17 @@ priv fn parcel_accepts(phase: str, out: std.sys.BytesOutput) -> bool {
     judged == .Some(true)
 }
 
+test "only the expected host key refusal counts as an Ansible pin control" {
+    let msg = "fatal: [north]: UNREACHABLE! => {\"msg\":\"Host key verification failed.\"}\n"
+    assert parcel_pin_refused(parcel_sample(msg, "", .Code(4)))?
+    assert !parcel_pin_refused(parcel_sample(msg))?
+    assert !parcel_pin_refused(parcel_sample(msg.replace("north", "south"), "", .Code(4)))?
+    assert !parcel_pin_refused(parcel_sample(msg.replace("Host key verification failed.", "Timeout"), msg, .Code(4)))?
+    let partial = parcel_sample(msg, "", .Code(4))
+    partial.truncated = true
+    assert !parcel_pin_refused(partial)?
+}
+
 // Written from Ansible's output format, not from parcel_lines.
 priv fn parcel_visit_example(host: str, states: (str, str), served: str) -> str {
     let (files, settings) = states
@@ -137,12 +184,13 @@ priv fn parcel_visit_example(host: str, states: (str, str), served: str) -> str 
     text.push("\nTASK [Publish the settings] $stars\n$settings: [$host]\n")
     text.push("\nTASK [Publish the unit] $stars\n$files: [$host]\n")
     text.push("\nTASK [Run the service with the published files] ***\n$settings: [$host]\n")
-    text.push("\nTASK [Check that $host serves $served] $stars\nok: [$host]\n")
+    text.push("\nTASK [Check a three-unit quote] $stars\nok: [$host]\n")
+    text.push("\nTASK [Report the observed quote] $stars\nok: [$host] => {\n    \"msg\": \"$host serves $served\"\n}\n")
     move text
 }
 
 priv fn parcel_recap_example(host: str, changed: u64) -> str {
-    "$host                      : ok=5    changed=$changed    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   \n"
+    "$host                      : ok=6    changed=$changed    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   \n"
 }
 
 priv fn parcel_example(phase: str) -> str {
@@ -168,11 +216,14 @@ test "parcel play accepts only the transcript of its own phase" {
 
 test "wrong parcel rate deploys cleanly but cannot pass as the requested install" {
     let wrong = parcel_example("wrong")
-    assert wrong.contains("TASK [Check that north serves cents=33]")
-    assert wrong.contains("TASK [Check that south serves cents=21]")
+    assert wrong.contains("\"msg\": \"north serves cents=33\"")
+    assert wrong.contains("\"msg\": \"south serves cents=21\"")
     assert parcel_accepts("wrong", parcel_sample(wrong))
     assert !parcel_accepts("install", parcel_sample(wrong))
     assert !parcel_accepts("wrong", parcel_sample(wrong.replace("north serves cents=33", "north serves cents=21")))
+    let install = parcel_example("install")
+    assert !parcel_accepts("install", parcel_sample(install.replace("south serves", "north serves")))
+    assert !parcel_accepts("wrong", parcel_sample(wrong.replace("south serves cents=21", "north serves cents=33")))
 }
 
 test "parcel play refuses partial, failed and reordered runs" {
@@ -188,7 +239,7 @@ test "parcel play refuses partial, failed and reordered runs" {
         "$whole$recap$left$right", "$whole$right",
         whole.replace("ok: [south]", "fatal: [south]: FAILED! => {}"),
         "$north$south$recap$left${right.replace("changed=4", "changed=3")}",
-        "$north$south$recap$left${right.replace("ok=5", "ok=4")}",
+        "$north$south$recap$left${right.replace("ok=6", "ok=5")}",
         "$north$south$recap$left${right.replace("unreachable=0", "unreachable=1")}",
         "$north$south$recap$left${right.replace("failed=0", "failed=1")}",
         "$north$south$recap$left${right.replace("skipped=0", "skipped=1")}",

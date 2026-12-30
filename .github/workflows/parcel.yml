@@ -84,24 +84,31 @@ jobs:
           test -c /dev/kvm
           mkdir -m 700 "$RUNNER_TEMP/parcel"
           cd "$RUNNER_TEMP/parcel"
-          vm=$(docker run -d --network none --cap-drop ALL --security-opt no-new-privileges \
+          vm=$(docker run -d --init --network none --cap-drop ALL --security-opt no-new-privileges \
             --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" setright-comparison sleep 17400)
           cleanup() {
             status=$?
             trap - EXIT
             set +e
-            docker exec "$vm" tar -C /vm/evidence -cf - trials | zstd -q -T2 -o trials.tar.zst || status=1
-            zstd -qdc trials.tar.zst | tar -tf - > manifest || status=1
-            if [[ $MODE != parity ]]; then
+            # docker cp can still read evidence after a controller timeout or exit.
+            docker stop -t 2 "$vm" || status=1
+            copied=1
+            archive="$RUNNER_TEMP/trials.tar"
+            docker cp "$vm:/vm/evidence/trials" - > "$archive" &&
+              zstd -q -T2 "$archive" -o trials.tar.zst &&
+              zstd -qdc trials.tar.zst | cmp - "$archive" &&
+              tar -tf "$archive" > manifest && test -s manifest || copied=0
+            if [[ $MODE != parity ]] && grep -Fxq 'both journeys verified; wrong north installation rejected' controller.log; then
               rows="shard-$SHARD.jsonl"
               if [[ $MODE == smoke ]]; then rows=smoke.jsonl; fi
-              docker exec "$vm" cat "/vm/evidence/$rows" > "$rows" || status=1
-              docker exec "$vm" cat "/vm/evidence/$rows" | cmp - "$rows" || status=1
+              docker cp "$vm:/vm/evidence/$rows" - | tar -xOf - > "$rows" &&
+                docker cp "$vm:/vm/evidence/$rows" - | tar -xOf - | cmp - "$rows" || copied=0
             fi
-            docker stop -t 2 "$vm" && docker rm "$vm" || status=1
+            if (( copied == 0 )); then echo 'Could not verify the evidence copy'; exit 1; fi
+            docker rm "$vm" || exit 1
             remaining=$(docker ps -aq --filter "id=$vm") || status=1
-            test -z "$remaining" || status=1
-            if (( status == 0 )); then echo 'Comparison controller, guests, disks and disposable keys removed'; fi
+            test -z "$remaining" || exit 1
+            echo 'Comparison controller, guests, disks and disposable keys removed'
             exit "$status"
           }
           trap cleanup EXIT
@@ -113,14 +120,18 @@ jobs:
             lscpu
             free -h
             docker inspect --format '{{.Image}}' "$vm"
-            docker exec "$vm" sha256sum root.img kernel initrd parcel-phase parcel-study parcel.{yml,cfg,ini} sr-parcel sr-parcel.service
+            docker exec "$vm" sha256sum root.img kernel initrd parcel-phase parcel-study parcel.{yml,cfg,ini} \
+              deploy-plan deploy-helper pair-agent sr-parcel sr-parcel.service
             docker exec "$vm" /opt/tools/bin/python --version
             docker exec "$vm" /opt/tools/bin/pip freeze
             docker exec "$vm" ssh -V 2>&1
             docker exec "$vm" qemu-system-x86_64 --version
           } | tee environment
           test "$(grep -c '^ansible-core==2\.21\.7$' environment)" = 1
-          docker exec "$vm" ./parcel-study "$MODE" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$SHARD" 2>&1 | tee controller.log
+          timeout -k 5s 270m docker exec "$vm" ./parcel-study "$MODE" "$GITHUB_SHA" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$SHARD" 2>&1 | tee controller.log
+          grep -Fx "setright refused north with south's key" controller.log
+          grep -Fx "ansible refused north with south's key" controller.log
           grep -Fx 'both journeys verified; wrong north installation rejected' controller.log
           if [[ $MODE == full ]]; then grep -Fx "shard-$SHARD: 96 verified pairs" controller.log; fi
           if [[ $MODE == smoke ]]; then grep -Fx 'smoke: 12 verified pairs' controller.log; fi
@@ -133,6 +144,15 @@ jobs:
           path: ${{ runner.temp }}/parcel/
           if-no-files-found: error
           retention-days: 14
+      - name: Read the 12 smoke pairs with the same judge as the full run
+        if: inputs.mode == 'smoke'
+        shell: bash
+        run: |
+          export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
+          blood --db .lab/store build parcel_judge.main -o .lab/parcel-judge
+          mkdir -p .lab/parcel
+          cp "$RUNNER_TEMP/parcel/smoke.jsonl" .lab/parcel/
+          .lab/parcel-judge "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" smoke
       - name: Freeze the verified image before collecting pairs
         id: freeze
         if: inputs.mode == 'full'
@@ -204,7 +224,7 @@ jobs:
         run: |
           export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
           blood --db .lab/store build parcel_judge.main -o .lab/parcel-judge
-          .lab/parcel-judge "$GITHUB_SHA" "$GITHUB_RUN_ID" | tee .lab/parcel/report.jsonl
+          .lab/parcel-judge "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | tee .lab/parcel/report.jsonl
           (cd .lab/parcel && sha256sum -- *.jsonl > SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

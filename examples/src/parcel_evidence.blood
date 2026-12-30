@@ -96,14 +96,24 @@ priv fn parcel_diagnostics(root: str) needs { std.sys.Process, std.sys.Fs, std.s
     }
 }
 
-priv fn parcel_logins(text: str, admin: bool, requests: u64) -> bool {
+// Count admin connections between the observer's logins. The first two are
+// identity and empty, then one witness per phase, then identity and finish.
+priv fn parcel_logins(text: str, requests: u64, visits: Vec<u64>) -> bool {
     let operators = 0u64
-    let admins = 0u64
+    let admins: Vec<u64> = []
     for line in text.lines() {
-        if line.contains("Accepted publickey for sroperator from ") { operators += 1 }
-        if line.contains("Accepted publickey for srbench from ") { admins += 1 }
+        if line.starts_with("Accepted publickey for sroperator from ") { operators += 1 }
+        else if line.starts_with("Accepted publickey for srbench from ") { admins.push(operators) }
+        else if line.starts_with("Accepted publickey for ") { return false }
     }
-    operators == requests && requests > 0 && (admins > 0) == admin
+    operators == requests && requests > 0 && admins == visits
+}
+
+priv fn parcel_visits_on_disk(host: str, admin: bool, observations: u64) -> Vec<u64> {
+    if !admin { return [] }
+    if observations == 1 { return [2] }
+    if host == "north" { return [2, 3, 4] }
+    [2, 4]
 }
 
 priv fn parcel_installed(text: str) -> bool {
@@ -130,17 +140,23 @@ priv fn parcel_disk(root: str, guest: ParcelGuest, admin: bool)
     let dpkg = parcel_disk_text(host, "/var/log/dpkg.log", "$prefix.dpkg")?
     let unit = parcel_disk_text(host, "/etc/systemd/system/sr-parcel.service", "$prefix.service")?
     let config = parcel_disk_text(host, "/etc/sr-parcel/settings.ini", "$prefix.ini")?
-    let binary = parcel_command("/usr/sbin/debugfs", ["-R", "cat /usr/bin/sr-parcel", "$host.img"], 16777216)?
-    let digest = std.enc.hex_str(std.crypto.sha256(binary))
-    std.sys.write_text("$prefix.sha256", "$digest  sr-parcel\n")?
     expect(agent == guest.expected, "$prefix: operator transcript differs from disk")?
-    expect(parcel_logins(sshd, admin, agent.lines().len()), "$prefix: unexpected SSH logins")?
+    let visits = parcel_visits_on_disk(host, admin, guest.observed.len())
+    expect(parcel_logins(sshd, agent.lines().len(), visits), "$prefix: unexpected SSH logins")?
     expect(parcel_installed(dpkg), "$prefix: expected one installation")?
     expect(unit == std.sys.Fs.read_regular_bounded_nofollow("sr-parcel.service", 4096)?.to_str()?,
         "$prefix: unit differs from build")?
     expect(config == (if host == "north" { "rate=11\n" } else { "rate=7\n" }), "$prefix: wrong final settings")?
-    let built = std.sys.Fs.read_regular_bounded_nofollow("sr-parcel", 16777216)?
-    expect(digest == std.enc.hex_str(std.crypto.sha256(built.view_of())), "$prefix: program differs from build")?
+    let sums = ""
+    for name in ["deploy-plan", "deploy-helper", "pair-agent", "sr-parcel"] {
+        let path = if name == "sr-parcel" { "/usr/bin/$name" } else { "/trial/$name" }
+        let binary = parcel_command("/usr/sbin/debugfs", ["-R", "cat $path", "$host.img"], 16777216)?
+        let digest = std.enc.hex_str(std.crypto.sha256(binary))
+        sums.push("$digest  $name\n")
+        let built = std.sys.Fs.read_regular_bounded_nofollow(name, 16777216)?
+        expect(digest == std.enc.hex_str(std.crypto.sha256(built.view_of())), "$prefix: $name differs from build")?
+    }
+    std.sys.write_text("$prefix.sha256", sums)?
 }
 
 test "the planted failure is a complete successful deployment of the wrong price" {
@@ -183,7 +199,17 @@ test "the disk must show one package installation and the expected accounts" {
     assert !parcel_installed("")
     let client = "Accepted publickey for sroperator from 10.0.2.2\n"
     let admin = "Accepted publickey for srbench from 10.0.2.2\n"
-    assert parcel_logins(client, false, 1) && parcel_logins("$client$admin", true, 1)
-    assert !parcel_logins(client, true, 1) && !parcel_logins("$client$admin", false, 1)
-    assert !parcel_logins("$client$client", false, 1)
+    assert parcel_logins(client, 1, []) && parcel_logins("$client$admin", 1, [1])
+    assert !parcel_logins(client, 1, [1]) && !parcel_logins("$client$admin", 1, [])
+    assert !parcel_logins("$client$client", 1, [])
+    let start = "$client$client$admin$client"
+    let end = "$admin$client$client$client"
+    let north = parcel_visits_on_disk("north", true, 3)
+    let south = parcel_visits_on_disk("south", true, 3)
+    assert parcel_logins("$start$admin$client$end", 7, north)
+    assert parcel_logins("$start$client$end", 7, south)
+    assert !parcel_logins("$start$admin$client$end", 7, south)
+    assert !parcel_logins("$start$client$end", 7, north)
+    assert !parcel_logins("$start$client$admin$end", 7, north)
+    assert parcel_logins("$start$client$client", 5, parcel_visits_on_disk("north", true, 1))
 }

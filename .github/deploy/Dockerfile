@@ -128,7 +128,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && /opt/tools/bin/pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: ansible-core==2.21.7
 COPY --from=comparison-disk --chown=1000:1000 --chmod=0600 /kernel /initrd /root.img /vm/
 COPY --chown=1000:1000 --chmod=0700 parcel-study parcel-phase /vm/
-COPY --chown=1000:1000 --chmod=0600 parcel.yml parcel.ini parcel.cfg sr-parcel sr-parcel.service /vm/
+COPY --chown=1000:1000 --chmod=0600 parcel.yml parcel.ini parcel.cfg deploy-plan deploy-helper pair-agent sr-parcel sr-parcel.service /vm/
 USER 1000:1000
 WORKDIR /vm
 
