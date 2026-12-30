@@ -189,7 +189,7 @@ With `.lab/batch` built, run the [combined check](../examples/src/dependency_lab
 The [workspace trial](../examples/src/workspace_lab.blood) uses the same
 scheduler and `.lab/batch` to create a private compiler store, output directory
 and read-only source file. The project supplies its own package manifest.
-CI stages a digest-checked Blood 0.0.24 under `.lab/compiler` on macOS arm64
+CI stages the [pinned Blood release](../.github/blood.sha256) under `.lab/compiler` on macOS arm64
 and Linux x86_64. With that compiler and `.lab/batch` in place, run:
 
 ```sh
@@ -209,7 +209,7 @@ The separate account trial below starts without those tools installed.
 ### Provision a compiler per project
 
 The [toolchain trial](../examples/src/toolchain_lab.blood) uses the same
-disposable checkout and `.lab/batch`. Keep the pinned Blood 0.0.24 archive
+disposable checkout and `.lab/batch`. Keep the [pinned Blood archive](../.github/blood.sha256)
 at `.lab/compiler.tar.gz`. Only use the official macOS arm64 or Linux
 x86_64 archive. Build the trial:
 
@@ -242,7 +242,7 @@ for each tool after a successful call with a nonempty regular output file.
 Version queries and dry runs don't count. The staged workspace trial keeps
 its original search path.
 
-Each project gets `tools/blood-0.0.24`, a workspace and a private build
+Each project gets `tools/blood-VERSION`, a workspace and a private build
 home. The lab checks the archive digest before extraction and binds approval
 to the project, tools directory, release and observed compiler bytes.
 It builds distinct programs, replaces one compiler with incorrect bytes

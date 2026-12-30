@@ -13,7 +13,7 @@ If the file already matches, applying again leaves it untouched.
 ## Try a file and a directory
 
 Use a disposable checkout. On **macOS with Apple silicon**, install the Xcode
-Command Line Tools and put [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
+Command Line Tools and put [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27)
 (pre-alpha) on `PATH`. For **Debian 12 x86_64**, use the [Linux instructions](examples/README.md).
 
 From the checkout root on macOS:
