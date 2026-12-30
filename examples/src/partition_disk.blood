@@ -1,0 +1,131 @@
+namespace example
+
+// Require exactly the installed archive, plus the published catalog if requested.
+// The runner digest varies by build. Every other file has literal contents.
+priv fn partition_layout(tree: str, catalog: bool) -> bool {
+    let records: Vec<str> = ["setright d 700 tester ", "setright/batch f 700 tester ", "  setright/batch"]
+    for slot in ["catalog", "blobs", "pages"] {
+        records.push("setright/$slot d 700 tester ")
+        records.push("setright/$slot/desired.json f 600 tester ")
+        let sha = std.enc.hex_str(std.crypto.sha256(project_desired(slot)))
+        records.push("$sha  setright/$slot/desired.json")
+    }
+    if catalog {
+        records.push("setright/catalog/manifest.txt f 600 tester ")
+        records.push("${std.enc.hex_str(std.crypto.sha256("tidepool"))}  setright/catalog/manifest.txt")
+    }
+    let lines: Vec<str> = []
+    // The final newline from find sorts to the front as an empty line.
+    for line in tree.lines() { if line != "" { lines.push(line.clone()) } }
+    if lines.len() != records.len() { return false }
+    for record in records {
+        let found: u64 = 0
+        for line in lines {
+            let fields = line.split(" ")
+            let matched = if record.ends_with(" ") { fields.len() == 7 && line.starts_with(record) }
+                else { fields.len() == 3 && fields[0].len() == 64 && line.ends_with(record) }
+            if matched { found += 1 }
+        }
+        if found != 1 { return false }
+    }
+    true
+}
+
+// Publishing the manifest updates its parent's times, not the parent's identity.
+fn partition_catalog(before: str, held: str) -> bool {
+    if !partition_layout(before, false) || !partition_layout(held, true) { return false }
+    let current = held.lines()
+    for line in before.lines() {
+        if line.starts_with("setright/catalog d ") {
+            let fields = line.split(" ")
+            if !held.contains("setright/catalog d 700 tester ${fields[4]} ") { return false }
+        } else if !current.contains(line) { return false }
+    }
+    true
+}
+
+// The exact held layout rules out a page or directory that existed before recovery.
+fn partition_complete(held: str, after: str) -> bool {
+    partition_layout(held, true) && archive_completion(held, after)
+}
+
+// Digests come from shasum, not the judge's own hashing.
+priv fn partition_trees() -> (str, str, str) {
+    let rows: Vec<str> = [
+        "",
+        "527aa9f431539da8e151d5434d1d5e611d973f601d8e970790882624554146b0  setright/batch",
+        "74099a09ee4d9bd60861b8f805ba716519f922e47f6a1e6398b84781b63f077a  setright/blobs/desired.json",
+        "a348936fad34ce008e14a543d45c7b2b9020fd42e733fc1d17b2b3b71f4db981  setright/catalog/desired.json",
+        "ba810185525546175a4118bb8eadec5efd4c21f5174e8fb6b94478d53f36db31  setright/pages/desired.json",
+        "setright d 700 tester 8:10 1.0 1.0",
+        "setright/batch f 700 tester 8:11 1.0 1.0",
+        "setright/blobs d 700 tester 8:12 1.0 1.0",
+        "setright/blobs/desired.json f 600 tester 8:13 1.0 1.0",
+        "setright/catalog d 700 tester 8:14 1.0 1.0",
+        "setright/catalog/desired.json f 600 tester 8:15 1.0 1.0",
+        "setright/pages d 700 tester 8:16 1.0 1.0",
+        "setright/pages/desired.json f 600 tester 8:17 1.0 1.0",
+        ""
+    ]
+    let before = std.text.join(rows, "\n")
+    let held = before.replace("8:14 1.0 1.0", "8:14 2.0 2.0")
+    held.push("setright/catalog/manifest.txt f 600 tester 8:18 2.0 2.0\n")
+    held.push("ad6eaaed527d2071e865d190ad76cd2609c91ad8f396b1db927ef59012f74643  setright/catalog/manifest.txt\n")
+    let after = held.replace("8:12 1.0 1.0", "8:12 3.0 3.0").replace("8:16 1.0 1.0", "8:16 3.0 3.0")
+    after.push("setright/blobs/objects d 700 tester 8:19 3.0 3.0\n")
+    after.push("setright/pages/index.html f 600 tester 8:20 3.0 3.0\n")
+    after.push("c1d64b2d4cb30f1be788cc4d246ddd9fc1fe85a3eb3a85a3de33829dfaf6ce7d  setright/pages/index.html\n")
+    (before, held, after)
+}
+
+test "a disconnected runner adds only the catalog to a fresh installation" {
+    let (before, held, after) = partition_trees()
+    assert partition_catalog(before, held)
+    assert !partition_catalog(before, before)
+    assert !partition_catalog(held, held)
+    assert !partition_catalog(before, after)
+    for bad in [
+        held.replace("8:14 2.0", "8:24 2.0"), // replaced parent
+        held.replace("catalog d 700", "catalog d 755"),
+        held.replace("8:15 1.0 1.0", "8:25 1.0 1.0"), // same bytes, new inode
+        held.replace("8:11 1.0 1.0", "8:11 1.0 2.0"), // same inode, rewritten
+        held.replace("8:12 1.0 1.0", "8:12 2.0 2.0"), // unrelated directory touched
+        held.replace("8:10 1.0 1.0", "8:10 2.0 2.0"),
+        held.replace("527aa9f4", "627aa9f4"), // different runner
+        held.replace("ad6eaaed", "bd6eaaed"), // wrong manifest bytes
+        held.replace("manifest.txt f 600", "manifest.txt l 777"),
+        held.replace("manifest.txt f 600 tester", "manifest.txt f 600 root"),
+        held.replace("setright/pages/desired.json f 600 tester 8:17 1.0 1.0\n", ""),
+        "${held}setright/catalog/.manifest.txt.tmp f 600 tester 8:26 2.0 2.0\n"
+    ] { assert !partition_catalog(before, bad) }
+    // Both snapshots agree, but neither shows the expected installation.
+    let extra = "setright/notes d 700 tester 8:27 1.0 1.0\n"
+    assert !partition_catalog("$before$extra", "$held$extra")
+    assert !partition_catalog(before.replace("ba810185", "ca810185"), held.replace("ba810185", "ca810185"))
+}
+
+test "recovery keeps the published catalog and adds only the directory and page" {
+    let (before, held, after) = partition_trees()
+    assert partition_complete(held, after)
+    assert !partition_complete(held, held)
+    assert !partition_complete(before, after)
+    assert !partition_complete(after, after)
+    let page = "setright/pages/index.html f 600 tester 8:20 3.0 3.0\n"
+    for bad in [
+        after.replace("8:18 2.0 2.0", "8:28 2.0 2.0"), // catalog published twice
+        after.replace("8:18 2.0 2.0", "8:18 2.0 3.0"),
+        after.replace("8:14 2.0 2.0", "8:14 3.0 3.0"),
+        after.replace("8:12 3.0", "8:22 3.0"),
+        after.replace("pages d 700", "pages d 755"),
+        after.replace("8:17 1.0 1.0", "8:29 1.0 1.0"),
+        after.replace("objects d 700", "objects f 700"),
+        after.replace("index.html f 600", "index.html f 644"),
+        after.replace("c1d64b2d", "d1d64b2d"), // wrong page bytes
+        after.replace(page, ""),
+        after.replace("setright/blobs/objects d 700 tester 8:19 3.0 3.0\n", ""),
+        "${after}setright/blobs/objects/part f 600 tester 8:30 3.0 3.0\n"
+    ] { assert !partition_complete(held, bad) }
+    // A page already present at the cut would hide a second publication.
+    assert !partition_complete("$held$page", "$after$page")
+    assert !partition_complete(held.replace("ad6eaaed", "bd6eaaed"), after.replace("ad6eaaed", "bd6eaaed"))
+}
