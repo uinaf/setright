@@ -1,0 +1,155 @@
+namespace example
+
+// Keep the file size limit in the unpack process. The parent must observe the
+// kernel signal, not a shell exit code or a timeout.
+priv fn interrupt_unpack() needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let root = std.sys.Fs.resolve("cut/deb/root")?
+    let deb = std.sys.Fs.resolve("cut/deb/v2.deb")?
+    expect(root == "/trial/.lab/deb-interrupt/cut/deb/root" &&
+        deb == "/trial/.lab/deb-interrupt/cut/deb/v2.deb" &&
+        std.sys.Fs.read_text("$root/var/lib/dpkg/status")? == "" &&
+        std.sys.Fs.list("$root/var/lib/dpkg/updates")?.is_empty(), "expected fresh private root")?
+    let cmd = std.sys.command("/usr/bin/prlimit")
+    cmd.args = ["--core=0:0", "--fsize=65536:65536", "--", "/usr/bin/dpkg",
+        "--root=$root", "--admindir=$root/var/lib/dpkg", "--log=$root/var/log/dpkg.log",
+        "--force-not-root", "--unpack", deb.clone()]
+    cmd.env = .Some(["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "TMPDIR=$root/tmp"])
+    cmd.timeout_ns = 8_000_000_000
+    let out = std.sys.run_bytes(cmd, 8192)?
+    std.sys.write_text("unpack.stdout", std.text.from_utf8(out.stdout)?)?
+    std.sys.write_text("unpack.stderr", std.text.from_utf8(out.stderr)?)?
+    std.sys.write_text("unpack.status", "${out.status}\n")?
+    expect(out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Signal(25),
+        "expected SIGXFSZ during unpack, got ${out.status}")?
+}
+
+priv fn interrupt_evidence(update: str, prefix: str) fails { Failed } {
+    let identity: Vec<str> = []
+    for line in update.lines() {
+        if line.starts_with("Package:") || line.starts_with("Status:") || line.starts_with("Version:") {
+            identity.push(line.clone())
+        }
+    }
+    expect(identity == ["Package: setright-demo", "Status: install reinstreq half-installed", "Version: 2"],
+        "missing half-installed update")?
+    expect(prefix == "x".repeat(65536), "wrong unpublished prefix")?
+}
+
+priv fn interrupt_snapshot() -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let db = "cut/deb/root/var/lib/dpkg"
+    let dir = "cut/deb/root/usr/share/setright-demo"
+    let uid = stage_read("/usr/bin/id", ["-u"])?
+    let tree = stage_read("/usr/bin/find", ["cut/deb", "-printf", "%p %y %U %G %m %n %s %D:%i %T@ %C@\\n"])?
+    let records = tree.split("\n")
+    records.sort()
+    let files: Vec<str> = []
+    for line in records {
+        if line == "" { continue }
+        let fields = line.split(" ")
+        expect(fields.len() == 10 && "${fields[2]}\n" == uid, "unexpected owner or entry: $line")?
+        if fields[1] == "d" { continue }
+        expect(fields[1] == "f" && fields[5] == "1", "unexpected private file: $line")?
+        files.push(fields[0].clone())
+    }
+    expect(link_missing("$dir/block")? && link_missing("$dir/version")? &&
+        std.sys.Fs.read_text("$db/status")? == "", "publication before the cut")?
+    let update = std.sys.Fs.read_regular_bounded_nofollow("$db/updates/0000", 4096)?.to_str()?
+    let prefix = std.sys.Fs.read_regular_bounded_nofollow("$dir/block.dpkg-new", 131072)?.to_str()?
+    interrupt_evidence(update, prefix)?
+    let hashes = stage_read("/usr/bin/sha256sum", files)?
+    "${std.json.encode(records)}\n$hashes"
+}
+
+priv fn interrupt_runner(root: str, args: Vec<str>, expected: str) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Failed } {
+    let cmd = std.sys.command(std.sys.Fs.resolve("../deb-runner")?)
+    cmd.cwd = std.sys.Fs.resolve(root)?
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12_000_000_000
+    let out = std.sys.run_bytes(cmd, 256)?
+    expect(out.spawn is .None && !out.truncated && !out.timed_out && out.status == .Code(0) &&
+        out.stdout == std.bytes.of_str("$expected\n") && out.stderr.len() == 0,
+        "expected $expected from $root ${args[1]}")?
+}
+
+priv fn interrupt_trial() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown uid" } }
+    expect(std.os.linux() && uid != 0 && std.sys.Fs.resolve(".")? == "/trial/.lab/deb-interrupt" &&
+        std.sys.Fs.exists("/.dockerenv")?, "expected unprivileged Debian workspace")?
+    for dir in [".lab", "deb", "cut", "cut/deb", "control", "control/deb"] {
+        std.sys.Fs.create_dir_mode(dir, 448)?
+    }
+    let system = stage_read("/usr/bin/sha256sum", ["/var/lib/dpkg/status"])?
+    let first = deb_archive("1")?
+    let _ = deb_archive("2")?
+    // The extra data member precedes version in dpkg-deb's sorted archive.
+    std.sys.write_text(".lab/v2/usr/share/setright-demo/block", "x".repeat(131072))?
+    let _ = capture("/usr/bin/dpkg-deb", ["--build", "--root-owner-group", ".lab/v2", "cut/deb/v2.deb"],
+        "build private unpack fixture")?
+    let second = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read("cut/deb/v2.deb")?))
+    let manifest = example_packages(false)
+    let key = std.enc.hex_str(std.crypto.sha256(manifest))
+    for dir in ["deb", "cut/deb", "control/deb"] {
+        std.sys.write_text("$dir/packages.json", manifest)?
+        let _ = capture("/usr/bin/cp", [".lab/v1.deb", "$dir/v1.deb"], "stage first archive")?
+    }
+    std.sys.Fs.rename(".lab/v2.deb", "deb/v2.deb")?
+    let setup: Vec<str> = [key.clone(), "setup"]
+    let install: Vec<str> = [key.clone(), "apply", "1", first.clone()]
+    let large: Vec<str> = [key.clone(), "apply", "2", second.clone()]
+    // Establish that this exact archive succeeds without the interruption.
+    let _ = capture("/usr/bin/cp", ["cut/deb/v2.deb", "control/deb/v2.deb"], "control archive")?
+    interrupt_runner("control", setup, "installed")?
+    interrupt_runner("control", large, "applied")?
+    let path = "control/deb/root/usr/share/setright-demo"
+    expect(std.sys.Fs.read_regular_bounded_nofollow("$path/block", 131072)?.to_str()? == "x".repeat(131072) &&
+        std.sys.Fs.read_text("$path/version")? == "2\n", "control did not publish both files")?
+    expect(capture("../deb-runner", setup, "peer setup")? == "installed\n" &&
+        capture("../deb-runner", install, "peer install")? == "applied\n", "peer setup failed")?
+    let peer = stage_disk(.Base)?
+    expect(peer.starts_with(system), "setup changed system status")?
+    std.sys.write_text("peer", peer)?
+    interrupt_runner("cut", setup, "installed")?
+    interrupt_unpack()?
+    let before = interrupt_snapshot()?
+    std.sys.write_text("interrupted", before)?
+    expect(stage_disk(.Base)? == peer, "unpack changed peer or system status")?
+    let requests: Vec<Vec<str>> = [large, install, [key.clone(), "remove"],
+        [key.clone(), "configure-plan", "2", second.clone(), "b".repeat(64)],
+        [key.clone(), "configure", "2", second.clone(), "b".repeat(64), "c".repeat(64)]]
+    for args in requests {
+        interrupt_runner("cut", args, "incomplete")?
+        expect(interrupt_snapshot()? == before, "${args[1]} changed interrupted root")?
+        expect(stage_disk(.Base)? == peer, "${args[1]} changed peer or system status")?
+        let action = if args[1] == "apply" { "apply ${args[2]}" } else { args[1].clone() }
+        std.sys.Stdio.write_out("$action: incomplete; interrupted root, peer and system status unchanged\n")?
+    }
+    std.sys.Stdio.write_out("SIGXFSZ: half-installed update and unpublished 65536-byte prefix preserved\n")?
+}
+
+pub fn deb_interrupt.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        interrupt_trial() catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); fail std.sys.IoError { kind, path } }
+            _ => ?
+        }
+    }
+}
+
+test "interrupted unpack requires the half-installed record and exact unpublished prefix" {
+    let update = "Package: setright-demo\nStatus: install reinstreq half-installed\nVersion: 2\n"
+    let bytes = "x".repeat(65536)
+    interrupt_evidence(update, bytes)?
+    for bad in ["", update.replace("setright-demo", "setright-addon"), update.replace("Version: 2", "Version: 1"),
+        update.replace("reinstreq half-installed", "ok unpacked"), "$update$update", "${update}Status: install ok installed\n"] {
+        assert (try interrupt_evidence(bad, bytes)) is .Err(_)
+    }
+    for bad in ["", "$bytes$bytes", "x".repeat(65535), "y".repeat(65536)] {
+        assert (try interrupt_evidence(update, bad)) is .Err(_)
+    }
+}
