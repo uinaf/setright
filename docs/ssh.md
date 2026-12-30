@@ -62,7 +62,7 @@ trusted programs. It gives no isolation from the container administrator.
 ## Distribute a native runner over SSH
 
 The [SSH lab](../.github/workflows/verify.yml) runs on a disposable Ubuntu 24.04
-runner. It starts [seven Linux containers](../.github/ssh/Dockerfile) with separate
+runner. It starts [eight Linux containers](../.github/ssh/Dockerfile) with separate
 host keys. All publish SSH only on loopback. The targets need OpenSSH with
 SFTP, a shell, coreutils and a compatible Linux runtime. They need no Blood
 compiler. Use only disposable targets with a trusted home directory and one writer.
@@ -115,6 +115,18 @@ Its interruption trial kills the controller after the remote runner confirms
 publication but before the caller receives a reply. The lab audits the result
 and checks that a fresh plan leaves disk unchanged. This cut happens after the
 SSH session closes. It does not simulate a network partition.
+
+The [active command trial](../examples/src/active_archive.blood) holds the
+[runner on beacon](../src/archive_gate.blood) after publishing the catalog
+and before creating the objects directory. The lab checks that the SSH
+clients and socket are present, kills its own controller and waits for the
+runner to answer a new challenge through Docker. The lab then releases
+the runner with a simulated write failure. It confirms the processes and
+socket are gone and compares the interrupted tree before planning again.
+Only a fresh approval may create the missing directory and page. The
+catalog and `atlas` must stay unchanged. This exercise shows that work can
+outlive the controller. It cannot establish how long a remote command
+would continue during a network partition.
 
 A [separate trial](../examples/src/ssh_runner_lab.blood) kills the runner
 inside an active SSH command, just after the first file rename. Only `shoal`
