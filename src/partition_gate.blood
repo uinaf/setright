@@ -1,0 +1,216 @@
+namespace lab
+
+// Only the partition trial installs this runner. The first approved apply holds
+// the batch lock after publishing the catalog until the judge chooses an ending.
+priv fn partition_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path)
+        _ => ?
+    }
+}
+
+priv fn partition_publish(gate: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$gate/$name.next", text)?
+    std.sys.Fs.rename("$gate/$name.next", "$gate/$name")?
+}
+
+priv fn partition_released(gate: str, pid: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let events = partition_text("$gate/events")?.lines()
+    events.contains("$pid release complete") || events.contains("$pid release partial")
+}
+
+priv fn partition_hold(gate: str, host: str, limit: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let pid = "${std.sys.Process.pid()}"
+    for name in ["ready", "challenge", "answer", "release", "outcome"] {
+        if std.sys.Fs.exists("$gate/$name")? { fail std.sys.io(.Exists, "$gate/$name") }
+    }
+    if partition_text("$gate/events")? != "$pid rename $host/catalog/manifest.txt\n" {
+        fail std.sys.io(.Invalid, "$gate/events")
+    }
+    partition_publish(gate, "ready", pid)?
+    let answered = false
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < limit {
+        if std.sys.Fs.exists("$gate/release")? {
+            if !answered { fail std.sys.io(.Invalid, "release before answer") }
+            let choice = partition_text("$gate/release")?
+            if choice == "complete" || choice == "partial" {
+                append("$gate/events", "$pid release $choice\n")?
+                if choice == "partial" { fail std.sys.io(.Other { code: 5 }, "partition publication cut") }
+                return
+            }
+            // A shell redirection can expose an empty file before its text.
+            if choice != "" { fail std.sys.io(.Invalid, "$gate/release") }
+        } else if !answered && std.sys.Fs.exists("$gate/challenge")? {
+            partition_publish(gate, "answer", pid)?
+            answered = true
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail std.sys.io(.TimedOut, "partition judge absent")
+}
+
+// Record every publication attempt before it reaches disk. An unresolved gate
+// refuses later writers too, so a retry cannot repair a failed experiment.
+priv fn partition_record(gate: str, action: str, path: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let pid = "${std.sys.Process.pid()}"
+    if std.sys.Fs.exists("$gate/ready")? && !std.sys.Fs.exists("$gate/outcome")? &&
+        !partition_text("$gate/events")?.lines().contains("$pid release complete") {
+        fail std.sys.io(.Invalid, "unresolved partition gate")
+    }
+    append("$gate/events", "$pid $action $path\n")?
+}
+
+priv layer PartitionGate(gate: str, host: str, limit: u64): std.sys.Fs
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn create_dir_mode(path: str, bits: u32) fails { std.sys.IoError } {
+        let settled = std.sys.Fs.exists("$gate/ready")? && std.sys.Fs.exists("$gate/outcome")?
+        if path == "$host/blobs/objects" && !settled { partition_hold(gate, host, limit)? }
+        partition_record(gate, "mkdir", path)?
+        std.sys.Fs.create_dir_mode(path, bits)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        partition_record(gate, "rename", to.display_safe())?
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+priv fn partition_run(req: BatchRequest, gate: str, limit: u64) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let reply = provide { PartitionGate(gate, req.host, limit) } { batch_run(req) }
+    let line = "${std.json.encode(reply)}\n"
+    let pid = "${std.sys.Process.pid()}"
+    if req.approval is .None || reply.cause == .busy || !std.sys.Fs.exists("$gate/ready")? ||
+        std.sys.Fs.exists("$gate/outcome")? || partition_text("$gate/ready")? != pid { return move line }
+    require(partition_released(gate, pid)?, "partition gate was not released")?
+    // The SSH client may be unreachable. Save the reply before writing stdout.
+    partition_publish(gate, "outcome", line)?
+    move line
+}
+
+pub fn partition_gate.main() fails { std.sys.IoError, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        let .Some(req) = batch_request(std.os.args()) else { fail Rejected { reason: "expected partition request" } }
+        require(std.os.linux() && std.sys.Fs.resolve(".")? == "/home/tester" &&
+            std.sys.Fs.exists("/.dockerenv")? && std.sys.Fs.lstat("partition-gate")?.kind == .Dir &&
+            req.host == "setright" && req.slots == ["catalog", "blobs", "pages"], "wrong partition fixture")?
+        std.sys.Stdio.write_out(partition_run(req, "partition-gate", 60_000_000_000)?)?
+    }
+}
+
+priv fn partition_judge(root: str, mode: str) needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError } {
+    let gate = "$root/partition-gate"
+    if mode == "early" { return std.sys.write_text("$gate/release", "complete")? }
+    if !std.sys.Fs.exists("$gate/answer")? { return std.sys.write_text("$gate/challenge", "")? }
+    if mode == "silent" || std.sys.Fs.exists("$gate/release")? { return }
+    let req = partition_request(root)
+    let plan = batch_run(req)
+    req.approval = .Some(digest("rival"))
+    let rival = batch_run(req)
+    let busy = plan.cause == .busy && rival.cause == .busy && plan.steps.is_empty() && rival.steps.is_empty()
+    std.sys.write_text("$root/rivals", if busy { "busy" } else { "admitted" })?
+    std.sys.write_text("$gate/release", mode)?
+}
+
+priv layer PartitionJudge(root: str, mode: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    fn sleep(d: std.time.Duration) {
+        partition_judge(root, mode) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("partition judge failed: $path") }
+        std.sys.Clock.sleep(d)
+    }
+    ..
+}
+
+priv fn partition_request(root: str) -> BatchRequest {
+    BatchRequest { host: "$root/setright", slots: ["catalog", "blobs", "pages"], approval: .None }
+}
+
+priv fn partition_stage(root: str) -> BatchRequest needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let req = partition_request(root)
+    for dir in [root.clone(), "$root/partition-gate", req.host.clone()] { std.sys.Fs.create_dir_mode(dir, 448)? }
+    for slot in req.slots {
+        std.sys.Fs.create_dir_mode("${req.host}/$slot", 448)?
+        std.sys.write_text("${req.host}/$slot/desired.json", match slot {
+            "catalog" => r#"{"kind":"file","name":"manifest.txt","text":"tidepool"}"#
+            "blobs" => r#"{"kind":"directory","name":"objects"}"#
+            _ => r#"{"kind":"file","name":"index.html","text":"harbor"}"#
+        })?
+    }
+    req.approval = batch_run(req).fingerprint.clone()
+    move req
+}
+
+test "a released partition finishes once while competing requests stay busy" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".lab/partition-complete-${std.sys.Process.pid()}"
+        defer std.sys.Fs.remove_tree(root)?
+        let req = partition_stage(root)?
+        let gate = "$root/partition-gate"
+        let line = provide { PartitionJudge(root, "complete") } { partition_run(req, gate, 5_000_000_000)? }
+        let pid = "${std.sys.Process.pid()}"
+        let reply: BatchReply = std.json.decode(line)?
+        assert reply.result == .applied && reply.completed == 3 && std.sys.Fs.read_text("$root/rivals")? == "busy"
+        assert std.sys.Fs.read_text("$gate/ready")? == pid && std.sys.Fs.read_text("$gate/answer")? == pid
+        assert std.sys.Fs.read_text("$gate/outcome")? == line
+        let events = std.sys.Fs.read_text("$gate/events")?
+        assert events == "$pid rename ${req.host}/catalog/manifest.txt\n$pid release complete\n$pid mkdir ${req.host}/blobs/objects\n$pid rename ${req.host}/pages/index.html\n"
+        let stale: BatchReply = std.json.decode(partition_run(req, gate, 0)?)?
+        assert stale.cause == .stale_plan
+        req.approval = .None
+        let current: BatchReply = std.json.decode(partition_run(req, gate, 0)?)?
+        assert current.result == .current
+        assert std.sys.Fs.read_text("$gate/events")? == events && std.sys.Fs.read_text("$gate/outcome")? == line
+    }
+}
+
+test "a cut partition publishes only the missing slots after a fresh approval" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = ".lab/partition-partial-${std.sys.Process.pid()}"
+        defer std.sys.Fs.remove_tree(root)?
+        let req = partition_stage(root)?
+        let gate = "$root/partition-gate"
+        let line = provide { PartitionJudge(root, "partial") } { partition_run(req, gate, 5_000_000_000)? }
+        let reply: BatchReply = std.json.decode(line)?
+        assert reply.result == .incomplete && reply.cause == .io_error && reply.completed == 1
+        assert reply.steps[0].published == .yes && reply.steps[1].attempted && !reply.steps[2].attempted
+        assert std.sys.Fs.read_text("$gate/outcome")? == line && std.sys.Fs.read_text("$root/rivals")? == "busy"
+        assert !std.sys.Fs.exists("${req.host}/blobs/objects")? && !std.sys.Fs.exists("${req.host}/pages/index.html")?
+        let events = std.sys.Fs.read_text("$gate/events")?
+        let stale: BatchReply = std.json.decode(partition_run(req, gate, 0)?)?
+        assert stale.cause == .stale_plan && std.sys.Fs.read_text("$gate/events")? == events
+        req.approval = .None
+        req.approval = batch_run(req).fingerprint.clone()
+        let done: BatchReply = std.json.decode(partition_run(req, gate, 0)?)?
+        assert done.result == .applied && done.completed == 3 && done.steps[0].published == .no
+        let pid = "${std.sys.Process.pid()}"
+        assert std.sys.Fs.read_text("$gate/events")? ==
+            "$events$pid mkdir ${req.host}/blobs/objects\n$pid rename ${req.host}/pages/index.html\n"
+        assert std.sys.Fs.read_text("$gate/outcome")? == line
+    }
+}
+
+test "an absent, early or unknown partition release cannot publish or be repaired by a retry" {
+    provide { std.sys.Host, std.os.Libc } {
+        for mode in ["silent", "early", "unknown"] {
+            let root = ".lab/partition-$mode-${std.sys.Process.pid()}"
+            defer std.sys.Fs.remove_tree(root)?
+            let req = partition_stage(root)?
+            let gate = "$root/partition-gate"
+            let limit = if mode == "silent" { 100_000_000u64 } else { 5_000_000_000u64 }
+            let first: Option<str> = try {
+                provide { PartitionJudge(root, mode) } { .Some(partition_run(req, gate, limit)?) }
+            } catch { Rejected { reason } => { assert reason == "partition gate was not released"; .None }, _ => ? }
+            assert first is .None && std.sys.Fs.exists("$gate/ready")?
+            let events = std.sys.Fs.read_text("$gate/events")?
+            req.approval = .None
+            req.approval = batch_run(req).fingerprint.clone()
+            let retry: Option<str> = try partition_run(req, gate, limit)
+            assert retry is .None && std.sys.Fs.read_text("$gate/events")? == events
+            assert !std.sys.Fs.exists("$gate/outcome")? && !std.sys.Fs.exists("${req.host}/blobs/objects")? &&
+                !std.sys.Fs.exists("${req.host}/pages/index.html")?
+        }
+    }
+}

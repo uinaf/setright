@@ -1,0 +1,300 @@
+namespace example
+
+// Each trial has a private controller directory, a single-use network and a
+// different SSH server pinned as beacon. Docker is the independent observer.
+@derive(Copy, Eq)
+priv enum PartitionCase { Complete, Partial, Busy }
+
+priv struct Partition { host: str, id: str, port: u64, scenario: PartitionCase }
+
+priv fn partition_target(args: Vec<str>) -> Partition needs { std.sys.Fs, std.os.Libc, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(args.len() == 1, "expected partition case")?
+    let scenario = match args[0] {
+        "complete" => PartitionCase.Complete
+        "partial" => PartitionCase.Partial
+        "busy" => PartitionCase.Busy
+        _ => fail Failed { reason: "unexpected partition case" }
+    }
+    let host = "partition-${args[0]}"
+    expect(std.os.linux() && std.os.current_euid() is .Some(uid) && uid != 0 &&
+        std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted") && std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
+        std.sys.Fs.resolve(".")?.ends_with("/.lab/$host"), "expected disposable partition controller")?
+    let id = project_key(std.sys.Env.var("SETRIGHT_CONTAINER_ID"), "operator container ID")?
+    Partition { host: move host, id: move id, port: role_port("beacon")?, scenario }
+}
+
+// A local Docker port proxy may still accept TCP while its backend is offline.
+// Require the SSH greeting on the same port on both sides of the interruption.
+priv fn partition_greeting(port: u16) -> str needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let timeout = std.os.Timespec { sec: 1i64, nsec: 0i64 }
+    let deadline = std.sys.Clock.now() + 1_000_000_000
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout)) catch {
+        e => {
+            if e.kind == (.Other { code: std.os.ECONNREFUSED }) { return "refused" }
+            if e.kind == .TimedOut { return "timeout" }
+            fail e
+        }
+    }
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    let bytes = std.bytes.Bytes.with_capacity(8)
+    while std.sys.Clock.now() < deadline {
+        let n = std.sys.Net.recv_upto(socket, mut bytes, 8 - bytes.len()) catch {
+            e => {
+                if bytes.len() == 0 && e.kind == (.Other { code: std.os.ECONNRESET }) { return "reset" }
+                if e.kind != .WouldBlock { fail e }
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            }
+        }
+        if n == 0 { break }
+        if bytes.len() == 8 {
+            expect(bytes.to_str()? == "SSH-2.0-", "unexpected SSH greeting")?
+            return "SSH-2.0"
+        }
+    }
+    expect(bytes.len() == 0, "partial SSH greeting")?
+    "silent"
+}
+
+// Detaching a Docker network also closes the port proxy and can end the
+// controller immediately. Only the short-lived link helper gets NET_ADMIN.
+priv fn partition_switch(trial: Partition, connected: bool)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let state = if connected { "up" } else { "down" }
+    let _ = capture("/usr/bin/docker", ["run", "--rm", "--pull=never", "--name", "setright-${trial.host}-$state",
+        "--network", "container:${trial.id}", "--read-only", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN",
+        "--security-opt=no-new-privileges", "setright-link", state.clone()], "set eth0 $state")?
+}
+
+priv fn partition_link(trial: Partition, label: str, connected: bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let name = "setright-${trial.host}"
+    let info = capture("/usr/bin/docker", ["inspect", "--type", "container", "--format",
+        "{{.Id}} {{.State.Running}} {{len .NetworkSettings.Networks}} {{.HostConfig.NetworkMode}}", name.clone()], "inspect $name")?
+    expect(info == "${trial.id} true 1 setright-lab-${trial.host}\n", "$label: unexpected target or network")?
+    let link = docker(trial.host, ["/usr/bin/cat", "/sys/class/net/eth0/operstate"])?
+    let state = if connected { "up" } else { "down" }
+    expect(link == "$state\n", "$label: expected eth0 $state")?
+    let binding = capture("/usr/bin/docker", ["port", trial.id.clone(), "22/tcp"], "SSH mapping")?
+    expect(binding == "127.0.0.1:${trial.port}\n", "SSH mapping changed")?
+    let greeting = partition_greeting(trial.port.to_u16())?
+    let pins = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read_regular_bounded_nofollow(".operator/known_hosts", 65536)?.view_of()))
+    std.sys.write_text("proof/$label", "${info}eth0 $link${binding.trim()} $greeting\n$pins\n")?
+    expect((greeting == "SSH-2.0") == connected, "$label: unexpected SSH availability")?
+    if label != "connected" {
+        expect(std.sys.Fs.read_text("proof/connected")? == "${info}eth0 up\n${binding.trim()} SSH-2.0\n$pins\n",
+            "$label: server, port or host pins changed across interruption")?
+    }
+    std.sys.Stdio.write_out("$label: $name running, eth0=$state SSH=$greeting\n")?
+}
+
+priv fn partition_tree(host: str, label: str) -> str needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let tree = archive_tree(host, "setright")?
+    std.sys.write_text("proof/$label", tree)?
+    move tree
+}
+
+priv fn partition_command(selection: Selection, phase: FleetPhase, key: str, label: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    let (token, raw) = fleet_observation(selection, phase, key)?
+    std.sys.write_text("proof/$label.json", raw)?
+    move token
+}
+
+priv fn partition_events(host: str, label: str) -> str needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let raw = docker(host, ["/usr/bin/cat", "partition-gate/events"])?
+    std.sys.write_text("proof/$label.events", raw)?
+    move raw
+}
+
+priv fn partition_publications(raw: str, original: str, partial: bool) -> bool {
+    let lines = raw.lines()
+    if lines.len() != 4 || !archive_pid(original) { return false }
+    let writer = lines[2].split(" ")[0]
+    if !archive_pid(writer) || (writer != original) != partial { return false }
+    let release = if partial { "partial" } else { "complete" }
+    raw == "$original rename setright/catalog/manifest.txt\n$original release $release\n$writer mkdir setright/blobs/objects\n$writer rename setright/pages/index.html\n"
+}
+
+test "only fresh recovery changes the writer and neither writer may repeat a publication" {
+    let prefix = "75 rename setright/catalog/manifest.txt\n75 release partial\n"
+    let recovered = "${prefix}93 mkdir setright/blobs/objects\n93 rename setright/pages/index.html\n"
+    let complete = recovered.replace("93", "75").replace("partial", "complete")
+    assert partition_publications(recovered, "75", true) && partition_publications(complete, "75", false)
+    assert !partition_publications(complete, "75", true) && !partition_publications(recovered, "75", false)
+    for bad in [prefix, "$prefix$recovered", "$recovered$recovered", recovered.replace("partial", "complete"),
+        recovered.replace("93", "75"), recovered.replace("93", "01"), recovered.replace("93 rename", "84 rename"),
+        recovered.replace("75 rename", "94 rename"), recovered.replace("objects", "manifest.txt")] {
+        assert !partition_publications(bad, "75", true)
+    }
+}
+
+priv fn partition_release(trial: Partition, pid: str, held: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let host = trial.host
+    let partial = trial.scenario == .Partial
+    expect(!archive_exited(pid, host)?, "writer exited before release")?
+    let _ = docker(host, ["/usr/bin/mv", "partition-gate/choice", "partition-gate/release"])?
+    let outcome = archive_marker("outcome", host, "partition-gate")?
+    std.sys.write_text("proof/outcome.json", outcome)?
+    expect(partition_outcome(outcome, partial), "wrong writer outcome")?
+    let start = std.sys.Clock.now()
+    while !archive_exited(pid, host)? {
+        expect(std.sys.Clock.now() - start < 5_000_000_000, "writer remained active")?
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let tree = partition_tree(host, "released")?
+    let events = partition_events(host, "released")?
+    if partial {
+        expect(tree == held && events == "$pid rename setright/catalog/manifest.txt\n$pid release partial\n",
+            "partial writer changed the held archive")?
+    } else {
+        expect(partition_complete(held, tree) && partition_publications(events, pid, false), "wrong completed publication")?
+    }
+    std.sys.Stdio.write_out("writer $pid exited; reply and disk verified\n")?
+}
+
+priv fn partition_counts(host: str, label: str) -> (u64, u64)
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let (logins, sessions) = ssh_counts(host)?
+    std.sys.write_text("proof/$label.counts", "$logins $sessions\n")?
+    (logins, sessions)
+}
+
+priv fn partition_busy_checks(trial: Partition, key: str, held: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    for command in ["plan", "apply"] {
+        let (logins, sessions) = partition_counts(trial.host, "before-busy-$command")?
+        let args: Vec<str> = [command.clone(), "host:beacon"]
+        if command == "apply" { args.push("--plan"); args.push(key.clone()) }
+        let raw = capture(".lab/remote-rollout", args, "contending $command")?
+        std.sys.write_text("proof/busy-$command.json", raw)?
+        expect(partition_busy(raw), "expected remote lock contention on $command")?
+        let (after, count) = partition_counts(trial.host, "busy-$command")?
+        expect(after == logins + 1 && count == sessions + 3, "$command did not stop at the remote preview")?
+        expect(partition_tree(trial.host, "busy-$command")? == held, "$command changed the held archive")?
+    }
+    std.sys.Stdio.write_out("reconnected: remote writer blocked both plan and apply\n")?
+}
+
+priv fn partition_cut(trial: Partition, key: str, installed: str) -> (str, str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let host = trial.host
+    let (logins, sessions) = partition_counts(host, "before-apply")?
+    let cmd = std.sys.command(".lab/remote-rollout")
+    cmd.args = ["apply", "host:beacon", "--plan", key.clone()]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 35_000_000_000
+    let controller = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    })?
+    defer controller.abort()
+    let runner = archive_marker("ready", host, "partition-gate")?
+    expect(archive_pid(runner) && !archive_exited(runner, host)?, "missing live writer")?
+    let held = partition_tree(host, "held")?
+    expect(partition_catalog(installed, held), "expected only the catalog at the cut")?
+    expect(partition_events(host, "held")? == "$runner rename setright/catalog/manifest.txt\n", "unexpected initial publication")?
+    let pid = controller.pid().to_u64()
+    let (children, mux) = archive_connection(pid)?
+    std.sys.Stdio.write_out("live controller $pid, SSH children ${children[0]} and ${children[1]}, writer $runner\n")?
+    expect(controller.wait_within(1_000_000)? is .None, "controller exited before disconnect")?
+    let start = std.sys.Clock.now()
+    partition_switch(trial, false)?
+    partition_link(trial, "disconnected", false)?
+    let _ = docker(host, ["/usr/bin/touch", "partition-gate/challenge"])?
+    expect(archive_marker("answer", host, "partition-gate")? == runner, "writer did not answer after disconnect")?
+    expect(controller.wait_within(1_000_000)? is .None, "controller did not survive the cut")?
+    let (live, socket) = archive_connection(pid)?
+    expect(live == children && socket == mux, "SSH connection changed during disconnect")?
+    std.sys.Stdio.write_out("controller $pid survived disconnect; writer $runner answered while offline\n")?
+    if trial.scenario != .Busy { partition_release(trial, runner, held)? }
+
+    // Leave the link down until the real controller has reported the lost reply.
+    expect(controller.wait_within(25_000_000_000)? == .Some(.Code(0)), "controller missed its deadline")?
+    let elapsed = std.sys.Clock.now() - start
+    let output = std.bytes.Bytes.with_capacity(8193)
+    while controller.read_stdout_within(mut output, 1_000_000_000)? != 0 {
+        expect(output.len() <= 8192, "controller reply too large")?
+    }
+    let error = std.bytes.Bytes.with_capacity(1)
+    let raw = output.to_str()?
+    std.sys.write_text("proof/interrupted.json", raw)?
+    expect(elapsed < 30_000_000_000 && controller.read_stderr_within(mut error, 1_000_000_000)? == 0 &&
+        partition_interrupted(raw), "lost reply must stop for review")?
+    expect(link_missing("/proc/$pid")? && link_missing("/proc/${children[0]}")? &&
+        link_missing("/proc/${children[1]}")? && link_missing(mux)?, "controller or SSH clients remained")?
+    let (after, count) = partition_counts(host, "interrupted")?
+    expect(after == logins + 2 && count == sessions + 8, "expected one preview and one apply")?
+    std.sys.Stdio.write_out("controller stopped for review in $elapsed ns; two logins, eight sessions; clients and socket gone\n")?
+
+    let offline = partition_tree(host, "offline")?
+    if trial.scenario == .Busy { expect(offline == held && !archive_exited(runner, host)?, "writer did not stay busy")? }
+    else { expect(offline == std.sys.Fs.read_text("proof/released")?, "writer changed disk after exit")? }
+    partition_link(trial, "before-reconnect", false)?
+    partition_switch(trial, true)?
+    partition_link(trial, "reconnected", true)?
+    if trial.scenario == .Busy {
+        partition_busy_checks(trial, key, held)?
+        partition_release(trial, runner, held)?
+    }
+    (move held, move runner)
+}
+
+priv fn partition_trial(trial: Partition)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    std.sys.Fs.create_dir_mode("proof", 448)?
+    partition_link(trial, "connected", true)?
+    let peer = partition_tree("atlas", "peer")?
+    let _ = stage_archive_project("beacon")?
+    let install = capture(".lab/remote", ["install", "beacon", "catalog", "blobs", "pages"], "archive install")?
+    let _ = approval(install, .Install)?
+    let installed = partition_tree(trial.host, "installed")?
+    let digest = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(".lab/batch")?))
+    expect(installed.lines().contains("$digest  setright/batch"), "installed the wrong fixture")?
+    let target = Selection { selector: "host:beacon", names: ["beacon"], changes: ["beacon"] }
+    let key = partition_command(target, .Preview, "", "initial")?
+    let (held, runner) = partition_cut(trial, key, installed)?
+    let released = std.sys.Fs.read_text("proof/released")?
+    let done = Selection { selector: "host:beacon", names: ["beacon"], changes: [] }
+    let partial = trial.scenario == .Partial
+    let _ = partition_command(if partial { target.clone() } else { done.clone() }, .Stale, key, "stale")?
+    expect(partition_tree(trial.host, "stale")? == released, "stale approval changed disk")?
+    if partial {
+        let fresh = partition_command(target, .Preview, "", "fresh")?
+        expect(fresh != key && partition_tree(trial.host, "planned")? == held &&
+            partition_events(trial.host, "planned")? == std.sys.Fs.read_text("proof/released.events")?, "unsafe recovery plan")?
+        let _ = partition_command(target, .Publish, fresh, "repaired")?
+    }
+    let complete = partition_tree(trial.host, "complete")?
+    expect(partition_complete(held, complete) && (partial || complete == released), "wrong recovered archive")?
+    let events = partition_events(trial.host, "complete")?
+    expect(partition_publications(events, runner, partial), "unexpected writer or publication order")?
+    let current = partition_command(done, .Verify, "", "current")?
+    expect(current != key && partition_tree(trial.host, "verified")? == complete, "current plan reused approval or changed disk")?
+    let _ = partition_command(done, .Repeat, current, "repeat")?
+    expect(partition_tree(trial.host, "repeated")? == complete && partition_tree("atlas", "peer-after")? == peer,
+        "repeat or peer changed")?
+    expect(partition_events(trial.host, "repeated")? == events &&
+        archive_marker("outcome", trial.host, "partition-gate")? == std.sys.Fs.read_text("proof/outcome.json")?,
+        "repeat published again or disturbed the original outcome")?
+    std.sys.Stdio.write_out("${trial.host}: stale approval refused; archive current; peer and repeat unchanged\n")?
+}
+
+pub fn partition_lab.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        partition_trial(partition_target(std.os.args())?) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); fail std.sys.IoError { kind, path } }
+            _ => ?
+        }
+    }
+}
