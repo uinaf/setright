@@ -12,7 +12,7 @@ struct SystemObserveError { target: str, reason: str }
 struct SystemDeclaration {
     version: u64,
     files: Vec<SystemFileDecl>,
-    units: Vec<SystemUnitDecl>
+    units: Vec<UnitWant>
 }
 
 @derive(Eq, std.Json)
@@ -22,14 +22,6 @@ struct SystemFileDecl {
     text: str,
     mode: str,
     replaces: Vec<str> = []
-}
-
-@derive(Eq, std.Json)
-@std.Json(deny_unknown_fields)
-struct SystemUnitDecl {
-    name: str,
-    enabled: bool,
-    active: bool
 }
 
 @derive(Copy, Eq, std.Json)
@@ -87,7 +79,8 @@ struct SystemFileObservation {
 
 @derive(Eq)
 struct SystemObservation {
-    files: Vec<SystemFileObservation>
+    files: Vec<SystemFileObservation>,
+    units: Vec<UnitState> = []
 }
 
 @derive(Eq, std.Json)
@@ -103,7 +96,8 @@ struct SystemBinding {
     schema: str = "setright.system.v1",
     declaration: str,
     boot: str,
-    files: Vec<SystemBindingFile>
+    files: Vec<SystemBindingFile>,
+    @std.Json(omit_empty) units: Vec<UnitState> = []
 }
 
 @derive(Eq, std.Json)
@@ -123,12 +117,20 @@ struct SystemChange {
     @std.Json(omit_empty) reason: str = ""
 }
 
+@derive(Eq, std.Json)
+struct SystemUnitChange {
+    name: str,
+    action: UnitAction = .none,
+    @std.Json(omit_empty) reason: str = ""
+}
+
 @derive(std.Json)
 struct SystemReply {
     version: u64 = 1,
     result: SystemResult = .invalid_input,
     @std.Json(omit_empty) fingerprint: str = "",
     @std.Json(omit_empty) changes: Vec<SystemChange> = [],
+    @std.Json(omit_empty) units: Vec<SystemUnitChange> = [],
     @std.Json(omit_empty) reason: str = ""
 }
 
@@ -217,18 +219,6 @@ fn system_parents(path: str) -> Vec<str> {
     parents
 }
 
-fn system_unit_name(name: str) -> bool {
-    if name.len() == 0 || name.len() > 256 || name.starts_with(".") { return false }
-    for i in 0u64..name.len() {
-        let c = name.byte(i)
-        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
-            (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 46u8 || c == 64u8 ||
-            c == 58u8 || c == 45u8
-        if !ok { return false }
-    }
-    true
-}
-
 fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
     if raw.len() == 0 || raw.len() > 4_194_304 {
         fail SystemInvalid { reason: "declaration must be 1 byte to 4 MiB" }
@@ -279,8 +269,8 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
     let names: Vec<str> = []
     for i in 0u64..decl.units.len() {
         let unit = decl.units[i]
-        if !system_unit_name(unit.name) {
-            fail SystemInvalid { reason: "invalid unit name: ${unit.name}" }
+        if !unit_want_valid(unit) {
+            fail SystemInvalid { reason: "invalid unit want: ${unit.name}" }
         }
         if names.contains(unit.name) {
             fail SystemInvalid { reason: "duplicate unit name: ${unit.name}" }
@@ -288,11 +278,6 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
         names.push(unit.name.clone())
     }
     move decl
-}
-
-fn system_units_pending(decl: SystemDeclaration) -> Option<str> {
-    if decl.units.is_empty() { return .None }
-    .Some("units are not connected yet")
 }
 
 fn system_hex_digit(n: u8) -> str {
@@ -382,6 +367,46 @@ fn system_action_name(action: SystemAction) -> str {
     }
 }
 
+fn system_unit_action_name(action: UnitAction) -> str {
+    match action {
+        .none => "none",
+        .enable => "enable",
+        .start => "start",
+        .enable_and_start => "enable_and_start",
+        .review => "review"
+    }
+}
+
+fn system_unit_reason_text(reason: UnitReason) -> str {
+    match reason {
+        .none => "",
+        .invalid_name => "invalid unit name",
+        .invalid_want => "unit must be enabled and active",
+        .invalid_state => "systemctl reported an invalid unit state",
+        .missing => "unit is missing",
+        .masked => "unit is masked",
+        .static => "unit is static",
+        .failed => "unit is failed",
+        .changing => "unit is changing state",
+        .daemon_reload => "daemon reload is required",
+        .load_state => "unit load state is not loaded",
+        .unit_file_state => "unit file state is not enabled or disabled",
+        .active_state => "unit active state is not active or inactive",
+        .unproven_invocation => "running unit has no valid invocation id",
+        .state_changed => "unit state changed before apply",
+        .command_failed => "systemctl command failed",
+        .verification_failed => "unit verification failed"
+    }
+}
+
+fn system_unit_change(want: UnitWant, state: UnitState) -> SystemUnitChange {
+    let decision = unit_decision(want, state)
+    let reason = if decision.action == .review {
+        system_unit_reason_text(decision.reason)
+    } else { "" }
+    SystemUnitChange { name: want.name.clone(), action: decision.action, reason: move reason }
+}
+
 fn system_preview_diff(prefix: str, lines: Vec<str>, no_newline: bool) -> str {
     let out = ""
     for line in lines {
@@ -403,11 +428,11 @@ fn system_preview_text(reply: SystemReply) -> str {
         out.push("stale_plan: ${system_escape(reply.reason)}\n")
         return out
     }
-    if reply.result == .review && reply.changes.is_empty() {
+    if reply.result == .review && reply.changes.is_empty() && reply.units.is_empty() {
         out.push("review: ${system_escape(reply.reason)}\n")
         return out
     }
-    if reply.changes.is_empty() {
+    if reply.changes.is_empty() && reply.units.is_empty() {
         out.push("${system_action_name(.none)}\n")
         return out
     }
@@ -431,6 +456,13 @@ fn system_preview_text(reply: SystemReply) -> str {
         if change.pending_removal {
             out.push("  remove pending: ${system_escape(change.pending_path)}\n")
         }
+    }
+    for unit in reply.units {
+        out.push("${system_escape(unit.name)}: ${system_unit_action_name(unit.action)}")
+        if unit.action == .review {
+            out.push(": ${system_escape(unit.reason)}")
+        }
+        out.push("\n")
     }
     move out
 }
@@ -606,6 +638,7 @@ fn system_binding_files(observation: SystemObservation) -> Vec<SystemBindingFile
 
 fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observation: SystemObservation) -> SystemReply {
     let changes: Vec<SystemChange> = []
+    let units: Vec<SystemUnitChange> = []
     let review_reason = ""
     let pending = false
     for i in 0u64..decl.files.len() {
@@ -617,18 +650,28 @@ fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observation: System
         if change.action != .none || change.pending_removal { pending = true }
         changes.push(move change)
     }
+    for i in 0u64..decl.units.len() {
+        let unit = system_unit_change(decl.units[i], observation.units[i])
+        if unit.action == .review {
+            if review_reason.len() > 0 { review_reason.push("; ") }
+            review_reason.push("${unit.name}: ${unit.reason}")
+        }
+        if unit.action != .none && unit.action != .review { pending = true }
+        units.push(move unit)
+    }
     if review_reason.len() > 0 {
         return SystemReply {
-            result: .review, changes: move changes, reason: move review_reason
+            result: .review, changes: move changes, units: move units, reason: move review_reason
         }
     }
     let binding = SystemBinding {
-        declaration: raw.clone(), boot: boot.clone(), files: system_binding_files(observation)
+        declaration: raw.clone(), boot: boot.clone(),
+        files: system_binding_files(observation), units: observation.units.clone()
     }
     let fingerprint = digest(std.json.encode(binding))
     SystemReply {
         result: if pending { .change_required } else { .current },
-        fingerprint: move fingerprint, changes: move changes
+        fingerprint: move fingerprint, changes: move changes, units: move units
     }
 }
 
@@ -646,21 +689,21 @@ fn system_public_reply(reply: SystemReply) -> SystemReply {
     }
     SystemReply {
         version: reply.version, result: reply.result, fingerprint: reply.fingerprint.clone(),
-        changes: move changes, reason: reply.reason.clone()
+        changes: move changes, units: reply.units.clone(), reason: reply.reason.clone()
     }
 }
 
-test "decodes the full declaration including units before wiring" {
+test "decodes the full declaration including validated units" {
     let raw = "{\"version\":1,\"files\":[{\"path\":\"/etc/example.d/10-example\",\"text\":\"one\\n\",\"mode\":\"0644\",\"replaces\":[\"${digest("old")}\"]}],\"units\":[{\"name\":\"example.timer\",\"enabled\":true,\"active\":true}]}"
     let decl = system_decode(raw)?
     assert decl.version == 1 && decl.files.len() == 1 && decl.files[0].path == "/etc/example.d/10-example"
     assert decl.files[0].text == "one\n" && decl.files[0].mode == "0644"
     assert decl.files[0].replaces == [digest("old")]
-    assert decl.units.len() == 1 && decl.units[0].name == "example.timer"
-    assert decl.units[0].enabled && decl.units[0].active
-    assert system_units_pending(decl) is .Some(_)
+    assert decl.units.len() == 1 && decl.units[0] == UnitWant {
+        name: "example.timer", enabled: true, active: true
+    }
     let empty_units = "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"\",\"mode\":\"0644\"}],\"units\":[]}"
-    assert system_units_pending(system_decode(empty_units)?) is .None
+    assert system_decode(empty_units)?.units.is_empty()
 }
 
 test "rejects invalid declarations at each boundary" {
@@ -694,7 +737,10 @@ test "rejects invalid declarations at each boundary" {
         "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"units\":[{\"name\":\"../a.timer\",\"enabled\":true,\"active\":true}]}",
         "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"units\":[{\"name\":\"a.timer\",\"enabled\":true,\"active\":true},{\"name\":\"a.timer\",\"enabled\":false,\"active\":false}]}",
         "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"units\":[{\"name\":\"a.timer\",\"enabled\":\"yes\",\"active\":true}]}",
-        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"units\":[{\"name\":\"a.timer\",\"enabled\":true}]}"
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"units\":[{\"name\":\"a.timer\",\"enabled\":true}]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"units\":[{\"name\":\"a.timer\",\"enabled\":false,\"active\":true}]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"units\":[{\"name\":\"a.timer\",\"enabled\":true,\"active\":false}]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"units\":[{\"name\":\"a.socket\",\"enabled\":true,\"active\":true}]}"
     ]
     for raw in bad {
         let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
@@ -950,14 +996,15 @@ test "newline differences and empty text render honest line changes" {
         literal_preview.contains("  + \\ No newline at end of file\n")
 }
 
-priv fn system_test_observation(decl: SystemDeclaration, text: str, mode: u64, boot: str, raw: str) -> SystemReply {
+priv fn system_test_observation(decl: SystemDeclaration, text: str, mode: u64, boot: str, raw: str,
+    unit_states: Vec<UnitState> = []) -> SystemReply {
     let observations: Vec<SystemFileObservation> = []
     for file in decl.files {
         let digest_text = digest(text)
         let entry = system_obs_entry(.regular, mode, 0, 0, 1, digest_text, text.len())
         observations.push(system_obs_file(file, entry, .Some(text.clone())))
     }
-    system_plan(decl, raw, boot, SystemObservation { files: move observations })
+    system_plan(decl, raw, boot, SystemObservation { files: move observations, units: unit_states.clone() })
 }
 
 test "fingerprint binds declaration, boot and complete observation separately" {
@@ -1003,4 +1050,110 @@ test "fingerprint binds declaration, boot and complete observation separately" {
     owner_files.push(system_obs_file(decl.files[0], foreign, .Some("one\n")))
     let foreign_plan = system_plan(decl, raw, "boot-a", SystemObservation { files: move owner_files })
     assert foreign_plan.fingerprint != base.fingerprint && foreign_plan.result == .change_required
+}
+priv fn system_test_unit_state(unit_file: str, active: str, invocation: str) -> UnitState {
+    UnitState {
+        load: "loaded", unit_file: unit_file.clone(), active: active.clone(),
+        fragment: "/etc/systemd/system/example.timer", dropins: [], need_reload: false,
+        invocation: invocation.clone()
+    }
+}
+
+test "combined file and unit decisions stop for review and render units" {
+    let decl = SystemDeclaration {
+        version: 1,
+        files: [SystemFileDecl { path: "/etc/a", text: "one\n", mode: "0644" }],
+        units: [
+            UnitWant { name: "example.timer", enabled: true, active: true },
+            UnitWant { name: "other.timer", enabled: true, active: true }
+        ]
+    }
+    let raw = std.json.encode(decl)
+    let files: Vec<SystemFileObservation> = []
+    files.push(system_obs_file(decl.files[0], SystemEntry {}, .None))
+    let ready = system_plan(decl, raw.clone(), "boot-a", SystemObservation {
+        files: move files,
+        units: [
+            system_test_unit_state("disabled", "inactive", ""),
+            system_test_unit_state("enabled", "inactive", "")
+        ]
+    })
+    assert ready.result == .change_required && ready.changes[0].action == .create
+    assert ready.units.len() == 2 && ready.units[0].name == "example.timer" &&
+        ready.units[0].action == .enable_and_start && ready.units[0].reason == ""
+    assert ready.units[1].name == "other.timer" && ready.units[1].action == .start &&
+        ready.units[1].reason == ""
+    let preview = system_preview_text(ready.clone())
+    assert preview.contains("/etc/a: create") &&
+        preview.contains("example.timer: enable_and_start\n") &&
+        preview.contains("other.timer: start\n")
+    let public = system_public_reply(ready.clone())
+    let encoded = std.json.encode(public)
+    assert encoded.contains("\"units\":[{\"name\":\"example.timer\",\"action\":\"enable_and_start\"}") &&
+        !encoded.contains("\"reason\"")
+    let no_units = SystemDeclaration {
+        version: 1,
+        files: [SystemFileDecl { path: "/etc/a", text: "one\n", mode: "0644" }],
+        units: []
+    }
+    let plain = system_plan(no_units, std.json.encode(no_units), "boot-a", SystemObservation {
+        files: [system_obs_file(no_units.files[0], SystemEntry {}, .None)]
+    })
+    assert plain.units.is_empty() && !std.json.encode(system_public_reply(plain)).contains("\"units\"")
+
+    let files2: Vec<SystemFileObservation> = []
+    files2.push(system_obs_file(decl.files[0], SystemEntry {}, .None))
+    let masked = system_plan(decl, raw, "boot-a", SystemObservation {
+        files: move files2,
+        units: [
+            system_test_unit_state("masked", "inactive", ""),
+            system_test_unit_state("enabled", "inactive", "")
+        ]
+    })
+    assert masked.result == .review && masked.fingerprint.len() == 0 &&
+        masked.changes[0].action == .create && masked.units.len() == 2
+    assert masked.units[0].action == .review && masked.units[0].reason == "unit is masked"
+    assert masked.units[1].action == .start && masked.units[1].reason == ""
+    assert masked.reason.contains("example.timer: unit is masked")
+    let masked_preview = system_preview_text(masked.clone())
+    assert masked_preview.contains("example.timer: review: unit is masked\n") &&
+        masked_preview.contains("other.timer: start\n")
+    let masked_json = std.json.encode(system_public_reply(masked))
+    assert masked_json.contains("\"action\":\"review\",\"reason\":\"unit is masked\"") &&
+        !masked_json.contains("other.timer\",\"action\":\"start\",\"reason\"")
+}
+
+test "fingerprint binds each complete unit state" {
+    let decl = SystemDeclaration {
+        version: 1,
+        files: [SystemFileDecl { path: "/etc/a", text: "one\n", mode: "0644" }],
+        units: [UnitWant { name: "example.timer", enabled: true, active: true }]
+    }
+    let raw = std.json.encode(decl)
+    let idle = system_test_unit_state("disabled", "inactive", "")
+    let base = system_test_observation(decl, "one\n", 420, "boot-a", raw, [idle.clone()])
+    let same = system_test_observation(decl, "one\n", 420, "boot-a", raw, [idle.clone()])
+    assert base.fingerprint.len() == 64 && base.fingerprint == same.fingerprint
+    assert base.result == .change_required && base.units[0].action == .enable_and_start
+    let active = system_test_unit_state("enabled", "active", "0123456789abcdef0123456789abcdef")
+    let changed = system_test_observation(decl, "one\n", 420, "boot-a", raw, [active.clone()])
+    assert changed.fingerprint != base.fingerprint && changed.result == .current &&
+        changed.units[0].action == .none
+    let reload = system_test_unit_state("disabled", "inactive", "")
+    reload.need_reload = true
+    let reloaded = system_test_observation(decl, "one\n", 420, "boot-a", raw, [reload])
+    assert reloaded.fingerprint != base.fingerprint && reloaded.result == .review &&
+        reloaded.units[0].reason == "daemon reload is required"
+}
+
+test "a later stop after any change is incomplete" {
+    let change = SystemChange { target: "/etc/a", action: .create, new_mode: "0644", new_owner: "root:root" }
+    let unit = SystemUnitChange { name: "example.timer", action: .enable }
+    let before = system_stop(false, .review, "/etc/a: unsafe", [change.clone()], [unit.clone()])
+    assert before.result == .review && before.changes.len() == 1 && before.units.len() == 1
+    let review = system_stop(true, .review, "/etc/a: unsafe", [change.clone()], [unit.clone()])
+    assert review.result == .incomplete && review.reason == "/etc/a: unsafe"
+    let stale = system_stop(true, .stale_plan, "example.timer: unit state changed before apply",
+        [change], [unit])
+    assert stale.result == .incomplete && stale.units[0].name == "example.timer"
 }

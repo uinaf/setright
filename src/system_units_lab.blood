@@ -1,7 +1,23 @@
 namespace lab
 
 struct LabUnits {
-    service: str, timer_one: str, timer_two: str, failed: str, static: str, masked: str, missing: str
+    service: str, timer_one: str, timer_two: str, failed: str, static: str, masked: str, missing: str,
+    cli_service: str, cli_timer: str, cli_kill_service: str, cli_kill_timer: str
+}
+
+priv fn lab_installed(units: LabUnits) -> Vec<str> {
+    [
+        units.service.clone(), units.timer_one.clone(), units.timer_two.clone(),
+        units.failed.clone(), units.static.clone(), units.masked.clone(),
+        units.cli_service.clone(), units.cli_timer.clone(),
+        units.cli_kill_service.clone(), units.cli_kill_timer.clone()
+    ]
+}
+
+priv fn lab_all_names(units: LabUnits) -> Vec<str> {
+    let names = lab_installed(units)
+    names.push(units.missing.clone())
+    move names
 }
 
 fn lab_hosted_root() -> bool needs { std.sys.Env, std.os.Libc } {
@@ -39,8 +55,8 @@ fn lab_service_text(units: LabUnits) -> str {
     "[Unit]\nDescription=Setright lab ${units.service}\n\n[Service]\nExecStart=/usr/bin/sleep 300\nRestart=no\n\n[Install]\nWantedBy=multi-user.target\n"
 }
 
-fn lab_timer_text(units: LabUnits, name: str) -> str {
-    "[Unit]\nDescription=Setright lab $name\n\n[Timer]\nOnActiveSec=1h\nAccuracySec=1s\nUnit=${units.service}\n\n[Install]\nWantedBy=timers.target\n"
+fn lab_timer_text(units: LabUnits, name: str, service: str) -> str {
+    "[Unit]\nDescription=Setright lab $name\n\n[Timer]\nOnActiveSec=1h\nAccuracySec=1s\nUnit=$service\n\n[Install]\nWantedBy=timers.target\n"
 }
 
 fn lab_failed_text(units: LabUnits) -> str {
@@ -54,16 +70,20 @@ fn lab_static_text(units: LabUnits) -> str {
 fn lab_setup(units: LabUnits)
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Rejected } {
     let root = "/etc/systemd/system"
-    for name in [units.service.clone(), units.timer_one.clone(), units.timer_two.clone(),
-        units.failed.clone(), units.static.clone(), units.masked.clone()] {
+    for name in lab_installed(units) {
         let path = "$root/$name"
         require(lab_absent(path), "disposable unit path in use: $path")?
     }
     std.sys.write_text("$root/${units.service}", lab_service_text(units))?
-    std.sys.write_text("$root/${units.timer_one}", lab_timer_text(units, units.timer_one))?
-    std.sys.write_text("$root/${units.timer_two}", lab_timer_text(units, units.timer_two))?
+    std.sys.write_text("$root/${units.timer_one}", lab_timer_text(units, units.timer_one, units.service))?
+    std.sys.write_text("$root/${units.timer_two}", lab_timer_text(units, units.timer_two, units.service))?
     std.sys.write_text("$root/${units.failed}", lab_failed_text(units))?
     std.sys.write_text("$root/${units.static}", lab_static_text(units))?
+    std.sys.write_text("$root/${units.cli_service}", lab_service_text(units))?
+    std.sys.write_text("$root/${units.cli_timer}", lab_timer_text(units, units.cli_timer, units.cli_service))?
+    std.sys.write_text("$root/${units.cli_kill_service}", lab_failed_text(units))?
+    std.sys.write_text("$root/${units.cli_kill_timer}",
+        lab_timer_text(units, units.cli_kill_timer, units.cli_kill_service))?
     std.sys.Fs.symlink("/dev/null", "$root/${units.masked}")?
     require(lab_ctl(["daemon-reload"]), "systemd reload failed")?
 }
@@ -71,8 +91,7 @@ fn lab_setup(units: LabUnits)
 fn lab_cleanup(units: LabUnits)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
     fails { std.sys.IoError, Rejected, std.Malformed } {
-    let names = [units.service.clone(), units.timer_one.clone(), units.timer_two.clone(),
-        units.failed.clone(), units.static.clone(), units.masked.clone(), units.missing.clone()]
+    let names = lab_all_names(units)
     for i in 0u64..names.len() {
         let name = names[i]
         let _ = lab_ctl(["stop", name.clone()])
@@ -80,9 +99,7 @@ fn lab_cleanup(units: LabUnits)
         let _ = lab_ctl(["reset-failed", name.clone()])
     }
     let root = "/etc/systemd/system"
-    for name in names { lab_remove("$root/$name") }
-    let names = [units.service.clone(), units.timer_one.clone(), units.timer_two.clone(),
-        units.failed.clone(), units.static.clone(), units.masked.clone(), units.missing.clone()]
+    for name in lab_all_names(units) { lab_remove("$root/$name") }
     let _ = lab_ctl(["daemon-reload"])
     let deadline = std.sys.Clock.now() + 5_000_000_000
     loop {
@@ -234,8 +251,234 @@ fn lab_exercise(units: LabUnits)
     lab_expect_review(static_want, static_state, .static)?
 }
 
+priv fn lab_self() -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+}
+
+priv fn lab_sibling(name: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound } {
+    let dir = std.path.parent(lab_self()?)?
+    "$dir/$name"
+}
+
+priv fn lab_run(program: str, args: Vec<str>, env: Vec<str>)
+    -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.cwd = "/"
+    cmd.timeout_ns = 20_000_000_000
+    std.sys.run_bytes(cmd, 2_097_152)?
+}
+
+priv fn lab_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, 384)?
+    defer std.sys.close_quiet(move fd)
+    let payload = std.bytes.of_str(text)
+    std.sys.Fs.write_all(fd, payload.view_of())?
+    std.sys.set_file_mode(fd, 384)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn lab_cli(args: Vec<str>, env: Vec<str>) -> SystemReply
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    let out = lab_run(lab_sibling("system")?, args, env)?
+    require(!out.timed_out && !out.truncated && out.status == .Code(0) && out.stderr.len() == 0,
+        "system command failed")?
+    let raw = std.text.from_utf8(out.stdout)?
+    let decoded: Option<SystemReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "invalid system reply JSON" } }
+    require(raw == "${std.json.encode(reply)}\n", "noncanonical system reply")?
+    move reply
+}
+
+priv fn lab_cli_text(args: Vec<str>, env: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    let out = lab_run(lab_sibling("system")?, args, env)?
+    require(!out.timed_out && !out.truncated && out.status == .Code(0) && out.stderr.len() == 0,
+        "system preview failed")?
+    std.text.from_utf8(out.stdout)?
+}
+
+priv fn lab_key(reply: SystemReply) -> str fails { Rejected } {
+    require(reply.result == .change_required && hex64(reply.fingerprint),
+        "expected change_required plan")?
+    reply.fingerprint.clone()
+}
+
+priv fn lab_fingerprint(reply: SystemReply) -> str fails { Rejected } {
+    require((reply.result == .current || reply.result == .change_required) &&
+        hex64(reply.fingerprint), "expected a valid plan fingerprint")?
+    reply.fingerprint.clone()
+}
+
+priv fn lab_decl(path: str, decl: SystemDeclaration)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    lab_write(path, std.json.encode(decl))?
+}
+
+priv fn lab_expect_file(path: str, text: str, mode: u32)
+    needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let stat = std.sys.Fs.lstat(path)?
+    require(stat.kind == .File && stat.nlink == 1 &&
+        (stat.mode & 4095u16).to_u64() == mode.to_u64() && stat.len == text.len(),
+        "file metadata: $path")?
+    let raw = std.os.lstat_bytes(path)?
+    require(std.sys.stat_uid(raw) == 0 && std.sys.stat_gid(raw) == 0, "file owner: $path")?
+    require(std.sys.Fs.read_text(path)? == text, "file bytes: $path")?
+}
+
+priv fn lab_cli_exercise(units: LabUnits, base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let fresh_target = "$base/10-fresh"
+    let fresh_path = "$base/fresh.json"
+    let fresh_decl = SystemDeclaration {
+        version: 1,
+        files: [SystemFileDecl { path: fresh_target.clone(), text: "one\n", mode: "0644" }],
+        units: [lab_want(units.cli_service), lab_want(units.cli_timer)]
+    }
+    lab_decl(fresh_path.clone(), fresh_decl)?
+    let plan = lab_cli(["plan", fresh_path.clone()], [])?
+    require(plan.result == .change_required && plan.changes.len() == 1 &&
+        plan.changes[0].action == .create && plan.units.len() == 2 &&
+        plan.units[0].name == units.cli_service && plan.units[0].action == .enable_and_start &&
+        plan.units[0].reason == "" && plan.units[1].name == units.cli_timer &&
+        plan.units[1].action == .enable_and_start && plan.units[1].reason == "",
+        "cli fresh plan")?
+    let preview = lab_cli_text(["preview", fresh_path.clone()], [])?
+    require(preview.contains("$fresh_target: create") &&
+        preview.contains("${units.cli_service}: enable_and_start\n") &&
+        preview.contains("${units.cli_timer}: enable_and_start\n"), "cli fresh preview")?
+    let applied = lab_cli(["apply", fresh_path.clone(), "--plan", lab_key(plan)?], [])?
+    require(applied.result == .applied && applied.changes[0].action == .create &&
+        applied.units.len() == 2 && applied.units[0].action == .enable_and_start,
+        "cli fresh apply")?
+    lab_expect_file(fresh_target.clone(), "one\n", 420)?
+    let service_state = observe_unit(units.cli_service)?
+    let timer_state = observe_unit(units.cli_timer)?
+    require(service_state.unit_file == "enabled" && service_state.active == "active" &&
+        unit_invocation_valid(service_state.invocation) && timer_state.unit_file == "enabled" &&
+        timer_state.active == "active" && unit_invocation_valid(timer_state.invocation),
+        "cli fresh units")?
+    let service_id = service_state.invocation.clone()
+    let timer_id = timer_state.invocation.clone()
+
+    let repeat_plan = lab_cli(["plan", fresh_path.clone()], [])?
+    require(repeat_plan.result == .current && repeat_plan.changes[0].action == .none &&
+        repeat_plan.units.len() == 2 && repeat_plan.units[0].action == .none &&
+        repeat_plan.units[1].action == .none, "cli repeat plan")?
+    let repeat = lab_cli(["apply", fresh_path.clone(), "--plan", lab_fingerprint(repeat_plan)?], [])?
+    require(repeat.result == .current, "cli repeat apply")?
+    require(observe_unit(units.cli_service)?.invocation == service_id &&
+        observe_unit(units.cli_timer)?.invocation == timer_id, "cli repeat changed invocation")?
+
+    require(lab_ctl(["stop", units.cli_timer.clone()]), "stop cli timer failed")?
+    let stopped = observe_unit(units.cli_timer)?
+    require(stopped.unit_file == "enabled" && stopped.active == "inactive", "cli timer not stopped")?
+    let stop_plan = lab_cli(["plan", fresh_path.clone()], [])?
+    require(stop_plan.result == .change_required && stop_plan.changes[0].action == .none &&
+        stop_plan.units.len() == 2 && stop_plan.units[0].action == .none &&
+        stop_plan.units[1].action == .start, "cli stopped timer plan")?
+    let stop_applied = lab_cli(["apply", fresh_path.clone(), "--plan", lab_fingerprint(stop_plan)?], [])?
+    require(stop_applied.result == .applied, "cli stopped timer apply")?
+    let restarted = observe_unit(units.cli_timer)?
+    require(restarted.active == "active" && restarted.invocation != timer_id &&
+        unit_invocation_valid(restarted.invocation), "cli timer did not restart")?
+    require(observe_unit(units.cli_service)?.invocation == service_id, "cli service restarted with timer")?
+
+    require(lab_ctl(["disable", units.cli_timer.clone()]), "disable cli timer failed")?
+    let disabled = observe_unit(units.cli_timer)?
+    require(disabled.unit_file == "disabled" && disabled.active == "active",
+        "cli timer not disabled")?
+    let enable_plan = lab_cli(["plan", fresh_path.clone()], [])?
+    require(enable_plan.result == .change_required && enable_plan.changes[0].action == .none &&
+        enable_plan.units.len() == 2 && enable_plan.units[0].action == .none &&
+        enable_plan.units[1].action == .enable, "cli disabled timer plan")?
+    let enable_applied = lab_cli(["apply", fresh_path.clone(), "--plan", lab_fingerprint(enable_plan)?], [])?
+    require(enable_applied.result == .applied, "cli disabled timer apply")?
+    let enabled = observe_unit(units.cli_timer)?
+    require(enabled.unit_file == "enabled" && enabled.active == "active" &&
+        enabled.invocation == restarted.invocation, "cli enable restarted timer")?
+
+    let review_target = "$base/20-review"
+    let review_path = "$base/review.json"
+    let review_decl = SystemDeclaration {
+        version: 1,
+        files: [SystemFileDecl { path: review_target.clone(), text: "blocked\n", mode: "0644" }],
+        units: [lab_want(units.masked)]
+    }
+    lab_decl(review_path.clone(), review_decl)?
+    let review_plan = lab_cli(["plan", review_path.clone()], [])?
+    require(review_plan.result == .review && review_plan.fingerprint.len() == 0 &&
+        review_plan.changes.len() == 1 && review_plan.changes[0].action == .create &&
+        review_plan.units.len() == 1 && review_plan.units[0].name == units.masked &&
+        review_plan.units[0].action == .review && review_plan.units[0].reason == "unit is masked" &&
+        review_plan.reason.contains("${units.masked}: unit is masked"), "cli review plan")?
+    let review_preview = lab_cli_text(["preview", review_path.clone()], [])?
+    require(review_preview.contains("${units.masked}: review: unit is masked\n"),
+        "cli review preview")?
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let review_apply = lab_cli(["apply", review_path.clone(), "--plan", zero], [])?
+    require(review_apply.result == .review && !std.sys.Fs.exists(review_target)?,
+        "cli review apply wrote")?
+
+    let kill_target = "$base/30-kill"
+    let kill_path = "$base/kill.json"
+    let kill_decl = SystemDeclaration {
+        version: 1,
+        files: [SystemFileDecl { path: kill_target.clone(), text: "kill\n", mode: "0644" }],
+        units: [lab_want(units.cli_kill_service), lab_want(units.cli_kill_timer)]
+    }
+    lab_decl(kill_path.clone(), kill_decl)?
+    let kill_plan = lab_cli(["plan", kill_path.clone()], [])?
+    let kill_key = lab_key(kill_plan)?
+    let refused = lab_run(lab_sibling("system-cut")?,
+        ["1", kill_path.clone(), "--plan", kill_key.clone()], [])?
+    require(refused.status != .Code(0) && refused.stdout.is_empty() &&
+        !std.sys.Fs.exists(kill_target)?, "system-cut guard")?
+    let cut = lab_run(lab_sibling("system-cut")?,
+        ["1", kill_path.clone(), "--plan", kill_key.clone()], ["SETRIGHT_SYSTEM_LAB=1"])?
+    require(cut.status == .Signal(9) && cut.stdout.is_empty() && !cut.timed_out && !cut.truncated,
+        "system-cut kill")?
+    lab_expect_file(kill_target.clone(), "kill\n", 420)?
+    require(!std.sys.Fs.exists(system_pending_path(kill_target))?, "system-cut pending")?
+    let after_cut = lab_cli(["plan", kill_path.clone()], [])?
+    require(after_cut.result == .change_required && after_cut.changes.len() == 1 &&
+        after_cut.changes[0].action == .none && !after_cut.changes[0].pending_removal &&
+        after_cut.units.len() == 2 && after_cut.units[0].action == .enable_and_start &&
+        after_cut.units[1].action == .enable_and_start, "plan after kill")?
+    let kill_service = observe_unit(units.cli_kill_service)?
+    let kill_timer = observe_unit(units.cli_kill_timer)?
+    require(kill_service.unit_file == "disabled" && kill_service.active == "inactive" &&
+        kill_timer.unit_file == "disabled" && kill_timer.active == "inactive",
+        "system-cut changed units")?
+
+    let partial_target = "$base/40-partial"
+    let partial_path = "$base/partial.json"
+    let partial_decl = SystemDeclaration {
+        version: 1,
+        files: [SystemFileDecl { path: partial_target.clone(), text: "partial\n", mode: "0644" }],
+        units: [lab_want(units.cli_kill_service)]
+    }
+    lab_decl(partial_path.clone(), partial_decl)?
+    let partial_plan = lab_cli(["plan", partial_path.clone()], [])?
+    require(partial_plan.units.len() == 1 &&
+        partial_plan.units[0].action == .enable_and_start, "cli partial plan")?
+    let partial_key = lab_key(partial_plan)?
+    let partial = lab_cli(["apply", partial_path.clone(), "--plan", partial_key], [])?
+    require(partial.result == .incomplete && partial.reason.contains(units.cli_kill_service) &&
+        partial.reason.contains("command failed"), "cli partial apply")?
+    lab_expect_file(partial_target, "partial\n", 420)?
+    let partial_unit = observe_unit(units.cli_kill_service)?
+    require(partial_unit.unit_file == "enabled" && partial_unit.active == "failed",
+        "cli partial apply unit state")?
+}
+
 pub fn system_units_lab.main()
-    fails { std.sys.IoError, std.Malformed, Rejected, std.os.Errno } {
+    fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected, std.os.Errno } {
     provide { std.sys.Host, std.os.Libc } {
         require(lab_hosted_root(), "requires GitHub-hosted Linux root runner")?
         let token = std.enc.hex_str(std.sys.Random.bytes(12)?)
@@ -247,14 +490,26 @@ pub fn system_units_lab.main()
             failed: "setright-lab-$token-failed.service",
             static: "setright-lab-$token-static.service",
             masked: "setright-lab-$token-masked.service",
-            missing: "setright-lab-$token-missing.service"
+            missing: "setright-lab-$token-missing.service",
+            cli_service: "setright-lab-$token-cli.service",
+            cli_timer: "setright-lab-$token-cli.timer",
+            cli_kill_service: "setright-lab-$token-kill-failed.service",
+            cli_kill_timer: "setright-lab-$token-kill.timer"
         }
+        let base = "/root/setright-system-lab-cli-$token"
+        require(lab_absent(base.clone()), "cli lab base exists")?
+        std.sys.Fs.create_dir_mode(base.clone(), 448)?
+        defer std.sys.Fs.remove_tree(base)?
         defer lab_cleanup(units)?
         lab_setup(units)?
         lab_exercise(units) catch {
             Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
             _ => ?
         }
-        std.sys.Stdio.write_out("system units lab: disabled+stopped, enabled+stopped, disabled+running, current, stale plan, masked, missing, failed and static verified\n")?
+        lab_cli_exercise(units, base) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+            _ => ?
+        }
+        std.sys.Stdio.write_out("system units lab: disabled+stopped, enabled+stopped, disabled+running, current, stale plan, masked, missing, failed, static and CLI file+unit order verified\n")?
     }
 }

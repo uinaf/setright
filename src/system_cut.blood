@@ -1,0 +1,74 @@
+namespace lab
+
+// Disposable trial helper: kill after the Nth completed file or unit change.
+
+priv layer SystemCutHook(target: u64, counter: str): SystemChangeHook
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    fn completed() {
+        let raw = std.sys.Fs.read_text(counter) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .NotFound { std.sys.Stdio.eprintln("system-cut counter read failed") }
+                "0"
+            },
+            std.Malformed { .. } => "0"
+        }
+        let count = std.num.parse_u64(std.text.trim(raw)) catch {
+            std.Malformed { .. } => 0,
+            std.Overflow { .. } => 0
+        }
+        let next = count + 1
+        std.sys.write_text(counter, "$next") catch {
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln(
+                "system-cut counter write failed: ${system_io_message(kind)}")
+        }
+        if next == target {
+            std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9) catch {
+                std.os.Errno { code } => std.sys.Stdio.eprintln("system-cut kill failed: $code")
+            }
+        }
+    }
+}
+
+priv fn system_cut_count(raw: str) -> u64 fails { Rejected } {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(n) = parsed else { fail Rejected { reason: "cut count must be 1 to 16" } }
+    require(n >= 1 && n <= 16 && "$n" == raw, "cut count must be 1 to 16")?
+    n
+}
+
+priv fn system_cut_allowed() -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if !std.os.linux() || std.os.current_euid() != .Some(0) { return false }
+    if std.sys.Env.var("SETRIGHT_SYSTEM_LAB") == .Some("1") { return true }
+    let cmdline = std.sys.Fs.read_text("/proc/cmdline") catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false
+    }
+    cmdline.contains("setright.role=disposable")
+}
+
+pub fn system_cut.main() fails { std.sys.IoError, Rejected, std.Malformed } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        require(system_cut_allowed(), "system-cut requires setright.role=disposable or the lab")?
+        require(args.len() == 4 && args[2] == "--plan" && hex64(args[3]) &&
+            args[1].len() > 0 && args[1].len() <= 1024,
+            "usage: system-cut N FILE --plan FINGERPRINT")?
+        let target = system_cut_count(args[0])?
+        let counter = "/tmp/setright-system-cut-${std.sys.Process.pid()}"
+        std.sys.Fs.remove(counter) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .NotFound { std.sys.Stdio.eprintln("system-cut counter cleanup failed") }
+            }
+        }
+        let reply = provide { SystemCutHook(target, counter.clone()) } {
+            system_command(["apply", args[1].clone(), "--plan", args[3].clone()])
+        }
+        std.sys.Fs.remove(counter) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .NotFound { std.sys.Stdio.eprintln("system-cut counter cleanup failed") }
+            }
+        }
+        let encoded = std.json.encode(reply)
+        std.sys.Stdio.write_out("$encoded\n")?
+    }
+}
