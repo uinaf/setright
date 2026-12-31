@@ -1,0 +1,701 @@
+namespace example
+
+@derive(std.Json)
+struct RoleSystemChange {
+    target: str,
+    action: str,
+    old_mode: str = "", new_mode: str = "", old_owner: str = "", new_owner: str = "",
+    pending_path: str = "", pending_removal: bool = false,
+    removed_lines: Vec<str> = [], added_lines: Vec<str> = [],
+    removed_no_newline: bool = false, added_no_newline: bool = false, reason: str = ""
+}
+
+@derive(std.Json)
+struct RoleSystemUnitChange { name: str, action: str, reason: str = "" }
+
+@derive(std.Json)
+struct RoleSystemReply {
+    version: u64 = 1, result: str, fingerprint: str = "",
+    changes: Vec<RoleSystemChange> = [], units: Vec<RoleSystemUnitChange> = [], reason: str = ""
+}
+
+@derive(std.Json)
+struct RoleStepMetric {
+    step: str, elapsed_ns: u64, @std.Json(omit_empty) changed: Option<u64> = .None
+}
+
+@derive(std.Json)
+struct RoleMetrics {
+    tool: str, state: str, operator_commands: u64, steps: Vec<RoleStepMetric>
+}
+
+struct RoleRawCall { status: std.sys.Exit, elapsed_ns: u64, stdout: str, stderr: str }
+
+priv fn role_setright_fresh_files() -> Vec<str> {
+    ["/etc/apt/apt.conf.d/20auto-upgrades none",
+     "/etc/apt/apt.conf.d/52-routine-updates create"]
+}
+
+priv fn role_setright_empty_files() -> Vec<str> {
+    ["/etc/apt/apt.conf.d/20auto-upgrades create",
+     "/etc/apt/apt.conf.d/52-routine-updates create"]
+}
+
+priv fn role_setright_drifted_files() -> Vec<str> {
+    ["/etc/apt/apt.conf.d/20auto-upgrades replace",
+     "/etc/apt/apt.conf.d/52-routine-updates correct"]
+}
+
+priv fn role_setright_noop_files() -> Vec<str> {
+    ["/etc/apt/apt.conf.d/20auto-upgrades none",
+     "/etc/apt/apt.conf.d/52-routine-updates none"]
+}
+
+priv fn role_setright_review_files() -> Vec<str> {
+    ["/etc/apt/apt.conf.d/20auto-upgrades none",
+     "/etc/apt/apt.conf.d/52-routine-updates review"]
+}
+
+priv fn role_setright_accepted_files() -> Vec<str> {
+    ["/etc/apt/apt.conf.d/20auto-upgrades none",
+     "/etc/apt/apt.conf.d/52-routine-updates replace"]
+}
+
+priv fn role_setright_noop_units() -> Vec<str> {
+    ["unattended-upgrades.service none",
+     "apt-daily.timer none",
+     "apt-daily-upgrade.timer none"]
+}
+
+priv fn role_setright_empty_units() -> Vec<str> {
+    ["unattended-upgrades.service enable_and_start",
+     "apt-daily.timer enable_and_start",
+     "apt-daily-upgrade.timer enable_and_start"]
+}
+
+priv fn role_setright_drifted_units() -> Vec<str> {
+    ["unattended-upgrades.service none",
+     "apt-daily.timer none",
+     "apt-daily-upgrade.timer enable_and_start"]
+}
+
+priv fn role_setright_cut_files(cut: u64) -> Vec<str> {
+    if cut == 1 { role_setright_fresh_files() } else { role_setright_noop_files() }
+}
+
+priv fn role_setright_cut_units(cut: u64) -> Vec<str> {
+    match cut {
+        1 | 2 => role_setright_empty_units(),
+        3 => ["unattended-upgrades.service none",
+            "apt-daily.timer enable_and_start",
+            "apt-daily-upgrade.timer enable_and_start"],
+        4 => ["unattended-upgrades.service none",
+            "apt-daily.timer none",
+            "apt-daily-upgrade.timer enable_and_start"],
+        5 => role_setright_noop_units(),
+        _ => []
+    }
+}
+
+priv fn role_setright_cut_remaining(cut: u64) -> Vec<str> {
+    match cut {
+        1 => ["/etc/apt/apt.conf.d/52-routine-updates create",
+            "unattended-upgrades.service enable_and_start",
+            "apt-daily.timer enable_and_start",
+            "apt-daily-upgrade.timer enable_and_start"],
+        2 => ["unattended-upgrades.service enable_and_start",
+            "apt-daily.timer enable_and_start",
+            "apt-daily-upgrade.timer enable_and_start"],
+        3 => ["apt-daily.timer enable_and_start",
+            "apt-daily-upgrade.timer enable_and_start"],
+        4 => ["apt-daily-upgrade.timer enable_and_start"],
+        5 => [],
+        _ => []
+    }
+}
+
+priv fn role_preview_removed_lines() -> Vec<str> {
+    ["// Operator's reviewed routine updates.",
+     "Unattended-Upgrade::Origins-Pattern {",
+     "    \"origin=Debian,codename=$${distro_codename}-security,label=Debian-Security\";",
+     "};",
+     "Unattended-Upgrade::Automatic-Reboot-Time \"02:00\";"]
+}
+
+priv fn role_invocation_valid(text: str) -> bool {
+    if text.len() != 32 || text == "00000000000000000000000000000000" { return false }
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+priv fn role_system_reply(label: str, raw: str) -> RoleSystemReply
+    fails { Failed } {
+    expect(raw.len() > 1 && raw.ends_with("\n") && raw.split("\n").len() == 2,
+        "$label: reply is not one line")?
+    let decoded: Option<RoleSystemReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Failed { reason: "$label: invalid JSON reply" } }
+    expect(reply.version == 1, "$label: invalid reply version")?
+    for change in reply.changes {
+        let ok = change.action == "none" || change.action == "create" || change.action == "replace" ||
+            change.action == "correct" || change.action == "review"
+        expect(ok, "$label: invalid file action ${change.action}")?
+    }
+    for unit in reply.units {
+        let ok = unit.action == "none" || unit.action == "enable" || unit.action == "start" ||
+            unit.action == "enable_and_start" || unit.action == "review"
+        expect(ok, "$label: invalid unit action ${unit.action}")?
+    }
+    move reply
+}
+
+priv fn role_reply_changed(reply: RoleSystemReply) -> u64 {
+    let count = 0u64
+    for change in reply.changes { if change.action != "none" { count += 1u64 } }
+    for unit in reply.units { if unit.action != "none" { count += 1u64 } }
+    count
+}
+
+priv fn role_check_reply(label: str, reply: RoleSystemReply, expected_result: str,
+    expected_files: Vec<str>, expected_units: Vec<str>) fails { Failed } {
+    expect(reply.result == expected_result, "$label: expected $expected_result, got ${reply.result}")?
+    expect(reply.changes.len() == expected_files.len(), "$label: wrong file change count")?
+    for i in 0u64..expected_files.len() {
+        let change = reply.changes[i]
+        expect("${change.target} ${change.action}" == expected_files[i],
+            "$label: file change $i is ${change.target} ${change.action}")?
+    }
+    expect(reply.units.len() == expected_units.len(), "$label: wrong unit change count")?
+    for i in 0u64..expected_units.len() {
+        let unit = reply.units[i]
+        expect("${unit.name} ${unit.action}" == expected_units[i],
+            "$label: unit change $i is ${unit.name} ${unit.action}")?
+    }
+}
+
+priv fn role_plan_fp(label: str, reply: RoleSystemReply) -> str fails { Failed } {
+    expect(reply.result == "current" || reply.result == "change_required",
+        "$label: plan is not approvable: ${reply.result}")?
+    expect(display_hex(reply.fingerprint), "$label: invalid plan fingerprint")?
+    reply.fingerprint.clone()
+}
+
+priv fn role_remaining_entries(reply: RoleSystemReply) -> Vec<str> {
+    let entries: Vec<str> = []
+    for change in reply.changes {
+        if change.action != "none" { entries.push("${change.target} ${change.action}") }
+    }
+    for unit in reply.units {
+        if unit.action != "none" { entries.push("${unit.name} ${unit.action}") }
+    }
+    move entries
+}
+
+priv fn role_check_cut_plan(label: str, cut: u64, reply: RoleSystemReply) fails { Failed } {
+    let expected_result = if cut == 5 { "current" } else { "change_required" }
+    role_check_reply(label, reply, expected_result, role_setright_cut_files(cut), role_setright_cut_units(cut))?
+    expect(role_remaining_entries(reply) == role_setright_cut_remaining(cut),
+        "$label: plan lists wrong remaining changes")?
+}
+
+priv fn role_expect_snapshot(label: str, before: RoleSnapshot, after: RoleSnapshot) fails { Failed } {
+    expect(std.json.encode(before) == std.json.encode(after), "$label: snapshot changed")?
+}
+
+priv fn role_expect_stale_apply(label: str, reply: RoleSystemReply, before: RoleSnapshot, after: RoleSnapshot)
+    fails { Failed } {
+    expect(reply.result == "stale_plan", "$label: expected stale_plan, got ${reply.result}")?
+    role_expect_snapshot(label, before, after)?
+}
+
+priv fn role_preview_has_removed(preview: str) -> bool {
+    for line in role_preview_removed_lines() {
+        if !preview.contains("  - $line\n") { return false }
+    }
+    true
+}
+
+priv fn role_accept_operator_content(raw: str, digest: str) -> str fails { Failed } {
+    expect(display_hex(digest), "invalid operator content digest")?
+    let decoded: Option<Declaration> = try std.json.decode(raw)
+    let .Some(decl) = move decoded else { fail Failed { reason: "invalid declaration JSON" } }
+    let found = false
+    for i in 0u64..decl.files.len() {
+        if decl.files[i].path == role_routine_path() {
+            found = true
+            let replaces: Vec<str> = []
+            match decl.files[i].replaces {
+                .Some(items) => { for item in items { replaces.push(item.clone()) } }
+                .None => {}
+            }
+            if !replaces.contains(digest) { replaces.push(digest.clone()) }
+            decl.files[i].replaces = .Some(move replaces)
+        }
+    }
+    expect(found, "declaration has no routine updates file")?
+    std.json.encode(decl)
+}
+
+priv fn role_render_declaration() -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let cmd = std.sys.command("/vm/package-updates")
+    cmd.args = ["debian"]
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.run_bytes(cmd, 65536)?
+    expect(out.spawn is .None && out.status == .Code(0) && !out.timed_out && !out.truncated &&
+        out.stderr.len() == 0, "package-updates failed: ${out.status}")?
+    let raw = std.text.from_utf8(out.stdout)?
+    expect(raw.len() > 1 && raw.ends_with("\n"), "invalid package declaration")?
+    let decoded: Option<Declaration> = try std.json.decode(raw)
+    let .Some(decl) = move decoded else { fail Failed { reason: "invalid package declaration JSON" } }
+    expect(decl.version == 1 && decl.files.len() == 2 && decl.units.len() == 3,
+        "unexpected package declaration")?
+    move raw
+}
+
+priv fn role_write_metrics(ev: str, tool: str, state: str, move steps: Vec<RoleStepMetric>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let commands = steps.len()
+    let metrics = RoleMetrics { tool: tool.clone(), state: state.clone(), operator_commands: commands, steps }
+    std.sys.write_text("$ev/metrics.json", "${std.json.encode(metrics)}\n")?
+}
+
+priv fn role_setright_raw(ev: str, label: str, program: str, args: Vec<str>) -> RoleRawCall
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let start = std.sys.Clock.now()
+    let out = role_system_call(program, args)?
+    let elapsed = std.sys.Clock.now() - start
+    let stdout = std.text.from_utf8(out.stdout)?
+    let stderr = std.text.from_utf8(out.stderr)?
+    expect(out.spawn is .None && !out.timed_out && !out.truncated, "$label: transport incomplete")?
+    std.sys.write_text("$ev/$label.stdout", stdout)?
+    std.sys.write_text("$ev/$label.stderr", stderr)?
+    RoleRawCall { status: out.status, elapsed_ns: elapsed, stdout, stderr }
+}
+
+priv fn role_setright_json(ev: str, label: str, program: str, args: Vec<str>, expected_result: str,
+    expected_files: Vec<str>, expected_units: Vec<str>) -> (RoleSystemReply, RoleStepMetric)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let raw = role_setright_raw(ev, label, program, args)?
+    expect(raw.status == .Code(0), "$label: system failed")?
+    expect(raw.stderr == "", "$label: system wrote stderr")?
+    let reply = role_system_reply(label, raw.stdout)?
+    role_check_reply(label, reply, expected_result, expected_files, expected_units)?
+    let metric = RoleStepMetric { step: label.clone(), elapsed_ns: raw.elapsed_ns,
+        changed: .Some(role_reply_changed(reply)) }
+    (reply, move metric)
+}
+
+priv fn role_setright_preview(ev: str, label: str, args: Vec<str>) -> (str, RoleStepMetric)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let raw = role_setright_raw(ev, label, "system", args)?
+    expect(raw.status == .Code(0) && raw.stderr == "", "$label: preview failed")?
+    expect(raw.stdout.len() > 0, "$label: empty preview")?
+    let metric = RoleStepMetric { step: label.clone(), elapsed_ns: raw.elapsed_ns, changed: .None }
+    (raw.stdout, move metric)
+}
+
+priv fn role_setright_cut(ev: str, label: str, cut: u64, fp: str) -> RoleStepMetric
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let args: Vec<str> = ["$cut", role_declaration_path(), "--plan", fp.clone()]
+    let raw = role_setright_raw(ev, label, "system-cut", args)?
+    expect(raw.status != .Code(0), "$label: system-cut completed without a cut")?
+    expect(raw.stdout.len() == 0, "$label: system-cut wrote a reply")?
+    RoleStepMetric { step: label.clone(), elapsed_ns: raw.elapsed_ns, changed: .Some(cut) }
+}
+
+priv fn role_expect_file(snapshot: RoleSnapshot, index: u64, text: str, mode: u64, label: str)
+    fails { Failed } {
+    let want_path = if index == 0 { role_auto_path() } else { role_routine_path() }
+    let file = snapshot.files[index]
+    expect(file.path == want_path && file.kind == "file" && file.text == text &&
+        file.uid == 0 && file.gid == 0 && file.mode == mode && file.nlink == 1,
+        "$label: wrong file $index")?
+}
+
+priv fn role_expect_cut_state(cut: u64, snapshot: RoleSnapshot) fails { Failed } {
+    let label = "cut-$cut mid"
+    expect(snapshot.files.len() == 2 && snapshot.units.len() == 3, "$label: incomplete snapshot")?
+    role_expect_file(snapshot, 0, role_auto_text(), 420, label)?
+    if cut == 1 {
+        expect(snapshot.files[1].kind == "missing", "$label: second file written before the cut")?
+    } else {
+        role_expect_file(snapshot, 1, role_routine_text(), 420, label)?
+    }
+    let completed_units = if cut > 2 { cut - 2 } else { 0u64 }
+    for i in 0u64..3 {
+        if i < completed_units {
+            role_expect_unit(snapshot, i, "enabled", "active", label)?
+            expect(role_invocation_valid(snapshot.units[i].invocation),
+                "$label: unit ${snapshot.units[i].name} has no invocation")?
+        } else {
+            role_expect_unit(snapshot, i, "disabled", "inactive", label)?
+        }
+    }
+}
+
+priv fn role_check_completed(label: str, cut: u64, mid: RoleSnapshot, live: RoleSnapshot)
+    fails { Failed } {
+    let completed_files = if cut >= 2 { 2u64 } else { 1u64 }
+    for i in 0u64..completed_files {
+        let a = mid.files[i]
+        let b = live.files[i]
+        expect(a.path == b.path && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi &&
+            a.modified_ns == b.modified_ns && a.changed_ns == b.changed_ns,
+            "$label: completed file $i changed")?
+    }
+    let completed_units = if cut > 2 { cut - 2 } else { 0u64 }
+    for i in 0u64..completed_units {
+        let a = mid.units[i]
+        let b = live.units[i]
+        expect(a.name == b.name && role_invocation_valid(a.invocation) &&
+            a.invocation == b.invocation && a.enabled == b.enabled && a.active == b.active,
+            "$label: completed unit $i changed")?
+    }
+}
+
+priv fn role_setright_normal(root: str, state: str, declaration: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let ev = "$root/$state"
+    std.sys.Fs.create_dir_mode(ev, 448)?
+    std.sys.write_text("$ev/declaration.json", declaration)?
+    let disk = "$state.img"
+    role_image(disk)?
+    let guest = role_boot(ev, state, disk)?
+    defer guest.abort()
+    role_ready(mut guest, "$ev/$state.serial")?
+    role_prepare_for_state(state)?
+    let initial = role_observe()?
+    std.sys.write_text("$ev/initial.json", "${std.json.encode(initial)}\n")?
+    role_expect_start(state, initial)?
+    role_guest_put_declaration(declaration)?
+    let steps: Vec<RoleStepMetric> = []
+    let (preview, preview_metric) = role_setright_preview(ev, "preview",
+        ["preview", role_declaration_path()])?
+    steps.push(move preview_metric)
+    expect(preview.len() > 0, "$state: empty preview")?
+    let files = if state == "fresh" { role_setright_fresh_files() }
+        else if state == "fresh-empty" { role_setright_empty_files() }
+        else if state == "drifted" { role_setright_drifted_files() }
+        else { fail Failed { reason: "unexpected normal state: $state" } }
+    let units = if state == "fresh-empty" { role_setright_empty_units() }
+        else if state == "drifted" { role_setright_drifted_units() }
+        else { role_setright_noop_units() }
+    let (plan, plan_metric) = role_setright_json(ev, "plan", "system",
+        ["plan", role_declaration_path()], "change_required", files, units)?
+    steps.push(move plan_metric)
+    let fp = role_plan_fp("plan", plan)?
+    let (apply_reply, apply_metric) = role_setright_json(ev, "apply", "system",
+        ["apply", role_declaration_path(), "--plan", fp], "applied", files, units)?
+    steps.push(move apply_metric)
+    let applied = role_observe()?
+    std.sys.write_text("$ev/applied.json", "${std.json.encode(applied)}\n")?
+    let noop_files = role_setright_noop_files()
+    let noop_units = role_setright_noop_units()
+    let (repeat_plan, repeat_plan_metric) = role_setright_json(ev, "repeat-plan", "system",
+        ["plan", role_declaration_path()], "current", noop_files, noop_units)?
+    steps.push(move repeat_plan_metric)
+    let fp2 = role_plan_fp("repeat-plan", repeat_plan)?
+    let (repeat_apply, repeat_apply_metric) = role_setright_json(ev, "repeat-apply", "system",
+        ["apply", role_declaration_path(), "--plan", fp2], "current", noop_files, noop_units)?
+    steps.push(move repeat_apply_metric)
+    let live = role_observe()?
+    std.sys.write_text("$ev/live.json", "${std.json.encode(live)}\n")?
+    role_expect_desired(live, "setright $state")?
+    role_expect_snapshot("repeat $state", applied, live)?
+    role_write_metrics(ev, "setright", state, move steps)?
+    role_stop_and_disk(ev, state, disk, mut guest)?
+    std.sys.Stdio.write_out("setright $state: recorded\n")?
+}
+
+priv fn role_setright_correct(root: str, declaration: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let state = "correct"
+    let ev = "$root/$state"
+    std.sys.Fs.create_dir_mode(ev, 448)?
+    std.sys.write_text("$ev/declaration.json", declaration)?
+    let disk = "$state.img"
+    role_image(disk)?
+    let guest = role_boot(ev, state, disk)?
+    defer guest.abort()
+    role_ready(mut guest, "$ev/$state.serial")?
+    role_prepare_for_state(state)?
+    let initial = role_observe()?
+    std.sys.write_text("$ev/initial.json", "${std.json.encode(initial)}\n")?
+    role_expect_start(state, initial)?
+    role_guest_put_declaration(declaration)?
+    let steps: Vec<RoleStepMetric> = []
+    let (preview, preview_metric) = role_setright_preview(ev, "preview",
+        ["preview", role_declaration_path()])?
+    steps.push(move preview_metric)
+    expect(preview.len() > 0, "correct: empty preview")?
+    let noop_files = role_setright_noop_files()
+    let noop_units = role_setright_noop_units()
+    let (plan, plan_metric) = role_setright_json(ev, "plan", "system",
+        ["plan", role_declaration_path()], "current", noop_files, noop_units)?
+    steps.push(move plan_metric)
+    let fp = role_plan_fp("plan", plan)?
+    let (apply_reply, apply_metric) = role_setright_json(ev, "apply", "system",
+        ["apply", role_declaration_path(), "--plan", fp], "current", noop_files, noop_units)?
+    steps.push(move apply_metric)
+    let live = role_observe()?
+    std.sys.write_text("$ev/live.json", "${std.json.encode(live)}\n")?
+    role_expect_snapshot("correct", initial, live)?
+    role_write_metrics(ev, "setright", state, move steps)?
+    role_stop_and_disk(ev, state, disk, mut guest)?
+    std.sys.Stdio.write_out("setright $state: recorded\n")?
+}
+
+priv fn role_setright_unexpected(root: str, declaration: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let state = "unexpected"
+    let ev = "$root/$state"
+    std.sys.Fs.create_dir_mode(ev, 448)?
+    std.sys.write_text("$ev/declaration.json", declaration)?
+    let disk = "$state.img"
+    role_image(disk)?
+    let guest = role_boot(ev, state, disk)?
+    defer guest.abort()
+    role_ready(mut guest, "$ev/$state.serial")?
+    role_prepare_for_state(state)?
+    let initial = role_observe()?
+    std.sys.write_text("$ev/initial.json", "${std.json.encode(initial)}\n")?
+    role_expect_start(state, initial)?
+    role_guest_put_declaration(declaration)?
+    let steps: Vec<RoleStepMetric> = []
+    let (preview, preview_metric) = role_setright_preview(ev, "preview",
+        ["preview", role_declaration_path()])?
+    steps.push(move preview_metric)
+    expect(role_preview_has_removed(preview), "unexpected: preview omits operator lines")?
+    expect(preview.contains("/etc/apt/apt.conf.d/52-routine-updates: review\n"),
+        "unexpected: preview does not name review")?
+    let digest = std.enc.hex_str(std.crypto.sha256(initial.files[1].text))
+    expect(display_hex(digest), "unexpected: invalid content digest")?
+    let review_files = role_setright_review_files()
+    let noop_units = role_setright_noop_units()
+    let (review_plan, review_plan_metric) = role_setright_json(ev, "plan", "system",
+        ["plan", role_declaration_path()], "review", review_files, noop_units)?
+    steps.push(move review_plan_metric)
+    expect(review_plan.fingerprint == "", "unexpected: review plan has a fingerprint")?
+    expect(review_plan.reason.contains(digest), "unexpected: review reason omits digest")?
+    let made_up = std.text.repeat("a", 64u64)
+    let (review_apply, review_apply_metric) = role_setright_json(ev, "review-apply", "system",
+        ["apply", role_declaration_path(), "--plan", made_up], "review", review_files, noop_units)?
+    steps.push(move review_apply_metric)
+    let after_review = role_observe()?
+    std.sys.write_text("$ev/after-review.json", "${std.json.encode(after_review)}\n")?
+    role_expect_snapshot("unexpected review", initial, after_review)?
+    let accepted = "${role_accept_operator_content(declaration, digest)?}\n"
+    std.sys.write_text("$ev/accepted-declaration.json", accepted)?
+    role_guest_put_declaration(accepted)?
+    let accepted_files = role_setright_accepted_files()
+    let (accepted_plan, accepted_plan_metric) = role_setright_json(ev, "accepted-plan", "system",
+        ["plan", role_declaration_path()], "change_required", accepted_files, noop_units)?
+    steps.push(move accepted_plan_metric)
+    let fp = role_plan_fp("accepted-plan", accepted_plan)?
+    let (accepted_apply, accepted_apply_metric) = role_setright_json(ev, "accepted-apply", "system",
+        ["apply", role_declaration_path(), "--plan", fp], "applied", accepted_files, noop_units)?
+    steps.push(move accepted_apply_metric)
+    let live = role_observe()?
+    std.sys.write_text("$ev/live.json", "${std.json.encode(live)}\n")?
+    role_expect_desired(live, "setright unexpected")?
+    role_write_metrics(ev, "setright", state, move steps)?
+    role_stop_and_disk(ev, state, disk, mut guest)?
+    std.sys.Stdio.write_out("setright $state: recorded\n")?
+}
+
+priv fn role_setright_cut_case(root: str, declaration: str, cut: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let ev = "$root/cut-$cut"
+    std.sys.Fs.create_dir_mode(ev, 448)?
+    std.sys.write_text("$ev/declaration.json", declaration)?
+    let disk = "interrupted-cut-$cut.img"
+    role_image(disk)?
+    let guest = role_boot(ev, "interrupted", disk)?
+    defer guest.abort()
+    role_ready(mut guest, "$ev/interrupted.serial")?
+    role_prepare("prepare-empty")?
+    let initial = role_observe()?
+    std.sys.write_text("$ev/initial.json", "${std.json.encode(initial)}\n")?
+    role_expect_start("interrupted", initial)?
+    role_guest_put_declaration(declaration)?
+    let steps: Vec<RoleStepMetric> = []
+    let (preview, preview_metric) = role_setright_preview(ev, "preview",
+        ["preview", role_declaration_path()])?
+    steps.push(move preview_metric)
+    expect(preview.len() > 0, "cut-$cut: empty preview")?
+    let empty_files = role_setright_empty_files()
+    let empty_units = role_setright_empty_units()
+    let (plan, plan_metric) = role_setright_json(ev, "plan", "system",
+        ["plan", role_declaration_path()], "change_required", empty_files, empty_units)?
+    steps.push(move plan_metric)
+    let fp = role_plan_fp("plan", plan)?
+    let cut_metric = role_setright_cut(ev, "cut", cut, fp)?
+    steps.push(move cut_metric)
+    let mid = role_observe()?
+    std.sys.write_text("$ev/mid.json", "${std.json.encode(mid)}\n")?
+    role_expect_cut_state(cut, mid)?
+    let expected_files = role_setright_cut_files(cut)
+    let expected_units = role_setright_cut_units(cut)
+    let plan_result = if cut == 5 { "current" } else { "change_required" }
+    let (remaining, remaining_metric) = role_setright_json(ev, "plan-after-cut", "system",
+        ["plan", role_declaration_path()], plan_result, expected_files, expected_units)?
+    steps.push(move remaining_metric)
+    role_check_cut_plan("cut-$cut remaining plan", cut, remaining)?
+    let fp2 = role_plan_fp("plan-after-cut", remaining)?
+    let apply_result = if cut == 5 { "current" } else { "applied" }
+    let (apply_reply, apply_metric) = role_setright_json(ev, "apply", "system",
+        ["apply", role_declaration_path(), "--plan", fp2], apply_result, expected_files, expected_units)?
+    steps.push(move apply_metric)
+    let live = role_observe()?
+    std.sys.write_text("$ev/live.json", "${std.json.encode(live)}\n")?
+    role_expect_desired(live, "setright interrupted cut-$cut")?
+    role_check_completed("cut-$cut", cut, mid, live)?
+    role_write_metrics(ev, "setright", "interrupted", move steps)?
+    role_stop_and_disk(ev, "interrupted", disk, mut guest)?
+    if cut == 1 {
+        std.sys.write_text("$root/live.json", std.sys.Fs.read_text("$ev/live.json")?)?
+        std.sys.write_text("$root/disk.json", std.sys.Fs.read_text("$ev/disk.json")?)?
+        std.sys.write_text("$root/metrics.json", std.sys.Fs.read_text("$ev/metrics.json")?)?
+    }
+    std.sys.Stdio.write_out("setright interrupted cut-$cut: recorded\n")?
+}
+
+priv fn role_setright_planted_overwrite(root: str, declaration: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let ev = "$root/planted-overwrite"
+    std.sys.Fs.create_dir_mode(ev, 448)?
+    let first_digest = std.enc.hex_str(std.crypto.sha256(role_operator_text()))
+    let second_digest = std.enc.hex_str(std.crypto.sha256(role_operator_second_text()))
+    let with_first = role_accept_operator_content(declaration, first_digest)?
+    let accepted = "${role_accept_operator_content(with_first, second_digest)?}\n"
+    std.sys.write_text("$ev/declaration.json", accepted)?
+    let disk = "planted-overwrite.img"
+    role_image(disk)?
+    let guest = role_boot(ev, "planted-overwrite", disk)?
+    defer guest.abort()
+    role_ready(mut guest, "$ev/planted-overwrite.serial")?
+    role_prepare("prepare-unexpected")?
+    role_guest_put_declaration(accepted)?
+    let initial = role_observe()?
+    std.sys.write_text("$ev/initial.json", "${std.json.encode(initial)}\n")?
+    let noop_units = role_setright_noop_units()
+    let accepted_files = role_setright_accepted_files()
+    let (plan, plan_metric) = role_setright_json(ev, "plan", "system",
+        ["plan", role_declaration_path()], "change_required", accepted_files, noop_units)?
+    let fp = role_plan_fp("plan", plan)?
+    // The operator edits the target again to another content already listed in replaces.
+    role_prepare("prepare-operator-second")?
+    let edited = role_observe()?
+    std.sys.write_text("$ev/edited.json", "${std.json.encode(edited)}\n")?
+    let (apply_reply, apply_metric) = role_setright_json(ev, "apply", "system",
+        ["apply", role_declaration_path(), "--plan", fp], "stale_plan", accepted_files, noop_units)?
+    let after = role_observe()?
+    std.sys.write_text("$ev/live.json", "${std.json.encode(after)}\n")?
+    role_expect_stale_apply("planted overwrite", apply_reply, edited, after)?
+    let steps: Vec<RoleStepMetric> = [plan_metric, apply_metric]
+    role_write_metrics(ev, "setright", "planted-overwrite", move steps)?
+    role_stop_and_disk(ev, "planted-overwrite", disk, mut guest)?
+    std.sys.Stdio.write_out("setright planted-overwrite: refused stale edit\n")?
+}
+
+priv fn role_setright_run(root: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let declaration = role_render_declaration()?
+    std.sys.write_text("$root/declaration.json", declaration)?
+    role_setright_normal(root, "fresh", declaration)?
+    role_setright_normal(root, "fresh-empty", declaration)?
+    role_setright_correct(root, declaration)?
+    role_setright_normal(root, "drifted", declaration)?
+    std.sys.Fs.create_dir_mode("$root/interrupted", 448)?
+    std.sys.write_text("$root/interrupted/declaration.json", declaration)?
+    for cut in 1u64..6 {
+        role_setright_cut_case("$root/interrupted", declaration, cut)?
+    }
+    role_setright_unexpected(root, declaration)?
+    role_setright_planted_overwrite(root, declaration)?
+}
+
+
+test "planted operator edit after plan is refused instead of overwritten" {
+    let before = RoleSnapshot { boot: "before", files: [], listing: [], apt_config: [], units: [] }
+    let after = RoleSnapshot { boot: "after", files: [], listing: [], apt_config: [], units: [] }
+    let stale = RoleSystemReply { result: "stale_plan" }
+    let applied = RoleSystemReply { result: "applied" }
+    let accepted: Option<bool> = try { role_expect_stale_apply("planted", stale, before, before)?; true }
+    assert accepted == .Some(true)
+    let wrong_result: Option<bool> = try { role_expect_stale_apply("planted", applied, before, before)?; true }
+    assert wrong_result is .None
+    let changed: Option<bool> = try { role_expect_stale_apply("planted", stale, before, after)?; true }
+    assert changed is .None
+}
+
+test "planted cut plan repeating a completed change is refused" {
+    let good = RoleSystemReply {
+        result: "change_required",
+        changes: [
+            RoleSystemChange { target: role_auto_path(), action: "none" },
+            RoleSystemChange { target: role_routine_path(), action: "none" }
+        ],
+        units: [
+            RoleSystemUnitChange { name: "unattended-upgrades.service", action: "enable_and_start" },
+            RoleSystemUnitChange { name: "apt-daily.timer", action: "enable_and_start" },
+            RoleSystemUnitChange { name: "apt-daily-upgrade.timer", action: "enable_and_start" }
+        ]
+    }
+    let accepted: Option<bool> = try { role_check_cut_plan("cut-2", 2, good)?; true }
+    assert accepted == .Some(true)
+    let repeated = RoleSystemReply {
+        result: "change_required",
+        changes: [
+            RoleSystemChange { target: role_auto_path(), action: "create" },
+            RoleSystemChange { target: role_routine_path(), action: "none" }
+        ],
+        units: [
+            RoleSystemUnitChange { name: "unattended-upgrades.service", action: "enable_and_start" },
+            RoleSystemUnitChange { name: "apt-daily.timer", action: "enable_and_start" },
+            RoleSystemUnitChange { name: "apt-daily-upgrade.timer", action: "enable_and_start" }
+        ]
+    }
+    let refused: Option<bool> = try { role_check_cut_plan("cut-2", 2, repeated)?; true }
+    assert refused is .None
+}
+
+
+test "role accepts operator content only by listed digest" {
+    let raw = std.json.encode(package_declaration(.Debian))
+    let first = std.enc.hex_str(std.crypto.sha256(role_operator_text()))
+    let second = std.enc.hex_str(std.crypto.sha256(role_operator_second_text()))
+    let one = role_accept_operator_content(raw, first)?
+    let two = role_accept_operator_content(one, second)?
+    let decoded: Option<Declaration> = try std.json.decode(two)
+    let .Some(decl) = move decoded else { assert false; return }
+    let found = false
+    for file in decl.files {
+        if file.path == role_routine_path() {
+            match file.replaces {
+                .Some(items) => {
+                    assert items.contains(first) && items.contains(second)
+                    found = true
+                },
+                .None => {}
+            }
+        }
+    }
+    assert found
+    let repeated = role_accept_operator_content(two, second)?
+    assert repeated == two
+}

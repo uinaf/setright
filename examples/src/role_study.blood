@@ -66,9 +66,11 @@ priv fn role_recap(raw: str) -> RoleRecap fails { Failed } {
     RoleRecap { ok, changed, unreachable, failed, skipped, rescued, ignored }
 }
 
-priv fn role_ansible_run(ev: str, label: str, extra: Vec<str>, check: bool)
-    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+priv fn role_ansible_run(ev: str, label: str, extra: Vec<str>, check: bool) -> RoleStepMetric
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Failed } {
+    let start = std.sys.Clock.now()
     let out = role_ansible_play(label, extra, check)?
+    let elapsed = std.sys.Clock.now() - start
     let stdout = std.text.from_utf8(out.stdout)?
     let stderr = std.text.from_utf8(out.stderr)?
     std.sys.write_text("$ev/$label.stdout", stdout)?
@@ -77,6 +79,7 @@ priv fn role_ansible_run(ev: str, label: str, extra: Vec<str>, check: bool)
         "Ansible $label failed: ${out.status} timeout=${out.timed_out} truncated=${out.truncated}")?
     let recap = role_recap(stdout)?
     std.sys.write_text("$ev/$label.json", "${std.json.encode(recap)}\n")?
+    RoleStepMetric { step: label.clone(), elapsed_ns: elapsed, changed: .Some(recap.changed) }
 }
 
 priv fn role_expect_unit(snapshot: RoleSnapshot, index: u64, enabled: str, active: str, label: str)
@@ -165,16 +168,8 @@ priv fn role_expect_mid(snapshot: RoleSnapshot) fails { Failed } {
     role_expect_unit(snapshot, 2, "disabled", "inactive", label)?
 }
 
-priv fn role_state(root: str, state: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
-    fails { std.sys.IoError, std.Malformed, Failed } {
-    let ev = "$root/$state"
-    std.sys.Fs.create_dir_mode(ev, 448)?
-    let disk = "$state.img"
-    role_image(disk)?
-    let guest = role_boot(ev, state, disk)?
-    defer guest.abort()
-    role_ready(mut guest, "$ev/$state.serial")?
+priv fn role_prepare_for_state(state: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     if state == "fresh-empty" || state == "interrupted" {
         role_prepare("prepare-empty")?
     } else if state == "correct" {
@@ -184,22 +179,11 @@ priv fn role_state(root: str, state: str)
     } else if state == "unexpected" {
         role_prepare("prepare-unexpected")?
     }
-    let initial = role_observe()?
-    std.sys.write_text("$ev/initial.json", "${std.json.encode(initial)}\n")?
-    role_expect_start(state, initial)?
-    role_ansible_run(ev, "check", [], true)?
-    if state == "interrupted" {
-        role_ansible_run(ev, "interrupt", ["--extra-vars", "interrupt=true"], false)?
-        let mid = role_observe()?
-        std.sys.write_text("$ev/mid.json", "${std.json.encode(mid)}\n")?
-        role_expect_mid(mid)?
-        role_ansible_run(ev, "rerun-check", [], true)?
-        role_ansible_run(ev, "rerun", [], false)?
-    } else {
-        role_ansible_run(ev, "play", [], false)?
-    }
-    let live = role_observe()?
-    std.sys.write_text("$ev/live.json", "${std.json.encode(live)}\n")?
+}
+
+priv fn role_stop_and_disk(ev: str, state: str, disk: str, mut guest: std.sys.IoChild)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
     let timers = role_timers()?
     std.sys.write_text("$ev/timers.log", timers)?
     let reply = role_guest_call("finish")?
@@ -211,19 +195,54 @@ priv fn role_state(root: str, state: str)
     std.sys.write_text("$ev/disk.json", "${std.json.encode(disk_observation)}\n")?
     std.sys.Fs.remove(disk)?
     expect(link_missing(disk)?, "$disk still present")?
+}
+
+priv fn role_state(root: str, state: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let ev = "$root/$state"
+    std.sys.Fs.create_dir_mode(ev, 448)?
+    let disk = "$state.img"
+    role_image(disk)?
+    let guest = role_boot(ev, state, disk)?
+    defer guest.abort()
+    role_ready(mut guest, "$ev/$state.serial")?
+    role_prepare_for_state(state)?
+    let initial = role_observe()?
+    std.sys.write_text("$ev/initial.json", "${std.json.encode(initial)}\n")?
+    role_expect_start(state, initial)?
+    let steps: Vec<RoleStepMetric> = [role_ansible_run(ev, "check", [], true)?]
+    if state == "interrupted" {
+        steps.push(role_ansible_run(ev, "interrupt", ["--extra-vars", "interrupt=true"], false)?)
+        let mid = role_observe()?
+        std.sys.write_text("$ev/mid.json", "${std.json.encode(mid)}\n")?
+        role_expect_mid(mid)?
+        steps.push(role_ansible_run(ev, "rerun-check", [], true)?)
+        steps.push(role_ansible_run(ev, "rerun", [], false)?)
+    } else {
+        steps.push(role_ansible_run(ev, "play", [], false)?)
+    }
+    let live = role_observe()?
+    std.sys.write_text("$ev/live.json", "${std.json.encode(live)}\n")?
+    role_write_metrics(ev, "ansible", state, move steps)?
+    role_stop_and_disk(ev, state, disk, mut guest)?
     std.sys.Stdio.write_out("$state: recorded\n")?
 }
 
 priv fn role_study_run(tool: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.Malformed, Failed } {
-    expect(tool == "ansible", "unsupported role tool: $tool")?
+    expect(tool == "ansible" || tool == "setright", "unsupported role tool: $tool")?
     std.sys.Fs.create_dir_mode("evidence", 448)?
     let root = "evidence/$tool"
     std.sys.Fs.create_dir_mode(root, 448)?
     role_keys()?
-    for state in role_states() {
-        role_state(root, state)?
+    if tool == "ansible" {
+        for state in role_states() {
+            role_state(root, state)?
+        }
+    } else {
+        role_setright_run(root)?
     }
     std.sys.Stdio.write_out("role study complete: $tool\n")?
 }
