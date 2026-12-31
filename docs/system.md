@@ -1,8 +1,8 @@
 # Guarded system files
 
 The `system` binary previews, plans and applies root-owned files in system
-directories. A trusted operator installs it and runs it as root on Linux. It
-has no daemon. The declaration is one JSON document:
+directories. A trusted operator installs it and runs it as root on Linux; there
+is no daemon. The declaration is one JSON document:
 
 ```json
 {"version":1,
@@ -10,24 +10,16 @@ has no daemon. The declaration is one JSON document:
  "units":[{"name":"example.timer","enabled":true,"active":true}]}
 ```
 
-The owner is always `root:root`. `version` is `1`, `files` has 1–8 entries and
-`units` has 0–8 entries. Unknown fields, duplicate file paths, duplicate unit
-names and relative or noncanonical paths are invalid. `replaces` is optional
-and lists lowercase SHA-256 digests of older file text that may be replaced.
-
-Each file has a canonical absolute path, UTF-8 `text` of at most 64 KiB and a
-four-digit octal `mode` such as `"0644"`. Modes with setuid, setgid, sticky or
-group/other write bits are invalid; the leading digit must be `0`, and group
-and other digits may not contain write (`2`). The basename is at most 230 bytes
-so its hidden pending sibling fits a Linux name.
-
-The declaration path is read as a regular file without following a symlink,
-with a 4 MiB bound, and its identity must stay unchanged while reading. A
-missing, oversized, non-regular, symlinked or changed declaration is
-`invalid_input`.
-
-`units` is decoded and validated now. Until the unit module is connected, a
-non-empty `units` list returns `invalid_input` before any observation or write.
+Owner is always `root:root`; `version` is `1`; `files` has 1-8 entries and
+`units` has 0-8. Unknown fields, duplicate paths or unit names, and relative or
+noncanonical paths are invalid. `replaces` lists lowercase SHA-256 digests of
+older text that may be overwritten. Each file has UTF-8 `text` of at most
+64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid, sticky
+and group/other write bits are invalid. The basename is at most 230 bytes so
+its hidden pending sibling fits a Linux name. The declaration path is read
+without following symlinks, bounded to 4 MiB, and must stay an unchanged
+regular file; otherwise it is `invalid_input`. `units` is decoded and
+validated, but a non-empty list returns `invalid_input` until units connect.
 
 ## Commands
 
@@ -37,85 +29,79 @@ system plan FILE
 system apply FILE --plan FINGERPRINT
 ```
 
-`preview` prints the target, action, old and new mode and owner, and removed
-and added lines for a person. It escapes control characters (tab, carriage
-return, newline and other C0 bytes and DEL as `\t`, `\r`, `\n` or `\xHH`).
-A line without a trailing newline adds `\ No newline at end of file`. Review
-reasons name the target and explain why; unexpected content includes its
-SHA-256 digest so an operator can add it to `replaces` to approve an overwrite.
+`preview` prints target, action, old/new mode and owner, and removed/added
+lines. It escapes backslash as `\\`, tab/CR/LF as `\t`, `\r`, `\n`, other C0
+and DEL as `\xHH`, and C1 controls U+0080-U+009F as `\xHH`. A line without a
+trailing newline adds `\ No newline at end of file`. Review reasons name the
+target; unexpected content adds its SHA-256 digest for `replaces`. For
+unexpected UTF-8 content, `preview` shows removed/added lines; `plan` and
+`apply` JSON omit them.
 
 `plan` prints one JSON line with every change and a fingerprint:
 
 ```json
-{"version":1,"result":"change_required","fingerprint":"<sha256>",
- "changes":[{"target":"/etc/example.d/10-example","action":"create",
-   "new_mode":"0644","new_owner":"root:root","pending_removal":false,
-   "added_lines":["one"]}]}
+{"version":1,"result":"change_required","fingerprint":"<sha256>","changes":[{"target":"/etc/example.d/10-example","action":"create","new_mode":"0644","new_owner":"root:root","pending_removal":false,"added_lines":["one"]}]}
 ```
 
 Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
-`incomplete` and `invalid_input`. Each change names `target` and `action`
-(`none`, `create`, `replace`, `correct` or `review`), and carries `old_mode`,
+`incomplete` and `invalid_input`. Changes carry `target`, `action` (`none`,
+`create`, `replace`, `correct` or `review`), and relevant `old_mode`,
 `new_mode`, `old_owner`, `new_owner`, `removed_lines`, `added_lines`,
-`pending_path`, `pending_removal` and `reason` when relevant. `plan` includes a
-fingerprint for both `current` and `change_required`. `review` and
-`invalid_input` carry no fingerprint. `apply` prints the same JSON shape
-without a fingerprint. `system --help` prints usage.
-
-Commands exit with status 0 when the reply itself is a refusal. Read the
-`result`; on `review`, stop and preserve the target. `plan` and `preview` never
-write.
+`pending_path`, `pending_removal`, `reason`. `plan` has a fingerprint for
+`current` and `change_required`; `review` and `invalid_input` have none.
+`apply` prints the same shape without a fingerprint; `system --help` shows
+usage. Commands exit 0 on refusals: read `result`, stop on `review` and keep
+the target. `plan` and `preview` never write.
 
 ## Decisions
 
 Setright checks every parent directory of each target, including `/`: it must
 be a root-owned directory, not a symlink and not writable by group or others.
-A missing parent, another owner, group/other write or a symlink stops for
-`review` with a reason naming the target and the parent.
+Any unsafe parent stops for `review` naming the target and parent.
 
 | Existing target | Decision |
 | --- | --- |
 | Missing | `create` without replacing a competing file |
 | Same text, owner and mode | `none` |
-| Same text, different owner or mode | `correct`, showing old and new values |
+| Same text, different owner or mode | `correct` |
 | Text listed in `replaces` | `replace` atomically, showing line differences |
 | Other text | `review` with the content digest |
 | Symlink, hard link, directory, other type | `review` |
 
-Only regular files with one hard link and at most 64 KiB are read. Existing
-files that are not valid UTF-8 stop for review. One `review` anywhere stops the
-whole plan before any write. `apply` observes the whole declaration again under
-the writer lock and returns `review` before its first write if any target is
-unsafe, even when the approval is also stale.
+Only regular files with one hard link and at most 64 KiB are read; invalid
+UTF-8 stops for review. One `review` anywhere stops the whole plan before any
+write. `apply` observes the whole declaration under the writer lock and returns
+`review` before its first write if any target is unsafe, even when the approval
+is also stale.
 
 ## Publication and pending files
 
-Each file is published through a hidden sibling named
-`.NAME.setright-pending` in the same directory. A hidden name is ignored by
-APT's `conf.d` loader and other loaders that skip dot files. The pending file
-is a regular root-owned file with mode `0600` and one hard link, written
-bounded to the declared text and synced with `fsync` before publication.
+Each file is published through a hidden sibling `.NAME.setright-pending` in the
+same directory, ignored by loaders that skip dot files. Setright creates it
+with no-replace semantics as a root-owned `0600` file with one hard link,
+writes and syncs the declared text, sets the declared mode and syncs again
+before publication, so the target never appears with the staging mode.
 
-- Creation stages the pending file, then hard-links it into the target with a
-  no-replace link, sets the declared mode and removes the pending name. A
-  competing writer that creates the target first makes the link fail; Setright
-  removes only its own pending file, leaves the competing target untouched and
-  returns `review`.
-- Replacement and correction rename the staged pending file over the target
-  atomically, set the declared mode and sync the file and its directory.
-  Replacement has a small unavoidable gap between the last check and rename.
-  Setright checks the target immediately before and after its change and verifies
-  the published bytes, owner, mode and single link from disk before reporting
-  `applied`.
-- The file and its parent directory are synced before verification.
+Creation hard-links the pending file to the target without replacing an
+existing file, verifies the link and removes the pending name. A competing
+creator makes the link fail; Setright removes only its own pending file, leaves
+the competing target untouched and returns `review`. Replacement and correction
+rename the pending file over the target atomically and sync file and directory.
+After staging completes, Setright re-observes the target through the same
+directory handle and requires equality with the approved observation before
+link or rename; on mismatch it removes only its own pending file, leaves the
+target and stops. The last check and rename cannot be one atomic step; the gap
+is small. Setright verifies published bytes, owner, mode and single link from
+disk before reporting `applied`.
 
-After an interruption a pending file may remain. Plan removes it only if it is
-a private root-owned regular file (`root:root`, mode `0600`, one link) whose
-UTF-8 text is a prefix of the declared text (part or all of it, including an
-empty prefix). Otherwise the target returns `review` with a reason naming the
-target and pending path. Never delete pending files by pattern. A pending file
-left by an interrupted replacement with a different mode or owner is unsafe and
-needs review.
+After an interruption, a pending file may remain. Plan accepts its removal only
+when it is a root-owned regular file with one link and either mode `0600` with
+text that is a prefix of the declared text, or the declared mode with exactly
+the declared text. If a crash happened between hard link and pending unlink,
+target and pending are the same inode with two links, root:root, declared mode
+and exact declared text; plan lists only pending removal and apply finishes.
+Every other two-link state, pending file or ownership is `review`. Never delete
+pending files by pattern.
 
 ## Approval, locking and interruption
 
@@ -125,27 +111,28 @@ parent's kind, owner, mode and identity; every target's kind, owner, mode, link
 count, identity, length and content digest; and the pending entry. Changing the
 declaration, boot identity or any observed field changes the fingerprint.
 
-`apply` opens `/`, takes a nonblocking exclusive lock on it and holds it while
-it loads the declaration, observes every target, publishes files in declaration
-order and verifies them. A busy lock returns `review` with the first target
-named. Under the lock it refuses a mismatched fingerprint as `stale_plan` before
-its first write. It re-reads the declaration and re-observes each target
-immediately before its change; a changed declaration or target stops the apply
-(`stale_plan` before the first write, otherwise `incomplete`). A failure after
-some files were published returns `incomplete`; plan again to see only the
-remaining work. Termination between two files leaves the completed earlier file
-and no pending file for the later one; the next plan lists only the remaining
-file.
+`apply` opens `/run/setright-system.lock` without following symlinks, checks
+that it is a root-owned regular file with mode `0600` and one hard link, takes a
+nonblocking exclusive lock on it and leaves the file in place. A busy lock
+returns `review` before any change. Under the lock `apply` loads the declaration
+once and uses those bytes throughout; it does not re-read the declaration during
+or after publication. It observes every target, refuses a mismatched
+fingerprint as `stale_plan` before its first write, and re-observes each target
+immediately before its change. A fresh observation must equal the approved
+observation; otherwise apply stops. Before any file changes it reports `review`
+or `stale_plan`; once any file has changed, any later stop reports `incomplete`.
+Plan again to see only the remaining work.
 
 ## Lab
 
 The native lab runs as root in a disposable Linux container with no network and
 writes only beneath `/root/setright-system-lab-<pid>` in that container. It
-covers fresh creation, current repeat, wrong mode and owner, listed older text,
-unexpected text (including stopping before the first of two writes), target and
-parent symlinks, writable and foreign parents, hard links, a competing creator,
-stale approval for declaration, observation and boot changes, termination
-between two files, partial and full pending cleanup, unsafe pending files, and
-the `units` refusal. The [verify workflow](../.github/workflows/verify.yml)
-builds `system.main` and `system_lab.main` and runs the lab in a disposable
-root container, never as root on the runner's `/etc`.
+covers creation, repeat, wrong mode and owner, listed older text, unexpected
+text (preview lines and stopped-before-write), escaping, late target edits,
+competing creators and partial publication, target and parent symlinks,
+writable and foreign parents, hard links, stale approval for declaration,
+observation and boot changes, termination between files, partial, declared-mode
+and two-link pending recovery, unsafe pending files, the writer lock and the
+`units` refusal. The [verify workflow](../.github/workflows/verify.yml) builds
+`system.main` and `system_lab.main` and runs the lab in a disposable root
+container, never as root on the runner's `/etc`.

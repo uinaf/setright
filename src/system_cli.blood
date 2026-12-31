@@ -9,70 +9,45 @@ fn system_help_text() -> str {
     out.push("1-8 files, 0-8 units. Owner is root:root. Modes are four-digit octal without setuid, setgid, sticky or group/other write.\n")
     out.push("File text is at most 64 KiB. Parents must be root-owned directories, not symlinks, not writable by group or others.\n")
     out.push("Pending files are hidden .NAME.setright-pending siblings. review stops the whole plan before any write.\n")
-    out.push("plan prints one JSON reply with changes and a fingerprint. apply rechecks declaration, boot and disk under a lock and refuses stale approvals.\n")
+    out.push("plan prints one JSON reply with changes and a fingerprint. apply loads the declaration once under /run/setright-system.lock, rechecks boot and disk, and refuses stale approvals.\n")
     out.push("Result values: current, change_required, applied, stale_plan, review, incomplete, invalid_input. Units are decoded but refused until connected.\n")
     move out
 }
 
-fn system_plan_now(file: str) -> SystemReply needs { std.sys.Fs, std.os.Libc } {
+fn system_root_stop() -> Option<SystemReply> {
     if !std.os.linux() || std.os.current_euid() != .Some(0) {
-        return SystemReply { result: .review, reason: "system requires root on Linux" }
+        return .Some(SystemReply { result: .review, reason: "system requires root on Linux" })
     }
-    let loaded = system_load_declaration(file)
-    let raw = ""
-    let declaration = SystemDeclaration { version: 1, files: [], units: [] }
-    match loaded {
-        .Invalid { reason } => return SystemReply { result: .invalid_input, reason: move reason },
-        .Ok { raw: loaded_raw, declaration: loaded_decl } => {
-            raw = move loaded_raw
-            declaration = move loaded_decl
-        }
-    }
-    match system_units_pending(declaration) {
-        .Some(reason) => return SystemReply { result: .invalid_input, reason: move reason },
-        .None => {}
-    }
-    let boot = system_read_boot() catch {
-        Rejected { reason } => return SystemReply {
-            result: .review, reason: "${declaration.files[0].path}: $reason"
-        }
-    }
-    let observation = system_observe_all(declaration) catch {
-        SystemObserveError { target, reason } => return SystemReply {
-            result: .review, reason: "$target: $reason"
-        }
-    }
-    system_plan(declaration, raw, boot, observation)
+    .None
 }
 
-fn system_apply_now(file: str, expected: str) -> SystemReply needs { std.sys.Fs, std.os.Libc } {
-    if !std.os.linux() || std.os.current_euid() != .Some(0) {
-        return SystemReply { result: .review, reason: "system requires root on Linux" }
+enum SystemPlanState {
+    Ready { planned: SystemReply, observation: SystemObservation },
+    Stop { reply: SystemReply }
+}
+
+fn system_plan_state(declaration: SystemDeclaration, raw: str) -> SystemPlanState
+    needs { std.sys.Fs, std.os.Libc } {
+    let first = declaration.files[0].path.clone()
+    let boot = system_read_boot() catch {
+        Rejected { reason } => return .Stop { reply: SystemReply {
+            result: .review, reason: "$first: $reason"
+        } }
     }
-    let first_load = system_load_declaration(file)
-    let first_decl = SystemDeclaration { version: 1, files: [], units: [] }
-    match first_load {
-        .Invalid { reason } => return SystemReply { result: .invalid_input, reason: move reason },
-        .Ok { declaration, .. } => first_decl = move declaration
+    let observation = system_observe_all(declaration) catch {
+        SystemObserveError { target, reason } => return .Stop { reply: SystemReply {
+            result: .review, reason: "$target: $reason"
+        } }
     }
-    match system_units_pending(first_decl) {
-        .Some(reason) => return SystemReply { result: .invalid_input, reason: move reason },
+    let planned = system_plan(declaration, raw, boot, observation)
+    .Ready { planned: move planned, observation: move observation }
+}
+
+fn system_plan_now(file: str) -> SystemReply needs { std.sys.Fs, std.os.Libc } {
+    match system_root_stop() {
+        .Some(reply) => return reply,
         .None => {}
     }
-    let first_target = first_decl.files[0].path.clone()
-    let lock = system_lock() catch {
-        std.sys.IoError { kind, .. } => {
-            if kind == .WouldBlock {
-                return SystemReply { result: .review, reason: "$first_target: another system apply holds the lock" }
-            }
-            return SystemReply { result: .incomplete, reason: "$first_target: cannot lock: ${system_io_message(kind)}" }
-        },
-        Rejected { reason } => return SystemReply {
-            result: .review, reason: "$first_target: $reason"
-        }
-    }
-    defer std.sys.close_quiet(move lock)
-
     let loaded = system_load_declaration(file)
     let raw = ""
     let declaration = SystemDeclaration { version: 1, files: [], units: [] }
@@ -87,18 +62,20 @@ fn system_apply_now(file: str, expected: str) -> SystemReply needs { std.sys.Fs,
         .Some(reason) => return SystemReply { result: .invalid_input, reason: move reason },
         .None => {}
     }
-    let boot = system_read_boot() catch {
-        Rejected { reason } => return SystemReply {
-            result: .review, reason: "$first_target: $reason"
-        }
+    match system_plan_state(declaration, raw) {
+        .Stop { reply } => reply,
+        .Ready { planned, .. } => planned
     }
-    let observation = system_observe_all(declaration) catch {
-        SystemObserveError { target, reason } => return SystemReply {
-            result: .review, reason: "$target: $reason"
-        }
-    }
-    let planned = system_plan(declaration, raw, boot, observation)
-    if planned.result == .review { return planned }
+}
+
+fn system_stop(applied: bool, early: SystemResult, reason: str, changes: Vec<SystemChange>) -> SystemReply {
+    let result: SystemResult = if applied { .incomplete } else { early }
+    SystemReply { result: result, changes: changes.clone(), reason: reason.clone() }
+}
+
+fn system_apply_planned(declaration: SystemDeclaration, planned: SystemReply,
+    observation: SystemObservation, expected: str) -> SystemReply needs { std.sys.Fs, std.os.Libc } {
+    if planned.result == .review { return planned.clone() }
     if planned.fingerprint != expected {
         return SystemReply {
             result: .stale_plan, changes: planned.changes.clone(),
@@ -111,88 +88,41 @@ fn system_apply_now(file: str, expected: str) -> SystemReply needs { std.sys.Fs,
     let applied_any = false
     for i in 0u64..declaration.files.len() {
         let change = planned.changes[i].clone()
-        let current = system_load_declaration(file)
-        let current_raw = match current {
-            .Invalid { .. } => {
-                let result: SystemResult = if applied_any { .incomplete } else { .stale_plan }
-                return SystemReply {
-                    result: result, changes: planned.changes.clone(),
-                    reason: "${change.target}: declaration became invalid during apply"
-                }
-            },
-            .Ok { raw: loaded_raw, .. } => move loaded_raw
+        let before_step = system_observe_step(declaration.files[i])
+        let fresh_obs = match before_step {
+            .Observed { observation: observed } => observed,
+            .Failed { reason } => return system_stop(applied_any, .review,
+                "${change.target}: $reason", planned.changes)
         }
-        if current_raw != raw {
-            let result: SystemResult = if applied_any { .incomplete } else { .stale_plan }
-            return SystemReply {
-                result: result, changes: planned.changes.clone(),
-                reason: "${change.target}: declaration changed during apply"
-            }
-        }
-        let fresh_obs = system_observe_file(declaration.files[i]) catch {
-            std.sys.IoError { kind, .. } => return SystemReply {
-                result: .incomplete, changes: planned.changes.clone(),
-                reason: "${change.target}: cannot observe before change: ${system_io_message(kind)}"
-            },
-            std.os.Errno { .. } => return SystemReply {
-                result: .incomplete, changes: planned.changes.clone(),
-                reason: "${change.target}: cannot observe metadata before change"
-            },
-            Rejected { reason } => return SystemReply {
-                result: .incomplete, changes: planned.changes.clone(),
-                reason: "${change.target}: $reason"
-            }
-        }
-        let fresh_change = system_decide_file(declaration.files[i], fresh_obs)
-        if fresh_change.action == .review {
-            return SystemReply {
-                result: .review, changes: planned.changes.clone(), reason: fresh_change.reason.clone()
-            }
-        }
-        if fresh_change != change {
-            let result: SystemResult = if applied_any { .incomplete } else { .stale_plan }
-            return SystemReply {
-                result: result, changes: planned.changes.clone(),
-                reason: "${change.target}: target changed before its change"
-            }
+        if fresh_obs != observation.files[i] {
+            let fresh_change = system_decide_file(declaration.files[i], fresh_obs)
+            let early: SystemResult = if fresh_change.action == .review { .review } else { .stale_plan }
+            let reason = if fresh_change.action == .review { fresh_change.reason.clone() }
+                else { "${change.target}: target changed before its change" }
+            return system_stop(applied_any, early, reason, planned.changes)
         }
         if change.action != .none || change.pending_removal {
-            let outcome = system_publish_change(declaration.files[i], change, fresh_obs) catch {
-                std.sys.IoError { kind, .. } => return SystemReply {
-                    result: .incomplete, changes: planned.changes.clone(),
-                    reason: "${change.target}: publication failed: ${system_io_message(kind)}"
-                },
-                std.os.Errno { .. } => return SystemReply {
-                    result: .incomplete, changes: planned.changes.clone(),
-                    reason: "${change.target}: publication metadata failed"
-                },
-                Rejected { reason } => return SystemReply {
-                    result: .incomplete, changes: planned.changes.clone(),
-                    reason: "${change.target}: $reason"
-                }
+            let publish_step = system_publish_step(declaration.files[i], change, fresh_obs)
+            let outcome = match publish_step {
+                .Done { outcome } => outcome,
+                .Failed { reason } => return system_stop(applied_any, .incomplete,
+                    "${change.target}: $reason", planned.changes)
             }
             match outcome {
                 .Applied => applied_any = true,
-                .Review { reason } => return SystemReply {
-                    result: .review, changes: planned.changes.clone(), reason: move reason
-                },
+                .Stale { reason } => return system_stop(applied_any, .stale_plan,
+                    reason, planned.changes),
+                .Review { reason } => return system_stop(applied_any, .review,
+                    reason, planned.changes),
                 .Incomplete { reason } => return SystemReply {
                     result: .incomplete, changes: planned.changes.clone(), reason: move reason
                 }
             }
-            let after_obs = system_observe_file(declaration.files[i]) catch {
-                std.sys.IoError { kind, .. } => return SystemReply {
-                    result: .incomplete, changes: planned.changes.clone(),
-                    reason: "${change.target}: cannot verify after change: ${system_io_message(kind)}"
-                },
-                std.os.Errno { .. } => return SystemReply {
-                    result: .incomplete, changes: planned.changes.clone(),
-                    reason: "${change.target}: cannot verify metadata after change"
-                },
-                Rejected { reason } => return SystemReply {
-                    result: .incomplete, changes: planned.changes.clone(),
-                    reason: "${change.target}: $reason"
-                }
+            let after_step = system_observe_step(declaration.files[i])
+            let after_obs = match after_step {
+                .Observed { observation: observed } => observed,
+                .Failed { reason } => return system_stop(applied_any, .incomplete,
+                    "${change.target}: $reason", planned.changes)
             }
             let after_change = system_decide_file(declaration.files[i], after_obs)
             if after_change.action != .none || after_change.pending_removal {
@@ -203,34 +133,48 @@ fn system_apply_now(file: str, expected: str) -> SystemReply needs { std.sys.Fs,
             }
         }
     }
-    let final = system_load_declaration(file)
-    let final_raw = match final {
-        .Invalid { .. } => return SystemReply {
-            result: .incomplete, changes: planned.changes.clone(),
-            reason: "${first_target}: declaration changed during apply"
-        },
-        .Ok { raw: loaded_raw, .. } => move loaded_raw
-    }
-    if final_raw != raw {
-        return SystemReply {
-            result: .incomplete, changes: planned.changes.clone(),
-            reason: "${first_target}: declaration changed during apply"
-        }
-    }
     SystemReply {
         result: if applied_any { .applied } else { .current },
         changes: planned.changes.clone()
     }
 }
 
+fn system_apply_loaded(declaration: SystemDeclaration, raw: str, expected: str) -> SystemReply
+    needs { std.sys.Fs, std.os.Libc } {
+    match system_units_pending(declaration) {
+        .Some(reason) => return SystemReply { result: .invalid_input, reason: move reason },
+        .None => {}
+    }
+    match system_plan_state(declaration, raw) {
+        .Stop { reply } => reply,
+        .Ready { planned, observation } => system_apply_planned(declaration, planned, observation, expected)
+    }
+}
+
+fn system_apply_now(file: str, expected: str) -> SystemReply needs { std.sys.Fs, std.os.Libc } {
+    match system_root_stop() {
+        .Some(reply) => return reply,
+        .None => {}
+    }
+    let lock = match system_lock_step() {
+        .Failed { reason } => return SystemReply { result: .review, reason: move reason },
+        .Acquired { fd } => fd
+    }
+    defer std.sys.close_quiet(move lock)
+    match system_load_declaration(file) {
+        .Invalid { reason } => SystemReply { result: .invalid_input, reason: move reason },
+        .Ok { raw, declaration } => system_apply_loaded(declaration, raw, expected)
+    }
+}
+
 fn system_command(args: Vec<str>) -> SystemReply needs { std.sys.Fs, std.os.Libc } {
     let usage = "usage: system preview FILE | system plan FILE | system apply FILE --plan FINGERPRINT"
     if args.len() == 2 && args[0] == "plan" && args[1].len() > 0 && args[1].len() <= 1024 {
-        return system_plan_now(args[1])
+        return system_public_reply(system_plan_now(args[1]))
     }
     if args.len() == 4 && args[0] == "apply" && args[2] == "--plan" && hex64(args[3]) &&
         args[1].len() > 0 && args[1].len() <= 1024 {
-        return system_apply_now(args[1], args[3])
+        return system_public_reply(system_apply_now(args[1], args[3]))
     }
     SystemReply { result: .invalid_input, reason: usage }
 }

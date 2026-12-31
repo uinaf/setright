@@ -294,16 +294,37 @@ fn system_hex_digit(n: u8) -> str {
 
 fn system_escape(text: str) -> str {
     let out = std.bytes.Bytes.new()
-    for i in 0u64..text.len() {
+    let i = 0u64
+    while i < text.len() {
         let c = text.byte(i)
-        if c == 9u8 { out.push_str("\\t") }
-        else if c == 13u8 { out.push_str("\\r") }
-        else if c == 10u8 { out.push_str("\\n") }
-        else if c < 32u8 || c == 127u8 {
+        if c == 92u8 {
+            out.push_str("\\\\")
+            i += 1u64
+        } else if c == 9u8 {
+            out.push_str("\\t")
+            i += 1u64
+        } else if c == 13u8 {
+            out.push_str("\\r")
+            i += 1u64
+        } else if c == 10u8 {
+            out.push_str("\\n")
+            i += 1u64
+        } else if c < 32u8 || c == 127u8 {
             out.push_str("\\x")
             out.push_str(system_hex_digit(c / 16u8))
             out.push_str(system_hex_digit(c % 16u8))
-        } else { out.push_byte(c) }
+            i += 1u64
+        } else if c == 194u8 && i + 1u64 < text.len() &&
+            text.byte(i + 1u64) >= 128u8 && text.byte(i + 1u64) <= 159u8 {
+            let b = text.byte(i + 1u64)
+            out.push_str("\\x")
+            out.push_str(system_hex_digit(b / 16u8))
+            out.push_str(system_hex_digit(b % 16u8))
+            i += 2u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
     }
     out.to_str() catch { std.Malformed { .. } => "?" }
 }
@@ -365,6 +386,12 @@ fn system_preview_text(reply: SystemReply) -> str {
         out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
         if change.action == .review {
             out.push("  reason: ${system_escape(change.reason)}\n")
+            for line in change.removed_lines {
+                out.push("  - ${system_escape(line)}\n")
+            }
+            for line in change.added_lines {
+                out.push("  + ${system_escape(line)}\n")
+            }
         } else if change.action == .none {
             out.push("  mode: ${change.old_mode}\n")
             out.push("  owner: ${change.old_owner}\n")
@@ -396,6 +423,21 @@ fn system_review(target: str, entry: SystemEntry, reason: str) -> SystemChange {
     }
 }
 
+fn system_link_window(decl: SystemFileDecl, observed: SystemFileObservation) -> bool {
+    let target = observed.target_entry
+    let pending = observed.pending_entry
+    if target.kind != .regular || pending.kind != .regular { return false }
+    if target.nlink != 2 || pending.nlink != 2 { return false }
+    if target.dev != pending.dev || target.inode != pending.inode ||
+        target.inode_hi != pending.inode_hi { return false }
+    if target.uid != 0 || target.gid != 0 || pending.uid != 0 || pending.gid != 0 { return false }
+    let wanted = system_mode_bits(decl.mode) ?? 0u64
+    if (target.mode & 4095u64) != wanted || (pending.mode & 4095u64) != wanted { return false }
+    let .Some(target_text) = observed.target_text else { return false }
+    let .Some(pending_text) = observed.pending_text else { return false }
+    target_text == decl.text && pending_text == decl.text
+}
+
 fn system_decide_file(decl: SystemFileDecl, observed: SystemFileObservation) -> SystemChange {
     let target = decl.path.clone()
     let new_mode = decl.mode.clone()
@@ -406,6 +448,7 @@ fn system_decide_file(decl: SystemFileDecl, observed: SystemFileObservation) -> 
                 "$target: parent ${parent.path} ${parent.reason}")
         }
     }
+    let link_window = system_link_window(decl, observed)
     let entry = observed.target_entry.clone()
     let change = SystemChange { target: target.clone() }
     match entry.kind {
@@ -416,7 +459,7 @@ fn system_decide_file(decl: SystemFileDecl, observed: SystemFileObservation) -> 
             change.added_lines = system_lines(decl.text)
         },
         .regular => {
-            if entry.nlink != 1 {
+            if entry.nlink != 1 && !link_window {
                 return system_review(target, entry, "$target: has multiple hard links")
             }
             if entry.len > 65536 {
@@ -454,8 +497,12 @@ fn system_decide_file(decl: SystemFileDecl, observed: SystemFileObservation) -> 
                 change.removed_lines = move removed
                 change.added_lines = move added
             } else {
-                return system_review(target, entry,
+                let (removed, added) = system_diff(text, decl.text)
+                let review = system_review(target, entry,
                     "$target: unexpected content sha256=${entry.digest}; add it to replaces to approve")
+                review.removed_lines = move removed
+                review.added_lines = move added
+                return review
             }
         },
         .symlink => return system_review(target, entry, "$target: symlink"),
@@ -465,7 +512,11 @@ fn system_decide_file(decl: SystemFileDecl, observed: SystemFileObservation) -> 
     let pending_entry = observed.pending_entry.clone()
     if pending_entry.kind != .missing {
         let pending_path = system_pending_path(decl.path)
-        let pending_text = observed.pending_text
+        if link_window {
+            change.pending_path = pending_path
+            change.pending_removal = true
+            return change
+        }
         if pending_entry.kind == .symlink {
             change.action = .review
             change.reason = "$target: pending file $pending_path is a symlink"
@@ -476,19 +527,21 @@ fn system_decide_file(decl: SystemFileDecl, observed: SystemFileObservation) -> 
             change.reason = "$target: pending file $pending_path is not a regular file"
             return change
         }
-        if pending_entry.nlink != 1 {
-            change.action = .review
-            change.reason = "$target: pending file $pending_path has multiple hard links"
-            return change
-        }
         if pending_entry.uid != 0 || pending_entry.gid != 0 {
             change.action = .review
             change.reason = "$target: pending file $pending_path is not owned by root:root"
             return change
         }
-        if (pending_entry.mode & 4095u64) != 384u64 {
+        if pending_entry.nlink != 1 {
             change.action = .review
-            change.reason = "$target: pending file $pending_path is not private (mode ${system_octal4(pending_entry.mode)})"
+            change.reason = "$target: pending file $pending_path has multiple hard links"
+            return change
+        }
+        let wanted_mode = system_mode_bits(decl.mode) ?? 0u64
+        let pending_mode = pending_entry.mode & 4095u64
+        if pending_mode != 384u64 && pending_mode != wanted_mode {
+            change.action = .review
+            change.reason = "$target: pending file $pending_path has mode ${system_octal4(pending_mode)}, expected 0600 or ${decl.mode}"
             return change
         }
         if pending_entry.len > 65536 {
@@ -496,14 +549,16 @@ fn system_decide_file(decl: SystemFileDecl, observed: SystemFileObservation) -> 
             change.reason = "$target: pending file $pending_path exceeds 64 KiB"
             return change
         }
-        let .Some(text) = pending_text else {
+        let .Some(text) = observed.pending_text else {
             change.action = .review
             change.reason = "$target: pending file $pending_path is not valid UTF-8"
             return change
         }
-        if !decl.text.starts_with(text) {
+        let private_prefix = pending_mode == 384u64 && decl.text.starts_with(text)
+        let declared_copy = pending_mode == wanted_mode && text == decl.text
+        if !private_prefix && !declared_copy {
             change.action = .review
-            change.reason = "$target: pending file $pending_path does not hold part or all of the declared text"
+            change.reason = "$target: pending file $pending_path does not hold a private prefix or the exact declared copy"
             return change
         }
         change.pending_path = pending_path
@@ -548,6 +603,22 @@ fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observation: System
     SystemReply {
         result: if pending { .change_required } else { .current },
         fingerprint: move fingerprint, changes: move changes
+    }
+}
+
+fn system_public_reply(reply: SystemReply) -> SystemReply {
+    let changes: Vec<SystemChange> = []
+    for change in reply.changes {
+        let copy = change.clone()
+        if copy.action == .review {
+            copy.removed_lines = []
+            copy.added_lines = []
+        }
+        changes.push(move copy)
+    }
+    SystemReply {
+        version: reply.version, result: reply.result, fingerprint: reply.fingerprint.clone(),
+        changes: move changes, reason: reply.reason.clone()
     }
 }
 
@@ -723,20 +794,47 @@ test "the decision table covers every file row and pending rule" {
     let foreign = system_decide_file(decl, system_obs_file(decl, SystemEntry {}, .None,
         system_obs_entry(.regular, 384, 0, 0, 1, digest("two\n"), 4), .Some("two\n")))
     assert foreign.action == .review && foreign.reason.contains(pending_name) &&
-        foreign.reason.contains("does not hold part or all")
-    let public = system_decide_file(decl, system_obs_file(decl, SystemEntry {}, .None,
+        foreign.reason.contains("private prefix")
+    let declared_exact = system_decide_file(decl, system_obs_file(decl, SystemEntry {}, .None,
         system_obs_entry(.regular, 420, 0, 0, 1, digest("one\n"), 4), .Some("one\n")))
-    assert public.action == .review && public.reason.contains(pending_name) && public.reason.contains("not private")
+    assert declared_exact.action == .create && declared_exact.pending_removal
+    let declared_partial = system_decide_file(decl, system_obs_file(decl, SystemEntry {}, .None,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("o"), 1), .Some("o")))
+    assert declared_partial.action == .review && declared_partial.reason.contains(pending_name) &&
+        declared_partial.reason.contains("private prefix")
     let foreign_owner = system_decide_file(decl, system_obs_file(decl, SystemEntry {}, .None,
         system_obs_entry(.regular, 384, 1000, 1000, 1, digest("one\n"), 4), .Some("one\n")))
     assert foreign_owner.action == .review && foreign_owner.reason.contains("not owned by root:root")
     let pending_link = system_decide_file(decl, system_obs_file(decl, SystemEntry {}, .None,
         system_obs_entry(.symlink, 511, 0, 0, 1, "", 0), .None))
     assert pending_link.action == .review && pending_link.reason.contains("symlink")
+    let linked_target = system_obs_entry(.regular, 420, 0, 0, 2, digest("one\n"), 4)
+    let linked_pending = system_obs_entry(.regular, 420, 0, 0, 2, digest("one\n"), 4)
+    let link_window = system_decide_file(decl, system_obs_file(decl, linked_target, .Some("one\n"),
+        linked_pending, .Some("one\n")))
+    assert link_window.action == .none && link_window.pending_removal && link_window.pending_path == pending_name
+    let wrong_mode = system_obs_entry(.regular, 384, 0, 0, 2, digest("one\n"), 4)
+    let link_mode = system_decide_file(decl, system_obs_file(decl, wrong_mode, .Some("one\n"),
+        wrong_mode, .Some("one\n")))
+    assert link_mode.action == .review && link_mode.reason.contains("hard links")
+    let other_inode = SystemEntry {
+        kind: .regular, mode: 420, uid: 0, gid: 0, nlink: 2, dev: 1, inode: 2, inode_hi: 0,
+        len: 4, digest: digest("one\n")
+    }
+    let link_other = system_decide_file(decl, system_obs_file(decl, linked_target, .Some("one\n"),
+        other_inode, .Some("one\n")))
+    assert link_other.action == .review && link_other.reason.contains("hard links")
+    let link_text = system_decide_file(decl, system_obs_file(decl, linked_target, .Some("one\n"),
+        linked_pending, .Some("two\n")))
+    assert link_text.action == .review && link_text.reason.contains("hard links")
 }
 
 test "preview names target, action, values, line changes and escapes controls" {
-    let decl = SystemFileDecl { path: "/etc/example.d/10-example", text: "one\tline\n\x01two\n", mode: "0644", replaces: [digest("old\n")] }
+    let c1_bytes = std.bytes.Bytes.new()
+    c1_bytes.push_byte(0xc2u8)
+    c1_bytes.push_byte(0x85u8)
+    let c1 = c1_bytes.to_str()?
+    let decl = SystemFileDecl { path: "/etc/example.d/10-example", text: "one\tline\n\\path\n${c1}two\n", mode: "0644", replaces: [digest("old\n")] }
     let change = system_decide_file(decl, system_obs_file(decl,
         system_obs_entry(.regular, 384, 1000, 1000, 1, digest("old\n"), 4), .Some("old\n")))
     let reply = SystemReply { result: .change_required, changes: [change] }
@@ -746,8 +844,9 @@ test "preview names target, action, values, line changes and escapes controls" {
     assert text.contains("owner: 1000:1000 -> root:root")
     assert text.contains("  - old\n")
     assert text.contains("  + one\\tline\n")
-    assert text.contains("  + \\x01two\n")
-    assert !text.contains("\x01") && !text.contains("\t")
+    assert text.contains("  + \\\\path\n")
+    assert text.contains("  + \\x85two\n")
+    assert !text.contains("\x01") && !text.contains("\t") && !text.contains(c1)
     let review = system_preview_text(SystemReply {
         result: .review, reason: "/etc/a: unexpected content sha256=abc",
         changes: [SystemChange { target: "/etc/a", action: .review, reason: "/etc/a: unexpected content sha256=abc" }]
@@ -760,6 +859,21 @@ test "preview names target, action, values, line changes and escapes controls" {
             system_obs_entry(.regular, 420, 0, 0, 1, digest("one\n"), 4), .Some("one\n")))
     let current_text = system_preview_text(SystemReply { result: .current, changes: [current] })
     assert current_text == "/etc/a: none\n  mode: 0644\n  owner: root:root\n"
+}
+
+test "unexpected UTF-8 content appears in preview but not in public JSON" {
+    let decl = SystemFileDecl { path: "/etc/private", text: "one\n", mode: "0644" }
+    let entry = system_obs_entry(.regular, 420, 0, 0, 1, digest("secret\n"), 7)
+    let change = system_decide_file(decl, system_obs_file(decl, entry, .Some("secret\n")))
+    assert change.action == .review && change.removed_lines == ["secret"] && change.added_lines == ["one"]
+    let reason = change.reason.clone()
+    let raw = SystemReply { result: .review, changes: [change], reason: reason }
+    let preview = system_preview_text(raw)
+    assert preview.contains("  - secret\n") && preview.contains("  + one\n")
+    let public = system_public_reply(raw)
+    assert public.changes[0].removed_lines.is_empty() && public.changes[0].added_lines.is_empty()
+    assert !std.json.encode(public).contains("secret")
+    assert public.changes[0].reason.contains(digest("secret\n"))
 }
 
 test "newline differences and empty text render honest line changes" {
