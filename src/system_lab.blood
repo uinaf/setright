@@ -1,0 +1,861 @@
+namespace lab
+
+// Native root-only lab for guarded system files. The suite writes only under
+// a fresh directory it creates beneath /root in a disposable container.
+
+@derive(Copy, Eq)
+enum SystemCutMode {
+    Between, Compete, Partial, StaleBoot, LateEdit, BeforeLink, AfterLink, SecondUnexpected
+}
+
+priv fn system_cut_mode(raw: str) -> SystemCutMode fails { Rejected } {
+    match raw {
+        "between" => .Between,
+        "compete" => .Compete,
+        "partial" => .Partial,
+        "stale-boot" => .StaleBoot,
+        "late-edit" => .LateEdit,
+        "before-link" => .BeforeLink,
+        "after-link" => .AfterLink,
+        "second-unexpected" => .SecondUnexpected,
+        _ => fail Rejected { reason: "unknown system cut mode" }
+    }
+}
+
+priv fn system_lab_die() needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9) catch {
+        e => fail std.sys.io_of(e.code, "kill")
+    }
+}
+
+priv layer SystemCutFs(mode: SystemCutMode, target: str, alt_boot: str): std.sys.Fs
+    needs { std.sys.Fs, std.sys.Process } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if mode == .StaleBoot && path == "/proc/sys/kernel/random/boot_id" {
+            return std.sys.Fs.open(alt_boot, how)?
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if mode == .Partial {
+            let half = bytes.len / 2u64
+            if half > 0u64 { std.sys.Fs.write_all(fd, bytes[0..half])? }
+            system_lab_die()?
+            return
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if mode == .LateEdit {
+            provide { std.sys.SystemFs } {
+                std.sys.Fs.write(target, std.bytes.of_str("edited\n"))?
+            }
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if mode == .BeforeLink { system_lab_die()? }
+        if mode == .Compete && to.display_safe() == target {
+            provide { std.sys.SystemFs } {
+                std.sys.Fs.write(target, std.bytes.of_str("competing\n"))?
+            }
+        }
+        std.sys.Fs.link_os(from, to)?
+        if mode == .AfterLink { system_lab_die()? }
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if mode == .Compete && to.display_safe() == target {
+            provide { std.sys.SystemFs } {
+                if !std.sys.Fs.exists(target)? {
+                    std.sys.Fs.write(target, std.bytes.of_str("competing\n"))?
+                }
+            }
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        if mode == .Between { system_lab_die()? }
+        if mode == .SecondUnexpected {
+            provide { std.sys.SystemFs } {
+                std.sys.Fs.write(target, std.bytes.of_str("surprise\n"))?
+            }
+        }
+    }
+    ..
+}
+
+priv fn system_lab_self() -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+}
+
+priv fn system_lab_sibling(name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound } {
+    let program = system_lab_self()?
+    let dir = std.path.parent(program)?
+    "$dir/$name"
+}
+
+priv fn system_lab_command(program: str, args: Vec<str>) -> std.sys.Command
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 15_000_000_000
+    move cmd
+}
+
+priv fn system_lab_cli(args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    let out = std.sys.run_bytes(system_lab_command(system_lab_sibling("system")?, args)?, 2_097_152)?
+    require(!out.timed_out && !out.truncated && out.status == .Code(0) && out.stderr.len() == 0,
+        "system command failed")?
+    std.text.from_utf8(out.stdout)?
+}
+
+priv fn system_lab_decode(raw: str) -> SystemReply fails { Rejected } {
+    let decoded: Option<SystemReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "invalid system reply JSON" } }
+    require(raw == "${std.json.encode(reply)}\n", "noncanonical system reply")?
+    move reply
+}
+
+priv fn system_lab_plan(decl: str) -> SystemReply
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    system_lab_decode(system_lab_cli(["plan", decl.clone()])?)?
+}
+
+priv fn system_lab_apply(decl: str, key: str) -> SystemReply
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    system_lab_decode(system_lab_cli(["apply", decl.clone(), "--plan", key.clone()])?)?
+}
+
+priv fn system_lab_preview(decl: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    system_lab_cli(["preview", decl.clone()])?
+}
+
+priv fn system_lab_key(reply: SystemReply) -> str fails { Rejected } {
+    require(reply.result == .change_required && hex64(reply.fingerprint), "expected change_required plan")?
+    reply.fingerprint.clone()
+}
+
+priv fn system_lab_fingerprint(reply: SystemReply) -> str fails { Rejected } {
+    require((reply.result == .current || reply.result == .change_required) &&
+        hex64(reply.fingerprint), "expected a valid plan fingerprint")?
+    reply.fingerprint.clone()
+}
+
+priv fn system_lab_cut(args: Vec<str>) -> std.sys.BytesOutput
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    let full: Vec<str> = ["cut"]
+    for arg in args { full.push(arg.clone()) }
+    let out = std.sys.run_bytes(system_lab_command(system_lab_self()?, full)?, 2_097_152)?
+    require(!out.timed_out && !out.truncated, "cut child limit")?
+    move out
+}
+
+priv fn system_lab_cut_killed(args: Vec<str>)
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    let out = system_lab_cut(args)?
+    require(out.status == .Signal(9) && out.stdout.is_empty(), "expected killed cut child")?
+}
+
+priv fn system_lab_chmod(path: str, mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn system_lab_install(path: str, text: str, mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, mode)?
+    defer std.sys.close_quiet(move fd)
+    let payload = std.bytes.of_str(text)
+    std.sys.Fs.write_all(fd, payload.view_of())?
+    std.sys.set_file_mode(fd, mode)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn system_lab_write_decl_units(base: str, name: str, files: Vec<SystemFileDecl>,
+    units: Vec<SystemUnitDecl>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.json.encode(SystemDeclaration { version: 1, files: files.clone(), units: units.clone() })
+    let path = "$base/decl/$name.json"
+    system_lab_install(path.clone(), raw, 384)?
+    move path
+}
+
+priv fn system_lab_write_decl(base: str, name: str, files: Vec<SystemFileDecl>) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    system_lab_write_decl_units(base, name, files, [])?
+}
+
+priv fn system_lab_dir(base: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "$base/$name"
+    std.sys.Fs.create_dir_mode(root.clone(), 448)?
+    std.sys.Fs.create_dir_mode("$root/etc", 493)?
+    let dir = "$root/etc/example.d"
+    std.sys.Fs.create_dir_mode(dir.clone(), 493)?
+    move dir
+}
+
+priv fn system_lab_expect_file(path: str, text: str, mode: u32)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let stat = std.sys.Fs.lstat(path)?
+    require(stat.kind == .File && stat.nlink == 1 && (stat.mode & 4095u16).to_u64() == mode.to_u64() &&
+        stat.len == text.len(), "file metadata: $path")?
+    let raw = std.os.lstat_bytes(path)?
+    require(std.sys.stat_uid(raw) == 0 && std.sys.stat_gid(raw) == 0, "file owner: $path")?
+    require(std.sys.Fs.read_text(path)? == text, "file bytes: $path")?
+}
+
+priv fn system_lab_kind_name(kind: std.sys.FileKind) -> str {
+    match kind {
+        .File => "file",
+        .Dir => "dir",
+        .Symlink => "symlink",
+        .Other => "other"
+    }
+}
+
+priv fn system_lab_snapshot(dir: str) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let out = ""
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        let stat = std.sys.Fs.lstat(path)?
+        let raw = std.os.lstat_bytes(path)?
+        out.push("|${entry.name}:${system_lab_kind_name(stat.kind)}:${stat.mode & 4095u16}:${std.sys.stat_uid(raw)}:${std.sys.stat_gid(raw)}:${stat.nlink}:${stat.dev}:${stat.inode}:${stat.modified.ns}:${stat.changed.ns}")
+        if stat.kind == .File {
+            let bytes = std.sys.Fs.read(path)?
+            out.push(":${digest(bytes.view_of())}")
+        } else if stat.kind == .Symlink {
+            out.push(":${std.sys.Fs.read_link(path)?}")
+        }
+    }
+    move out
+}
+
+priv fn system_lab_chown(path: str, owner: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let out = std.sys.run_bytes(system_lab_command("/usr/bin/chown",
+        [owner.clone(), path.clone()])?, 4096)?
+    require(!out.timed_out && !out.truncated && out.status == .Code(0) &&
+        out.stderr.len() == 0, "chown fixture")?
+}
+
+priv fn system_lab_expect_review(reply: SystemReply, target: str, term: str) fails { Rejected } {
+    require(reply.result == .review && reply.fingerprint.len() == 0 &&
+        reply.reason.contains(target) && reply.reason.contains(term), "expected review: $term")?
+}
+
+priv fn system_lab_fresh(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "fresh")?
+    let target = "$dir/10-example"
+    let decl = system_lab_write_decl(base, "fresh",
+        [SystemFileDecl { path: target.clone(), text: "one\ntwo\n", mode: "0644" }])?
+    let preview = system_lab_preview(decl)?
+    require(preview.contains("$target: create") && preview.contains("(missing) -> 0644") &&
+        preview.contains("(missing) -> root:root") && preview.contains("  + one\n") &&
+        preview.contains("  + two\n"), "fresh preview")?
+    let plan = system_lab_plan(decl)?
+    require(plan.changes.len() == 1 && plan.changes[0].action == .create &&
+        plan.changes[0].new_mode == "0644" && plan.changes[0].new_owner == "root:root" &&
+        plan.changes[0].added_lines == ["one", "two"], "fresh plan")?
+    let key = system_lab_key(plan)?
+    let applied = system_lab_apply(decl, key)?
+    require(applied.result == .applied && applied.changes[0].action == .create, "fresh apply")?
+    system_lab_expect_file(target, "one\ntwo\n", 420)?
+    require(!std.sys.Fs.exists(system_pending_path(target))?, "fresh pending residue")?
+    let current = system_lab_plan(decl)?
+    require(current.result == .current && current.changes[0].action == .none, "fresh current plan")?
+    let before = system_lab_snapshot(dir)?
+    let repeat = system_lab_apply(decl, system_lab_fingerprint(current)?)?
+    require(repeat.result == .current && system_lab_snapshot(dir)? == before, "current apply wrote")?
+}
+
+priv fn system_lab_correct(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "correct")?
+    let target = "$dir/10-example"
+    system_lab_install(target.clone(), "one\ntwo\n", 384)?
+    let decl = system_lab_write_decl(base, "correct",
+        [SystemFileDecl { path: target.clone(), text: "one\ntwo\n", mode: "0644" }])?
+    let preview = system_lab_preview(decl)?
+    require(preview.contains("$target: correct") && preview.contains("mode: 0600 -> 0644") &&
+        preview.contains("owner: root:root -> root:root"), "wrong mode preview")?
+    let plan = system_lab_plan(decl)?
+    require(plan.changes[0].action == .correct && plan.changes[0].old_mode == "0600" &&
+        plan.changes[0].new_mode == "0644" && plan.changes[0].old_owner == "root:root", "wrong mode plan")?
+    let applied = system_lab_apply(decl, system_lab_key(plan)?)?
+    require(applied.result == .applied, "wrong mode apply")?
+    system_lab_expect_file(target.clone(), "one\ntwo\n", 420)?
+    system_lab_chown(target.clone(), "1000:1000")?
+    let owner_plan = system_lab_plan(decl)?
+    require(owner_plan.changes[0].action == .correct && owner_plan.changes[0].old_owner == "1000:1000" &&
+        owner_plan.changes[0].new_owner == "root:root", "wrong owner plan")?
+    let owner_preview = system_lab_preview(decl)?
+    require(owner_preview.contains("owner: 1000:1000 -> root:root"), "wrong owner preview")?
+    let owner_applied = system_lab_apply(decl, system_lab_key(owner_plan)?)?
+    require(owner_applied.result == .applied, "wrong owner apply")?
+    system_lab_expect_file(target, "one\ntwo\n", 420)?
+}
+
+priv fn system_lab_replace(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "replace")?
+    let target = "$dir/10-example"
+    system_lab_install(target.clone(), "one\nold\n", 384)?
+    let decl = system_lab_write_decl(base, "replace", [SystemFileDecl {
+        path: target.clone(), text: "one\nnew\n", mode: "0644", replaces: [digest("one\nold\n")]
+    }])?
+    let preview = system_lab_preview(decl)?
+    require(preview.contains("$target: replace") && preview.contains("mode: 0600 -> 0644") &&
+        preview.contains("  - old\n") && preview.contains("  + new\n"), "replace preview")?
+    let plan = system_lab_plan(decl)?
+    require(plan.changes[0].action == .replace && plan.changes[0].removed_lines == ["old"] &&
+        plan.changes[0].added_lines == ["new"], "replace plan")?
+    let applied = system_lab_apply(decl, system_lab_key(plan)?)?
+    require(applied.result == .applied, "replace apply")?
+    system_lab_expect_file(target, "one\nnew\n", 420)?
+}
+
+priv fn system_lab_escape(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "escape")?
+    let target = "$dir/10-example"
+    system_lab_install(target.clone(), "old\n", 420)?
+    let decl = system_lab_write_decl(base, "escape", [SystemFileDecl {
+        path: target.clone(), text: "a\tb\n\\c\n\x01d\n", mode: "0644", replaces: [digest("old\n")]
+    }])?
+    let preview = system_lab_preview(decl)?
+    require(preview.contains("  + a\\tb\n") && preview.contains("  + \\\\c\n") &&
+        preview.contains("  + \\x01d\n") && !preview.contains("\t") && !preview.contains("\x01"),
+        "preview escaping")?
+}
+
+priv fn system_lab_unexpected(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "unexpected")?
+    let target = "$dir/10-example"
+    system_lab_install(target.clone(), "surprise\n", 420)?
+    let decl = system_lab_write_decl(base, "unexpected",
+        [SystemFileDecl { path: target.clone(), text: "one\n", mode: "0644" }])?
+    let before = system_lab_snapshot(dir)?
+    let plan = system_lab_plan(decl)?
+    system_lab_expect_review(plan, target, "unexpected content")?
+    require(plan.reason.contains(digest("surprise\n")), "review digest")?
+    require(!std.json.encode(plan).contains("surprise"), "plan leaked private content")?
+    let review_preview = system_lab_preview(decl)?
+    require(review_preview.contains("unexpected content") &&
+        review_preview.contains("  - surprise\n") && review_preview.contains("  + one\n"),
+        "preview review lines")?
+    require(system_lab_snapshot(dir)? == before, "review plan wrote")?
+
+    let dir2 = system_lab_dir(base, "unexpected-two")?
+    let first = "$dir2/10-first"
+    let second = "$dir2/20-second"
+    system_lab_install(second.clone(), "old\n", 420)?
+    let decl2 = system_lab_write_decl(base, "unexpected-two", [
+        SystemFileDecl { path: first.clone(), text: "first\n", mode: "0644" },
+        SystemFileDecl { path: second.clone(), text: "new\n", mode: "0644", replaces: [digest("old\n")] }
+    ])?
+    let key = system_lab_key(system_lab_plan(decl2)?)?
+    system_lab_install(second.clone(), "surprise\n", 420)?
+    let before2 = system_lab_snapshot(dir2)?
+    let applied = system_lab_apply(decl2, key)?
+    system_lab_expect_review(applied, second, "unexpected content")?
+    require(!std.json.encode(applied).contains("surprise"), "apply leaked private content")?
+    require(!std.sys.Fs.exists(first)? && system_lab_snapshot(dir2)? == before2, "review apply wrote")?
+}
+
+priv fn system_lab_symlink(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "symlink")?
+    let target = "$dir/10-example"
+    let real = "$dir/real"
+    system_lab_install(real.clone(), "one\n", 420)?
+    std.sys.Fs.symlink("real", target.clone())?
+    let decl = system_lab_write_decl(base, "symlink",
+        [SystemFileDecl { path: target.clone(), text: "one\n", mode: "0644" }])?
+    let before = system_lab_snapshot(dir)?
+    system_lab_expect_review(system_lab_plan(decl)?, target, "symlink")?
+    require(system_lab_snapshot(dir)? == before, "symlink plan wrote")?
+
+    let parent_dir = "$base/symlink-parent"
+    std.sys.Fs.create_dir_mode(parent_dir.clone(), 448)?
+    std.sys.Fs.create_dir_mode("$parent_dir/real", 493)?
+    std.sys.Fs.symlink("real", "$parent_dir/etc")?
+    let linked_parent = "$parent_dir/etc/10-example"
+    let decl2 = system_lab_write_decl(base, "symlink-parent",
+        [SystemFileDecl { path: linked_parent.clone(), text: "one\n", mode: "0644" }])?
+    system_lab_expect_review(system_lab_plan(decl2)?, linked_parent, "is a symlink")?
+
+    let writable = "$base/writable-parent"
+    std.sys.Fs.create_dir_mode(writable.clone(), 511)?
+    system_lab_chmod(writable.clone(), 511)?
+    let writable_target = "$writable/10-example"
+    let decl3 = system_lab_write_decl(base, "writable-parent",
+        [SystemFileDecl { path: writable_target.clone(), text: "one\n", mode: "0644" }])?
+    system_lab_expect_review(system_lab_plan(decl3)?, writable_target, "writable by group or others")?
+
+    let foreign = "$base/foreign-parent"
+    std.sys.Fs.create_dir_mode(foreign.clone(), 493)?
+    system_lab_chown(foreign.clone(), "1000:1000")?
+    let foreign_target = "$foreign/10-example"
+    let decl4 = system_lab_write_decl(base, "foreign-parent",
+        [SystemFileDecl { path: foreign_target.clone(), text: "one\n", mode: "0644" }])?
+    system_lab_expect_review(system_lab_plan(decl4)?, foreign_target, "is not owned by root")?
+}
+
+priv fn system_lab_hard(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "hard")?
+    let target = "$dir/10-example"
+    system_lab_install(target.clone(), "one\n", 420)?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(target.clone()),
+        std.path.OsPath.from_str("$dir/other"))?
+    let decl = system_lab_write_decl(base, "hard",
+        [SystemFileDecl { path: target.clone(), text: "one\n", mode: "0644" }])?
+    let before = system_lab_snapshot(dir)?
+    system_lab_expect_review(system_lab_plan(decl)?, target, "hard link")?
+    require(system_lab_snapshot(dir)? == before, "hard link plan wrote")?
+}
+
+priv fn system_lab_compete(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "compete")?
+    let target = "$dir/10-example"
+    let decl = system_lab_write_decl(base, "compete",
+        [SystemFileDecl { path: target.clone(), text: "one\n", mode: "0644" }])?
+    let key = system_lab_key(system_lab_plan(decl)?)?
+    let out = system_lab_cut(["compete", target.clone(), decl.clone(), key.clone()])?
+    require(out.status == .Code(0) && out.stderr.len() == 0, "competing cut transport")?
+    let reply = system_lab_decode(std.text.from_utf8(out.stdout)?)?
+    system_lab_expect_review(reply, target, "competing writer")?
+    require(std.sys.Fs.read_text(target)? == "competing\n", "competing creator was overwritten")?
+    require(!std.sys.Fs.exists(system_pending_path(target))?, "competing pending residue")?
+}
+
+priv fn system_lab_stale(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "stale-decl")?
+    let target = "$dir/10-example"
+    let decl = system_lab_write_decl(base, "stale-decl",
+        [SystemFileDecl { path: target.clone(), text: "one\n", mode: "0644" }])?
+    let key = system_lab_key(system_lab_plan(decl)?)?
+    let raw = std.sys.Fs.read_text(decl)?
+    system_lab_install(decl.clone(), "$raw ", 384)?
+    let before = system_lab_snapshot(dir)?
+    let stale_decl = system_lab_apply(decl.clone(), key)?
+    require(stale_decl.result == .stale_plan && !std.sys.Fs.exists(target)? &&
+        system_lab_snapshot(dir)? == before, "stale declaration")?
+
+    let dir2 = system_lab_dir(base, "stale-obs")?
+    let target2 = "$dir2/10-example"
+    let decl2 = system_lab_write_decl(base, "stale-obs",
+        [SystemFileDecl { path: target2.clone(), text: "one\n", mode: "0644" }])?
+    let key2 = system_lab_key(system_lab_plan(decl2)?)?
+    system_lab_install(target2.clone(), "one\n", 420)?
+    let before2 = system_lab_snapshot(dir2)?
+    let stale_obs = system_lab_apply(decl2, key2)?
+    require(stale_obs.result == .stale_plan && system_lab_snapshot(dir2)? == before2,
+        "stale observation")?
+
+    let dir3 = system_lab_dir(base, "stale-boot")?
+    let target3 = "$dir3/10-example"
+    let decl3 = system_lab_write_decl(base, "stale-boot",
+        [SystemFileDecl { path: target3.clone(), text: "one\n", mode: "0644" }])?
+    let key3 = system_lab_key(system_lab_plan(decl3)?)?
+    let alt = "$base/alt-boot"
+    system_lab_install(alt.clone(), "00000000-0000-0000-0000-000000000000\n", 384)?
+    let before3 = system_lab_snapshot(dir3)?
+    let out = system_lab_cut(["stale-boot", target3.clone(), decl3.clone(), key3.clone(), alt.clone()])?
+    require(out.status == .Code(0) && out.stderr.len() == 0, "stale boot cut transport")?
+    let stale_boot = system_lab_decode(std.text.from_utf8(out.stdout)?)?
+    require(stale_boot.result == .stale_plan && !std.sys.Fs.exists(target3)? &&
+        system_lab_snapshot(dir3)? == before3, "stale boot")?
+}
+
+priv fn system_lab_between(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "between")?
+    let first = "$dir/10-first"
+    let second = "$dir/20-second"
+    let decl = system_lab_write_decl(base, "between", [
+        SystemFileDecl { path: first.clone(), text: "first\n", mode: "0644" },
+        SystemFileDecl { path: second.clone(), text: "second\n", mode: "0644" }
+    ])?
+    let key = system_lab_key(system_lab_plan(decl)?)?
+    system_lab_cut_killed(["between", first.clone(), decl.clone(), key.clone()])?
+    system_lab_expect_file(first.clone(), "first\n", 420)?
+    require(!std.sys.Fs.exists(second)? && !std.sys.Fs.exists(system_pending_path(first))?, "cut between state")?
+    let remaining = system_lab_plan(decl)?
+    require(remaining.result == .change_required && remaining.changes.len() == 2 &&
+        remaining.changes[0].action == .none && remaining.changes[1].action == .create,
+        "plan after cut lists remaining work")?
+    let applied = system_lab_apply(decl, system_lab_key(remaining)?)?
+    require(applied.result == .applied, "resume after cut")?
+    system_lab_expect_file(first, "first\n", 420)?
+    system_lab_expect_file(second, "second\n", 420)?
+}
+
+priv fn system_lab_pending(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "pending")?
+    let target = "$dir/10-example"
+    let decl = system_lab_write_decl(base, "pending",
+        [SystemFileDecl { path: target.clone(), text: "one\ntwo\n", mode: "0644" }])?
+    let key = system_lab_key(system_lab_plan(decl)?)?
+    system_lab_cut_killed(["partial", target.clone(), decl.clone(), key.clone()])?
+    let pending = system_pending_path(target)
+    require(std.sys.Fs.exists(pending)? && !std.sys.Fs.exists(target)?, "partial pending state")?
+    let plan = system_lab_plan(decl)?
+    require(plan.result == .change_required && plan.changes[0].action == .create &&
+        plan.changes[0].pending_removal && plan.changes[0].pending_path == pending, "pending removal plan")?
+    let preview = system_lab_preview(decl)?
+    require(preview.contains("remove pending: $pending"), "pending removal preview")?
+    let applied = system_lab_apply(decl, system_lab_key(plan)?)?
+    require(applied.result == .applied, "pending apply")?
+    system_lab_expect_file(target.clone(), "one\ntwo\n", 420)?
+    require(!std.sys.Fs.exists(pending)?, "pending cleanup residue")?
+
+    let full_dir = system_lab_dir(base, "pending-full")?
+    let full_target = "$full_dir/10-example"
+    let full_decl = system_lab_write_decl(base, "pending-full",
+        [SystemFileDecl { path: full_target.clone(), text: "one\ntwo\n", mode: "0644" }])?
+    system_lab_install(system_pending_path(full_target), "one\ntwo\n", 384)?
+    let full_plan = system_lab_plan(full_decl)?
+    require(full_plan.changes[0].pending_removal && full_plan.changes[0].action == .create, "full pending plan")?
+    let full_applied = system_lab_apply(full_decl, system_lab_key(full_plan)?)?
+    require(full_applied.result == .applied, "full pending apply")?
+    system_lab_expect_file(full_target.clone(), "one\ntwo\n", 420)?
+    require(!std.sys.Fs.exists(system_pending_path(full_target))?, "full pending residue")?
+
+    let bad_dir = system_lab_dir(base, "pending-bad")?
+    let bad_target = "$bad_dir/10-example"
+    let bad_decl = system_lab_write_decl(base, "pending-bad",
+        [SystemFileDecl { path: bad_target.clone(), text: "one\ntwo\n", mode: "0644" }])?
+    system_lab_install(system_pending_path(bad_target), "other\n", 384)?
+    let bad_before = system_lab_snapshot(bad_dir)?
+    let bad = system_lab_plan(bad_decl)?
+    system_lab_expect_review(bad, bad_target, "private prefix")?
+    require(system_lab_snapshot(bad_dir)? == bad_before, "bad pending wrote")?
+
+    let current_dir = system_lab_dir(base, "pending-current")?
+    let current_target = "$current_dir/10-example"
+    let current_decl = system_lab_write_decl(base, "pending-current",
+        [SystemFileDecl { path: current_target.clone(), text: "one\n", mode: "0644" }])?
+    system_lab_install(current_target.clone(), "one\n", 420)?
+    system_lab_install(system_pending_path(current_target), "o", 384)?
+    let current_plan = system_lab_plan(current_decl)?
+    require(current_plan.changes[0].action == .none && current_plan.changes[0].pending_removal,
+        "current pending plan")?
+    let current_applied = system_lab_apply(current_decl, system_lab_key(current_plan)?)?
+    require(current_applied.result == .applied, "current pending apply")?
+    system_lab_expect_file(current_target.clone(), "one\n", 420)?
+    require(!std.sys.Fs.exists(system_pending_path(current_target))?, "current pending residue")?
+
+    let mode_dir = system_lab_dir(base, "pending-mode")?
+    let mode_target = "$mode_dir/10-example"
+    let mode_decl = system_lab_write_decl(base, "pending-mode",
+        [SystemFileDecl { path: mode_target.clone(), text: "one\ntwo\n", mode: "0644" }])?
+    system_lab_install(system_pending_path(mode_target), "one\n", 420)?
+    let mode_before = system_lab_snapshot(mode_dir)?
+    system_lab_expect_review(system_lab_plan(mode_decl)?, mode_target, "private prefix")?
+    require(system_lab_snapshot(mode_dir)? == mode_before, "mode pending wrote")?
+    let link_dir = system_lab_dir(base, "pending-two-link")?
+    let link_target = "$link_dir/10-example"
+    let link_decl = system_lab_write_decl(base, "pending-two-link",
+        [SystemFileDecl { path: link_target.clone(), text: "one\n", mode: "0644" }])?
+    system_lab_install(link_target.clone(), "one\n", 384)?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(link_target.clone()),
+        std.path.OsPath.from_str(system_pending_path(link_target)))?
+    let link_before = system_lab_snapshot(link_dir)?
+    system_lab_expect_review(system_lab_plan(link_decl)?, link_target, "hard link")?
+    require(system_lab_snapshot(link_dir)? == link_before, "two-link review wrote")?
+}
+
+priv fn system_lab_late_edit(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "late-edit")?
+    let target = "$dir/10-example"
+    system_lab_install(target.clone(), "old\n", 420)?
+    let decl = system_lab_write_decl(base, "late-edit", [SystemFileDecl {
+        path: target.clone(), text: "new\n", mode: "0644", replaces: [digest("old\n")]
+    }])?
+    let key = system_lab_key(system_lab_plan(decl)?)?
+    let out = system_lab_cut(["late-edit", target.clone(), decl.clone(), key.clone()])?
+    require(out.status == .Code(0) && out.stderr.len() == 0, "late edit cut transport")?
+    let reply = system_lab_decode(std.text.from_utf8(out.stdout)?)?
+    require(reply.result == .stale_plan, "late edit result")?
+    require(std.sys.Fs.read_text(target)? == "edited\n", "late edit was overwritten")?
+    require(!std.sys.Fs.exists(system_pending_path(target))?, "late edit pending residue")?
+}
+
+priv fn system_lab_partial(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "partial-unexpected")?
+    let first = "$dir/10-first"
+    let second = "$dir/20-second"
+    let decl = system_lab_write_decl(base, "partial-unexpected", [
+        SystemFileDecl { path: first.clone(), text: "first\n", mode: "0644" },
+        SystemFileDecl { path: second.clone(), text: "second\n", mode: "0644" }
+    ])?
+    let key = system_lab_key(system_lab_plan(decl)?)?
+    let out = system_lab_cut(["second-unexpected", second.clone(), decl.clone(), key.clone()])?
+    require(out.status == .Code(0) && out.stderr.len() == 0, "partial unexpected transport")?
+    let reply = system_lab_decode(std.text.from_utf8(out.stdout)?)?
+    require(reply.result == .incomplete, "partial unexpected result")?
+    system_lab_expect_file(first.clone(), "first\n", 420)?
+    require(std.sys.Fs.read_text(second)? == "surprise\n", "partial unexpected second")?
+    require(!std.sys.Fs.exists(system_pending_path(second))?, "partial unexpected pending")?
+
+    let dir2 = system_lab_dir(base, "partial-compete")?
+    let first2 = "$dir2/10-first"
+    let second2 = "$dir2/20-second"
+    let decl2 = system_lab_write_decl(base, "partial-compete", [
+        SystemFileDecl { path: first2.clone(), text: "first\n", mode: "0644" },
+        SystemFileDecl { path: second2.clone(), text: "second\n", mode: "0644" }
+    ])?
+    let key2 = system_lab_key(system_lab_plan(decl2)?)?
+    let out2 = system_lab_cut(["compete", second2.clone(), decl2.clone(), key2.clone()])?
+    require(out2.status == .Code(0) && out2.stderr.len() == 0, "partial compete transport")?
+    let reply2 = system_lab_decode(std.text.from_utf8(out2.stdout)?)?
+    require(reply2.result == .incomplete, "partial compete result")?
+    system_lab_expect_file(first2.clone(), "first\n", 420)?
+    require(std.sys.Fs.read_text(second2)? == "competing\n", "partial compete second")?
+    require(!std.sys.Fs.exists(system_pending_path(second2))?, "partial compete pending")?
+}
+
+priv fn system_lab_leftovers(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "leftover-declared")?
+    let target = "$dir/10-example"
+    let decl = system_lab_write_decl(base, "leftover-declared",
+        [SystemFileDecl { path: target.clone(), text: "one\ntwo\n", mode: "0644" }])?
+    let key = system_lab_key(system_lab_plan(decl)?)?
+    system_lab_cut_killed(["before-link", target.clone(), decl.clone(), key.clone()])?
+    let pending = system_pending_path(target)
+    let pending_stat = std.sys.Fs.lstat(pending)?
+    require(pending_stat.kind == .File && pending_stat.nlink == 1 &&
+        (pending_stat.mode & 4095u16) == 420u16 && std.sys.Fs.read_text(pending)? == "one\ntwo\n",
+        "declared pending state")?
+    let plan = system_lab_plan(decl)?
+    require(plan.changes[0].action == .create && plan.changes[0].pending_removal,
+        "declared pending plan")?
+    let applied = system_lab_apply(decl, system_lab_key(plan)?)?
+    require(applied.result == .applied, "declared pending apply")?
+    system_lab_expect_file(target.clone(), "one\ntwo\n", 420)?
+    require(!std.sys.Fs.exists(pending)?, "declared pending residue")?
+
+    let dir2 = system_lab_dir(base, "leftover-link")?
+    let target2 = "$dir2/10-example"
+    let decl2 = system_lab_write_decl(base, "leftover-link",
+        [SystemFileDecl { path: target2.clone(), text: "one\ntwo\n", mode: "0644" }])?
+    let key2 = system_lab_key(system_lab_plan(decl2)?)?
+    system_lab_cut_killed(["after-link", target2.clone(), decl2.clone(), key2.clone()])?
+    let pending2 = system_pending_path(target2)
+    let t_stat = std.sys.Fs.lstat(target2)?
+    let p_stat = std.sys.Fs.lstat(pending2)?
+    require(t_stat.kind == .File && p_stat.kind == .File && t_stat.nlink == 2 && p_stat.nlink == 2 &&
+        t_stat.file_id() == p_stat.file_id() && (t_stat.mode & 4095u16) == 420u16 &&
+        std.sys.Fs.read_text(target2)? == "one\ntwo\n", "link window state")?
+    let plan2 = system_lab_plan(decl2)?
+    require(plan2.changes[0].action == .none && plan2.changes[0].pending_removal,
+        "link window plan")?
+    let preview2 = system_lab_preview(decl2)?
+    require(preview2.contains("remove pending: $pending2"), "link window preview")?
+    let applied2 = system_lab_apply(decl2, system_lab_key(plan2)?)?
+    require(applied2.result == .applied, "link window apply")?
+    system_lab_expect_file(target2.clone(), "one\ntwo\n", 420)?
+    require(!std.sys.Fs.exists(pending2)?, "link window residue")?
+}
+
+priv fn system_lab_lock(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "lock-root")?
+    let target = "$dir/10-example"
+    let decl = system_lab_write_decl(base, "lock-root",
+        [SystemFileDecl { path: target.clone(), text: "one\n", mode: "0644" }])?
+    let key = system_lab_key(system_lab_plan(decl)?)?
+    {
+        let root = std.sys.Fs.open("/", .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move root)
+        std.sys.Fs.lock(root, .ExclusiveNonBlocking)?
+        let applied = system_lab_apply(decl, key)?
+        require(applied.result == .applied, "root directory lock blocked apply")?
+    }
+    system_lab_expect_file(target, "one\n", 420)?
+    let lock_path = "/run/setright-system.lock"
+    let lock_stat = std.sys.Fs.lstat(lock_path)?
+    let lock_raw = std.os.lstat_bytes(lock_path)?
+    require(lock_stat.kind == .File && lock_stat.nlink == 1 &&
+        (lock_stat.mode & 4095u16) == 384u16 &&
+        std.sys.stat_uid(lock_raw) == 0 && std.sys.stat_gid(lock_raw) == 0,
+        "lock file metadata")?
+
+    let dir2 = system_lab_dir(base, "lock-busy")?
+    let target2 = "$dir2/10-example"
+    let decl2 = system_lab_write_decl(base, "lock-busy",
+        [SystemFileDecl { path: target2.clone(), text: "one\n", mode: "0644" }])?
+    let key2 = system_lab_key(system_lab_plan(decl2)?)?
+    {
+        let held = std.sys.Fs.open(lock_path, .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move held)
+        std.sys.Fs.lock(held, .ExclusiveNonBlocking)?
+        let before = system_lab_snapshot(dir2)?
+        let busy = system_lab_apply(decl2.clone(), key2.clone())?
+        require(busy.result == .review && !std.sys.Fs.exists(target2)? &&
+            system_lab_snapshot(dir2)? == before, "busy lock result")?
+    }
+    let applied2 = system_lab_apply(decl2, key2)?
+    require(applied2.result == .applied, "apply after lock release")?
+    system_lab_expect_file(target2, "one\n", 420)?
+
+    let dir3 = system_lab_dir(base, "lock-mode")?
+    let target3 = "$dir3/10-example"
+    let decl3 = system_lab_write_decl(base, "lock-mode",
+        [SystemFileDecl { path: target3.clone(), text: "one\n", mode: "0644" }])?
+    let key3 = system_lab_key(system_lab_plan(decl3)?)?
+    system_lab_chmod(lock_path, 420)?
+    let before3 = system_lab_snapshot(dir3)?
+    let bad_mode = system_lab_apply(decl3.clone(), key3.clone())?
+    require(bad_mode.result == .review && bad_mode.reason.contains("lock") &&
+        !std.sys.Fs.exists(target3)? && system_lab_snapshot(dir3)? == before3,
+        "lock mode check")?
+    system_lab_chmod(lock_path, 384)?
+    let applied3 = system_lab_apply(decl3, key3)?
+    require(applied3.result == .applied, "apply after lock mode restore")?
+    system_lab_expect_file(target3, "one\n", 420)?
+
+    let dir4 = system_lab_dir(base, "lock-symlink")?
+    let target4 = "$dir4/10-example"
+    let decl4 = system_lab_write_decl(base, "lock-symlink",
+        [SystemFileDecl { path: target4.clone(), text: "one\n", mode: "0644" }])?
+    let key4 = system_lab_key(system_lab_plan(decl4)?)?
+    let saved = "/run/setright-system.lock.saved"
+    std.sys.Fs.rename(lock_path, saved)?
+    std.sys.Fs.symlink(saved, lock_path)?
+    let before4 = system_lab_snapshot(dir4)?
+    let linked_lock = system_lab_apply(decl4.clone(), key4.clone())?
+    require(linked_lock.result == .review && linked_lock.reason.contains("lock") &&
+        !std.sys.Fs.exists(target4)? && system_lab_snapshot(dir4)? == before4,
+        "lock symlink check")?
+    std.sys.Fs.remove(lock_path)?
+    std.sys.Fs.rename(saved, lock_path)?
+    let applied4 = system_lab_apply(decl4, key4)?
+    require(applied4.result == .applied, "apply after lock symlink restore")?
+    system_lab_expect_file(target4, "one\n", 420)?
+
+    let reserved_decl = system_lab_write_decl(base, "lock-reserved", [SystemFileDecl {
+        path: lock_path.clone(), text: "hijack\n", mode: "0644"
+    }])?
+    let reserved_plan = system_lab_plan(reserved_decl.clone())?
+    require(reserved_plan.result == .invalid_input && reserved_plan.reason.contains("reserved"),
+        "lock target plan")?
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let reserved_apply = system_lab_apply(reserved_decl, zero)?
+    require(reserved_apply.result == .invalid_input && reserved_apply.reason.contains("reserved"),
+        "lock target apply")?
+    let after_lock = std.sys.Fs.lstat(lock_path)?
+    let after_raw = std.os.lstat_bytes(lock_path)?
+    require(after_lock.kind == .File && after_lock.nlink == 1 && after_lock.len == 0 &&
+        (after_lock.mode & 4095u16) == 384u16 &&
+        std.sys.stat_uid(after_raw) == 0 && std.sys.stat_gid(after_raw) == 0,
+        "lock replaced by target")?
+}
+
+priv fn system_lab_units(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "units")?
+    let target = "$dir/10-example"
+    let decl = system_lab_write_decl_units(base, "units",
+        [SystemFileDecl { path: target.clone(), text: "one\n", mode: "0644" }],
+        [SystemUnitDecl { name: "example.timer", enabled: true, active: true }])?
+    let before = system_lab_snapshot(dir)?
+    let plan = system_lab_plan(decl.clone())?
+    require(plan.result == .invalid_input && plan.reason.contains("units"), "units refusal")?
+    let key = "0000000000000000000000000000000000000000000000000000000000000000"
+    let applied = system_lab_apply(decl, key)?
+    require(applied.result == .invalid_input && !std.sys.Fs.exists(target)? &&
+        system_lab_snapshot(dir)? == before, "units apply wrote")?
+}
+
+priv fn system_lab_suite(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    std.sys.Fs.create_dir_mode("$base/decl", 448)?
+    system_lab_fresh(base)?
+    system_lab_lock(base)?
+    system_lab_correct(base)?
+    system_lab_replace(base)?
+    system_lab_escape(base)?
+    system_lab_late_edit(base)?
+    system_lab_unexpected(base)?
+    system_lab_partial(base)?
+    system_lab_symlink(base)?
+    system_lab_hard(base)?
+    system_lab_compete(base)?
+    system_lab_stale(base)?
+    system_lab_between(base)?
+    system_lab_pending(base)?
+    system_lab_leftovers(base)?
+    system_lab_units(base)?
+}
+
+priv fn system_lab_cut_main(args: Vec<str>)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, Rejected, std.Malformed } {
+    require(args.len() >= 5, "cut arguments")?
+    let mode = system_cut_mode(args[1])?
+    let target = args[2].clone()
+    let decl = args[3].clone()
+    let key = args[4].clone()
+    let alt = if args.len() >= 6 { args[5].clone() } else { "" }
+    let reply = provide { SystemCutFs(mode, target, alt) } {
+        system_command(["apply", decl, "--plan", key])
+    }
+    let encoded = std.json.encode(reply)
+    std.sys.Stdio.write_out("$encoded\n")?
+}
+
+pub fn system_lab.main() fails { std.sys.IoError, std.NotFound, std.os.Errno, Rejected, std.Malformed } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "cut" {
+            system_lab_cut_main(args)?
+            return
+        }
+        require(args.is_empty() && std.os.linux() && std.os.current_euid() == .Some(0),
+            "system lab requires root on Linux")?
+        require(std.sys.Fs.lstat("/root")?.kind == .Dir, "missing /root")?
+        let base = "/root/setright-system-lab-${std.sys.Process.pid()}"
+        require(!std.sys.Fs.exists(base)?, "lab base exists")?
+        std.sys.Fs.create_dir_mode(base.clone(), 448)?
+        std.sys.Stdio.eprintln("system lab evidence on failure: $base")
+        system_lab_suite(base.clone()) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+            _ => ?
+        }
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.write_out("system lab: preview, plan, apply, review, lock, pending, leftovers, stale, compete and cut verified\n")?
+    }
+}
