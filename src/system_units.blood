@@ -113,6 +113,15 @@ fn unit_dropins(value: str) -> Option<Vec<str>> {
     .Some(move paths)
 }
 
+fn unit_split_line(line: str) -> Option<(str, str)> {
+    for i in 0u64..line.len() {
+        if line.byte(i) == 61u8 {
+            return .Some((line[0..i].clone(), line[i + 1..line.len()].clone()))
+        }
+    }
+    .None
+}
+
 pub fn parse_unit_show(text: str) -> Option<UnitState> {
     if text.len() == 0 || text.len() > unit_show_limit() { return .None }
     let lines = std.text.split(text, "\n")
@@ -125,10 +134,8 @@ pub fn parse_unit_show(text: str) -> Option<UnitState> {
     let need_reload: Option<bool> = .None
     let invocation: Option<str> = .None
     for i in 0u64..7 {
-        let parts = std.text.split(lines[i], "=")
-        if parts.len() != 2 { return .None }
-        let key = parts[0]
-        let value = parts[1]
+        let parts = unit_split_line(lines[i])
+        let .Some((key, value)) = move parts else { return .None }
         if key == "LoadState" {
             if load is .Some(_) || !unit_word(value) { return .None }
             load = .Some(value.clone())
@@ -277,16 +284,23 @@ pub fn apply_unit(want: UnitWant, planned: UnitState) -> UnitApply
             return UnitApply { result: .incomplete, reason: .command_failed, decision, state: move after }
         }
     }
-    let final = observe_unit(want.name)?
-    let verified = unit_decision(want, final)
+    let final: Option<UnitState> = try observe_unit(want.name)
+    unit_apply_outcome(want, prior, decision, move final)
+}
+
+fn unit_apply_outcome(want: UnitWant, prior: UnitState, decision: UnitDecision, move final: Option<UnitState>) -> UnitApply {
+    let .Some(state) = final else {
+        return UnitApply { result: .incomplete, reason: .verification_failed, decision, state: .None }
+    }
+    let verified = unit_decision(want, state)
     let preserved = if prior.active == "active" {
-        final.active == "active" && final.invocation == prior.invocation
+        state.active == "active" && state.invocation == prior.invocation
     } else { true }
     if verified.action != .none || !preserved {
         return UnitApply { result: .incomplete, reason: .verification_failed, decision,
-            state: .Some(move final) }
+            state: .Some(move state) }
     }
-    UnitApply { result: .applied, reason: .none, decision, state: .Some(move final) }
+    UnitApply { result: .applied, reason: .none, decision, state: .Some(move state) }
 }
 
 priv fn unit_test_state() -> UnitState {
@@ -436,6 +450,31 @@ test "systemctl show parsing accepts exact bounded properties in any order" {
     let absent = parse_unit_show(missing)
     assert absent is .Some(none) && none.load == "not-found" && none.unit_file == "" &&
         none.fragment == "" && none.invocation == ""
+
+    let equal = "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nFragmentPath=/etc/a=b.service\nDropInPaths=/etc/systemd/system/example.service.d/10-site=prod.conf\nNeedDaemonReload=no\nInvocationID=0123456789abcdef0123456789abcdef\n"
+    let parsed_equal = parse_unit_show(equal)
+    assert parsed_equal is .Some(with_equal) && with_equal.fragment == "/etc/a=b.service" &&
+        with_equal.dropins.len() == 1 &&
+        with_equal.dropins[0] == "/etc/systemd/system/example.service.d/10-site=prod.conf"
+}
+
+test "apply outcome treats a missing final observation as incomplete verification" {
+    let want = unit_test_want()
+    let prior = unit_test_state()
+    let decision = unit_decision(want, prior)
+    let missing: Option<UnitState> = .None
+    let outcome = unit_apply_outcome(want, prior, decision, move missing)
+    assert outcome.result == .incomplete && outcome.reason == .verification_failed &&
+        outcome.decision == decision && outcome.state is .None
+
+    let active = unit_test_state()
+    active.unit_file = "enabled"
+    active.active = "active"
+    active.invocation = "0123456789abcdef0123456789abcdef"
+    let observed: Option<UnitState> = .Some(active.clone())
+    let applied = unit_apply_outcome(want, prior, decision, move observed)
+    assert applied.result == .applied && applied.reason == .none &&
+        applied.decision == decision && applied.state is .Some(done) && done == active
 }
 
 test "malformed systemctl show output is refused" {
@@ -453,7 +492,6 @@ test "malformed systemctl show output is refused" {
         "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=xyz\n",
         "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=00000000000000000000000000000000\n",
         "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\nUnknown=1\n",
-        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a=b.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\n",
         "LoadState=\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\n",
         "LoadState=loaded\nUnitFileState=disabled\nActiveState=in active\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\n"
     ] {
