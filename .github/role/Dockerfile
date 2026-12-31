@@ -3,6 +3,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     linux-image-amd64 initramfs-tools systemd systemd-sysv dbus dbus-user-session libpam-systemd udev \
     util-linux login passwd dpkg openssh-server sudo python3 unattended-upgrades \
     && rm -rf /var/lib/apt/lists/* \
+    && rm -f /etc/ssh/ssh_host_* \
     && printf 'virtio_pci\nvirtio_blk\next4\n' >> /etc/initramfs-tools/modules \
     && update-initramfs -u -k all \
     && ln -sfn "$(basename "$(ls /boot/vmlinuz-* | head -n 1)")" /boot/vmlinuz \
