@@ -33,6 +33,26 @@ enum SystemLockStep {
     Failed { reason: str }
 }
 
+@derive(Eq)
+enum SystemUnitObserveStep {
+    Observed { state: UnitState },
+    Failed { reason: str }
+}
+
+@derive(Eq)
+enum SystemUnitApplyStep {
+    Done { outcome: UnitApply },
+    Failed { reason: str }
+}
+
+service SystemChangeHook {
+    fn completed()
+}
+
+layer SystemQuietChanges: SystemChangeHook {
+    fn completed() {}
+}
+
 fn system_io_message(kind: std.sys.IoKind) -> str {
     match kind {
         .NotFound => "not found",
@@ -227,7 +247,31 @@ fn system_observe_step(file: SystemFileDecl) -> SystemObserveStep needs { std.sy
     .Observed { observation: move observation }
 }
 
-fn system_observe_all(decl: SystemDeclaration) -> SystemObservation needs { std.sys.Fs, std.os.Libc } fails { SystemObserveError } {
+fn system_observe_unit_step(want: UnitWant) -> SystemUnitObserveStep needs { std.sys.Process } {
+    let state = observe_unit(want.name) catch {
+        std.sys.IoError { kind, .. } => return .Failed {
+            reason: "cannot observe unit: ${system_io_message(kind)}"
+        },
+        std.Malformed { .. } => return .Failed { reason: "unit observation is not UTF-8" },
+        Rejected { reason } => return .Failed { reason: reason.clone() }
+    }
+    .Observed { state: move state }
+}
+
+fn system_apply_unit_step(want: UnitWant, planned: UnitState) -> SystemUnitApplyStep
+    needs { std.sys.Process } {
+    let outcome = apply_unit(want, planned) catch {
+        std.sys.IoError { kind, .. } => return .Failed {
+            reason: "unit apply failed: ${system_io_message(kind)}"
+        },
+        std.Malformed { .. } => return .Failed { reason: "unit observation is not UTF-8" },
+        Rejected { reason } => return .Failed { reason: reason.clone() }
+    }
+    .Done { outcome: move outcome }
+}
+
+fn system_observe_all(decl: SystemDeclaration) -> SystemObservation
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { SystemObserveError } {
     let files: Vec<SystemFileObservation> = []
     for i in 0u64..decl.files.len() {
         let target = decl.files[i].path.clone()
@@ -237,7 +281,16 @@ fn system_observe_all(decl: SystemDeclaration) -> SystemObservation needs { std.
             .Failed { reason } => fail SystemObserveError { target: target.clone(), reason: move reason }
         }
     }
-    SystemObservation { files: move files }
+    let units: Vec<UnitState> = []
+    for i in 0u64..decl.units.len() {
+        let target = decl.units[i].name.clone()
+        let step = system_observe_unit_step(decl.units[i])
+        match step {
+            .Observed { state } => units.push(state),
+            .Failed { reason } => fail SystemObserveError { target: target.clone(), reason: move reason }
+        }
+    }
+    SystemObservation { files: move files, units: move units }
 }
 
 fn system_open_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
