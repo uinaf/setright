@@ -113,8 +113,8 @@ declaration, boot identity or any observed field changes the fingerprint.
 
 `apply` opens `/run/setright-system.lock` without following symlinks, checks
 that it is a root-owned regular file with mode `0600` and one hard link, takes a
-nonblocking exclusive lock on it and leaves the file in place. A busy lock
-returns `review` before any change. Under the lock `apply` loads the declaration
+nonblocking exclusive lock on it and leaves the file in place. The lock path is
+reserved and cannot be a target. A busy lock returns `review` before any change. Under the lock `apply` loads the declaration
 once and uses those bytes throughout; it does not re-read the declaration during
 or after publication. It observes every target, refuses a mismatched
 fingerprint as `stale_plan` before its first write, and re-observes each target
