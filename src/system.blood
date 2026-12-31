@@ -118,6 +118,8 @@ struct SystemChange {
     pending_removal: bool = false,
     @std.Json(omit_empty) removed_lines: Vec<str> = [],
     @std.Json(omit_empty) added_lines: Vec<str> = [],
+    removed_no_newline: bool = false,
+    added_no_newline: bool = false,
     @std.Json(omit_empty) reason: str = ""
 }
 
@@ -344,13 +346,14 @@ fn system_lines(text: str) -> Vec<str> {
         if i + 1u64 == parts.len() && parts[i].len() == 0 { break }
         lines.push(parts[i].clone())
     }
-    if !text.ends_with("\n") {
-        lines.push("\\ No newline at end of file")
-    }
-    lines
+    move lines
 }
 
-fn system_diff(old: str, new: str) -> (Vec<str>, Vec<str>) {
+fn system_no_newline(text: str) -> bool {
+    text.len() > 0 && !text.ends_with("\n")
+}
+
+fn system_diff(old: str, new: str) -> (Vec<str>, Vec<str>, bool, bool) {
     let a = system_lines(old)
     let b = system_lines(new)
     let prefix = 0u64
@@ -362,7 +365,9 @@ fn system_diff(old: str, new: str) -> (Vec<str>, Vec<str>) {
     let added: Vec<str> = []
     for i in prefix..a.len() - suffix { removed.push(a[i].clone()) }
     for i in prefix..b.len() - suffix { added.push(b[i].clone()) }
-    (move removed, move added)
+    let removed_no_newline = system_no_newline(old) && suffix == 0
+    let added_no_newline = system_no_newline(new) && suffix == 0
+    (move removed, move added, removed_no_newline, added_no_newline)
 }
 
 fn system_action_name(action: SystemAction) -> str {
@@ -375,11 +380,15 @@ fn system_action_name(action: SystemAction) -> str {
     }
 }
 
-fn system_preview_diff_line(line: str) -> str {
-    if line == "\\ No newline at end of file" {
-        return line.clone()
+fn system_preview_diff(prefix: str, lines: Vec<str>, no_newline: bool) -> str {
+    let out = ""
+    for line in lines {
+        out.push("$prefix ${system_escape(line)}\n")
     }
-    system_escape(line)
+    if no_newline {
+        out.push("$prefix \\ No newline at end of file\n")
+    }
+    move out
 }
 
 fn system_preview_text(reply: SystemReply) -> str {
@@ -404,12 +413,8 @@ fn system_preview_text(reply: SystemReply) -> str {
         out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
         if change.action == .review {
             out.push("  reason: ${system_escape(change.reason)}\n")
-            for line in change.removed_lines {
-                out.push("  - ${system_preview_diff_line(line)}\n")
-            }
-            for line in change.added_lines {
-                out.push("  + ${system_preview_diff_line(line)}\n")
-            }
+            out.push(system_preview_diff("  -", change.removed_lines, change.removed_no_newline))
+            out.push(system_preview_diff("  +", change.added_lines, change.added_no_newline))
         } else if change.action == .none {
             out.push("  mode: ${change.old_mode}\n")
             out.push("  owner: ${change.old_owner}\n")
@@ -418,12 +423,8 @@ fn system_preview_text(reply: SystemReply) -> str {
             let old_owner = if change.old_owner.len() == 0 { "(missing)" } else { change.old_owner.clone() }
             out.push("  mode: $old_mode -> ${change.new_mode}\n")
             out.push("  owner: $old_owner -> ${change.new_owner}\n")
-            for line in change.removed_lines {
-                out.push("  - ${system_preview_diff_line(line)}\n")
-            }
-            for line in change.added_lines {
-                out.push("  + ${system_preview_diff_line(line)}\n")
-            }
+            out.push(system_preview_diff("  -", change.removed_lines, change.removed_no_newline))
+            out.push(system_preview_diff("  +", change.added_lines, change.added_no_newline))
         }
         if change.pending_removal {
             out.push("  remove pending: ${system_escape(change.pending_path)}\n")
@@ -475,6 +476,7 @@ fn system_decide_file(decl: SystemFileDecl, observed: SystemFileObservation) -> 
             change.new_mode = new_mode.clone()
             change.new_owner = new_owner.clone()
             change.added_lines = system_lines(decl.text)
+            change.added_no_newline = system_no_newline(decl.text)
         },
         .regular => {
             if entry.nlink != 1 && !link_window {
@@ -511,15 +513,19 @@ fn system_decide_file(decl: SystemFileDecl, observed: SystemFileObservation) -> 
                 change.new_mode = new_mode.clone()
                 change.old_owner = old_owner
                 change.new_owner = new_owner.clone()
-                let (removed, added) = system_diff(text, decl.text)
+                let (removed, added, removed_no_newline, added_no_newline) = system_diff(text, decl.text)
                 change.removed_lines = move removed
                 change.added_lines = move added
+                change.removed_no_newline = removed_no_newline
+                change.added_no_newline = added_no_newline
             } else {
-                let (removed, added) = system_diff(text, decl.text)
+                let (removed, added, removed_no_newline, added_no_newline) = system_diff(text, decl.text)
                 let review = system_review(target, entry,
                     "$target: unexpected content sha256=${entry.digest}; add it to replaces to approve")
                 review.removed_lines = move removed
                 review.added_lines = move added
+                review.removed_no_newline = removed_no_newline
+                review.added_no_newline = added_no_newline
                 return review
             }
         },
@@ -631,6 +637,8 @@ fn system_public_reply(reply: SystemReply) -> SystemReply {
         if copy.action == .review {
             copy.removed_lines = []
             copy.added_lines = []
+            copy.removed_no_newline = false
+            copy.added_no_newline = false
         }
         changes.push(move copy)
     }
@@ -881,10 +889,10 @@ test "preview names target, action, values, line changes and escapes controls" {
         result: .change_required,
         changes: [SystemChange {
             target: "/etc/a", action: .replace, new_mode: "0644", new_owner: "root:root",
-            added_lines: ["one", "\\ No newline at end of file"]
+            added_lines: ["one"], added_no_newline: true
         }]
     })
-    assert marker.contains("  + \\ No newline at end of file\n") &&
+    assert marker.contains("  + one\n  + \\ No newline at end of file\n") &&
         !marker.contains("  + \\\\ No newline at end of file")
     let current = system_decide_file(SystemFileDecl { path: "/etc/a", text: "one\n", mode: "0644" },
         system_obs_file(SystemFileDecl { path: "/etc/a", text: "one\n", mode: "0644" },
@@ -909,14 +917,27 @@ test "unexpected UTF-8 content appears in preview but not in public JSON" {
 }
 
 test "newline differences and empty text render honest line changes" {
-    let (removed, added) = system_diff("one", "one\n")
-    assert removed == ["\\ No newline at end of file"] && added.is_empty()
-    let (none_removed, none_added) = system_diff("", "one\n")
-    assert none_removed.is_empty() && none_added == ["one"]
-    let (same_removed, same_added) = system_diff("one\n", "one\n")
-    assert same_removed.is_empty() && same_added.is_empty()
-    let (many_removed, many_added) = system_diff("a\nb\nc\n", "a\nx\nc\n")
-    assert many_removed == ["b"] && many_added == ["x"]
+    let (removed, added, removed_no_newline, added_no_newline) = system_diff("one", "one\n")
+    assert removed.is_empty() && added.is_empty() && removed_no_newline && !added_no_newline
+    let (none_removed, none_added, none_removed_no, none_added_no) = system_diff("", "one\n")
+    assert none_removed.is_empty() && none_added == ["one"] && !none_removed_no && !none_added_no
+    let (same_removed, same_added, same_removed_no, same_added_no) = system_diff("one\n", "one\n")
+    assert same_removed.is_empty() && same_added.is_empty() &&
+        !same_removed_no && !same_added_no
+    let (many_removed, many_added, many_removed_no, many_added_no) =
+        system_diff("a\nb\nc\n", "a\nx\nc\n")
+    assert many_removed == ["b"] && many_added == ["x"] &&
+        !many_removed_no && !many_added_no
+    let (keep_removed, keep_added, keep_removed_no, keep_added_no) = system_diff("a\nb", "x\nb")
+    assert keep_removed == ["a"] && keep_added == ["x"] &&
+        !keep_removed_no && !keep_added_no
+    let literal = SystemFileDecl { path: "/etc/a", text: "\\ No newline at end of file", mode: "0644" }
+    let literal_change = system_decide_file(literal, system_obs_file(literal, SystemEntry {}, .None))
+    let literal_preview = system_preview_text(SystemReply {
+        result: .change_required, changes: [literal_change]
+    })
+    assert literal_preview.contains("  + \\\\ No newline at end of file\n") &&
+        literal_preview.contains("  + \\ No newline at end of file\n")
 }
 
 priv fn system_test_observation(decl: SystemDeclaration, text: str, mode: u64, boot: str, raw: str) -> SystemReply {

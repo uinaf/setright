@@ -32,8 +32,8 @@ system apply FILE --plan FINGERPRINT
 `preview` prints target, action, old/new mode and owner, and removed/added
 lines. It escapes backslash as `\\`, tab/CR/LF as `\t`, `\r`, `\n`, other C0
 and DEL as `\xHH`, and C1 controls U+0080-U+009F as `\xHH`. A line without a
-trailing newline adds `\ No newline at end of file`. Review reasons name the
-target; unexpected content adds its SHA-256 digest for `replaces`. For
+trailing newline adds a literal `\ No newline at end of file` marker. Review
+reasons name the target; unexpected content adds its SHA-256 digest for `replaces`. For
 unexpected UTF-8 content, `preview` shows removed/added lines; `plan` and
 `apply` JSON omit them.
 
@@ -47,7 +47,8 @@ Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
 `incomplete` and `invalid_input`. Changes carry `target`, `action` (`none`,
 `create`, `replace`, `correct` or `review`), and relevant `old_mode`,
 `new_mode`, `old_owner`, `new_owner`, `removed_lines`, `added_lines`,
-`pending_path`, `pending_removal`, `reason`. `plan` has a fingerprint for
+`removed_no_newline`, `added_no_newline`, `pending_path`, `pending_removal`,
+`reason`. `plan` has a fingerprint for
 `current` and `change_required`; `review` and `invalid_input` have none.
 `apply` prints the same shape without a fingerprint; `system --help` shows
 usage. Commands exit 0 on refusals: read `result`, stop on `review` and keep
