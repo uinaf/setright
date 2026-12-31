@@ -2,30 +2,48 @@ namespace lab
 
 // Disposable trial helper: kill after the Nth completed file or unit change.
 
+priv fn system_cut_die() needs { std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9) catch {
+        std.os.Errno { code } => std.sys.Stdio.eprintln("system-cut kill failed: $code")
+    }
+}
+
 priv layer SystemCutHook(target: u64, counter: str): SystemChangeHook
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     fn completed() {
         let raw = std.sys.Fs.read_text(counter) catch {
             std.sys.IoError { kind, .. } => {
-                if kind != .NotFound { std.sys.Stdio.eprintln("system-cut counter read failed") }
-                "0"
+                std.sys.Stdio.eprintln("system-cut counter read failed: ${system_io_message(kind)}")
+                system_cut_die()
+                return
             },
-            std.Malformed { .. } => "0"
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("system-cut counter is not UTF-8")
+                system_cut_die()
+                return
+            }
         }
         let count = std.num.parse_u64(std.text.trim(raw)) catch {
-            std.Malformed { .. } => 0,
-            std.Overflow { .. } => 0
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("system-cut counter is invalid")
+                system_cut_die()
+                return
+            },
+            std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("system-cut counter overflowed")
+                system_cut_die()
+                return
+            }
         }
         let next = count + 1
         std.sys.write_text(counter, "$next") catch {
-            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln(
-                "system-cut counter write failed: ${system_io_message(kind)}")
-        }
-        if next == target {
-            std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9) catch {
-                std.os.Errno { code } => std.sys.Stdio.eprintln("system-cut kill failed: $code")
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("system-cut counter write failed: ${system_io_message(kind)}")
+                system_cut_die()
+                return
             }
         }
+        if next == target { system_cut_die() }
     }
 }
 
@@ -43,7 +61,10 @@ priv fn system_cut_allowed() -> bool needs { std.sys.Fs, std.sys.Env, std.os.Lib
         std.sys.IoError { .. } => return false,
         std.Malformed { .. } => return false
     }
-    cmdline.contains("setright.role=disposable")
+    for part in std.text.split(cmdline, " ") {
+        if std.text.trim(part) == "setright.role=disposable" { return true }
+    }
+    false
 }
 
 pub fn system_cut.main() fails { std.sys.IoError, Rejected, std.Malformed } {
@@ -54,19 +75,16 @@ pub fn system_cut.main() fails { std.sys.IoError, Rejected, std.Malformed } {
             args[1].len() > 0 && args[1].len() <= 1024,
             "usage: system-cut N FILE --plan FINGERPRINT")?
         let target = system_cut_count(args[0])?
-        let counter = "/tmp/setright-system-cut-${std.sys.Process.pid()}"
-        std.sys.Fs.remove(counter) catch {
-            std.sys.IoError { kind, .. } => {
-                if kind != .NotFound { std.sys.Stdio.eprintln("system-cut counter cleanup failed") }
-            }
+        let dir = "/tmp/setright-system-cut-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir.clone(), 448)?
+        defer std.sys.Fs.remove_tree(dir.clone()) catch {
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln(
+                "system-cut cleanup failed: ${system_io_message(kind)}")
         }
+        let counter = "$dir/count"
+        std.sys.write_text(counter.clone(), "0")?
         let reply = provide { SystemCutHook(target, counter.clone()) } {
             system_command(["apply", args[1].clone(), "--plan", args[3].clone()])
-        }
-        std.sys.Fs.remove(counter) catch {
-            std.sys.IoError { kind, .. } => {
-                if kind != .NotFound { std.sys.Stdio.eprintln("system-cut counter cleanup failed") }
-            }
         }
         let encoded = std.json.encode(reply)
         std.sys.Stdio.write_out("$encoded\n")?
