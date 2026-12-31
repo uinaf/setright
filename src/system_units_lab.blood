@@ -1,0 +1,260 @@
+namespace lab
+
+struct LabUnits {
+    service: str, timer_one: str, timer_two: str, failed: str, static: str, masked: str, missing: str
+}
+
+fn lab_hosted_root() -> bool needs { std.sys.Env, std.os.Libc } {
+    std.os.linux() && std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
+        std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted") &&
+        std.os.current_euid() == .Some(0u32)
+}
+
+fn lab_absent(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => return kind == .NotFound
+    }
+    false
+}
+
+fn lab_remove(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+fn lab_ctl(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/systemctl")
+    cmd.args = args.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C", "SYSTEMD_COLORS=0"])
+    cmd.cwd = "/"
+    cmd.timeout_ns = 20_000_000_000
+    let out = std.sys.run_bytes(cmd, 8192) catch {
+        std.sys.IoError { .. } => return false
+    }
+    out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Code(0)
+}
+
+fn lab_service_text(units: LabUnits) -> str {
+    "[Unit]\nDescription=Setright lab ${units.service}\n\n[Service]\nExecStart=/usr/bin/sleep 300\nRestart=no\n\n[Install]\nWantedBy=multi-user.target\n"
+}
+
+fn lab_timer_text(units: LabUnits, name: str) -> str {
+    "[Unit]\nDescription=Setright lab $name\n\n[Timer]\nOnActiveSec=1h\nAccuracySec=1s\nUnit=${units.service}\n\n[Install]\nWantedBy=timers.target\n"
+}
+
+fn lab_failed_text(units: LabUnits) -> str {
+    "[Unit]\nDescription=Setright lab ${units.failed}\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/false\n\n[Install]\nWantedBy=multi-user.target\n"
+}
+
+fn lab_static_text(units: LabUnits) -> str {
+    "[Unit]\nDescription=Setright lab ${units.static}\n\n[Service]\nExecStart=/usr/bin/sleep 300\nRestart=no\n"
+}
+
+fn lab_setup(units: LabUnits)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let root = "/etc/systemd/system"
+    for name in [units.service.clone(), units.timer_one.clone(), units.timer_two.clone(),
+        units.failed.clone(), units.static.clone(), units.masked.clone()] {
+        let path = "$root/$name"
+        require(lab_absent(path), "disposable unit path in use: $path")?
+    }
+    std.sys.write_text("$root/${units.service}", lab_service_text(units))?
+    std.sys.write_text("$root/${units.timer_one}", lab_timer_text(units, units.timer_one))?
+    std.sys.write_text("$root/${units.timer_two}", lab_timer_text(units, units.timer_two))?
+    std.sys.write_text("$root/${units.failed}", lab_failed_text(units))?
+    std.sys.write_text("$root/${units.static}", lab_static_text(units))?
+    std.sys.Fs.symlink("/dev/null", "$root/${units.masked}")?
+    require(lab_ctl(["daemon-reload"]), "systemd reload failed")?
+}
+
+fn lab_cleanup(units: LabUnits)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, Rejected, std.Malformed } {
+    let names = [units.service.clone(), units.timer_one.clone(), units.timer_two.clone(),
+        units.failed.clone(), units.static.clone(), units.masked.clone(), units.missing.clone()]
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let _ = lab_ctl(["stop", name.clone()])
+        let _ = lab_ctl(["disable", name.clone()])
+        let _ = lab_ctl(["reset-failed", name.clone()])
+    }
+    let root = "/etc/systemd/system"
+    for name in names { lab_remove("$root/$name") }
+    let names = [units.service.clone(), units.timer_one.clone(), units.timer_two.clone(),
+        units.failed.clone(), units.static.clone(), units.masked.clone(), units.missing.clone()]
+    let _ = lab_ctl(["daemon-reload"])
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let gone = true
+        for i in 0u64..names.len() {
+            let state = observe_unit(names[i])?
+            if state.load != "not-found" { gone = false }
+        }
+        if gone { return }
+        require(std.sys.Clock.now() < deadline, "disposable systemd units remain")?
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+fn lab_want(name: str) -> UnitWant {
+    UnitWant { name: name.clone(), enabled: true, active: true }
+}
+
+fn lab_expect_applied(want: UnitWant, planned: UnitState, action: UnitAction) -> UnitState
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let decision = unit_decision(want, planned)
+    require(decision.action == action && decision.reason == .none, "wrong plan for ${want.name}")?
+    let outcome = apply_unit(want, planned)?
+    require(outcome.result == .applied && outcome.reason == .none && outcome.decision == decision,
+        "expected applied for ${want.name}")?
+    let .Some(state) = outcome.state else { fail Rejected { reason: "missing applied state" } }
+    let after = unit_decision(want, state)
+    require(after.action == .none && after.reason == .none, "applied state not current for ${want.name}")?
+    move state
+}
+
+fn lab_expect_current(want: UnitWant, planned: UnitState, invocation: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let decision = unit_decision(want, planned)
+    require(decision.action == .none && decision.reason == .none, "expected current plan for ${want.name}")?
+    let outcome = apply_unit(want, planned)?
+    require(outcome.result == .current && outcome.reason == .none && outcome.decision.action == .none,
+        "expected current apply for ${want.name}")?
+    let .Some(state) = outcome.state else { fail Rejected { reason: "missing current state" } }
+    require(state == planned && state.invocation == invocation, "current apply changed ${want.name}")?
+}
+
+fn lab_expect_review(want: UnitWant, planned: UnitState, reason: UnitReason)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let decision = unit_decision(want, planned)
+    require(decision.action == .review && decision.reason == reason, "wrong review plan for ${want.name}")?
+    let outcome = apply_unit(want, planned)?
+    require(outcome.result == .review && outcome.reason == reason && outcome.decision == decision,
+        "expected review for ${want.name}")?
+    let .Some(state) = outcome.state else { fail Rejected { reason: "missing review state" } }
+    require(state == planned, "review changed ${want.name}")?
+}
+
+fn lab_exercise(units: LabUnits)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let service_want = lab_want(units.service)
+    let planned = observe_unit(units.service)?
+    require(planned.load == "loaded" && planned.unit_file == "disabled" &&
+        planned.active == "inactive" && !planned.need_reload &&
+        planned.fragment == "/etc/systemd/system/${units.service}" && planned.dropins.is_empty(),
+        "unexpected fresh service state")?
+    let after = lab_expect_applied(service_want, planned, .enable_and_start)?
+    require(after.unit_file == "enabled" && after.active == "active" &&
+        unit_invocation_valid(after.invocation), "service not enabled and active")?
+    let first_id = after.invocation.clone()
+    lab_expect_current(service_want, after, first_id)?
+    let repeated = observe_unit(units.service)?
+    require(repeated.invocation == first_id, "repeat restarted service")?
+
+    require(lab_ctl(["stop", units.service.clone()]), "stop service failed")?
+    let stopped = observe_unit(units.service)?
+    require(stopped.unit_file == "enabled" && stopped.active == "inactive",
+        "expected enabled stopped service")?
+    let started = lab_expect_applied(service_want, stopped, .start)?
+    require(started.invocation != first_id && unit_invocation_valid(started.invocation),
+        "start did not create a new invocation")?
+
+    require(lab_ctl(["disable", units.service.clone()]), "disable service failed")?
+    let running = observe_unit(units.service)?
+    require(running.unit_file == "disabled" && running.active == "active",
+        "expected disabled running service")?
+    let running_id = running.invocation.clone()
+    let enabled = lab_expect_applied(service_want, running, .enable)?
+    require(enabled.unit_file == "enabled" && enabled.active == "active" &&
+        enabled.invocation == running_id, "enable restarted running service")?
+
+    let one_want = lab_want(units.timer_one)
+    let one_planned = observe_unit(units.timer_one)?
+    require(one_planned.load == "loaded" && one_planned.unit_file == "disabled" &&
+        one_planned.active == "inactive", "unexpected fresh timer state")?
+    let one_active = lab_expect_applied(one_want, one_planned, .enable_and_start)?
+    require(one_active.unit_file == "enabled" && one_active.active == "active" &&
+        unit_invocation_valid(one_active.invocation), "timer one not enabled and active")?
+    let one_id = one_active.invocation.clone()
+    lab_expect_current(one_want, one_active, one_id)?
+    require(lab_ctl(["stop", units.timer_one.clone()]), "stop timer one failed")?
+    let one_stopped = observe_unit(units.timer_one)?
+    require(one_stopped.unit_file == "enabled" && one_stopped.active == "inactive",
+        "expected enabled stopped timer")?
+    let one_restarted = lab_expect_applied(one_want, one_stopped, .start)?
+    require(one_restarted.invocation != one_id && unit_invocation_valid(one_restarted.invocation),
+        "timer start did not create a new invocation")?
+
+    let two_want = lab_want(units.timer_two)
+    let two_planned = observe_unit(units.timer_two)?
+    require(two_planned.load == "loaded" && two_planned.unit_file == "disabled" &&
+        two_planned.active == "inactive", "unexpected fresh timer two state")?
+    let two_plan = unit_decision(two_want, two_planned)
+    require(two_plan.action == .enable_and_start && two_plan.reason == .none,
+        "timer two plan should enable and start")?
+    require(lab_ctl(["start", units.timer_two.clone()]), "external timer start failed")?
+    let changed = observe_unit(units.timer_two)?
+    require(changed.unit_file == "disabled" && changed.active == "active" && changed != two_planned,
+        "timer two did not change after planning")?
+    let changed_id = changed.invocation.clone()
+    let stale = apply_unit(two_want, two_planned)?
+    require(stale.result == .stale_plan && stale.reason == .state_changed &&
+        stale.decision.action == .enable, "expected stale plan for timer two")?
+    let .Some(stale_state) = stale.state else { fail Rejected { reason: "missing stale state" } }
+    require(stale_state == changed && stale_state.unit_file == "disabled" &&
+        stale_state.active == "active" && stale_state.invocation == changed_id,
+        "stale plan changed timer two")?
+    let two_enabled = lab_expect_applied(two_want, changed, .enable)?
+    require(two_enabled.unit_file == "enabled" && two_enabled.active == "active" &&
+        two_enabled.invocation == changed_id, "timer enable restarted running timer")?
+
+    let masked_want = lab_want(units.masked)
+    let masked_state = observe_unit(units.masked)?
+    require(masked_state.load == "masked" && masked_state.unit_file == "masked",
+        "expected masked state")?
+    lab_expect_review(masked_want, masked_state, .masked)?
+
+    let missing_want = lab_want(units.missing)
+    let missing_state = observe_unit(units.missing)?
+    require(missing_state.load == "not-found", "expected missing state")?
+    lab_expect_review(missing_want, missing_state, .missing)?
+
+    let failed_want = lab_want(units.failed)
+    require(!lab_ctl(["start", units.failed.clone()]), "failed fixture unexpectedly started")?
+    let failed_state = observe_unit(units.failed)?
+    require(failed_state.load == "loaded" && failed_state.active == "failed",
+        "expected failed state")?
+    lab_expect_review(failed_want, failed_state, .failed)?
+
+    let static_want = lab_want(units.static)
+    let static_state = observe_unit(units.static)?
+    require(static_state.load == "loaded" && static_state.unit_file == "static" &&
+        static_state.active == "inactive", "expected static state")?
+    lab_expect_review(static_want, static_state, .static)?
+}
+
+pub fn system_units_lab.main()
+    fails { std.sys.IoError, std.Malformed, Rejected, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc } {
+        require(lab_hosted_root(), "requires GitHub-hosted Linux root runner")?
+        let token = std.enc.hex_str(std.sys.Random.bytes(12)?)
+        require(token.len() == 24, "missing lab identity")?
+        let units = LabUnits {
+            service: "setright-lab-$token.service",
+            timer_one: "setright-lab-$token-one.timer",
+            timer_two: "setright-lab-$token-two.timer",
+            failed: "setright-lab-$token-failed.service",
+            static: "setright-lab-$token-static.service",
+            masked: "setright-lab-$token-masked.service",
+            missing: "setright-lab-$token-missing.service"
+        }
+        defer lab_cleanup(units)?
+        lab_setup(units)?
+        lab_exercise(units) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+            _ => ?
+        }
+        std.sys.Stdio.write_out("system units lab: disabled+stopped, enabled+stopped, disabled+running, current, stale plan, masked, missing, failed and static verified\n")?
+    }
+}
