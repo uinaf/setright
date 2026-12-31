@@ -2,11 +2,12 @@ namespace example
 
 @derive(std.Json)
 struct RoleFile {
-    path: str, kind: str, text: str, uid: u64, gid: u64, mode: u64, nlink: u64
+    path: str, kind: str, text: str, uid: u64, gid: u64, mode: u64, nlink: u64,
+    dev: u64 = 0, inode: u64 = 0, inode_hi: u64 = 0, modified_ns: i64 = 0, changed_ns: i64 = 0
 }
 
 @derive(std.Json)
-struct RoleUnit { name: str, enabled: str, active: str }
+struct RoleUnit { name: str, enabled: str, active: str, invocation: str = "" }
 
 @derive(std.Json)
 struct RoleSnapshot {
@@ -18,6 +19,7 @@ struct RoleDisk { files: Vec<RoleFile> }
 
 fn role_auto_path() -> str { "/etc/apt/apt.conf.d/20auto-upgrades" }
 fn role_routine_path() -> str { "/etc/apt/apt.conf.d/52-routine-updates" }
+fn role_declaration_path() -> str { "/root/setright-role.json" }
 
 fn role_auto_text() -> str {
     "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n"
@@ -33,6 +35,10 @@ fn role_routine_text() -> str {
 
 fn role_operator_text() -> str {
     "// Operator's reviewed routine updates.\nUnattended-Upgrade::Origins-Pattern {\n    \"origin=Debian,codename=$${distro_codename}-security,label=Debian-Security\";\n};\nUnattended-Upgrade::Automatic-Reboot-Time \"02:00\";\n"
+}
+
+fn role_operator_second_text() -> str {
+    "// Operator's second reviewed routine updates.\nUnattended-Upgrade::Origins-Pattern {\n    \"origin=Debian,codename=$${distro_codename}-security,label=Debian-Security\";\n};\nUnattended-Upgrade::Automatic-Reboot-Time \"03:00\";\n"
 }
 
 fn role_units() -> Vec<str> {
@@ -118,6 +124,11 @@ priv fn role_guest_prepare_unexpected()
     role_guest_write(role_routine_path(), role_operator_text(), 420)?
 }
 
+priv fn role_guest_prepare_operator_second()
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    role_guest_write(role_routine_path(), role_operator_second_text(), 420)?
+}
+
 priv fn role_guest_owner(path: str) -> (u64, u64)
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let raw = role_guest_ok("/usr/bin/stat", ["--printf=%u:%g", path.clone()], 128)?
@@ -148,7 +159,9 @@ priv fn role_guest_file(path: str) -> RoleFile
     }
     let (uid, gid) = role_guest_owner(path)?
     RoleFile { path: path.clone(), kind: move kind, text: move text, uid, gid,
-        mode: (stat.mode & 4095u16).to_u64(), nlink: stat.nlink }
+        mode: (stat.mode & 4095u16).to_u64(), nlink: stat.nlink,
+        dev: stat.dev, inode: stat.inode, inode_hi: stat.inode_hi,
+        modified_ns: stat.modified.ns, changed_ns: stat.changed.ns }
 }
 
 priv fn role_guest_listing() -> Vec<str>
@@ -179,17 +192,22 @@ priv fn role_guest_units() -> Vec<RoleUnit>
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let units: Vec<RoleUnit> = []
     for name in role_units() {
-        let raw = role_guest_systemctl(["show", "--property=UnitFileState", "--property=ActiveState", name.clone()])?
+        let raw = role_guest_systemctl(["show", "--property=UnitFileState", "--property=ActiveState",
+            "--property=InvocationID", name.clone()])?
         let enabled = ""
         let active = ""
+        let invocation = ""
         for line in raw.lines() {
             if line.starts_with("UnitFileState=") {
                 enabled = line.replace("UnitFileState=", "")
             } else if line.starts_with("ActiveState=") {
                 active = line.replace("ActiveState=", "")
+            } else if line.starts_with("InvocationID=") {
+                invocation = line.replace("InvocationID=", "")
             }
         }
-        units.push(RoleUnit { name: name.clone(), enabled: move enabled, active: move active })
+        units.push(RoleUnit { name: name.clone(), enabled: move enabled, active: move active,
+            invocation: move invocation })
     }
     move units
 }
@@ -223,6 +241,30 @@ priv fn role_guest_finish()
         "--on-active=2s", "--timer-property=AccuracySec=100ms", "/usr/bin/systemctl", "poweroff"], 4096)?
 }
 
+priv fn role_guest_write_declaration()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        let n = std.sys.Stdio.read_in(mut bytes)?
+        if n == 0 { break }
+        if bytes.len() > 4_194_304 { fail Failed { reason: "declaration too large" } }
+    }
+    expect(bytes.len() > 0, "empty declaration")?
+    let path = role_declaration_path()
+    if !link_missing(path)? { std.sys.Fs.remove(path)? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 384)?
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+    let stat = std.sys.Fs.lstat(path)?
+    let (uid, gid) = role_guest_owner(path)?
+    expect(stat.kind == .File && stat.nlink == 1 && (stat.mode & 4095u16) == 384u16 &&
+        uid == 0 && gid == 0 && stat.len == bytes.len(), "unsafe declaration file")?
+    std.sys.Stdio.write_out("ok\n")?
+}
+
 priv fn role_guest_guard()
     needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, Failed } {
     expect(std.os.linux() && std.os.current_euid() == .Some(0u32) &&
@@ -254,6 +296,13 @@ priv fn role_guest_request(request: str)
         "prepare-unexpected" => {
             role_guest_prepare_unexpected()?
             std.sys.Stdio.write_out("ok\n")?
+        }
+        "prepare-operator-second" => {
+            role_guest_prepare_operator_second()?
+            std.sys.Stdio.write_out("ok\n")?
+        }
+        "write-declaration" => {
+            role_guest_write_declaration()?
         }
         "timers" => {
             let text = role_guest_timers()?

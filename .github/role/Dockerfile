@@ -22,6 +22,8 @@ COPY --chown=0:0 --chmod=0440 role-sudoers /etc/sudoers.d/setright-role
 COPY --chown=0:0 --chmod=0644 role.network /etc/systemd/network/10-setright-role.network
 COPY --chown=0:0 --chmod=0644 role-ssh.service /etc/systemd/system/role-ssh.service
 COPY --chown=0:0 --chmod=0755 role-guest /trial/role-guest
+COPY --chown=0:0 --chmod=0755 system /trial/system
+COPY --chown=0:0 --chmod=0755 system-cut /trial/system-cut
 RUN visudo -c
 
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS disk
@@ -46,7 +48,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && python3 -m venv /opt/tools \
     && /opt/tools/bin/pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: ansible-core==2.21.7
 COPY --from=disk --chown=1000:1000 --chmod=0600 /kernel /initrd /root.img /vm/
-COPY --chown=1000:1000 --chmod=0700 role-study /vm/
+COPY --chown=1000:1000 --chmod=0700 role-study package-updates /vm/
 COPY --chown=1000:1000 --chmod=0600 updates.yml updates.ini updates.cfg updates-routine.j2 updates-stop.yml /vm/
 USER 1000:1000
 WORKDIR /vm
