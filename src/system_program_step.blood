@@ -15,9 +15,9 @@ struct ProgramObservation {
     @std.Json(omit_empty) user_problem: Option<ProgramUserProblem> = .None
 }
 
-// What an earlier user step has to create before the program can run.
-@derive(Copy, Eq, std.Json)
-enum ProgramUserLack { nothing, account, home }
+// What earlier steps have to create before the program can run.
+@derive(Eq, std.Json)
+enum ProgramUserLack { nothing, account, home { path: str } }
 
 // Why the program's user can't run it.
 @derive(Eq, std.Json)
@@ -31,9 +31,18 @@ struct ProgramAccount {
     home: str
 }
 
+// How a program starts: as root directly, as another user through setpriv.
 @derive(Eq)
-priv enum ProgramUserReady {
-    Ready { account: ProgramAccount, setpriv: str },
+struct ProgramRunner {
+    user: str = "",
+    prefix: Vec<str> = [],
+    env: Vec<str>,
+    cwd: str = "/"
+}
+
+@derive(Eq)
+enum ProgramRunnerReady {
+    Ready { runner: ProgramRunner },
     Problem { problem: ProgramUserProblem }
 }
 
@@ -131,11 +140,11 @@ fn system_program_account(user: str) -> ProgramAccountLookup needs { std.sys.Fs 
     .Missing
 }
 
-priv fn system_program_user_problem(reason: str, lacks: ProgramUserLack) -> ProgramUserReady {
-    .Problem { problem: ProgramUserProblem { reason: reason.clone(), lacks } }
+priv fn system_program_user_problem(reason: str, lacks: ProgramUserLack) -> ProgramRunnerReady {
+    .Problem { problem: ProgramUserProblem { reason: reason.clone(), lacks: lacks.clone() } }
 }
 
-fn system_program_user_ready(user: str) -> ProgramUserReady needs { std.sys.Fs, std.os.Libc } {
+fn system_program_user_runner(user: str) -> ProgramRunnerReady needs { std.sys.Fs, std.os.Libc } {
     let account = match system_program_account(user.clone()) {
         .Found { account } => account,
         .Missing => return system_program_user_problem("user $user not found", .account),
@@ -148,7 +157,7 @@ fn system_program_user_ready(user: str) -> ProgramUserReady needs { std.sys.Fs, 
         std.sys.IoError { kind, .. } => {
             if kind == .NotFound {
                 return system_program_user_problem(
-                    "user $user home directory ${account.home} is missing", .home)
+                    "user $user home directory ${account.home} is missing", .home { path: account.home.clone() })
             }
             return system_program_user_problem(
                 "user $user home directory ${account.home} cannot be inspected: ${system_io_message(kind)}", .nothing)
@@ -164,7 +173,25 @@ fn system_program_user_ready(user: str) -> ProgramUserReady needs { std.sys.Fs, 
         .Untrusted { reason } =>
             return system_program_user_problem("program user runner /usr/bin/setpriv is untrusted: $reason", .nothing)
     }
-    .Ready { account: account, setpriv: setpriv }
+    let prefix = [setpriv].to_vec()
+    for part in system_program_setpriv_args(account) { prefix.push(part.clone()) }
+    .Ready { runner: ProgramRunner { user: user.clone(), prefix: move prefix,
+        env: system_program_user_env(account), cwd: account.home.clone() } }
+}
+
+fn system_program_runner(user: Option<str>) -> ProgramRunnerReady needs { std.sys.Fs, std.os.Libc } {
+    match user {
+        .Some(name) => system_program_user_runner(name),
+        .None => .Ready { runner: ProgramRunner { env: system_program_env() } }
+    }
+}
+
+fn system_program_call(runner: ProgramRunner, run: Vec<str>, verb: str) -> Vec<str> {
+    let call = runner.prefix.clone()
+    call.push(run[0].clone())
+    call.push(verb.clone())
+    for i in 1u64..run.len() { call.push(run[i].clone()) }
+    move call
 }
 
 fn system_program_xdg_runtime(uid: u64) -> Option<str> needs { std.os.Libc } {
@@ -335,7 +362,9 @@ priv fn system_program_parse_lines(stdout: str) -> ProgramLines {
     .Ok { lines: move lines }
 }
 
-fn system_program_check_finished(status: std.sys.Exit, stdout: str) -> ProgramCheckOutcome {
+fn system_program_check_finished(status: std.sys.Exit, stdout: str, user: str = "", stderr: str = "")
+    -> ProgramCheckOutcome {
+    let failed = if user.len() > 0 { "program check failed as user $user" } else { "program check failed" }
     match status {
         .Code { code } => {
             if code == 0 { return .Clean }
@@ -350,56 +379,22 @@ fn system_program_check_finished(status: std.sys.Exit, stdout: str) -> ProgramCh
                     }
                 }
             }
-            .NoAnswer { reason: "program check failed: exit code $code" }
+            let detail = if user.len() > 0 { system_program_stderr_line(stderr) } else { "" }
+            if detail.len() > 0 { return .NoAnswer { reason: "$failed: exit code $code: $detail" } }
+            .NoAnswer { reason: "$failed: exit code $code" }
         },
-        .Signal { number } => .NoAnswer { reason: "program check failed: signal $number" },
-        .Unknown => .NoAnswer { reason: "program check failed: unknown exit status" }
+        .Signal { number } => .NoAnswer { reason: "$failed: signal $number" },
+        .Unknown => .NoAnswer { reason: "$failed: unknown exit status" }
     }
 }
 
-fn system_program_check_finished_user(user: str, status: std.sys.Exit, stdout: str, stderr: str)
-    -> ProgramCheckOutcome {
-    let outcome = system_program_check_finished(status, stdout)
-    match status {
-        .Code { code } => {
-            if code == 0 || code == 10 { return outcome }
-            let base = "program check failed as user $user: exit code $code"
-            let detail = system_program_stderr_line(stderr)
-            if detail.len() > 0 { .NoAnswer { reason: "$base: $detail" } }
-            else { .NoAnswer { reason: base } }
-        },
-        .Signal { number } => .NoAnswer { reason: "program check failed as user $user: signal $number" },
-        .Unknown => .NoAnswer { reason: "program check failed as user $user: unknown exit status" }
-    }
-}
-
-fn system_program_check_result(script: str, args: Vec<str>) -> ProgramCheckOutcome
+fn system_program_check_result(run: Vec<str>, runner: ProgramRunner) -> ProgramCheckOutcome
     needs { std.sys.Process } {
-    let call: Vec<str> = ["check"]
-    for arg in args { call.push(arg.clone()) }
-    match system_command_run(script, move call, move system_program_env(),
-        system_program_check_timeout_ns(), system_program_check_limit()) {
-        SystemCommandResult.Finished { status, stdout, .. } =>
-            system_program_check_finished(status, stdout),
-        SystemCommandResult.CouldNotStart => .NoAnswer { reason: "program check could not start" },
-        SystemCommandResult.TimedOut => .NoAnswer { reason: "program check timed out" },
-        SystemCommandResult.TooMuchOutput =>
-            .NoAnswer { reason: "program check output exceeded 8 KiB" },
-        SystemCommandResult.NotUtf8 { .. } =>
-            .NoAnswer { reason: "program check output is not UTF-8" }
-    }
-}
-
-fn system_program_check_user_run(script: str, args: Vec<str>, account: ProgramAccount,
-    setpriv: str) -> ProgramCheckOutcome needs { std.sys.Process, std.os.Libc } {
-    let call: Vec<str> = system_program_setpriv_args(account.clone())
-    call.push(script.clone())
-    call.push("check")
-    for arg in args { call.push(arg.clone()) }
-    match system_command_run(setpriv, move call, move system_program_user_env(account.clone()),
-        system_program_check_timeout_ns(), system_program_check_limit(), account.home.clone()) {
+    let call = system_program_call(runner, run, "check")
+    match system_command_run(call[0], call[1..].to_vec(), runner.env.clone(),
+        system_program_check_timeout_ns(), system_program_check_limit(), runner.cwd) {
         SystemCommandResult.Finished { status, stdout, stderr } =>
-            system_program_check_finished_user(account.name.clone(), status, stdout, stderr),
+            system_program_check_finished(status, stdout, runner.user, stderr),
         SystemCommandResult.CouldNotStart => .NoAnswer { reason: "program check could not start" },
         SystemCommandResult.TimedOut => .NoAnswer { reason: "program check timed out" },
         SystemCommandResult.TooMuchOutput =>
@@ -507,49 +502,67 @@ priv fn system_program_inspect_script(script: str) -> ProgramScript
 }
 
 // What can be known without running the script: its own state and its user's.
-fn system_program_observe_script(run: Vec<str>, user: Option<str>) -> ProgramObservation
+fn system_program_observe_script(run: Vec<str>, ready: ProgramRunnerReady) -> ProgramObservation
     needs { std.sys.Fs, std.os.Libc } {
-    let observation = match system_program_inspect_script(run[0].clone()) {
-        .Ok { digest } => ProgramObservation { digest: digest, check: .Skipped },
+    let user_problem: Option<ProgramUserProblem> = match ready {
+        .Problem { problem } => .Some(problem.clone()),
+        .Ready { .. } => .None
+    }
+    match system_program_inspect_script(run[0].clone()) {
+        .Ok { digest } => ProgramObservation { digest: digest, check: .Skipped, user_problem },
         .NoAnswer { digest, reason } =>
-            ProgramObservation { digest: digest, check: .NoAnswer { reason: reason } }
+            ProgramObservation { digest: digest, check: .NoAnswer { reason: reason }, user_problem }
     }
-    if user is .Some(name) {
-        if system_program_user_ready(name.clone()) is .Problem { problem } {
-            observation.user_problem = .Some(problem.clone())
-        }
-    }
-    move observation
 }
 
 fn system_program_observe(name: str, run: Vec<str>, user: Option<str>)
     -> SystemObserveStep needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
-    let script = run[0].clone()
-    let args: Vec<str> = []
-    for i in 1u64..run.len() { args.push(run[i].clone()) }
-    let observation = system_program_observe_script(run, user)
-    if observation.check == .Skipped && observation.user_problem is .None {
-        observation.check = match user {
-            .None => system_program_check_result(script, args),
-            .Some(account_name) => match system_program_user_ready(account_name.clone()) {
-                .Problem { problem } => .NoAnswer { reason: problem.reason.clone() },
-                .Ready { account, setpriv } =>
-                    system_program_check_user_run(script, args, account, setpriv)
-            }
-        }
+    let ready = system_program_runner(user)
+    let observation = system_program_observe_script(run, ready)
+    if observation.check == .Skipped && ready is .Ready { runner } {
+        observation.check = system_program_check_result(run, runner)
     }
     .Observed { observation: SystemObservation {
         target: name.clone(), program: .Some(move observation)
     } }
 }
 
+// Whether earlier steps bring everything the program's user lacks: its account and a home folder.
 fn system_program_user_planned(prior: Vec<SystemChange>, user: str, lacks: ProgramUserLack) -> bool {
+    let missing_home = match lacks {
+        .nothing => return false,
+        .home { path } => path.clone(),
+        .account => {
+            let created: Option<SystemChange> = .None
+            for item in prior {
+                if item.kind == "user" && item.target == user && item.action == .create {
+                    created = .Some(item.clone())
+                }
+            }
+            let .Some(account) = created else { return false }
+            if account.home_missing != .Some(true) { return true }
+            account.home.clone()
+        }
+    }
     for item in prior {
-        if item.kind != "user" || item.target != user { continue }
-        if (lacks == .account && item.action == .create) ||
-            (lacks == .home && item.create_home == .Some(true)) { return true }
+        if (item.kind == "user" && item.target == user && item.create_home == .Some(true)) ||
+            (item.kind == "directory" && item.target == missing_home && item.action == .create) {
+            return true
+        }
     }
     false
+}
+
+// An account that an earlier step creates isn't missing; only its home folder is.
+fn system_program_user_reason(prior: Vec<SystemChange>, user: str, problem: ProgramUserProblem) -> str {
+    if problem.lacks == .account {
+        for item in prior {
+            if item.kind == "user" && item.target == user && item.home_missing == .Some(true) {
+                return "user $user home directory ${item.home} is missing and no earlier step creates it"
+            }
+        }
+    }
+    problem.reason.clone()
 }
 
 fn system_program_decide(name: str, run: Vec<str>, after: Vec<str>,
@@ -565,7 +578,9 @@ fn system_program_decide(name: str, run: Vec<str>, after: Vec<str>,
     let user_planned = false
     if observation.user_problem is .Some(problem) {
         user_planned = system_program_user_planned(prior, account, problem.lacks)
-        if !user_planned { return system_review(change, "$name: ${problem.reason}") }
+        if !user_planned {
+            return system_review(change, "$name: ${system_program_user_reason(prior, account, problem)}")
+        }
     }
     if user_planned || system_program_dependency_changed(run, after, prior) {
         if observation.check is .NoAnswer { reason } && !system_program_script_written(run, prior) {
@@ -874,13 +889,25 @@ test "program user names and wait bounds are exact" {
     let new_home = SystemChange { create_home: .Some(true), ..corrected_user.clone() }
     let homeless = SystemObservation { target: "job", program: .Some(ProgramObservation {
         digest: "abc", check: .Skipped,
-        user_problem: .Some(ProgramUserProblem { reason: "user dev home directory /home/dev is missing", lacks: .home })
+        user_problem: .Some(ProgramUserProblem { reason: "user dev home directory /home/dev is missing", lacks: .home { path: "/home/dev" } })
     }) }
     assert system_program_decide("job", ["/usr/bin/job"], [], homeless.clone(),
         [new_home], .Some("dev"), .None).action == .pending
     // A change of groups alone brings no home.
-    assert system_program_decide("job", ["/usr/bin/job"], [], homeless,
+    assert system_program_decide("job", ["/usr/bin/job"], [], homeless.clone(),
         [corrected_user.clone()], .Some("dev"), .None).action == .review
+    let brought_home = SystemChange { kind: "directory", target: "/home/dev", action: .create }
+    assert system_program_decide("job", ["/usr/bin/job"], [], homeless.clone(),
+        [brought_home.clone()], .Some("dev"), .None).action == .pending
+    // A new account without a home folder can't run anything until a step brings the folder.
+    let no_home = SystemChange { home: "/home/dev", home_missing: .Some(true), ..pending_user.clone() }
+    assert system_program_decide("job", ["/usr/bin/job"], [], missing_obs.clone(),
+        [no_home.clone()], .Some("dev"), .None).action == .review
+    assert system_program_decide("job", ["/usr/bin/job"], [], missing_obs.clone(),
+        [no_home.clone(), SystemChange { target: "/home/other", ..brought_home.clone() }],
+        .Some("dev"), .None).action == .review
+    assert system_program_decide("job", ["/usr/bin/job"], [], missing_obs.clone(),
+        [brought_home, no_home], .Some("dev"), .None).action == .pending
     let done_user = SystemChange { kind: "user", target: "dev", action: .none }
     assert system_program_decide("job", ["/usr/bin/job"], [], missing_obs.clone(),
         [done_user], .Some("dev"), .None).action == .review
@@ -904,13 +931,13 @@ test "program user failure details bound and escape the first stderr line" {
     assert system_program_stderr_line("a\tb\r\n") == "a\\tb"
     let long = std.text.repeat("x", 300)
     assert system_program_stderr_line(long).len() == 200
-    assert system_program_check_finished_user("dev", .Code(126), "",
+    assert system_program_check_finished(.Code(126), "", "dev",
         "setpriv: failed to execute /srv/job: Permission denied\nmore\n") ==
         .NoAnswer { reason: "program check failed as user dev: exit code 126: setpriv: failed to execute /srv/job: Permission denied" }
-    assert system_program_check_finished_user("dev", .Code(127), "", "") ==
+    assert system_program_check_finished(.Code(127), "", "dev") ==
         .NoAnswer { reason: "program check failed as user dev: exit code 127" }
-    assert system_program_check_finished_user("dev", .Code(0), "", "") == .Clean
-    assert system_program_check_finished_user("dev", .Code(10), "one\n", "") ==
+    assert system_program_check_finished(.Code(0), "", "dev") == .Clean
+    assert system_program_check_finished(.Code(10), "one\n", "dev") ==
         .Run { lines: ["one"] }
 }
 
@@ -940,27 +967,15 @@ fn system_program_verify_outcome(name: str, after: ProgramCheckOutcome) -> Syste
     }
 }
 
-fn system_program_verify_after_apply(name: str, script: str, args: Vec<str>)
+fn system_program_verify_after_apply(name: str, run: Vec<str>, runner: ProgramRunner)
     -> SystemPublishOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
-    match system_program_inspect_script(script.clone()) {
+    match system_program_inspect_script(run[0].clone()) {
         .NoAnswer { reason, .. } => return .Incomplete {
             reason: "$name: program check failed after apply: $reason"
         },
         .Ok { .. } => {}
     }
-    system_program_verify_outcome(name, system_program_check_result(script, args))
-}
-
-fn system_program_verify_user_after_apply(name: str, script: str, args: Vec<str>,
-    account: ProgramAccount, setpriv: str) -> SystemPublishOutcome
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
-    match system_program_inspect_script(script.clone()) {
-        .NoAnswer { reason, .. } => return .Incomplete {
-            reason: "$name: program check failed after apply: $reason"
-        },
-        .Ok { .. } => {}
-    }
-    system_program_verify_outcome(name, system_program_check_user_run(script, args, account, setpriv))
+    system_program_verify_outcome(name, system_program_check_result(run, runner))
 }
 
 fn system_program_apply_failure(name: str, log: str, result: SystemCommandResult)
@@ -994,36 +1009,6 @@ fn system_program_apply_failure(name: str, log: str, result: SystemCommandResult
     }
 }
 
-fn system_program_apply_root(name: str, script: str, args: Vec<str>, timeout_ns: u64, log: str)
-    -> SystemPublishOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
-    let shell_command = "umask 077; exec 9>> ${system_program_lock_path()}; flock -n 9 || { echo busy; exit 75; }; rm -f $log; exec > $log 2>&1; umask 022; exec \"$@\""
-    let shell_args: Vec<str> = ["-c", shell_command, "sh", script.clone(), "apply"]
-    for arg in args.clone() { shell_args.push(arg.clone()) }
-    let result = system_command_run("/bin/sh", move shell_args, move system_program_env(),
-        timeout_ns, 1024)
-    match system_program_apply_failure(name.clone(), log, result) {
-        .Some(outcome) => outcome,
-        .None => system_program_verify_after_apply(name, script, args)
-    }
-}
-
-fn system_program_apply_user(name: str, script: str, args: Vec<str>, timeout_ns: u64, log: str,
-    account: ProgramAccount, setpriv: str) -> SystemPublishOutcome
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
-    let shell_command = "umask 077; exec 9>> ${system_program_lock_path()}; flock -n 9 || { echo busy; exit 75; }; rm -f $log; exec > $log 2>&1; umask 022; exec \"$@\""
-    let shell_args: Vec<str> = ["-c", shell_command, "sh", setpriv.clone()]
-    for part in system_program_setpriv_args(account.clone()) { shell_args.push(part.clone()) }
-    shell_args.push(script.clone())
-    shell_args.push("apply")
-    for arg in args.clone() { shell_args.push(arg.clone()) }
-    let result = system_command_run("/bin/sh", move shell_args,
-        move system_program_user_env(account.clone()), timeout_ns, 1024, account.home.clone())
-    match system_program_apply_failure(name.clone(), log, result) {
-        .Some(outcome) => outcome,
-        .None => system_program_verify_user_after_apply(name, script, args, account, setpriv)
-    }
-}
-
 fn system_program_apply(name: str, run: Vec<str>, user: Option<str>, wait: Option<u64>,
     fresh: SystemObservation) -> SystemPublishOutcome
     needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
@@ -1035,17 +1020,20 @@ fn system_program_apply(name: str, run: Vec<str>, user: Option<str>, wait: Optio
         .NoAnswer { reason } => return .Incomplete { reason: "$name: $reason" },
         .Skipped => return .Incomplete { reason: "$name: program check was not observed" }
     }
+    let runner = match system_program_runner(user) {
+        .Problem { problem } => return .Review { reason: "$name: ${problem.reason}" },
+        .Ready { runner } => runner
+    }
     let log = system_program_log_path()
-    let script = run[0].clone()
-    let args: Vec<str> = []
-    for i in 1u64..run.len() { args.push(run[i].clone()) }
-    let timeout_ns = system_program_apply_timeout_ns(wait)
-    match user {
-        .None => system_program_apply_root(name, script, args, timeout_ns, log),
-        .Some(account_name) => match system_program_user_ready(account_name.clone()) {
-            .Problem { problem } => .Review { reason: "$name: ${problem.reason}" },
-            .Ready { account, setpriv } =>
-                system_program_apply_user(name, script, args, timeout_ns, log, account, setpriv)
-        }
+    // The script inherits the lock, so a script that outlives Setright keeps the next one out.
+    // It writes to the log, so anything on stdout here is the wrapper saying the lock is taken.
+    let shell_command = "umask 077; exec 9>> ${system_program_lock_path()}; flock -n 9 || { echo busy; exit 75; }; rm -f $log; exec > $log 2>&1; umask 022; exec \"$@\""
+    let shell_args = ["-c", shell_command, "sh"].to_vec()
+    for part in system_program_call(runner, run, "apply") { shell_args.push(part.clone()) }
+    let result = system_command_run("/bin/sh", move shell_args, runner.env.clone(),
+        system_program_apply_timeout_ns(wait), 1024, runner.cwd)
+    match system_program_apply_failure(name.clone(), log, result) {
+        .Some(outcome) => outcome,
+        .None => system_program_verify_after_apply(name, run, runner)
     }
 }
