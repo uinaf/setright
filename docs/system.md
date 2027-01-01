@@ -17,7 +17,7 @@ as root on Linux; there is no daemon. The declaration is one JSON document:
  {"kind":"unit","name":"example.service","idle":true},
  {"kind":"unit","name":"example.timer","enabled":true,"active":true},
  {"kind":"check","name":"architecture","run":["/usr/bin/dpkg","--print-architecture"],"equals":"amd64"},
- {"kind":"program","name":"locale","run":["/usr/local/sbin/locale-gen","/etc/locale.gen"],"after":["/etc/locale.gen"]}]}
+ {"kind":"program","name":"example build","run":["/usr/local/sbin/example-build","/etc/default/example"],"after":["/etc/default/example"]}]}
 ```
 
 Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
@@ -392,7 +392,9 @@ a check program, be UTF-8 text starting with `#!`, and contain the line
 for `review` and the script never runs. A binary or other non-text file is
 refused. The shebang interpreter must be an absolute canonical path and pass
 the trust rule too. `env` and every interpreter whose name starts with `python`
-are refused.
+are refused. When an earlier `file` step writes the script, the same rules apply
+to its text, and its mode must be `0700`, `0750` or `0755`; anything else is
+`invalid_input` before the first change.
 
 Setright runs `SCRIPT check ARGS...` during `plan`. Exit 0 means nothing to do
 (`none`). Exit 10 means a change is needed and stdout must be 1-64 printable
@@ -422,7 +424,7 @@ over from the check. Apply output goes to the fixed root-owned mode 0600 log
 the script. A failed apply names its exit code or signal and that log path. If
 Setright is killed, the script may go on alone; it keeps
 `/run/setright-program.lock` until it ends, and another program step ends
-`incomplete` with exit code 75 meanwhile.
+`incomplete` meanwhile and leaves its log alone. Scripts run with umask 022.
 Setright never shows apply output. With `undo_after`, a program that would run
 or is pending stops for `review` before any change, like packages.
 

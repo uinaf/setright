@@ -105,7 +105,17 @@ fn system_program_valid(name: str, run: Vec<str>, after: Vec<str>) fails { Syste
 
 fn system_programs_check(steps: Vec<SystemStep>) fails { SystemInvalid } {
     for i in 0u64..steps.len() {
-        let .program { name, after, .. } = steps[i] else { continue }
+        let .program { name, run, after } = steps[i] else { continue }
+        for j in 0u64..i {
+            let .file { path, text, mode, .. } = steps[j] else { continue }
+            if path != run[0] { continue }
+            if system_program_text_refused(text) is .Some(reason) {
+                fail SystemInvalid { reason: "$name: $reason" }
+            }
+            if mode != "0700" && mode != "0755" && mode != "0750" {
+                fail SystemInvalid { reason: "$name: program script needs mode 0700, 0750 or 0755" }
+            }
+        }
         for target in after {
             let found = false
             for j in 0u64..i {
@@ -223,35 +233,52 @@ fn system_program_marker(text: str) -> bool {
     false
 }
 
-priv fn system_program_shebang(text: str) -> ProgramShebang
-    needs { std.sys.Fs, std.os.Libc } {
-    let lines = std.text.split(text, "\n")
-    let first = lines[0]
+fn system_program_interpreter(text: str) -> str {
+    let first = std.text.split(text, "\n")[0].clone()
     let rest = first[2..].clone()
     let spaced = rest.replace("\t", " ")
-    let interpreter = std.text.split(spaced.trim(), " ")[0].clone()
+    std.text.split(spaced.trim(), " ")[0].clone()
+}
+
+fn system_program_interpreter_refused(path: str) -> Option<str> {
+    let program = system_basename(path)
+    if program == "env" {
+        return .Some("program script must name its interpreter directly, not through env")
+    }
+    if program.starts_with("python") { return .Some("python interpreter is refused: $path") }
+    .None
+}
+
+// What is wrong with a script's own text, if anything. Needs no machine.
+fn system_program_text_refused(text: str) -> Option<str> {
+    if !system_program_text_ok(text) {
+        return .Some("program script is a binary or not text; wrap it in a script")
+    }
+    if !text.starts_with("#!") {
+        return .Some("program script must be a text script starting with #!")
+    }
+    if !system_program_marker(text) {
+        return .Some("program script is missing # setright: check apply in its first 10 lines")
+    }
+    let interpreter = system_program_interpreter(text)
     if !system_canonical_path(interpreter) {
-        return .Refused {
-            reason: "program script interpreter must be an absolute canonical path: ${system_escape(interpreter)}"
-        }
+        return .Some("program script interpreter must be an absolute canonical path: ${system_escape(interpreter)}")
     }
-    let resolved = match system_program_trust(interpreter.clone()) {
-        ProgramTrust.Missing =>
-            return .Refused { reason: "program interpreter not found: $interpreter" },
+    system_program_interpreter_refused(interpreter)
+}
+
+priv fn system_program_shebang(text: str) -> ProgramShebang
+    needs { std.sys.Fs, std.os.Libc } {
+    let interpreter = system_program_interpreter(text)
+    match system_program_trust(interpreter.clone()) {
+        ProgramTrust.Missing => .Refused { reason: "program interpreter not found: $interpreter" },
         ProgramTrust.Untrusted { reason } =>
-            return .Refused { reason: "program interpreter is untrusted: $reason" },
-        ProgramTrust.Trusted { resolved } => resolved
-    }
-    for path in [interpreter.clone(), resolved] {
-        let program = system_basename(path)
-        if program == "env" {
-            return .Refused { reason: "program script must name its interpreter directly, not through env" }
-        }
-        if program.starts_with("python") {
-            return .Refused { reason: "python interpreter is refused: $interpreter" }
+            .Refused { reason: "program interpreter is untrusted: $reason" },
+        ProgramTrust.Trusted { resolved } => match system_program_interpreter_refused(resolved) {
+            .Some(reason) => .Refused { reason: reason },
+            .None => .Ok
         }
     }
-    .Ok
 }
 
 fn system_program_text_ok(text: str) -> bool {
@@ -283,20 +310,8 @@ priv fn system_program_inspect_script(script: str) -> ProgramScript
                     reason: "program script is a binary or not UTF-8 text; wrap it in a script"
                 }
             }
-            if !system_program_text_ok(text.clone()) {
-                return .NoAnswer { digest: script_digest.clone(),
-                    reason: "program script is a binary or not text; wrap it in a script"
-                }
-            }
-            if !text.starts_with("#!") {
-                return .NoAnswer { digest: script_digest.clone(),
-                    reason: "program script must be a text script starting with #!"
-                }
-            }
-            if !system_program_marker(text.clone()) {
-                return .NoAnswer { digest: script_digest.clone(),
-                    reason: "program script is missing # setright: check apply in its first 10 lines"
-                }
+            if system_program_text_refused(text) is .Some(reason) {
+                return .NoAnswer { digest: script_digest.clone(), reason: reason }
             }
             match system_program_shebang(text) {
                 .Refused { reason } => .NoAnswer { digest: script_digest, reason: reason },
@@ -366,41 +381,6 @@ fn system_program_exit_detail(status: std.sys.Exit) -> str {
     }
 }
 
-fn system_program_prepare_log() -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    let path = system_program_log_path()
-    let _ = std.sys.Fs.remove(path) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind != .NotFound { return .Some("cannot reset program log $path") }
-        }
-    }
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),
-        .ReadWriteCreateNew, 384) catch {
-        std.sys.IoError { kind, .. } => return .Some(
-            "cannot create program log $path: ${system_io_message(kind)}")
-    }
-    defer std.sys.close_quiet(move fd)
-    std.sys.set_file_mode(fd, 384) catch {
-        std.sys.IoError { kind, .. } => return .Some(
-            "cannot set program log mode: ${system_io_message(kind)}")
-    }
-    let raw = std.os.lstat_bytes(path) catch {
-        std.os.Errno { .. } => return .Some("cannot inspect program log $path")
-    }
-    let entry = system_entry_from_stat(raw)
-    let fd_raw = fd.fstat() catch {
-        std.os.Errno { .. } => return .Some("cannot inspect open program log $path")
-    }
-    let fd_entry = system_entry_from_stat(fd_raw)
-    if entry.kind != .regular || entry.uid != 0 || entry.gid != 0 || entry.nlink != 1 ||
-        (entry.mode & 4095u64) != 384 || fd_entry.kind != .regular ||
-        fd_entry.uid != 0 || fd_entry.gid != 0 || fd_entry.nlink != 1 ||
-        (fd_entry.mode & 4095u64) != 384 || fd_entry.dev != entry.dev ||
-        fd_entry.inode != entry.inode || fd_entry.inode_hi != entry.inode_hi {
-        return .Some("program log $path is not a root-owned mode 0600 regular file")
-    }
-    .None
-}
-
 priv fn system_test_program(name: str, run: Vec<str>, after: Vec<str> = []) -> SystemStep {
     .program { name: name.clone(), run: run.clone(), after: after.clone() }
 }
@@ -428,6 +408,8 @@ test "program declarations validate script paths arguments and after targets" {
         r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job",""]}]}"#,
         r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job","a\nb"]}]}"#,
         r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job"],"after":["/etc/a"]}]}"#,
+        r#"{"version":2,"steps":[{"kind":"file","path":"/run/setright-program.log","text":"x","mode":"0644"}]}"#,
+        r#"{"version":2,"steps":[{"kind":"file","path":"/run/setright-program.lock","text":"x","mode":"0644"}]}"#,
         r#"{"version":2,"steps":[{"kind":"file","path":"/etc/a","text":"x","mode":"0644"},{"kind":"program","name":"job","run":["/usr/bin/job"],"after":["/etc/a","/etc/a"]}]}"#,
         r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job"],"after":["/etc/b"]},{"kind":"file","path":"/etc/b","text":"x","mode":"0644"}]}"#,
         r#"{"version":2,"steps":[{"kind":"file","path":"/etc/a","text":"x","mode":"0644"},{"kind":"program","name":"job","run":["/usr/bin/job"],"after":["bad\ntarget"]}]}"#
@@ -451,6 +433,23 @@ test "program declarations validate script paths arguments and after targets" {
         SystemInvalid { .. } => false
     }
     assert !one
+}
+
+priv fn system_test_script_accepted(text: str, mode: str) -> bool {
+    let steps: Vec<SystemStep> = [system_test_file("/usr/local/sbin/job", text, mode),
+        system_test_program("job", ["/usr/local/sbin/job"])]
+    try { system_programs_check(steps)?; true } catch { SystemInvalid { .. } => false }
+}
+
+test "a script written by the same declaration is checked before anything changes" {
+    let marker = "# setright: check apply\n"
+    assert system_test_script_accepted("#!/bin/sh\n$marker", "0755")
+    assert !system_test_script_accepted("#!/bin/sh\n$marker", "0644")
+    assert !system_test_script_accepted("#!/bin/sh\n", "0755")
+    assert !system_test_script_accepted(marker, "0755")
+    assert !system_test_script_accepted("#!/usr/bin/env sh\n$marker", "0755")
+    assert !system_test_script_accepted("#!/usr/bin/python3\n$marker", "0755")
+    assert !system_test_script_accepted("#! sh\n$marker", "0755")
 }
 
 test "program marker is exact" {
@@ -603,15 +602,12 @@ fn system_program_apply(name: str, run: Vec<str>, fresh: SystemObservation)
         .Skipped => return .Incomplete { reason: "$name: program check was not observed" }
     }
     let log = system_program_log_path()
-    match system_program_prepare_log() {
-        .Some(reason) => return .Incomplete { reason: "$name: $reason" },
-        .None => {}
-    }
     let script = run[0].clone()
     let args: Vec<str> = []
     for i in 1u64..run.len() { args.push(run[i].clone()) }
     // The script inherits the lock, so a script that outlives Setright keeps the next one out.
-    let shell_command = "umask 077; exec > $log 2>&1 9>> ${system_program_lock_path()}; flock -n 9 || { echo 'an earlier program step is still running'; exit 75; }; exec \"$@\""
+    // It writes to the log, so anything on stdout here is the wrapper saying the lock is taken.
+    let shell_command = "umask 077; exec 9>> ${system_program_lock_path()}; flock -n 9 || { echo busy; exit 75; }; rm -f $log; exec > $log 2>&1; umask 022; exec \"$@\""
     let shell_args: Vec<str> = [
         "-c", shell_command, "sh", script.clone(), "apply"
     ]
@@ -619,7 +615,10 @@ fn system_program_apply(name: str, run: Vec<str>, fresh: SystemObservation)
     let result = system_command_run("/bin/sh", move shell_args, move system_program_env(),
         system_program_apply_timeout_ns(), 1024)
     match result {
-        SystemCommandResult.Finished { status, .. } => {
+        SystemCommandResult.Finished { status, stdout, .. } => {
+            if stdout == "busy\n" {
+                return .Incomplete { reason: "$name: an earlier program step is still running; log $log" }
+            }
             if status != .Code(0) {
                 return .Incomplete {
                     reason: "$name: program apply failed: ${system_program_exit_detail(status)}; log $log"
