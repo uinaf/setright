@@ -178,7 +178,9 @@ digit. Versions, architectures and options are invalid. A package name means
 the package for the machine's own architecture or `all`; rows for other
 architectures do not satisfy it. Every named package must end up installed;
 any installed version is accepted, and this kind never upgrades, downgrades or
-removes a package. A `packages` step after a `package_lists` step that plans a
+removes a package. Every named package is also marked as manually installed, so
+`apt autoremove` leaves it alone; when only that mark is missing, the action is
+`correct`. A `packages` step after a `package_lists` step that plans a
 refresh is `pending` when it needs to install packages; its reason names the
 missing packages. Apply simulates it again at its own place with the same
 limits, and its reply record lists the exact versions installed. When an earlier
@@ -328,7 +330,7 @@ are `none`, `create`, `replace`, `correct` or `review`; directory actions are
 `none`, `create`, `correct` or `review`; line actions are `none`, `replace` or
 `review`; absent actions are `none`, `remove` or `review`; link actions are
 `none`, `create`, `replace` or `review`; setting actions are `none`, `set` or
-`review`; `packages` actions are `none`, `install`, `pending` or `review`;
+`review`; `packages` actions are `none`, `install`, `correct`, `pending` or `review`;
 `package_lists` actions are `none`, `refresh` or `review`; unit actions
 are `none`, `reload`, `reload_service`, `enable`, `disable`, `stop`,
 `disable_and_stop`, `start`, `restart`, `enable_and_start`,
@@ -337,7 +339,8 @@ are `none`, `pending` or `review`; program actions are `none`, `run`, `pending`
 or `review`. A `packages` record has target `packages`
 and a `packages` array of `name`, `version`, `architecture` and, when apt
 reports one, `origin`; it lists the installed packages for `none` and the
-complete simulated install set, dependencies included, for `install`. A
+complete simulated install set, dependencies included, for `install`, and the
+packages to mark for `correct`. A
 pending `packages` record has a `reason` naming the packages and no `packages`
 array; apply replaces it with the install record and exact versions. A
 `package_lists` record has target `package_lists`, `action` and, for review, a
@@ -614,7 +617,8 @@ package state; a background apt refresh that leaves the simulated set the same
 does not make a plan stale, while one that changes it does. Just before
 installing, Setright simulates the missing names again; any difference stops
 the run. After an earlier `packages` step installed something, a later one may
-also find a part of its approved set already there, in the approved version. A pending packages step runs the same simulation at its own place
+also find a part of its approved set already there; every one of those packages,
+dependencies included, must have the approved version. A pending packages step runs the same simulation at its own place
 during apply, with the same limits, and its reply record lists the exact
 versions installed. A busy dpkg lock before any change is `review`.
 
