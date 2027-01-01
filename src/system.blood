@@ -44,6 +44,22 @@ enum SystemStep {
         name: str,
         run: Vec<str>,
         @std.Json(omit_empty) after: Vec<str> = []
+    },
+    group {
+        name: str,
+        @std.Json(omit_empty) gid: Option<u64> = .None,
+        @std.Json(omit_empty) system: Option<bool> = .None
+    },
+    user {
+        name: str,
+        @std.Json(omit_empty) uid: Option<u64> = .None,
+        group: str,
+        @std.Json(omit_empty) groups: Vec<str> = [],
+        home: str,
+        shell: str,
+        @std.Json(omit_empty) comment: Option<str> = .None,
+        @std.Json(omit_empty) system: Option<bool> = .None,
+        @std.Json(omit_empty) create_home: Option<bool> = .None
     }
 }
 
@@ -106,7 +122,9 @@ struct SystemObservation {
     @std.Json(omit_empty) watched: Vec<UnitWatch> = [],
     package: Option<PackageObservation> = .None,
     @std.Json(omit_empty) check: Option<CheckOutcome> = .None,
-    @std.Json(omit_empty) program: Option<ProgramObservation> = .None
+    @std.Json(omit_empty) program: Option<ProgramObservation> = .None,
+    @std.Json(omit_empty) group: Option<GroupObservation> = .None,
+    @std.Json(omit_empty) user: Option<UserObservation> = .None
 }
 
 @derive(Eq, std.Json)
@@ -138,6 +156,14 @@ struct SystemChange {
     @std.Json(omit_empty) packages: Vec<PackageItem> = [],
     @std.Json(omit_empty) lines: Vec<str> = [],
     @std.Json(omit_empty) provided: str = "",
+    @std.Json(omit_empty) uid: Option<u64> = .None,
+    @std.Json(omit_empty) gid: Option<u64> = .None,
+    @std.Json(omit_empty) group: str = "",
+    @std.Json(omit_empty) add_groups: Vec<str> = [],
+    @std.Json(omit_empty) home: str = "",
+    @std.Json(omit_empty) shell: str = "",
+    @std.Json(omit_empty) comment: str = "",
+    @std.Json(omit_empty) create_home: Option<bool> = .None,
     @std.Json(omit_empty) reason: str = ""
 }
 
@@ -248,7 +274,9 @@ fn system_step_kind(step: SystemStep) -> str {
         .unit { .. } => "unit",
         .packages { .. } => "packages",
         .check { .. } => "check",
-        .program { .. } => "program"
+        .program { .. } => "program",
+        .group { .. } => "group",
+        .user { .. } => "user"
     }
 }
 
@@ -260,7 +288,9 @@ fn system_step_target(step: SystemStep) -> str {
         .unit { name, .. } => name.clone(),
         .packages { .. } => "packages",
         .check { name, .. } => name.clone(),
-        .program { name, .. } => name.clone()
+        .program { name, .. } => name.clone(),
+        .group { name, .. } => name.clone(),
+        .user { name, .. } => name.clone()
     }
 }
 
@@ -272,7 +302,9 @@ fn system_step_stale(step: SystemStep) -> str {
         .unit { .. } => "unit state changed before apply",
         .packages { .. } => "package state changed before install",
         .check { .. } => "check outcome changed before apply",
-        .program { .. } => "program answer changed before apply"
+        .program { .. } => "program answer changed before apply",
+        .group { .. } => "group state changed before apply",
+        .user { .. } => "user state changed before apply"
     }
 }
 
@@ -289,7 +321,10 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
         .packages { names } => system_packages_valid(names)?,
         .check { name, run, equals, contains, lacks } =>
             system_check_valid(name, run, equals, contains, lacks)?,
-        .program { name, run, after } => system_program_valid(name, run, after)?
+        .program { name, run, after } => system_program_valid(name, run, after)?,
+        .group { name, gid, .. } => system_group_valid(name, gid)?,
+        .user { name, uid, group, groups, home, shell, comment, create_home, .. } =>
+            system_user_valid(name, uid, group, groups, home, shell, comment, create_home)?
     }
 }
 
@@ -306,7 +341,11 @@ fn system_step_decide(step: SystemStep, observed: SystemObservation,
         .unit { name, enabled, active, idle, .. } => system_unit_decide(name, enabled, active, idle == .Some(true), observed, prior),
         .packages { .. } => system_packages_decide(observed),
         .check { name, .. } => system_check_decide(name, observed, prior),
-        .program { name, run, after } => system_program_decide(name, run, after, observed, prior)
+        .program { name, run, after } => system_program_decide(name, run, after, observed, prior),
+        .group { name, gid, .. } => system_group_decide(name, gid, observed),
+        .user { name, uid, group, groups, home, shell, comment, create_home, .. } =>
+            system_user_decide(name, uid, group, groups, home, shell, comment,
+                create_home != .Some(false), observed, prior)
     }
     let group_reason = system_parent_group_review(change, observed.parents)
     if group_reason is .Some(reason) { return system_review(change, reason) }
@@ -341,11 +380,12 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
         if system_target_reserved(target) {
             fail SystemInvalid { reason: "target is reserved: $target" }
         }
-        if targets.contains(target) {
+        let kind = system_step_kind(step)
+        let unique = if kind == "group" || kind == "user" { "$kind:$target" } else { target.clone() }
+        if targets.contains(unique) {
             fail SystemInvalid { reason: "duplicate target: $target" }
         }
-        targets.push(target.clone())
-        let kind = system_step_kind(step)
+        targets.push(unique)
         if kind == "file" || kind == "link" || kind == "line" || kind == "absent" {
             paths.push(target.clone())
             pending.push(system_pending_path(target))
@@ -511,6 +551,8 @@ fn system_preview_text(reply: SystemReply) -> str {
             } else if change.action == .review {
                 out.push("  reason: ${system_escape(change.reason)}\n")
             }
+        } else if change.kind == "group" || change.kind == "user" {
+            out.push(system_account_preview(change))
         } else {
             out.push("${system_escape(change.target)}: ")
             if change.reload == .Some(true) { out.push("reload, ") }

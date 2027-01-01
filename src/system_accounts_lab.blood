@@ -1,0 +1,453 @@
+namespace lab
+
+// Native root-only lab for account and group steps. It creates uniquely named
+// disposable accounts and removes them before returning.
+
+priv fn account_lab_sibling(name: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound } {
+    let program = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    let dir = std.path.parent(program)?
+    "$dir/$name"
+}
+
+priv fn account_lab_run(program: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64)
+    -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.cwd = "/"
+    cmd.timeout_ns = timeout_ns
+    std.sys.run_bytes(cmd, 2_097_152)?
+}
+
+priv fn account_lab_tool(program: str, args: Vec<str>) -> bool
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = account_lab_run(program, args, [], 15_000_000_000)?
+    out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Code(0)
+}
+
+priv fn account_lab_reply(args: Vec<str>) -> SystemReply
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    let out = account_lab_run(account_lab_sibling("system")?, args, [], 30_000_000_000)?
+    require(out.spawn is .None && !out.timed_out && !out.truncated &&
+        out.status == .Code(0) && out.stderr.len() == 0, "system command failed")?
+    let raw = std.text.from_utf8(out.stdout)?
+    let decoded: Option<SystemReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "invalid system reply JSON" } }
+    require(raw == "${std.json.encode(reply)}\n", "noncanonical system reply")?
+    move reply
+}
+
+priv fn account_lab_plan(decl: str) -> SystemReply
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    account_lab_reply(["plan", decl.clone()])?
+}
+
+priv fn account_lab_apply(decl: str, key: str) -> SystemReply
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    account_lab_reply(["apply", decl.clone(), "--plan", key.clone()])?
+}
+
+priv fn account_lab_preview(decl: str) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    let out = account_lab_run(account_lab_sibling("system")?, ["preview", decl.clone()], [],
+        30_000_000_000)?
+    require(out.spawn is .None && !out.timed_out && !out.truncated &&
+        out.status == .Code(0) && out.stderr.len() == 0, "preview failed")?
+    std.text.from_utf8(out.stdout)?
+}
+
+priv fn account_lab_key(reply: SystemReply) -> str fails { Rejected } {
+    require(reply.result == .change_required && hex64(reply.fingerprint),
+        "expected change_required plan")?
+    reply.fingerprint.clone()
+}
+
+priv fn account_lab_fingerprint(reply: SystemReply) -> str fails { Rejected } {
+    require((reply.result == .current || reply.result == .change_required) &&
+        hex64(reply.fingerprint), "expected a valid plan fingerprint")?
+    reply.fingerprint.clone()
+}
+
+priv fn account_lab_write(base: str, name: str, steps: Vec<SystemStep>) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.json.encode(SystemDeclaration { version: 2, steps: steps.clone() })
+    let path = "$base/decl/$name.json"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, 384)?
+    defer std.sys.close_quiet(move fd)
+    let payload = std.bytes.of_str(raw)
+    std.sys.Fs.write_all(fd, payload.view_of())?
+    std.sys.set_file_mode(fd, 384)?
+    std.sys.Fs.sync(fd, .Stable)?
+    move path
+}
+
+priv fn account_lab_observe_user(name: str, uid: Option<u64>, group: str, groups: Vec<str>,
+    home: str, create_home: bool) -> UserObservation
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Rejected } {
+    let observed = system_user_observe(name.clone(), uid, group.clone(), groups.clone(),
+        home.clone(), create_home)
+    match observed {
+        .Observed { observation } => match observation.user {
+            .Some(user) => user,
+            .None => fail Rejected { reason: "$name: user observation missing" }
+        },
+        .Failed { reason } => fail Rejected { reason: reason.clone() }
+    }
+}
+
+priv fn account_lab_observe_group(name: str, gid: Option<u64>) -> GroupObservation
+    needs { std.sys.Fs, std.sys.Process } fails { Rejected } {
+    match system_group_observe(name.clone(), gid) {
+        .Observed { observation } => match observation.group {
+            .Some(group) => group,
+            .None => fail Rejected { reason: "$name: group observation missing" }
+        },
+        .Failed { reason } => fail Rejected { reason: reason.clone() }
+    }
+}
+
+priv fn account_lab_home(path: str) -> (EntryKind, u64, u64, u64)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.os.lstat_bytes(path)?
+    let meta = std.sys.stat_meta(raw)
+    (system_entry_kind(meta.kind), std.sys.stat_uid(raw).to_u64(),
+        std.sys.stat_gid(raw).to_u64(), (meta.mode & 4095u16).to_u64())
+}
+
+priv fn account_lab_cleanup(users: Vec<str>, groups: Vec<str>)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    for user in users {
+        let _ = account_lab_tool("/usr/sbin/userdel", [user.clone()])?
+    }
+    for group in groups {
+        let _ = account_lab_tool("/usr/sbin/groupdel", [group.clone()])?
+    }
+}
+
+priv fn account_lab_fresh(base: str, token: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let home_parent = "$base/home"
+    std.sys.Fs.create_dir_mode(home_parent.clone(), 493u32)?
+    let g1 = "srl${token}g1"
+    let g2 = "srl${token}g2"
+    let g3 = "srl${token}g3"
+    let u1 = "srl${token}u1"
+    let u2 = "srl${token}u2"
+    let u3 = "srl${token}u3"
+    let h1 = "$home_parent/$u1"
+    let gid1 = 42_420u64
+    let uid1 = 42_421u64
+    let decl_path = account_lab_write(base, "fresh", [
+        account_test_group(g1.clone()),
+        account_test_group(g2.clone(), .Some(gid1)),
+        account_test_user(u1.clone(), g1.clone(), h1.clone(), "/bin/bash",
+            .Some(uid1), [g2.clone()], .Some("lab user"))
+    ])?
+    let preview = account_lab_preview(decl_path.clone())?
+    require(preview.contains("$g1: create\n  gid: (system picks)\n") &&
+        preview.contains("$g2: create\n  gid: $gid1\n") &&
+        preview.contains("$u1: create\n") &&
+        preview.contains("  uid: $uid1\n") &&
+        preview.contains("  add groups: $g2\n") &&
+        preview.contains("  groups provided by earlier group step\n") &&
+        preview.contains("  create home: $h1\n"), "fresh account preview")?
+    let plan = account_lab_plan(decl_path.clone())?
+    require(plan.result == .change_required && plan.changes.len() == 3 &&
+        plan.changes[0].kind == "group" && plan.changes[0].action == .create &&
+        plan.changes[0].gid is .None &&
+        plan.changes[1].kind == "group" && plan.changes[1].gid == .Some(gid1) &&
+        plan.changes[2].kind == "user" && plan.changes[2].action == .create &&
+        plan.changes[2].uid == .Some(uid1) &&
+        plan.changes[2].add_groups == [g2.clone()] &&
+        plan.changes[2].create_home == .Some(true) &&
+        plan.changes[2].provided == "group", "fresh account plan")?
+    let applied = account_lab_apply(decl_path.clone(), account_lab_key(plan)?)?
+    require(applied.result == .applied, "fresh account apply")?
+    let g1_obs = account_lab_observe_group(g1.clone(), .None)?
+    require(g1_obs.exists && g1_obs.gid > 0, "primary group missing")?
+    let g2_obs = account_lab_observe_group(g2.clone(), .Some(gid1))?
+    require(g2_obs.exists && g2_obs.gid == gid1, "explicit gid missing")?
+    let user = account_lab_observe_user(u1.clone(), .Some(uid1), g1.clone(),
+        [g2.clone()], h1.clone(), true)?
+    require(user.exists && user.uid == uid1 && user.gid == g1_obs.gid &&
+        user.home == h1 && user.shell == "/bin/bash" && user.comment == "lab user" &&
+        user.primary_group == g1 && user.password == .locked &&
+        user.groups.len() == 1 && user.groups[0].member, "fresh account state")?
+    let (kind, home_uid, home_gid, home_mode) = account_lab_home(h1.clone())?
+    require(kind == .directory && home_uid == uid1 && home_gid == g1_obs.gid &&
+        home_mode == 493u64, "fresh home state")?
+    let current = account_lab_plan(decl_path.clone())?
+    require(current.result == .current && current.changes[0].action == .none &&
+        current.changes[1].action == .none && current.changes[2].action == .none &&
+        current.changes[0].gid == .Some(g1_obs.gid), "correct account plan")?
+    let current_apply = account_lab_apply(decl_path.clone(), account_lab_fingerprint(current)?)?
+    require(current_apply.result == .current, "correct account apply")?
+
+    // Extra groups the user already has are left alone, and missing groups and home finish.
+    let g3_decl = account_lab_write(base, "g3", [account_test_group(g3.clone())])?
+    let g3_plan = account_lab_plan(g3_decl.clone())?
+    require(account_lab_apply(g3_decl, account_lab_key(g3_plan)?)?.result == .applied,
+        "extra group create")?
+    require(account_lab_tool("/usr/sbin/usermod",
+        ["-aG", g3.clone(), "--", u1.clone()])?, "extra group membership")?
+    let still_current = account_lab_plan(decl_path.clone())?
+    require(still_current.result == .current, "extra group left alone")?
+    require(account_lab_tool("/usr/sbin/usermod",
+        ["-G", g3.clone(), "--", u1.clone()])?, "remove declared group")?
+    std.sys.Fs.remove_tree(h1.clone())?
+    let changed = account_lab_plan(decl_path.clone())?
+    require(changed.result == .change_required && changed.changes[2].action == .correct &&
+        changed.changes[2].add_groups == [g2.clone()] &&
+        changed.changes[2].create_home == .Some(true), "changed account plan")?
+    let changed_apply = account_lab_apply(decl_path.clone(), account_lab_key(changed)?)?
+    require(changed_apply.result == .applied, "changed account apply")?
+    let after = account_lab_observe_user(u1.clone(), .Some(uid1), g1.clone(),
+        [g2.clone()], h1.clone(), true)?
+    require(after.groups[0].member && after.member_groups.contains(g2.clone()) &&
+        after.member_groups.contains(g3.clone()), "changed account groups")?
+    let (kind2, home_uid2, home_gid2, _) = account_lab_home(h1.clone())?
+    require(kind2 == .directory && home_uid2 == uid1 && home_gid2 == g1_obs.gid,
+        "changed account home")?
+
+    // Review rows change nothing.
+    let review_before = account_lab_plan(decl_path.clone())?
+    require(review_before.result == .current, "review baseline")?
+    let wrong_shell = account_lab_write(base, "wrong-shell", [
+        account_test_user(u1.clone(), g1.clone(), h1.clone(), "/bin/sh",
+            .Some(uid1), [g2.clone()], .Some("lab user"))
+    ])?
+    let shell_reply = account_lab_plan(wrong_shell)?
+    require(shell_reply.result == .review && shell_reply.fingerprint == "" &&
+        shell_reply.reason.contains(u1) && shell_reply.reason.contains("shell"),
+        "wrong shell review")?
+    let taken_uid = account_lab_write(base, "taken-uid", [
+        account_test_user(u2.clone(), g1.clone(), "$home_parent/$u2", "/bin/bash",
+            .Some(uid1), [], .None, false, .Some(false))
+    ])?
+    let taken_reply = account_lab_plan(taken_uid)?
+    require(taken_reply.result == .review && taken_reply.reason.contains("already belongs") &&
+        taken_reply.reason.contains(u1), "taken uid review")?
+    let taken_gid = account_lab_write(base, "taken-gid", [
+        account_test_group("srl${token}g4".clone(), .Some(gid1))
+    ])?
+    let gid_reply = account_lab_plan(taken_gid)?
+    require(gid_reply.result == .review && gid_reply.reason.contains("already belongs") &&
+        gid_reply.reason.contains(g2), "taken gid review")?
+    let wrong_gid = account_lab_write(base, "wrong-gid", [
+        account_test_group(g1.clone(), .Some(9999))
+    ])?
+    let wrong_gid_reply = account_lab_plan(wrong_gid)?
+    require(wrong_gid_reply.result == .review && wrong_gid_reply.reason.contains(g1) &&
+        wrong_gid_reply.reason.contains("9999"), "wrong group gid review")?
+    let foreign_home = "$home_parent/foreign-$token"
+    std.sys.Fs.create_dir_mode(foreign_home.clone(), 493u32)?
+    require(account_lab_tool("/usr/bin/chown",
+        ["--", "1000:1000", foreign_home.clone()])?, "foreign home owner")?
+    let home_reply = account_lab_plan(account_lab_write(base, "foreign-home", [
+        account_test_user(u3.clone(), g1.clone(), foreign_home.clone(), "/bin/bash",
+            .Some(42_423u64), [], .None, false, .Some(true))
+    ])?)?
+    require(home_reply.result == .review && home_reply.reason.contains(u3) &&
+        home_reply.reason.contains("another owner"), "foreign home review")?
+    let taken_home_reply = account_lab_plan(account_lab_write(base, "taken-home", [
+        account_test_user(u3.clone(), g1.clone(), h1.clone(), "/bin/bash",
+            .Some(42_423u64), [], .None, false, .Some(true))
+    ])?)?
+    require(taken_home_reply.result == .review &&
+        taken_home_reply.reason.contains("another owner"), "taken home review")?
+
+    // System account: system picks ids, no home folder, nologin shell, locked password.
+    let gs = "srl${token}gs"
+    let us = "srl${token}us"
+    let system_decl = account_lab_write(base, "system", [
+        account_test_group(gs.clone(), .None, true),
+        account_test_user(us.clone(), gs.clone(), "/nonexistent", "/usr/sbin/nologin",
+            .None, [], .None, true, .Some(false))
+    ])?
+    let system_preview = account_lab_preview(system_decl.clone())?
+    require(system_preview.contains("$gs: create\n  gid: (system picks)\n") &&
+        system_preview.contains("$us: create\n  uid: (system picks)\n") &&
+        !system_preview.contains("create home:"), "system account preview")?
+    let system_plan = account_lab_plan(system_decl.clone())?
+    require(system_plan.result == .change_required &&
+        system_plan.changes[0].gid is .None && system_plan.changes[1].uid is .None &&
+        system_plan.changes[1].create_home is .None, "system account plan")?
+    let nonexistent_before = std.sys.Fs.exists("/nonexistent")?
+    let system_applied = account_lab_apply(system_decl.clone(), account_lab_key(system_plan)?)?
+    require(system_applied.result == .applied, "system account apply")?
+    let system_user = account_lab_observe_user(us.clone(), .None, gs.clone(), [],
+        "/nonexistent", false)?
+    require(system_user.exists && system_user.uid > 0 && system_user.uid < 1000 &&
+        system_user.gid > 0 && system_user.home == "/nonexistent" &&
+        system_user.shell == "/usr/sbin/nologin" && system_user.password == .locked &&
+        std.sys.Fs.exists("/nonexistent")? == nonexistent_before,
+        "system account state")?
+
+    // undo_after refuses account changes before writing anything.
+    let undo_group = "srl${token}gu"
+    let undo_path = account_lab_write(base, "undo", [
+        account_test_group(undo_group.clone())
+    ])?
+    let undo_text = std.sys.Fs.read_text(undo_path.clone())?
+    let timed = undo_text.replace("\"version\":2,", "\"version\":2,\"undo_after\":30,")
+    let timed_path = "$base/decl/undo-timed.json"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(timed_path.clone()),
+        .ReadWriteCreateTrunc, 384)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(timed).view_of())?
+    std.sys.set_file_mode(fd, 384)?
+    let timed_plan = account_lab_plan(timed_path.clone())?
+    let timed_applied = account_lab_apply(timed_path, account_lab_key(timed_plan)?)?
+    require(timed_applied.result == .review && timed_applied.reason.contains(undo_group) &&
+        timed_applied.reason.contains("cannot be undone") &&
+        !account_lab_observe_group(undo_group.clone(), .None)?.exists &&
+        !std.sys.Fs.exists(system_undo_record_path())?, "account undo review")?
+
+    // A kill after useradd leaves the account without groups or home; the next plan finishes it.
+    let uk = "srl${token}uk"
+    let hk = "$home_parent/$uk"
+    let kill_decl = account_lab_write(base, "kill-useradd", [
+        account_test_user(uk.clone(), g1.clone(), hk.clone(), "/bin/bash",
+            .Some(42_424u64), [g2.clone()], .None, false, .Some(true))
+    ])?
+    let kill_plan = account_lab_plan(kill_decl.clone())?
+    let kill_key = account_lab_key(kill_plan)?
+    let cut = account_lab_run(account_lab_sibling("system-cut")?,
+        ["1", kill_decl.clone(), "--plan", kill_key], ["SETRIGHT_SYSTEM_LAB=1"], 30_000_000_000)?
+    require(cut.spawn is .None && !cut.timed_out && !cut.truncated &&
+        cut.status == .Signal(9) && cut.stdout.is_empty(), "kill after useradd")?
+    let partial = account_lab_observe_user(uk.clone(), .Some(42_424u64), g1.clone(),
+        [g2.clone()], hk.clone(), true)?
+    require(partial.exists && partial.password == .locked &&
+        !partial.groups[0].member && partial.home_state.kind == .missing,
+        "killed account state")?
+    let finish = account_lab_plan(kill_decl.clone())?
+    require(finish.result == .change_required && finish.changes[0].action == .correct &&
+        finish.changes[0].add_groups == [g2.clone()] &&
+        finish.changes[0].create_home == .Some(true), "finish killed account plan")?
+    let finished = account_lab_apply(kill_decl.clone(), account_lab_key(finish)?)?
+    require(finished.result == .applied, "finish killed account apply")?
+    let done = account_lab_observe_user(uk.clone(), .Some(42_424u64), g1.clone(),
+        [g2.clone()], hk.clone(), true)?
+    require(done.groups[0].member && done.home_state.kind == .directory,
+        "finished killed account")?
+
+    // A kill after groups before home also finishes on the next plan.
+    let uk2 = "srl${token}um"
+    let hk2 = "$home_parent/$uk2"
+    let kill2_decl = account_lab_write(base, "kill-usermod", [
+        account_test_user(uk2.clone(), g1.clone(), hk2.clone(), "/bin/bash",
+            .Some(42_425u64), [g2.clone()], .None, false, .Some(true))
+    ])?
+    let kill2_plan = account_lab_plan(kill2_decl.clone())?
+    let kill2_key = account_lab_key(kill2_plan)?
+    let cut2 = account_lab_run(account_lab_sibling("system-cut")?,
+        ["2", kill2_decl.clone(), "--plan", kill2_key], ["SETRIGHT_SYSTEM_LAB=1"], 30_000_000_000)?
+    require(cut2.spawn is .None && !cut2.timed_out && !cut2.truncated &&
+        cut2.status == .Signal(9) && cut2.stdout.is_empty(), "kill after usermod")?
+    let partial2 = account_lab_observe_user(uk2.clone(), .Some(42_425u64), g1.clone(),
+        [g2.clone()], hk2.clone(), true)?
+    require(partial2.exists && partial2.groups[0].member &&
+        partial2.home_state.kind == .missing, "killed after groups state")?
+    let finish2 = account_lab_plan(kill2_decl.clone())?
+    require(finish2.result == .change_required && finish2.changes[0].action == .correct &&
+        finish2.changes[0].add_groups.is_empty() &&
+        finish2.changes[0].create_home == .Some(true), "finish home plan")?
+    require(account_lab_apply(kill2_decl.clone(), account_lab_key(finish2)?)?.result == .applied,
+        "finish home apply")?
+
+    // A kill after groupadd leaves the group and the next plan creates the user.
+    let gk = "srl${token}gk"
+    let uk3 = "srl${token}uk3"
+    let hk3 = "$home_parent/$uk3"
+    let kill_group_decl = account_lab_write(base, "kill-group", [
+        account_test_group(gk.clone()),
+        account_test_user(uk3.clone(), gk.clone(), hk3.clone(), "/bin/bash",
+            .Some(42_427u64), [], .None, false, .Some(true))
+    ])?
+    let kill_group_plan = account_lab_plan(kill_group_decl.clone())?
+    let kill_group_key = account_lab_key(kill_group_plan)?
+    let cut_group = account_lab_run(account_lab_sibling("system-cut")?,
+        ["1", kill_group_decl.clone(), "--plan", kill_group_key],
+        ["SETRIGHT_SYSTEM_LAB=1"], 30_000_000_000)?
+    require(cut_group.spawn is .None && !cut_group.timed_out && !cut_group.truncated &&
+        cut_group.status == .Signal(9) && cut_group.stdout.is_empty(),
+        "kill after groupadd")?
+    require(account_lab_observe_group(gk.clone(), .None)?.exists &&
+        !account_lab_observe_user(uk3.clone(), .Some(42_427u64), gk.clone(), [],
+            hk3.clone(), true)?.exists, "killed after group state")?
+    let group_remaining = account_lab_plan(kill_group_decl.clone())?
+    require(group_remaining.result == .change_required &&
+        group_remaining.changes[0].action == .none &&
+        group_remaining.changes[1].action == .create, "finish after group plan")?
+    require(account_lab_apply(kill_group_decl.clone(),
+        account_lab_key(group_remaining)?)?.result == .applied, "finish after group apply")?
+    require(account_lab_observe_user(uk3.clone(), .Some(42_427u64), gk.clone(), [],
+        hk3.clone(), true)?.home_state.kind == .directory, "finished after group")?
+
+    // A kill after creating the home folder leaves a current account.
+    let uk4 = "srl${token}uk4"
+    let hk4 = "$home_parent/$uk4"
+    let kill_home_decl = account_lab_write(base, "kill-home", [
+        account_test_user(uk4.clone(), g1.clone(), hk4.clone(), "/bin/bash",
+            .Some(42_428u64), [g2.clone()], .None, false, .Some(true))
+    ])?
+    let kill_home_plan = account_lab_plan(kill_home_decl.clone())?
+    let kill_home_key = account_lab_key(kill_home_plan)?
+    let cut_home = account_lab_run(account_lab_sibling("system-cut")?,
+        ["3", kill_home_decl.clone(), "--plan", kill_home_key],
+        ["SETRIGHT_SYSTEM_LAB=1"], 30_000_000_000)?
+    require(cut_home.spawn is .None && !cut_home.timed_out && !cut_home.truncated &&
+        cut_home.status == .Signal(9) && cut_home.stdout.is_empty(),
+        "kill after home")?
+    let home_done = account_lab_plan(kill_home_decl.clone())?
+    require(home_done.result == .current, "killed after home current")?
+    let home_user = account_lab_observe_user(uk4.clone(), .Some(42_428u64), g1.clone(),
+        [g2.clone()], hk4.clone(), true)?
+    require(home_user.exists && home_user.groups[0].member &&
+        home_user.home_state.kind == .directory, "killed after home state")?
+
+    // A later step in the same run reads the new account and home owner.
+    let gv = "srl${token}gv"
+    let uv = "srl${token}uv"
+    let hv = "$home_parent/$uv"
+    let later_decl = account_lab_write(base, "later", [
+        account_test_group(gv.clone()),
+        account_test_user(uv.clone(), gv.clone(), hv.clone(), "/bin/bash",
+            .Some(42_426u64), [], .None, false, .Some(true)),
+        .check { name: "home-owner", run: ["/usr/bin/stat", "-c", "%U:%G", hv.clone()],
+            equals: .Some("$uv:$gv") }
+    ])?
+    let later_plan = account_lab_plan(later_decl.clone())?
+    require(later_plan.result == .change_required && later_plan.changes.len() == 3 &&
+        later_plan.changes[2].action == .pending, "later step pending plan")?
+    let later_applied = account_lab_apply(later_decl.clone(), account_lab_key(later_plan)?)?
+    require(later_applied.result == .applied, "later step apply")?
+    require(account_lab_plan(later_decl)?.result == .current, "later step current")?
+
+    account_lab_cleanup([u1, u2, u3, us, uk, uk2, uk3, uk4, uv], [g1, g2, g3, gs, undo_group, gk, gv])?
+}
+
+pub fn system_accounts_lab.main()
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        require(std.os.linux() && std.os.current_euid() == .Some(0),
+            "account lab requires root on Linux")?
+        require(std.sys.Fs.lstat("/root")?.kind == .Dir, "missing /root")?
+        let token = std.enc.hex_str(std.sys.Random.bytes(4)?)
+        require(token.len() == 8, "missing lab identity")?
+        let base = "/root/setright-account-lab-$token"
+        require(!std.sys.Fs.exists(base.clone())?, "account lab base exists")?
+        std.sys.Fs.create_dir_mode(base.clone(), 448u32)?
+        std.sys.Fs.create_dir_mode("$base/decl", 448u32)?
+        std.sys.Stdio.eprintln("account lab evidence on failure: $base")
+        account_lab_fresh(base.clone(), token.clone()) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+            _ => ?
+        }
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.write_out("account lab: groups, users, home ownership, reviews, undo, kills and later reads verified\n")?
+    }
+}

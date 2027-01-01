@@ -2,7 +2,7 @@
 
 The `system` binary previews, plans and applies guarded changes to root-owned
 files, system directories, live kernel settings, Debian or Ubuntu packages,
-systemd units, checks and programs. A trusted operator installs it and runs it
+systemd units, local accounts and groups, checks and programs. A trusted operator installs it and runs it
 as root on Linux; there is no daemon. The declaration is one JSON document:
 
 ```json
@@ -14,6 +14,8 @@ as root on Linux; there is no daemon. The declaration is one JSON document:
  {"kind":"link","path":"/etc/a","to":"/usr/share/a","replaces":["/usr/share/b"]},
  {"kind":"setting","name":"net.ipv4.tcp_congestion_control","value":"bbr","replaces":["cubic"]},
  {"kind":"packages","names":["restic","sqlite3"]},
+ {"kind":"group","name":"deploy","gid":1500},
+ {"kind":"user","name":"deploy","uid":1500,"group":"deploy","groups":["docker"],"home":"/home/deploy","shell":"/bin/bash"},
  {"kind":"unit","name":"example.service","idle":true},
  {"kind":"unit","name":"example.timer","enabled":true,"active":true},
  {"kind":"unit","name":"old.timer","enabled":false,"active":false},
@@ -96,6 +98,32 @@ architectures do not satisfy it. Every named package must end up installed;
 any installed version is accepted, and this kind never upgrades, downgrades or
 removes a package.
 
+A `group` step creates a local group when missing. `name` is 1-32 lowercase
+letters, digits, `_` or `-`, starting with a letter or `_`. `gid` is optional
+and 1 to 4294967294; without it the plan says the system picks the gid.
+`system` selects the system group range when the group is created. An existing
+group with another gid stops for `review`.
+
+A `user` step creates a local user when missing and adds missing groups to an
+existing one. `name` and `group` follow the group name rules; `group` is the
+main group. `uid` is optional and 1 to 4294967294; without it the plan says
+the system picks the uid. `groups` is an optional list of at most 32 unique
+extra group names and must not name the main group. `home` is an absolute
+canonical path, `shell` an absolute canonical path, `comment` optional
+printable ASCII without `:`, `system` selects the system account range on
+creation, and `create_home` defaults to `true`; `false` leaves the home folder
+uncreated. Setright never deletes an account or its files and never changes a
+password; new accounts are created locked. It handles local accounts only: a
+name or id that getent finds outside the local files stops for `review`.
+Existing extra groups an existing user has are left alone. A group created by
+an earlier `group` step or by an earlier `packages` step may satisfy a later
+`user` step; the plan names it as provided. If `create_home` is true and the
+home folder already exists with another owner, is not a directory, or its
+parent is missing or unsafe, the step stops for `review`. Another uid, home,
+shell, comment or main group stops for `review`, and so does a name or id that
+already belongs to someone else. With `undo_after`, an account change stops
+for `review` before any change.
+
 A `check` step runs one declared command to read state and changes nothing.
 `name` is 1-128 bytes, unique across targets, with no control characters.
 `run` has 1-64 entries: an absolute canonical program path and arguments of
@@ -156,7 +184,10 @@ a reason. A check reason names the exit code or signal, `equals`, or the
 `locale: run` followed by the check lines, or `locale: pending` followed by
 `changes can't be shown yet` and `script runs after those steps if its check
 asks`, or `locale: review` with a reason. A program reason names the failed
-script check without apply output.
+script check without apply output. A `group` step shows target, action and gid,
+or `(system picks)`. A `user` step shows target, action, uid or
+`(system picks)`, main group, added groups, shell, home, comment when given,
+and `create home: PATH` when it will create a missing home folder.
 
 `plan` prints one JSON line with every change in step order and a fingerprint:
 
@@ -167,7 +198,9 @@ script check without apply output.
 Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
 `incomplete` and `invalid_input`. `changes` has one record per declared step in
 order, with `kind` (`directory`, `file`, `line`, `absent`, `link`, `setting`,
-`packages`, `unit`, `check` or `program`), `target` and `action`. File actions
+`packages`, `group`, `user`, `unit`, `check` or `program`), `target` and
+`action`. Group actions are `none`, `create` or `review`; user actions are
+`none`, `create`, `correct` or `review`. File actions
 are `none`, `create`, `replace`, `correct` or `review`; directory actions are
 `none`, `create`, `correct` or `review`; line actions are `none`, `replace` or
 `review`; absent actions are `none`, `remove` or `review`; link actions are
@@ -182,7 +215,10 @@ reports one, `origin`; it lists the installed packages for `none` and the
 complete simulated install set, dependencies included, for `install`. Unit
 records also include `"reload":true` when the step reloads before its action
 and `"provided":"packages"` when a missing unit relies on an earlier `packages`
-step; they are omitted otherwise. File and line
+step; they are omitted otherwise. Group records include `gid` when known. User
+records include `uid` when known, `group`, `add_groups`, `home`, `shell`,
+`comment` when given, `create_home` when true and `provided` when an added
+group relies on an earlier step. File and line
 records include `old_mode`, `new_mode`, `old_owner`, `new_owner`,
 `removed_lines`, `added_lines`, `removed_no_newline`, `added_no_newline`,
 `pending_path` and `pending_removal`. File and line changes always include
@@ -632,12 +668,25 @@ version and architecture and no unfinished work; otherwise it returns
 reason, including the first `E: ` line from the apt output tail when present,
 bounded to 160 bytes. Setright does not repair dpkg.
 
+Account steps read `/etc/passwd`, `/etc/group` and `/etc/shadow` and ask
+`getent` only about names and ids missing locally. Shadow observation records
+only whether a password is missing, locked or set, never the hash. Apply
+re-observes under the lock, runs the distribution's `groupadd`, `useradd` and
+`usermod -aG` with fixed arguments and a fixed environment, never through a
+shell, and reads the result back. A new user is created without a home folder,
+then its missing groups are added with `usermod -aG`, then its home folder is
+created owned by the user and main group with mode 0755 and verified. A kill
+after `useradd` leaves the account matching its declared fields; the next plan
+finishes its missing groups or home folder. A home folder that survives with
+another owner stops for `review` with its path and owner. A later step in the
+same run observes the new account.
+
 ## Timed undo
 
 With `undo_after`, `apply` arms a deadline before its first change. Under the
 writer lock it builds an undo record from the approved observations; if any
 change cannot be undone it stops with `review`, names the target and changes
-nothing. It then installs `/etc/systemd/system/setright-undo.timer` and
+nothing. Account changes cannot be undone in this version. It then installs `/etc/systemd/system/setright-undo.timer` and
 `setright-undo.service`, enables the timer, starts it and checks that systemd
 reports it active, and writes `/var/lib/setright/undo.json` durably in a
 root-owned `0700` directory as a root-owned `0600` file. Only then does it run
