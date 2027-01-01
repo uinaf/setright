@@ -22,7 +22,12 @@ enum SystemStep {
     absent { path: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
     link { path: str, to: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
     setting { name: str, value: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
-    unit { name: str, enabled: bool, active: bool }
+    unit {
+        name: str,
+        @std.Json(omit_empty) enabled: Option<bool> = .None,
+        @std.Json(omit_empty) active: Option<bool> = .None,
+        @std.Json(omit_empty) restart_on: Vec<str> = []
+    }
 }
 
 @derive(std.Json)
@@ -32,7 +37,7 @@ struct SystemVersion { version: u64 }
 enum SystemResult { current, change_required, applied, stale_plan, review, incomplete, invalid_input }
 
 @derive(Copy, Eq, std.Json)
-enum SystemAction { none, create, replace, correct, remove, set, enable, start, enable_and_start, review }
+enum SystemAction { none, create, replace, correct, remove, set, enable, start, enable_and_start, reload, restart, enable_and_restart, review }
 
 @derive(Copy, Eq, std.Json)
 enum EntryKind { missing, regular, directory, symlink, other }
@@ -80,7 +85,8 @@ struct SystemObservation {
     text: Option<str> = .None,
     pending: SystemEntry = SystemEntry {},
     pending_text: Option<str> = .None,
-    unit: Option<UnitState> = .None
+    unit: Option<UnitState> = .None,
+    @std.Json(omit_empty) watched: Vec<UnitWatch> = []
 }
 
 @derive(Eq, std.Json)
@@ -96,6 +102,7 @@ struct SystemChange {
     kind: str,
     target: str,
     action: SystemAction = .none,
+    @std.Json(omit_empty) reload: Option<bool> = .None,
     @std.Json(omit_empty) old_mode: str = "",
     @std.Json(omit_empty) new_mode: str = "",
     @std.Json(omit_empty) old_owner: str = "",
@@ -221,18 +228,19 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
         .absent { path, replaces } => system_absent_valid(path, replaces)?,
         .link { path, to, replaces } => system_link_valid(path, to, replaces)?,
         .setting { name, value, replaces } => system_setting_valid(name, value, replaces)?,
-        .unit { name, enabled, active } => system_unit_valid(name, enabled, active)?
+        .unit { name, enabled, active, restart_on } => system_unit_valid(name, enabled, active, restart_on)?
     }
 }
 
-fn system_step_decide(step: SystemStep, observed: SystemObservation) -> SystemChange {
+fn system_step_decide(step: SystemStep, observed: SystemObservation,
+    prior: Vec<SystemChange> = []) -> SystemChange {
     match step {
         .file { path, text, mode, replaces } => system_file_decide(path, text, mode, replaces, observed),
         .line { path, key, line, replaces } => system_line_decide(path, key, line, replaces, observed),
         .absent { path, replaces } => system_absent_decide(path, replaces, observed),
         .link { path, to, replaces } => system_link_decide(path, to, replaces, observed),
         .setting { name, value, replaces } => system_setting_decide(name, value, replaces, observed),
-        .unit { name, enabled, active } => system_unit_decide(name, enabled, active, observed)
+        .unit { name, enabled, active, .. } => system_unit_decide(name, enabled, active, observed, prior)
     }
 }
 
@@ -276,6 +284,7 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
             fail SystemInvalid { reason: "pending path collides with a target: $path" }
         }
     }
+    system_units_check(decl.steps)?
     move decl
 }
 
@@ -333,6 +342,9 @@ fn system_action_name(action: SystemAction) -> str {
         .enable => "enable",
         .start => "start",
         .enable_and_start => "enable_and_start",
+        .reload => "reload",
+        .restart => "restart",
+        .enable_and_restart => "enable_and_restart",
         .review => "review"
     }
 }
@@ -398,7 +410,9 @@ fn system_preview_text(reply: SystemReply) -> str {
                 if change.new.len() > 0 { out.push("  + ${system_escape(change.new)}\n") }
             }
         } else {
-            out.push("${system_escape(change.target)}: ${system_action_name(change.action)}")
+            out.push("${system_escape(change.target)}: ")
+            if change.reload == .Some(true) { out.push("reload, ") }
+            out.push(system_action_name(change.action))
             if change.action == .review {
                 out.push(": ${system_escape(change.reason)}")
             }
@@ -413,7 +427,7 @@ fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observations: Vec<S
     let review_reason = ""
     let pending = false
     for i in 0u64..decl.steps.len() {
-        let change = system_step_decide(decl.steps[i], observations[i])
+        let change = system_step_decide(decl.steps[i], observations[i], changes)
         if change.action == .review {
             if review_reason.len() > 0 { review_reason.push("; ") }
             if change.kind == "unit" {
@@ -1833,5 +1847,5 @@ priv fn system_test_setting(name: str, value: str, replaces: Vec<str> = []) -> S
 }
 
 priv fn system_test_unit(name: str, enabled: bool, active: bool) -> SystemStep {
-    .unit { name: name.clone(), enabled, active }
+    .unit { name: name.clone(), enabled: .Some(enabled), active: .Some(active) }
 }
