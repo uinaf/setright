@@ -5,12 +5,12 @@ namespace lab
 
 fn system_help_text() -> str {
     let out = "usage: system preview FILE | system plan FILE | system apply FILE --plan FINGERPRINT\n"
-    out.push("Declaration: {\"version\":1,\"files\":[{\"path\":\"/etc/example.d/10-example\",\"text\":\"one\\n\",\"mode\":\"0644\",\"replaces\":[\"sha256\"]}],\"links\":[{\"path\":\"/etc/example\",\"to\":\"/usr/share/example/a\"}],\"units\":[]}\n")
-    out.push("1-8 files, 0-8 links, 0-8 units. Owner is root:root. Modes are four-digit octal without setuid, setgid, sticky or group/other write.\n")
+    out.push("Declaration: {\"version\":1,\"files\":[{\"path\":\"/etc/example.d/10-example\",\"text\":\"one\\n\",\"mode\":\"0644\",\"replaces\":[\"sha256\"]}],\"links\":[{\"path\":\"/etc/example\",\"to\":\"/usr/share/example/a\"}],\"settings\":[{\"name\":\"net.ipv4.tcp_congestion_control\",\"value\":\"bbr\",\"replaces\":[\"cubic\"]}],\"units\":[]}\n")
+    out.push("1-8 files, 0-8 links, 0-8 settings, 0-8 units. Owner is root:root. Modes are four-digit octal without setuid, setgid, sticky or group/other write.\n")
     out.push("File text is at most 64 KiB. Parents must be root-owned directories, not symlinks, not writable by group or others.\n")
     out.push("Pending files are hidden .NAME.setright-pending siblings. review stops the whole plan before any write.\n")
     out.push("plan prints one JSON reply with changes and a fingerprint. apply loads the declaration once under /run/setright-system.lock, rechecks boot and disk, and refuses stale approvals.\n")
-    out.push("Links are absolute canonical destinations; apply files, then links, then units. Version 1 never daemon-reloads or restarts.\n")
+    out.push("Links are absolute canonical destinations; settings are live kernel values under /proc/sys. Apply files, links, settings, then units. Version 1 never daemon-reloads or restarts.\n")
     out.push("Result values: current, change_required, applied, stale_plan, review, incomplete, invalid_input.\n")
     move out
 }
@@ -52,7 +52,7 @@ fn system_plan_now(file: str) -> SystemReply
     }
     let loaded = system_load_declaration(file)
     let raw = ""
-    let declaration = SystemDeclaration { version: 1, files: [], links: [], units: [] }
+    let declaration = SystemDeclaration { version: 1, files: [], links: [], settings: [], units: [] }
     match loaded {
         .Invalid { reason } => return SystemReply { result: .invalid_input, reason: move reason },
         .Ok { raw: loaded_raw, declaration: loaded_decl } => {
@@ -69,7 +69,7 @@ fn system_plan_now(file: str) -> SystemReply
 fn system_result(result: SystemResult, reason: str, planned: SystemReply) -> SystemReply {
     SystemReply {
         result: result, changes: planned.changes.clone(), links: planned.links.clone(),
-        units: planned.units.clone(), reason: reason.clone()
+        settings: planned.settings.clone(), units: planned.units.clone(), reason: reason.clone()
     }
 }
 
@@ -79,6 +79,27 @@ fn system_stop(applied: bool, early: SystemResult, reason: str, planned: SystemR
 
 fn system_incomplete(reason: str, planned: SystemReply) -> SystemReply {
     system_result(.incomplete, reason, planned)
+}
+
+fn system_changed_stop(applied: bool, target: str, action: SystemAction, reason: str,
+    stale: str, planned: SystemReply) -> SystemReply {
+    if action == .review {
+        return system_stop(applied, .review, reason, planned)
+    }
+    system_stop(applied, .stale_plan, "$target: $stale", planned)
+}
+
+fn system_publish_result(mut applied: bool, outcome: SystemPublishOutcome,
+    planned: SystemReply) -> Option<SystemReply> {
+    match outcome {
+        .Applied => {
+            applied = true
+            .None
+        },
+        .Stale { reason } => .Some(system_stop(applied, .stale_plan, reason, planned)),
+        .Review { reason } => .Some(system_stop(applied, .review, reason, planned)),
+        .Incomplete { reason } => .Some(system_incomplete(reason, planned))
+    }
 }
 
 fn system_apply_planned(declaration: SystemDeclaration, planned: SystemReply,
@@ -103,10 +124,8 @@ fn system_apply_planned(declaration: SystemDeclaration, planned: SystemReply,
         }
         if fresh_obs != observation.files[i] {
             let fresh_change = system_decide_file(declaration.files[i], fresh_obs)
-            let early: SystemResult = if fresh_change.action == .review { .review } else { .stale_plan }
-            let reason = if fresh_change.action == .review { fresh_change.reason.clone() }
-                else { "${change.target}: target changed before its change" }
-            return system_stop(applied_any, early, reason, planned)
+            return system_changed_stop(applied_any, change.target.clone(), fresh_change.action,
+                fresh_change.reason.clone(), "target changed before its change", planned)
         }
         if change.action != .none || change.pending_removal {
             let publish_step = system_publish_step(declaration.files[i], change, fresh_obs)
@@ -115,13 +134,9 @@ fn system_apply_planned(declaration: SystemDeclaration, planned: SystemReply,
                 .Failed { reason } => return system_stop(applied_any, .incomplete,
                     "${change.target}: $reason", planned)
             }
-            match outcome {
-                .Applied => applied_any = true,
-                .Stale { reason } => return system_stop(applied_any, .stale_plan,
-                    reason, planned),
-                .Review { reason } => return system_stop(applied_any, .review,
-                    reason, planned),
-                .Incomplete { reason } => return system_incomplete(reason, planned)
+            match system_publish_result(mut applied_any, outcome, planned) {
+                .Some(reply) => return reply,
+                .None => {}
             }
             let after_step = system_observe_path_step(declaration.files[i].path)
             let after_obs = match after_step {
@@ -146,10 +161,8 @@ fn system_apply_planned(declaration: SystemDeclaration, planned: SystemReply,
         }
         if fresh_obs != observation.links[i] {
             let fresh_change = system_link_change(declaration.links[i], fresh_obs)
-            let early: SystemResult = if fresh_change.action == .review { .review } else { .stale_plan }
-            let reason = if fresh_change.action == .review { fresh_change.reason.clone() }
-                else { "${change.target}: target changed before its change" }
-            return system_stop(applied_any, early, reason, planned)
+            return system_changed_stop(applied_any, change.target.clone(), fresh_change.action,
+                fresh_change.reason.clone(), "target changed before its change", planned)
         }
         if change.action != .none || fresh_obs.pending_entry.kind != .missing {
             let publish_step = system_publish_link_step(declaration.links[i], change, fresh_obs)
@@ -158,11 +171,9 @@ fn system_apply_planned(declaration: SystemDeclaration, planned: SystemReply,
                 .Failed { reason } => return system_stop(applied_any, .incomplete,
                     "${change.target}: $reason", planned)
             }
-            match outcome {
-                .Applied => applied_any = true,
-                .Stale { reason } => return system_stop(applied_any, .stale_plan, reason, planned),
-                .Review { reason } => return system_stop(applied_any, .review, reason, planned),
-                .Incomplete { reason } => return system_incomplete(reason, planned)
+            match system_publish_result(mut applied_any, outcome, planned) {
+                .Some(reply) => return reply,
+                .None => {}
             }
             let after_step = system_observe_path_step(declaration.links[i].path)
             let after_obs = match after_step {
@@ -175,6 +186,29 @@ fn system_apply_planned(declaration: SystemDeclaration, planned: SystemReply,
                 return system_incomplete("${change.target}: verification failed", planned)
             }
             SystemChangeHook.completed()
+        }
+    }
+    for i in 0u64..declaration.settings.len() {
+        let decl = declaration.settings[i]
+        let change = planned.settings[i].clone()
+        let fresh = match system_observe_setting_step(decl) {
+            .Observed { observation } => observation,
+            .Failed { reason } => return system_stop(applied_any, .review,
+                "${change.name}: $reason", planned)
+        }
+        if fresh != observation.settings[i] {
+            let fresh_change = system_setting_change(decl, fresh)
+            return system_changed_stop(applied_any, change.name.clone(), fresh_change.action,
+                fresh_change.reason.clone(), "setting changed before its change", planned)
+        }
+        if change.action == .set {
+            let outcome = system_apply_setting(decl, fresh)
+            match system_publish_result(mut applied_any, outcome, planned) {
+                .Some(reply) => return reply,
+                .None => {
+                    SystemChangeHook.completed()
+                }
+            }
         }
     }
     for i in 0u64..declaration.units.len() {
