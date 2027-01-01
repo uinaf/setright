@@ -216,8 +216,8 @@ A unit owns its reload only when the same declaration has an earlier step
 targeting `/etc/systemd/system/NAME` or `/etc/systemd/system/NAME.d/*.conf`.
 Only then may a needed reload be planned instead of reviewed; removing such a
 drop-in with `absent` also plans a reload. A missing unit is planned only when
-an earlier step targets `/etc/systemd/system/NAME` itself; a drop-in alone stays
-`review`. The plan is made from one observation, before the
+an earlier step provides `/etc/systemd/system/NAME` itself; a drop-in alone, or
+an `absent` step for that file, stays `review`. The plan is made from one observation, before the
 earlier file exists: when an earlier step will create or change the unit's
 file, the plan says `reload` before the enable, start or restart that will
 follow. Reloading a changed unit file only reloads its definition: a running
@@ -309,10 +309,10 @@ throughout; it does not re-read the declaration during or after publication.
 It observes every step, refuses a mismatched fingerprint as `stale_plan` before
 its first write, and re-observes each step immediately before acting. A fresh
 observation must equal the approved observation; otherwise apply stops. Just
-before a unit acts, it may differ only in the reload flag, load state and
-fragment (fragment only the approved value or `/etc/systemd/system/NAME`; load
-state only the approved value or `loaded`), and an empty unit-file state
-becoming disabled or static, when this run changed its file; in drop-in paths
+before a unit acts, it may differ only in the reload flag, when this run changed
+its file or a drop-in; in the load state becoming `loaded`, the fragment becoming
+`/etc/systemd/system/NAME` and an empty unit-file state becoming disabled or
+static, when this run changed that file itself; in drop-in paths
 that this run's earlier steps changed, and nothing else; and in the presence
 and change time of watched files this run changed. Anything else, including a
 new invocation ID, stops as before. Steps are applied in declaration order. A
