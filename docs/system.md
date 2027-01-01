@@ -358,7 +358,7 @@ parent, competing link creator, late link target change, pending link recovery,
 unsafe pending link, a bad link blocking a file write, mixed step order in
 preview, plan and apply, read-only setting plan, preview, current, stale and
 review checks including missing settings, and an invalid unit step. The
-[verify workflow](../.github/workflows/verify.yml) builds `system.main` and
+[labs workflow](../.github/workflows/labs.yml) builds `system.main` and
 `system_lab.main` and runs the lab in a disposable root container, never as
 root on the runner's `/etc` and without writing settings.
 

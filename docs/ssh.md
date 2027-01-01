@@ -67,7 +67,7 @@ trusted programs. It gives no isolation from the container administrator.
 
 ## Distribute a native runner over SSH
 
-The [SSH lab](../.github/workflows/verify.yml) runs on a disposable Ubuntu 24.04
+The [SSH lab](../.github/workflows/labs.yml) runs on a disposable Ubuntu 24.04
 runner. It starts [Linux containers](../.github/ssh/Dockerfile) with separate
 host keys. All publish SSH only on loopback. The targets need OpenSSH with
 SFTP, a shell, coreutils and a compatible Linux runtime. They need no Blood
