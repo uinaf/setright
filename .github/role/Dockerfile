@@ -2,7 +2,7 @@ FROM debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9ce
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     linux-image-cloud-amd64 initramfs-tools systemd systemd-sysv dbus dbus-user-session libpam-systemd udev \
     util-linux login passwd dpkg openssh-server sudo python3 unattended-upgrades dpkg-dev procps \
-    && mkdir -p /srv/setright-role-repo /tmp/role-cache/archives/partial /tmp/role-pkgs/new \
+    && mkdir -p /srv/setright-role-repo /tmp/role-cache/archives/partial /tmp/role-pkgs \
     && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends \
         -o Dir::Cache=/tmp/role-cache -o Dir::Cache::archives=/srv/setright-role-repo \
         --download-only install systemd-journal-remote restic sqlite3 \
@@ -22,14 +22,12 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && dpkg -i /tmp/role-pkgs/example-app_1.0_all.deb /tmp/role-pkgs/example-tunnel_1.0_all.deb >/dev/null \
     && build_pkg example-app 2.0 \
     && build_pkg example-tunnel 2.0 \
-    && mv /tmp/role-pkgs/example-app_2.0_all.deb /tmp/role-pkgs/example-tunnel_2.0_all.deb /tmp/role-pkgs/new/ \
+    && mv /tmp/role-pkgs/example-app_2.0_all.deb /tmp/role-pkgs/example-tunnel_2.0_all.deb /srv/setright-role-repo/ \
     && (cd /srv/setright-role-repo && dpkg-scanpackages . /dev/null > Packages) \
     && printf 'deb [trusted=yes] file:/srv/setright-role-repo ./\n' > /etc/apt/sources.list \
     && rm -f /etc/apt/sources.list.d/* \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get update \
-    && mv /tmp/role-pkgs/new/*.deb /srv/setright-role-repo/ \
-    && (cd /srv/setright-role-repo && dpkg-scanpackages . /dev/null > Packages) \
     && DEBIAN_FRONTEND=noninteractive apt-get purge -y dpkg-dev \
     && DEBIAN_FRONTEND=noninteractive apt-get autoremove -y --purge \
     && touch -d '2 hours ago' /var/lib/apt/lists \
