@@ -369,7 +369,8 @@ records also include `"reload":true` when the step reloads before its action
 and `"provided":"packages"` when a missing unit relies on an earlier `packages`
 step; they are omitted otherwise. Group records include `gid` when known. User
 records include `uid` when known, `group`, `add_groups`, `home`, `shell`,
-`comment` when given, `create_home` when true, `provided` when an added group
+`comment` when given, `create_home` when true, `home_missing` when a new account
+gets no home folder and none is there, `provided` when an added group
 relies on an earlier step, and `pending_path` and `pending_removal` when a
 leftover home pending folder is removed. File and line
 records include `old_mode`, `new_mode`, `old_owner`, `new_owner`,
@@ -775,8 +776,9 @@ to its text, and its mode must be `0700`, `0750` or `0755`; anything else is
 `invalid_input` before the first change.
 
 With `user`, both the check and the change run as that account. A missing
-account or home folder stops for `review`, unless an earlier `user` step plans to create or
-correct it, in which case the program is `pending`. The program runs through
+account or home folder stops for `review`, unless earlier steps plan to create
+everything that is missing, in which case the program is `pending`: a `user` step
+the account, and a `user` or `directory` step the home folder. The program runs through
 `/usr/bin/setpriv` with the account's uid, gid and `--init-groups` groups, its
 home directory as working directory, and exactly `HOME`, `USER`, `LOGNAME`, the
 usual `PATH`, `LC_ALL=C`, `LANG=C` and, only when `/run/user/UID` exists and
