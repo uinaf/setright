@@ -51,6 +51,22 @@ enum SystemStep {
         name: str,
         run: Vec<str>,
         @std.Json(omit_empty) after: Vec<str> = []
+    },
+    group {
+        name: str,
+        @std.Json(omit_empty) gid: Option<u64> = .None,
+        @std.Json(omit_empty) system: Option<bool> = .None
+    },
+    user {
+        name: str,
+        @std.Json(omit_empty) uid: Option<u64> = .None,
+        group: str,
+        @std.Json(omit_empty) groups: Vec<str> = [],
+        home: str,
+        shell: str,
+        @std.Json(omit_empty) comment: Option<str> = .None,
+        @std.Json(omit_empty) system: Option<bool> = .None,
+        @std.Json(omit_empty) create_home: Option<bool> = .None
     }
 }
 
@@ -115,6 +131,8 @@ struct SystemObservation {
     package: Option<PackageObservation> = .None,
     @std.Json(omit_empty) check: Option<CheckOutcome> = .None,
     @std.Json(omit_empty) program: Option<ProgramObservation> = .None,
+    @std.Json(omit_empty) group: Option<GroupObservation> = .None,
+    @std.Json(omit_empty) user: Option<UserObservation> = .None,
     @std.Json(omit_empty) backup: Option<SystemEntry> = .None,
     @std.Json(omit_empty) backup_text: Option<str> = .None
 }
@@ -153,6 +171,14 @@ struct SystemChange {
     @std.Json(omit_empty) lines: Vec<str> = [],
     @std.Json(omit_empty) provided: str = "",
     @std.Json(omit_empty) wait: Option<u64> = .None,
+    @std.Json(omit_empty) uid: Option<u64> = .None,
+    @std.Json(omit_empty) gid: Option<u64> = .None,
+    @std.Json(omit_empty) group: str = "",
+    @std.Json(omit_empty) add_groups: Vec<str> = [],
+    @std.Json(omit_empty) home: str = "",
+    @std.Json(omit_empty) shell: str = "",
+    @std.Json(omit_empty) comment: str = "",
+    @std.Json(omit_empty) create_home: Option<bool> = .None,
     @std.Json(omit_empty) reason: str = ""
 }
 
@@ -269,7 +295,9 @@ fn system_step_kind(step: SystemStep) -> str {
         .unit { .. } => "unit",
         .packages { .. } => "packages",
         .check { .. } => "check",
-        .program { .. } => "program"
+        .program { .. } => "program",
+        .group { .. } => "group",
+        .user { .. } => "user"
     }
 }
 
@@ -281,7 +309,9 @@ fn system_step_target(step: SystemStep) -> str {
         .unit { name, .. } => name.clone(),
         .packages { .. } => "packages",
         .check { name, .. } => name.clone(),
-        .program { name, .. } => name.clone()
+        .program { name, .. } => name.clone(),
+        .group { name, .. } => name.clone(),
+        .user { name, .. } => name.clone()
     }
 }
 
@@ -293,7 +323,9 @@ fn system_step_stale(step: SystemStep) -> str {
         .unit { .. } => "unit state changed before apply",
         .packages { .. } => "package state changed before install",
         .check { .. } => "check outcome changed before apply",
-        .program { .. } => "program answer changed before apply"
+        .program { .. } => "program answer changed before apply",
+        .group { .. } => "group state changed before apply",
+        .user { .. } => "user state changed before apply"
     }
 }
 
@@ -311,7 +343,10 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
         .packages { names } => system_packages_valid(names)?,
         .check { name, run, equals, contains, lacks, wait } =>
             system_check_valid(name, run, equals, contains, lacks, wait)?,
-        .program { name, run, after } => system_program_valid(name, run, after)?
+        .program { name, run, after } => system_program_valid(name, run, after)?,
+        .group { name, gid, .. } => system_group_valid(name, gid)?,
+        .user { name, uid, group, groups, home, shell, comment, .. } =>
+            system_user_valid(name, uid, group, groups, home, shell, comment)?
     }
 }
 
@@ -330,7 +365,11 @@ fn system_step_decide(step: SystemStep, observed: SystemObservation,
                 idle == .Some(true), observed, prior),
         .packages { .. } => system_packages_decide(observed),
         .check { name, wait, .. } => system_check_decide(name, observed, prior, wait),
-        .program { name, run, after } => system_program_decide(name, run, after, observed, prior)
+        .program { name, run, after } => system_program_decide(name, run, after, observed, prior),
+        .group { name, gid, .. } => system_group_decide(name, gid, observed),
+        .user { name, uid, group, groups, home, shell, comment, create_home, .. } =>
+            system_user_decide(name, uid, group, groups, home, shell, comment,
+                create_home != .Some(false), observed, prior)
     }
     let group_reason = system_parent_group_review(change, observed.parents)
     if group_reason is .Some(reason) { return system_review(change, reason) }
@@ -367,17 +406,29 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
         if system_target_reserved(target) {
             fail SystemInvalid { reason: "target is reserved: $target" }
         }
-        if targets.contains(target) {
+        let kind = system_step_kind(step)
+        let unique = if kind == "group" || kind == "user" { "$kind:$target" } else { target.clone() }
+        if targets.contains(unique) {
             fail SystemInvalid { reason: "duplicate target: $target" }
         }
-        targets.push(target.clone())
-        let kind = system_step_kind(step)
+        targets.push(unique)
         if kind == "file" || kind == "link" || kind == "line" || kind == "absent" {
             paths.push(target.clone())
             pending.push(system_pending_path(target))
             if kind == "file" { backups.push(system_file_backup_path(target.clone())) }
         } else if kind == "directory" {
             paths.push(target.clone())
+        } else if kind == "user" {
+            match step {
+                .user { home, .. } => {
+                    if system_target_reserved(home) {
+                        fail SystemInvalid { reason: "home is reserved: $home" }
+                    }
+                    paths.push(home.clone())
+                    pending.push(system_pending_path(home))
+                },
+                _ => {}
+            }
         }
         match step {
             .check { wait, .. } => waits += wait ?? 0,
@@ -569,6 +620,8 @@ fn system_preview_text(reply: SystemReply) -> str {
             } else if change.action == .review {
                 out.push("  reason: ${system_escape(change.reason)}\n")
             }
+        } else if change.kind == "group" || change.kind == "user" {
+            out.push(system_account_preview(change))
         } else {
             out.push("${system_escape(change.target)}: ")
             if change.reload == .Some(true) { out.push("reload, ") }
@@ -746,6 +799,11 @@ test "declarations cannot target Setright's own files or units" {
     ]
     for path in paths {
         let raw = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"$path\",\"text\":\"x\",\"mode\":\"0644\"}]}"
+        let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
+        assert !accepted
+    }
+    for home in ["/var/lib/setright", "/var/lib/setright/undo.json"] {
+        let raw = "{\"version\":2,\"steps\":[{\"kind\":\"user\",\"name\":\"app\",\"group\":\"app\",\"home\":\"$home\",\"shell\":\"/bin/sh\"}]}"
         let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
         assert !accepted
     }
