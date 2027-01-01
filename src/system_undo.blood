@@ -59,7 +59,8 @@ fn system_undo_record_ok(record: SystemUndoRecord) fails { Rejected } {
         "undo record is invalid or too large")?
     let targets: Vec<str> = []
     for step in record.declaration.steps {
-        require(system_step_kind(step) != "unit", "undo record declaration contains a unit step")?
+        let kind = system_step_kind(step)
+        require(kind != "unit" && kind != "packages", "undo record declaration contains a unit or packages step")?
         targets.push(system_step_target(step))
     }
     if !record.declaration.steps.is_empty() {
@@ -143,7 +144,8 @@ fn system_undo_build_step(step: SystemStep, change: SystemChange, observed: Syst
             require(state.unit_file == "enabled" && state.active == "active",
                 "$name: unit was not already enabled and active")?
             return .Unit { name: name.clone() }
-        }
+        },
+        .packages { .. } => fail Rejected { reason: "packages: install cannot be undone" }
     }
 }
 
@@ -1243,4 +1245,26 @@ test "declarations validate undo_after and replies carry pending confirmation du
     assert std.json.encode(system_public_reply(reply)).contains("\"undo_after\":120")
     let none = SystemReply { result: .applied }
     assert !std.json.encode(system_public_reply(none)).contains("undo_after")
+}
+
+test "undo refuses package installs before arming anything" {
+    let step = package_test_packages(["restic"])
+    let decl = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [step.clone()] }
+    let obs: Vec<SystemObservation> = [SystemObservation { target: "packages",
+        package: .Some(PackageObservation { names: [PackageState { name: "restic", status: "" }],
+            unfinished: false, sim: PackageSim { attempted: true, items: [PackageItem { name: "restic",
+                version: "1.0", architecture: "amd64", origin: "localhost" }] } }) }]
+    let planned = system_plan(decl.clone(), std.json.encode(decl.clone()), "boot-a", obs.clone())
+    assert planned.result == .change_required && planned.changes[0].action == .install
+    let key = planned.fingerprint.clone()
+    let (reply, log) = undo_test_apply(undo_test_config(), decl, planned, obs, key)
+    assert reply.result == .review && reply.reason.contains("packages: install cannot be undone") &&
+        reply.changes.len() == 1 && log.is_empty()
+
+    let record = SystemUndoRecord { plan: undo_test_key(), declaration_digest: undo_test_digest(),
+        declaration: SystemDeclaration { version: 2, steps: [step] }, units: [] }
+    let rejected = try { system_undo_record_ok(record)?; false } catch {
+        Rejected { reason } => reason.contains("packages")
+    }
+    assert rejected
 }
