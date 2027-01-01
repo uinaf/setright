@@ -54,7 +54,9 @@ struct UserObservation {
     home_mode: u64 = 493u64,
     primary: AccountGroupRef = AccountGroupRef {},
     groups: Vec<AccountGroupRef> = [],
-    home_state: HomeObservation = HomeObservation {}
+    home_state: HomeObservation = HomeObservation {},
+    // False when a new account gets no home folder and none is there.
+    home_found: bool = true
 }
 
 @derive(Eq)
@@ -285,17 +287,9 @@ fn system_accounts_home_mode() -> Option<u64> needs { std.sys.Fs } {
     .Some(system_accounts_home_mode_text(text))
 }
 
-fn system_accounts_read_local() -> Option<AccountLocal> needs { std.sys.Fs } {
+fn system_accounts_read_passwd() -> Option<Vec<AccountPasswdEntry>> needs { std.sys.Fs } {
     let passwd_text = match system_accounts_read("/etc/passwd") {
         .Some(text) => text,
-        .None => return .None
-    }
-    let group_text = match system_accounts_read("/etc/group") {
-        .Some(text) => text,
-        .None => return .None
-    }
-    let shadow = match system_accounts_read_shadow() {
-        .Some(entries) => entries,
         .None => return .None
     }
     let passwd: Vec<AccountPasswdEntry> = []
@@ -314,6 +308,22 @@ fn system_accounts_read_local() -> Option<AccountLocal> needs { std.sys.Fs } {
         }
         passwd.push(AccountPasswdEntry { name: parts[0].clone(), uid: uid, gid: gid,
             comment: parts[4].clone(), home: parts[5].clone(), shell: parts[6].clone() })
+    }
+    .Some(move passwd)
+}
+
+fn system_accounts_read_local() -> Option<AccountLocal> needs { std.sys.Fs } {
+    let passwd = match system_accounts_read_passwd() {
+        .Some(entries) => entries,
+        .None => return .None
+    }
+    let group_text = match system_accounts_read("/etc/group") {
+        .Some(text) => text,
+        .None => return .None
+    }
+    let shadow = match system_accounts_read_shadow() {
+        .Some(entries) => entries,
+        .None => return .None
     }
     let groups: Vec<AccountGroupEntry> = []
     for line in group_text.split("\n") {
@@ -582,6 +592,12 @@ fn system_user_observe(name: str, uid: Option<u64>, group: str, groups: Vec<str>
         obs.home_state = move state
     } else {
         obs.home_state = HomeObservation { path: home.clone() }
+        if !obs.exists {
+            obs.home_found = match try std.sys.Fs.stat(home.clone()) {
+                .Ok(meta) => meta.kind == .Dir,
+                .Err(_) => false
+            }
+        }
     }
     .Observed { observation: SystemObservation {
         target: name.clone(), parents: move home_parents, user: .Some(move obs)
@@ -757,6 +773,7 @@ fn system_user_decide(name: str, uid: Option<u64>, group: str, groups: Vec<str>,
             change.pending_removal = .Some(true)
         }
     }
+    if !create_home && !obs.exists && !obs.home_found { change.home_missing = .Some(true) }
     change.provided = system_account_provided(provided_group, provided_packages)
     change.action = if obs.exists {
         if !change.add_groups.is_empty() || change.create_home == .Some(true) { .correct } else { .none }
@@ -816,6 +833,7 @@ fn system_account_preview(change: SystemChange) -> str {
     if change.shell.len() > 0 { out.push("  shell: ${system_escape(change.shell)}\n") }
     if change.home.len() > 0 { out.push("  home: ${system_escape(change.home)}\n") }
     if change.create_home == .Some(true) { out.push("  create home: ${system_escape(change.home)}\n") }
+    if change.home_missing == .Some(true) { out.push("  home folder is missing and not created by this step\n") }
     if change.pending_removal == .Some(true) {
         out.push("  remove pending: ${system_escape(change.pending_path)}\n")
     }
@@ -1171,6 +1189,8 @@ fn system_account_rechecked(step: SystemStep, approved: SystemObservation,
                 planned.home_state != actual.home_state { return false }
             let expected = approved.clone()
             let expected_user = planned.clone()
+            // An earlier directory step may have brought the folder; only a later program needs it.
+            expected_user.home_found = actual.home_found
             let prior_packages = unit_prior_installs_packages(prior)
             if planned.primary != actual.primary {
                 if planned.primary.exists || planned.primary.remote || !actual.primary.exists ||
@@ -1438,7 +1458,14 @@ test "user decisions create, complete and review every mismatch" {
         "/home/deploy", "/bin/bash", .None, false,
         account_test_user_obs("deploy", false,
             home_state: HomeObservation { path: "/home/deploy", kind: .regular }), [])
-    assert no_home_check.action == .create && no_home_check.create_home is .None
+    assert no_home_check.action == .create && no_home_check.create_home is .None &&
+        no_home_check.home_missing is .None
+    let homeless = account_test_user_obs("deploy", false)
+    if homeless.user is .Some(user) {
+        homeless.user = .Some(UserObservation { home_found: false, ..user.clone() })
+    }
+    assert system_user_decide("deploy", .None, "deploy", [], "/home/deploy", "/bin/bash", .None, false,
+        homeless, []).home_missing == .Some(true)
     let extra_group_left = system_user_decide("deploy", .None, "deploy", ["docker"],
         "/home/deploy", "/bin/bash", .None, false,
         account_test_user_obs("deploy", true, uid: 1500, gid: 1500,
