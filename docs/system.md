@@ -309,8 +309,12 @@ stops for `review` when the simulation would upgrade, downgrade or remove
 anything, including an upgrade a dependency needs, when it includes a package
 for another architecture, when a name has no candidate, when a package is not
 authenticated, when a name is held or only partly installed, or when dpkg has
-unfinished work; unfinished dpkg names `dpkg --configure -a`. Installed names are not simulated, so an installed
-version with a newer candidate is left alone. The fingerprint covers the
+unfinished work; unfinished dpkg names `dpkg --configure -a`. The review reason
+lists removals first, then downgrades and upgrades, naming up to three in each
+group with their versions and counting the rest; apt's summary counts decide
+upgrade or downgrade, mixed cases say `change the version of`, and unreadable
+change output keeps the general reason. Installed names are not simulated, so an
+installed version with a newer candidate is left alone. The fingerprint covers the
 whole simulated set. Just before installing, Setright simulates the missing
 names again; any difference stops the run. Setright never runs `apt-get
 update`: the apt lists are part of the observed state, so refresh them before
