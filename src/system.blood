@@ -39,6 +39,7 @@ enum SystemStep {
         @std.Json(omit_empty) wait: Option<u64> = .None
     },
     packages { names: Vec<str> },
+    package_lists {},
     check {
         name: str,
         run: Vec<str>,
@@ -79,7 +80,7 @@ struct SystemVersion { version: u64 }
 enum SystemResult { current, change_required, applied, stale_plan, review, incomplete, invalid_input }
 
 @derive(Copy, Eq, std.Json)
-enum SystemAction { none, create, replace, correct, remove, set, enable, disable, stop, disable_and_stop, start, enable_and_start, reload, reload_service, restart, enable_and_restart, enable_and_reload_service, install, run, pending, review }
+enum SystemAction { none, create, replace, correct, remove, set, enable, disable, stop, disable_and_stop, start, enable_and_start, reload, reload_service, restart, enable_and_restart, enable_and_reload_service, install, refresh, run, pending, review }
 
 @derive(Copy, Eq, std.Json)
 enum EntryKind { missing, regular, directory, symlink, other }
@@ -131,6 +132,7 @@ struct SystemObservation {
     @std.Json(omit_empty) watched: Vec<UnitWatch> = [],
     @std.Json(omit_empty) unit_files: Vec<UnitWatch> = [],
     package: Option<PackageObservation> = .None,
+    @std.Json(omit_empty) package_lists: Option<PackageListsObservation> = .None,
     @std.Json(omit_empty) check: Option<CheckOutcome> = .None,
     @std.Json(omit_empty) program: Option<ProgramObservation> = .None,
     @std.Json(omit_empty) group: Option<GroupObservation> = .None,
@@ -298,6 +300,7 @@ fn system_step_kind(step: SystemStep) -> str {
         .setting { .. } => "setting",
         .unit { .. } => "unit",
         .packages { .. } => "packages",
+        .package_lists { .. } => "package_lists",
         .check { .. } => "check",
         .program { .. } => "program",
         .group { .. } => "group",
@@ -312,6 +315,7 @@ fn system_step_target(step: SystemStep) -> str {
         .setting { name, .. } => name.clone(),
         .unit { name, .. } => name.clone(),
         .packages { .. } => "packages",
+        .package_lists { .. } => "package_lists",
         .check { name, .. } => name.clone(),
         .program { name, .. } => name.clone(),
         .group { name, .. } => name.clone(),
@@ -326,6 +330,7 @@ fn system_step_stale(step: SystemStep) -> str {
         .setting { .. } => "setting changed before its change",
         .unit { .. } => "unit state changed before apply",
         .packages { .. } => "package state changed before install",
+        .package_lists { .. } => "apt state changed before refresh",
         .check { .. } => "check outcome changed before apply",
         .program { .. } => "program answer changed before apply",
         .group { .. } => "group state changed before apply",
@@ -345,6 +350,7 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
         .unit { name, enabled, active, restart_on, reload_on, idle, wait } =>
             system_unit_valid(name, enabled, active, restart_on, reload_on, idle, wait)?,
         .packages { names } => system_packages_valid(names)?,
+        .package_lists { .. } => {},
         .check { name, run, equals, contains, lacks, wait } =>
             system_check_valid(name, run, equals, contains, lacks, wait)?,
         .program { name, run, after, user, wait } => system_program_valid(name, run, after, user, wait)?,
@@ -367,7 +373,8 @@ fn system_step_decide(step: SystemStep, observed: SystemObservation,
         .unit { name, enabled, active, restart_on, reload_on, idle, .. } =>
             system_unit_decide(name, enabled, active, restart_on, reload_on,
                 idle == .Some(true), observed, prior),
-        .packages { .. } => system_packages_decide(observed),
+        .packages { .. } => system_packages_decide(observed, prior),
+        .package_lists { .. } => system_package_lists_decide(observed, prior),
         .check { name, wait, .. } => system_check_decide(name, observed, prior, wait),
         .program { name, run, after, user, wait } => system_program_decide(name, run, after, observed, prior, user, wait),
         .group { name, gid, .. } => system_group_decide(name, gid, observed),
@@ -399,6 +406,7 @@ fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = []) ->
     let targets: Vec<str> = []
     let paths: Vec<str> = []
     let pending: Vec<str> = []
+    let packages_seen = false
     let backups: Vec<str> = []
     let waits = 0u64
     for step in decl.steps {
@@ -410,9 +418,13 @@ fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = []) ->
         let kind = system_step_kind(step)
         let unique = if kind == "group" || kind == "user" { "$kind:$target" } else { target.clone() }
         if targets.contains(unique) {
-            fail SystemInvalid { reason: "duplicate target: $target" }
+            if kind != "packages" || !packages_seen {
+                fail SystemInvalid { reason: "duplicate target: $target" }
+            }
+        } else {
+            targets.push(unique)
         }
-        targets.push(unique)
+        if kind == "packages" { packages_seen = true }
         if kind == "file" || kind == "link" || kind == "line" || kind == "absent" {
             paths.push(target.clone())
             pending.push(system_pending_path(target))
@@ -457,6 +469,7 @@ fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = []) ->
     }
     system_units_check(decl.steps)?
     system_programs_check(decl.steps)?
+    system_packages_check(decl.steps)?
     move decl
 }
 
@@ -523,6 +536,7 @@ fn system_action_name(action: SystemAction) -> str {
         .enable_and_restart => "enable_and_restart",
         .enable_and_reload_service => "enable_and_reload_service",
         .install => "install",
+        .refresh => "refresh",
         .run => "run",
         .pending => "pending",
         .review => "review"
@@ -600,6 +614,8 @@ fn system_preview_text(reply: SystemReply) -> str {
             }
         } else if change.kind == "packages" {
             out.push(system_packages_preview(change))
+        } else if change.kind == "package_lists" {
+            out.push(system_package_lists_preview(change))
         } else if change.kind == "check" {
             out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
             if change.action == .pending {
