@@ -1,8 +1,9 @@
 # Setright CLI
 
 Build `.lab/setright` with the [quickstart](../README.md#try-a-file-and-a-directory).
-Run commands from the checkout root. Read the JSON even on exit 0.
-On `review`, stop and preserve the root.
+Run commands from the checkout root. Exit 0 can mean refusal. Read the single
+JSON line (8192 bytes maximum). **If `next` says `review`, stop and preserve
+the root**, even on `incomplete`.
 
 ## Files and directories
 
@@ -93,10 +94,10 @@ contents, permissions, declaration bytes and action. It detects drift and grants
 Apply checks the binding under lock, even for a no-op. A `stale_plan` refusal changes
 nothing. Plan again and get fresh approval before applying. Never fall back to version 1.
 
-Read the single JSON line (8192 bytes maximum). `phase` identifies the last step.
+`phase` identifies the last step.
 `published` is `no`, `yes` or `unknown`. Publication alone does not confirm verification.
 After lost output or `incomplete`, plan again unless `next` says `review`.
-On `review`, stop and preserve the root. On `current`, no change is needed.
+`current` means the target matches now. To confirm a directory sync, see below.
 Only a successful plan returns a fingerprint.
 
 ### Confirm a directory after interruption
@@ -140,11 +141,12 @@ containing `desired.json`, even a dangling link. Preserve mixed roots for review
 Use a separate private `0700` directory
 relative to the checkout. Stage trusted `0700` executables no larger than
 64 MiB. Use arm64 Mach-O on Apple silicon Macs and x86_64 ELF on Linux x86_64.
-Verify the source and digest yourself before staging. The header check only
-tests compatibility. Name each release `v` followed by 1–31 digits.
-Setright hashes the bytes and
-runs `--version` with an empty environment, a three-second timeout and a 1024-byte limit per output stream.
-The header check does not authenticate the program. The probe must tolerate repeated execution.
+Verify the source and digest yourself before staging. The header check tests
+compatibility and cannot authenticate the program. Name each release `v` followed by 1–31 digits.
+
+Setright hashes the bytes and runs `--version` with an empty environment,
+a three-second timeout and a 1024-byte limit per output stream.
+The probe must tolerate repeated execution.
 Setright stops the probe's process group even after a successful exit. It allows up to
 500 ms to confirm the group is gone. Use probes whose children stay in that group.
 Processes that start another group or session, or outlive a killed Setright writer, can survive.
@@ -156,29 +158,36 @@ Processes that start another group or session, or outlive a killed Setright writ
 | `.lab/setright apply ROOT v2` | Lock, recheck, then recover or apply. |
 | `.lab/setright acknowledge ROOT JOURNAL_SHA256` | Clear a reviewed rejection after archiving the journal. |
 
-Read the single version 1 JSON response (at most 8192 bytes). A successful command transport
-can report a refused change. `observed` is empty if Setright could not identify
-a live release. Otherwise it names the initial release. `attempts` counts probe
-attempts. `cause` describes the last failure without including probe output.
+In the version 1 reply, `observed` names the initial live release or is empty
+if Setright couldn't identify one. `attempts` counts probe attempts.
+`cause` describes the last failure without probe output.
 Follow `next`: `help`, `inspect`, `check`, `apply`, `done` or `review`.
-For `cleanup_failed`, stop and review the installation and remaining processes. Setright creates
-an empty `ROOT/cleanup-review` directory before replying. Any entry at that path blocks
-inspection, checks, changes and acknowledgement. Only an operator should remove the empty directory,
-after confirming the processes are gone and checking the journal and live link.
-Inspect again. Removing the marker does not clear an unconfirmed probe.
-For `cleanup_unrecorded`, stop for the same review. Setright could not save the warning.
-Before starting each probe, Setright records its phase in the journal. If the writer dies before
-recording the outcome, `probe_unconfirmed` stops further probes even without a cleanup marker.
-Treat older `Switching` and `Restoring` records the same way. A conflicting pending link
-requires review. Older writers can leave an empty or `Verified` root during preflight.
-After uncertain output from an older writer, follow the offline steps below before upgrading.
-After missing output or other `incomplete` results, inspect before retrying.
-A change may already be live.
-If the directory is busy, inspect again when the other command finishes.
-For `recovery_required`, repeat the original apply. Another writer may finish recovery first,
-so the requested version must still be the one you intend to install.
-For `recovered_not_applied`, check the requested version again. For `review`, stop and preserve
-the directory. Failed restoration and detached first installs (`no_active_release`) require manual review.
+
+| Reply | What to do |
+| --- | --- |
+| `review` | Stop and preserve the directory. Failed restoration, a detached first install (`no_active_release`) and a conflicting pending link need manual review. |
+| Missing output or `incomplete` without `review` | Inspect before retrying. The change may already be live. Output from an older writer needs the [offline steps](#resolve-an-unconfirmed-probe-offline) instead. |
+| `busy` | Inspect again when the other command finishes. |
+| `recovery_required` | Repeat the original apply only if you still want that version. Another writer may finish recovery first. |
+| `recovered_not_applied` | Check the requested version again. |
+
+**`cleanup_failed` or `cleanup_unrecorded`:** Stop and review the installation
+and remaining processes. `cleanup_failed` means Setright created an empty
+`ROOT/cleanup-review` directory or found an existing entry there.
+`cleanup_unrecorded` means it couldn't save the warning.
+Any entry there blocks inspection, checks, changes and acknowledgement.
+Only an operator should remove the empty directory, after confirming the
+processes are gone and checking the journal and live link. Inspect again.
+Removing the marker does not clear an unconfirmed probe.
+
+**`probe_unconfirmed`:** Setright journals each probe phase before launch.
+If the writer dies before recording the outcome, further probes stop even
+without a cleanup marker. Treat older `Switching` and `Restoring` records
+the same way.
+
+Older writers can leave an empty or `Verified` root during preflight, so `inspect`
+can look healthy. After uncertain output from an older writer, follow the
+[offline steps](#resolve-an-unconfirmed-probe-offline) before upgrading.
 
 ### After a rejected executable
 

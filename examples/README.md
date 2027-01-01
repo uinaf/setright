@@ -4,7 +4,8 @@ Use a clean checkout in a disposable Debian 12 x86_64 sandbox with `clang-16`, `
 and `libc6-dev`. Use a local filesystem and one writer. Set `BLOOD_ARCHIVE` to the
 Linux x86_64 [release tarball](https://github.com/anomalyco/blood/releases) named in
 [`.github/blood.sha256`](../.github/blood.sha256).
-From the checkout root:
+Record `git rev-parse HEAD` before syncing the clean checkout to the sandbox.
+From the checkout root in the sandbox:
 
 ```sh
 (
@@ -26,13 +27,12 @@ blood --db .lab/store build agent.main -o .lab/setright
 )
 ```
 
-Record `git rev-parse HEAD` before syncing a clean checkout to a sandbox.
-Each run creates new roots. Expect both runs to remove their roots and leave Git clean.
-Check the [transcript](../README.md#try-a-file-and-a-directory) for the edit and lost reply.
-Both link types must return `unsafe_state` without changing the link or peer. With the root
-locked, apply must return `busy` and leave the original file intact. After release, check
-must report `change_required` before the edit. The example checks owners with Blood's
-standard `fstat` binding. Its FFI declaration adds no external symbols.
+Check both runs against the [edit and lost reply](../README.md#try-a-file-and-a-directory).
+Each must remove its fresh roots and leave Git clean.
+
+- Symlinks and hard links: expect `unsafe_state` with the link and peer unchanged.
+- Locked root: expect `busy` with the original file intact. After release,
+  check must report `change_required` before the edit.
 
 Run `.lab/example NAME` separately for each control. Expect exit 1 at the named check:
 

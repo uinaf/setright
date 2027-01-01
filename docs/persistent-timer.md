@@ -1,6 +1,6 @@
 # Enabled timer across user manager restarts
 
-Run this lab only through the GitHub-hosted Ubuntu coordinator for issues #229 and #238.
+Run this lab only through the `timers-monitoring` job in [Labs](../.github/workflows/labs.yml) on GitHub-hosted Ubuntu.
 It owns a fresh disposable account, proves that each restart replaced that
 account's user manager, collects evidence and verifies account cleanup.
 The fixture runs unprivileged in the account's home with one writer. It never
