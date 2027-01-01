@@ -1,19 +1,40 @@
 FROM debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS guest
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     linux-image-cloud-amd64 initramfs-tools systemd systemd-sysv dbus dbus-user-session libpam-systemd udev \
-    util-linux login passwd dpkg openssh-server sudo python3 unattended-upgrades dpkg-dev \
-    && mkdir -p /srv/setright-role-repo /tmp/role-cache/archives/partial \
+    util-linux login passwd dpkg openssh-server sudo python3 unattended-upgrades dpkg-dev procps \
+    && mkdir -p /srv/setright-role-repo /tmp/role-cache/archives/partial /tmp/role-pkgs/new \
     && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends \
         -o Dir::Cache=/tmp/role-cache -o Dir::Cache::archives=/srv/setright-role-repo \
         --download-only install systemd-journal-remote restic sqlite3 \
     && rm -rf /srv/setright-role-repo/partial /srv/setright-role-repo/lock \
+    && build_pkg() { \
+        name="$1"; version="$2"; dir="/tmp/role-pkgs/$name-$version"; \
+        mkdir -p "$dir/DEBIAN"; \
+        printf 'Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: Example <example@example.com>\nDescription: Example role fixture\n' "$name" "$version" > "$dir/DEBIAN/control"; \
+        if [ "$name" = example-app ] && [ "$version" = 2.0 ]; then \
+            printf '%s\n' '#!/bin/sh' 'set -e' 'if [ -e /run/example-upgrade-pause ]; then' '  touch /run/example-upgrade-started' '  sleep 5' '  touch /run/example-upgrade-finished' 'fi' > "$dir/DEBIAN/postinst"; \
+            chmod 0755 "$dir/DEBIAN/postinst"; \
+        fi; \
+        dpkg-deb --build "$dir" "/tmp/role-pkgs/${name}_${version}_all.deb" >/dev/null; \
+    } \
+    && build_pkg example-app 1.0 \
+    && build_pkg example-tunnel 1.0 \
+    && dpkg -i /tmp/role-pkgs/example-app_1.0_all.deb /tmp/role-pkgs/example-tunnel_1.0_all.deb >/dev/null \
+    && build_pkg example-app 2.0 \
+    && build_pkg example-tunnel 2.0 \
+    && mv /tmp/role-pkgs/example-app_2.0_all.deb /tmp/role-pkgs/example-tunnel_2.0_all.deb /tmp/role-pkgs/new/ \
+    && (cd /srv/setright-role-repo && dpkg-scanpackages . /dev/null > Packages) \
+    && printf 'deb [trusted=yes] file:/srv/setright-role-repo ./\n' > /etc/apt/sources.list \
+    && rm -f /etc/apt/sources.list.d/* \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get update \
+    && mv /tmp/role-pkgs/new/*.deb /srv/setright-role-repo/ \
     && (cd /srv/setright-role-repo && dpkg-scanpackages . /dev/null > Packages) \
     && DEBIAN_FRONTEND=noninteractive apt-get purge -y dpkg-dev \
     && DEBIAN_FRONTEND=noninteractive apt-get autoremove -y --purge \
-    && rm -rf /tmp/role-cache /var/lib/apt/lists/* \
-    && printf 'deb [trusted=yes] file:/srv/setright-role-repo ./\n' > /etc/apt/sources.list \
-    && rm -f /etc/apt/sources.list.d/* \
-    && apt-get update \
+    && touch -d '2 hours ago' /var/lib/apt/lists \
+    && find /var/lib/apt/lists -mindepth 1 -maxdepth 1 -exec touch -d '2 hours ago' {} + \
+    && rm -rf /tmp/role-cache /tmp/role-pkgs \
     && rm -f /etc/ssh/ssh_host_* \
     && printf 'virtio_pci\nvirtio_blk\next4\n' >> /etc/initramfs-tools/modules \
     && update-initramfs -u -k all \

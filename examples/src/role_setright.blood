@@ -24,6 +24,8 @@ priv fn role_check_reply(label: str, reply: RoleSystemReply, expected: RoleChang
         let want = expected.changes[i]
         expect(change.kind == want.kind && change.target == want.target && change.action == want.action,
             "$label: ${change.kind} change $i is ${change.target} ${change.action}")?
+        expect(change.lines == want.lines,
+            "$label: ${change.kind} change $i has different lines")?
     }
 }
 
@@ -161,10 +163,15 @@ priv fn role_expect_cut_state(role: str, cut: u64, snapshot: RoleSnapshot) fails
     let cut_changes = role_after_cut_changes(role, cut)?
     let has_packages = false
     let packages_done = false
+    let has_program = false
+    let program_done = false
     for change in cut_changes.changes {
         if change.kind == "packages" {
             has_packages = true
             if change.action == "none" { packages_done = true }
+        } else if change.kind == "program" {
+            has_program = true
+            if change.action == "none" { program_done = true }
         }
     }
     let files: Vec<RoleFile> = []
@@ -242,6 +249,20 @@ priv fn role_expect_cut_state(role: str, cut: u64, snapshot: RoleSnapshot) fails
             unit_index += 1
         }
     }
+    if has_program {
+        packages = []
+        if program_done {
+            for item in desired.packages { packages.push(item.clone()) }
+        } else {
+            for item in start.packages { packages.push(item.clone()) }
+        }
+        dirs = []
+        if program_done {
+            for item in desired.dirs { dirs.push(item.clone()) }
+        } else {
+            for item in start.dirs { dirs.push(item.clone()) }
+        }
+    }
     role_expect_state(label, snapshot, RoleExpect { files, links, packages, dirs, units })?
     unit_index = 0u64
     for change in cut_changes.changes {
@@ -313,6 +334,26 @@ priv fn role_check_completed(role: str, label: str, cut: u64, mid: RoleSnapshot,
                     "$label: completed unit $unit_index changed")?
             }
             unit_index += 1
+        } else if change.kind == "program" {
+            if change.action == "none" {
+                expect(mid.packages.len() == live.packages.len(),
+                    "$label: completed program package count changed")?
+                for i in 0u64..mid.packages.len() {
+                    let a = mid.packages[i]
+                    let b = live.packages[i]
+                    expect(a.name == b.name && a.installed == b.installed &&
+                        a.version == b.version && a.auto == b.auto && a.want == b.want,
+                        "$label: completed program package $i changed")?
+                }
+                expect(mid.dirs.len() == live.dirs.len(),
+                    "$label: completed program directory count changed")?
+                for i in 0u64..mid.dirs.len() {
+                    let a = mid.dirs[i]
+                    let b = live.dirs[i]
+                    expect(a.path == b.path && a.kind == b.kind && a.mode == b.mode,
+                        "$label: completed program directory $i changed")?
+                }
+            }
         }
     }
 }
@@ -381,6 +422,13 @@ priv fn role_setright_reconcile(key: RoleKey, root: str, declaration: str)
     let (preview, preview_metric) = role_setright_preview(ev, "preview")?
     steps.push(move preview_metric)
     expect(preview.len() > 0, "$state: empty preview")?
+    for rule in role_previews(role) {
+        if rule.state == state {
+            for line in rule.lines {
+                expect(preview.contains(line), "$state: preview missing: $line")?
+            }
+        }
+    }
     let (plan_reply, plan_metric) = role_setright_plan(ev, "plan", plan)?
     steps.push(move plan_metric)
     let fp = role_plan_fp("plan", plan_reply)?
@@ -590,6 +638,72 @@ priv fn role_setright_extra_case(key: RoleKey, root: str, declaration: str)
     role_setright_finish(ev, state, disk, mut guest, role, move steps, "setright $state: recorded")?
 }
 
+priv fn role_setright_kill_program(role: str, root: str, declaration: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let ev = "$root/kill-program"
+    let disk = "kill-program.img"
+    let guest = role_setright_boot(ev, "kill-program", declaration)?
+    defer guest.abort()
+    let _ = role_setright_intro(ev, "kill-program", "interrupted", mut guest, role, declaration)?
+    role_prepare(role, "kill-program")?
+    let steps: Vec<RoleStepMetric> = []
+    let (preview, preview_metric) = role_setright_preview(ev, "preview")?
+    steps.push(move preview_metric)
+    expect(preview.len() > 0, "kill-program: empty preview")?
+    let empty = role_changes(role, "interrupted")
+    let .Some(empty) = move empty else { fail Failed { reason: "kill-program: missing interrupted plan" } }
+    let (plan, plan_metric) = role_setright_plan(ev, "plan", empty)?
+    steps.push(move plan_metric)
+    let fp = role_plan_fp("plan", plan)?
+    let cmd = std.sys.command("/usr/bin/ssh")
+    cmd.args = role_system_ssh_args("system", ["apply", role_declaration_path(), "--plan", fp.clone()])?
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = 90_000_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    })?
+    defer child.abort()
+    let killed = role_guest_call(role, "kill-program")?
+    expect(killed == "killed\n", "kill-program: unexpected reply")?
+    let output = std.bytes.Bytes.with_capacity(4096)
+    while child.read_stdout_within(mut output, 60_000_000_000)? != 0 {
+        if output.len() >= 131072 { fail Failed { reason: "oversized kill-program reply" } }
+    }
+    let error = std.bytes.Bytes.with_capacity(4096)
+    while child.read_stderr_within(mut error, 60_000_000_000)? != 0 {
+        if error.len() >= 4096 { fail Failed { reason: "oversized kill-program error" } }
+    }
+    let status = child.wait_within(60_000_000_000)?
+    expect(status == .Some(.Code(0)), "kill-program: apply transport failed")?
+    expect(error.to_str()? == "", "kill-program: apply wrote stderr")?
+    let stdout = output.to_str()?
+    std.sys.write_text("$ev/kill-apply.stdout", stdout)?
+    let reply = role_system_reply("kill-apply", stdout)?
+    expect(reply.result == "incomplete", "kill-program: expected incomplete, got ${reply.result}")?
+    expect(reply.reason.contains("signal 9") && reply.reason.contains("/run/setright-program.log"),
+        "kill-program: unexpected reason ${reply.reason}")?
+    steps.push(RoleStepMetric { step: "kill-apply", elapsed_ns: 0u64, changed: .Some(1u64) })
+    let mid = role_observe(role)?
+    std.sys.write_text("$ev/mid.json", "${std.json.encode(mid)}\n")?
+    let kill_mid = role_kill_mid_expect(role)
+    let .Some(kill_mid) = move kill_mid else { fail Failed { reason: "missing kill mid for $role" } }
+    role_expect_state("kill-program mid", mid, kill_mid)?
+    let remaining = role_changes(role, "kill-program")
+    let .Some(remaining) = move remaining else { fail Failed { reason: "missing kill-program plan" } }
+    let (next_plan, next_plan_metric) = role_setright_plan(ev, "plan-after-kill", remaining)?
+    steps.push(move next_plan_metric)
+    let fp2 = role_plan_fp("plan-after-kill", next_plan)?
+    let (apply_reply, apply_metric) =
+        role_setright_apply(ev, "apply-after-kill", role_apply_changes(remaining), fp2)?
+    steps.push(move apply_metric)
+    let live = role_observe(role)?
+    std.sys.write_text("$ev/live.json", "${std.json.encode(live)}\n")?
+    role_expect_desired(role, live, "setright kill-program")?
+    role_setright_finish(ev, "kill-program", disk, mut guest, role, move steps,
+        "setright kill-program: recorded")?
+}
+
 priv fn role_setright_run(role: str, root: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.Malformed, Failed } {
@@ -624,8 +738,12 @@ priv fn role_setright_run(role: str, root: str)
         }
     }
     for state in spec.setright_extra {
-        role_setright_extra_case(RoleKey { role: role.clone(), state: state.clone() },
-            root, declaration)?
+        if state == "kill-program" {
+            role_setright_kill_program(role, root, declaration)?
+        } else {
+            role_setright_extra_case(RoleKey { role: role.clone(), state: state.clone() },
+                root, declaration)?
+        }
     }
 }
 
