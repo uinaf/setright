@@ -370,7 +370,11 @@ fn system_packages_parse(text: str, err: str, ok: bool) -> PackageSim {
 }
 
 fn system_packages_env() -> Vec<str> {
-    ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LC_ALL=C", "LANG=C", "DEBIAN_FRONTEND=noninteractive"]
+    let env = system_command_env()
+    env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin")
+    env.push("HOME=/root")
+    env.push("DEBIAN_FRONTEND=noninteractive")
+    move env
 }
 
 fn system_packages_install_env() -> Vec<str> {
@@ -384,16 +388,11 @@ fn system_packages_install_env() -> Vec<str> {
 fn system_packages_install_timeout_ns() -> u64 { 900_000_000_000 }
 
 fn system_packages_architecture() -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("/usr/bin/dpkg")
-    cmd.args = ["--print-architecture"]
-    cmd.env = .Some(system_packages_env())
-    cmd.cwd = "/"
-    cmd.timeout_ns = 5_000_000_000
-    let out = std.sys.run_bytes(cmd, 4096) catch { std.sys.IoError { .. } => return .None }
-    if out.spawn is .Some(_) || out.timed_out || out.truncated || out.status != .Code(0) ||
-        out.stderr.len() != 0 { return .None }
-    let text = std.text.from_utf8(out.stdout) catch { std.Malformed { .. } => return .None }
-    let arch = text.trim()
+    let args: Vec<str> = ["--print-architecture"]
+    let .Finished { status, stdout, stderr } = system_command_run("/usr/bin/dpkg", move args,
+        move system_packages_env(), 5_000_000_000, 4096) else { return .None }
+    if status != .Code(0) || stderr.len() != 0 { return .None }
+    let arch = stdout.trim()
     if arch.len() == 0 || arch.len() > 32 || arch.contains(" ") ||
         !system_package_printable(arch, 32) || arch == "all" { return .None }
     .Some(arch.clone())
@@ -403,23 +402,16 @@ fn system_packages_query(names: Vec<str>, architecture: str) -> Option<Vec<Packa
     needs { std.sys.Process } {
     let args: Vec<str> = ["-W", r#"--showformat=${Package}|${Version}|${Architecture}|${Status}\n"#]
     for name in names { args.push(name.clone()) }
-    let cmd = std.sys.command("/usr/bin/dpkg-query")
-    cmd.args = move args
-    cmd.env = .Some(system_packages_env())
-    cmd.cwd = "/"
-    cmd.timeout_ns = 5_000_000_000
-    let out = std.sys.run_bytes(cmd, 262144) catch { std.sys.IoError { .. } => return .None }
-    if out.spawn is .Some(_) || out.timed_out || out.truncated { return .None }
-    let stdout = std.text.from_utf8(out.stdout) catch { std.Malformed { .. } => return .None }
-    let stderr = std.text.from_utf8(out.stderr) catch { std.Malformed { .. } => return .None }
-    if out.status != .Code(0) && out.status != .Code(1) { return .None }
+    let .Finished { status, stdout, stderr } = system_command_run("/usr/bin/dpkg-query", move args,
+        move system_packages_env(), 5_000_000_000, 262144) else { return .None }
+    if status != .Code(0) && status != .Code(1) { return .None }
     let prefix = "dpkg-query: no packages found matching "
     for line in stderr.split("\n") {
         if line.len() == 0 { continue }
         if !line.starts_with(prefix) || !names.contains(line[prefix.len()..line.len()].trim()) { return .None }
     }
-    if out.status == .Code(0) && stderr.len() != 0 { return .None }
-    if out.status == .Code(1) && stderr.len() == 0 { return .None }
+    if status == .Code(0) && stderr.len() != 0 { return .None }
+    if status == .Code(1) && stderr.len() == 0 { return .None }
     system_package_states(names, stdout, architecture)
 }
 
@@ -438,16 +430,11 @@ fn system_packages_unfinished_status(text: str) -> Option<bool> {
 }
 
 fn system_packages_status_query() -> Option<bool> needs { std.sys.Process } {
-    let cmd = std.sys.command("/usr/bin/dpkg-query")
-    cmd.args = ["-W", r#"--showformat=${Status}\n"#]
-    cmd.env = .Some(system_packages_env())
-    cmd.cwd = "/"
-    cmd.timeout_ns = 5_000_000_000
-    let out = std.sys.run_bytes(cmd, 1_048_576) catch { std.sys.IoError { .. } => return .None }
-    if out.spawn is .Some(_) || out.timed_out || out.truncated || out.status != .Code(0) ||
-        out.stderr.len() != 0 { return .None }
-    let text = std.text.from_utf8(out.stdout) catch { std.Malformed { .. } => return .None }
-    system_packages_unfinished_status(text)
+    let args: Vec<str> = ["-W", r#"--showformat=${Status}\n"#]
+    let .Finished { status, stdout, stderr } = system_command_run("/usr/bin/dpkg-query", move args,
+        move system_packages_env(), 5_000_000_000, 1_048_576) else { return .None }
+    if status != .Code(0) || stderr.len() != 0 { return .None }
+    system_packages_unfinished_status(stdout)
 }
 
 fn system_packages_updates_pending() -> Option<bool> needs { std.os.Libc } {
@@ -479,24 +466,15 @@ fn system_package_automatic(approved: Vec<PackageItem>, declared: Vec<PackageSta
 fn system_packages_simulate(names: Vec<str>) -> PackageSim needs { std.sys.Process } {
     let args: Vec<str> = ["-o", "Debug::pkgAcquire::Auth=1", "--no-install-recommends", "--simulate", "install"]
     for name in names { args.push(name.clone()) }
-    let cmd = std.sys.command("/usr/bin/apt-get")
-    cmd.args = move args
-    cmd.env = .Some(system_packages_env())
-    cmd.cwd = "/"
-    cmd.timeout_ns = 30_000_000_000
-    let out = std.sys.run_bytes(cmd, 1_048_576) catch {
-        std.sys.IoError { .. } => return PackageSim { attempted: true, error: "cannot run apt-get" }
+    match system_command_run("/usr/bin/apt-get", move args, move system_packages_env(),
+        30_000_000_000, 1_048_576) {
+        .CouldNotStart => PackageSim { attempted: true, error: "cannot run apt-get" },
+        .TimedOut => PackageSim { attempted: true, error: "apt-get simulation timed out" },
+        .TooMuchOutput => PackageSim { attempted: true, error: "apt-get simulation output exceeded 1 MiB" },
+        .NotUtf8 { .. } => PackageSim { attempted: true, error: "apt-get simulation output is not UTF-8" },
+        .Finished { status, stdout, stderr } =>
+            system_packages_parse(stdout, stderr, status == .Code(0))
     }
-    if out.spawn is .Some(_) { return PackageSim { attempted: true, error: "cannot run apt-get" } }
-    if out.timed_out { return PackageSim { attempted: true, error: "apt-get simulation timed out" } }
-    if out.truncated { return PackageSim { attempted: true, error: "apt-get simulation output exceeded 1 MiB" } }
-    let stdout = std.text.from_utf8(out.stdout) catch {
-        std.Malformed { .. } => return PackageSim { attempted: true, error: "apt-get simulation output is not UTF-8" }
-    }
-    let stderr = std.text.from_utf8(out.stderr) catch {
-        std.Malformed { .. } => return PackageSim { attempted: true, error: "apt-get simulation output is not UTF-8" }
-    }
-    system_packages_parse(stdout, stderr, out.status == .Code(0))
 }
 
 fn system_packages_observe(names: Vec<str>) -> SystemObserveStep
@@ -661,13 +639,9 @@ fn system_packages_mark_automatic(names: Vec<str>) -> bool needs { std.sys.Proce
     if names.is_empty() { return true }
     let args: Vec<str> = ["auto"]
     for name in names { args.push(name.clone()) }
-    let cmd = std.sys.command("/usr/bin/apt-mark")
-    cmd.args = move args
-    cmd.env = .Some(system_packages_env())
-    cmd.cwd = "/"
-    cmd.timeout_ns = 30_000_000_000
-    let out = std.sys.run_bytes(cmd, 65536) catch { std.sys.IoError { .. } => return false }
-    out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Code(0)
+    let .Finished { status, .. } = system_command_run("/usr/bin/apt-mark", move args,
+        move system_packages_env(), 30_000_000_000, 65536) else { return false }
+    status == .Code(0)
 }
 
 fn system_packages_remove_log(path: str) needs { std.sys.Fs } {
@@ -716,24 +690,15 @@ fn system_packages_apply(change: SystemChange, fresh: SystemObservation)
     system_packages_remove_log(log)
     let shell_args: Vec<str> = ["-c", "exec \"$@\" >/run/setright-apt.log 2>&1", "sh", "/usr/bin/apt-get"]
     for arg in args { shell_args.push(arg.clone()) }
-    let cmd = std.sys.command("/bin/sh")
-    cmd.args = move shell_args
-    cmd.env = .Some(system_packages_install_env())
-    cmd.cwd = "/"
-    cmd.timeout_ns = system_packages_install_timeout_ns()
-    let ran = try std.sys.run_bytes(cmd, 1024)
     let spawn_failed = false
     let timed_out = false
     let ok = false
-    match ran {
-        .Ok(out) => {
-            if out.spawn is .Some(_) { spawn_failed = true }
-            else if out.timed_out { timed_out = true }
-            else { ok = out.status == .Code(0) }
-        }
-        .Err(error) => {
-            if error.kind == .TimedOut { timed_out = true } else { spawn_failed = true }
-        }
+    match system_command_run("/bin/sh", move shell_args, move system_packages_install_env(),
+        system_packages_install_timeout_ns(), 1024) {
+        .CouldNotStart => spawn_failed = true,
+        .TimedOut => timed_out = true,
+        .Finished { status, .. } => ok = status == .Code(0),
+        .TooMuchOutput | .NotUtf8 { .. } => {}
     }
     let err = system_packages_log_tail(log)
     system_packages_remove_log(log)
