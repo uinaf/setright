@@ -1,7 +1,7 @@
 # Guarded system steps
 
 The `system` binary previews, plans and applies guarded changes to root-owned
-files, system directories, downloaded files, live kernel settings, Debian or
+and local user-owned files, system directories, downloaded files, live kernel settings, Debian or
 Ubuntu packages, systemd units, local accounts and groups, checks and programs.
 A trusted operator installs it and runs it as root on Linux; there is no daemon.
 The declaration is one YAML file:
@@ -72,6 +72,13 @@ steps:
     groups: [docker]
     home: /home/deploy
     shell: /bin/bash
+  - kind: file
+    path: /home/deploy/app.conf
+    mode: "0640"
+    text: |
+      listen=127.0.0.1:8080
+    owner: deploy
+    group: deploy
   - kind: unit
     name: example.service
     idle: true
@@ -104,7 +111,11 @@ aliases, tags, merge keys and JSON files are refused. YAML reads some unquoted
 text as another type, so Setright refuses `mode: 0644` and `value: 1` and asks for
 quotes. Errors name the line and column. Replies are JSON.
 
-Owner is always `root:root`; `version` is `2`; `steps` has 1-128 entries and is
+Owner and group default to `root:root`; a `file` or `directory` step may set
+optional `owner` and `group` local account and group names using the same name
+rules as user and group steps. `owner` alone means that account's main group;
+`group` alone means root with that group, and setuid or setgid modes are refused
+when either field is set. `version` is `2`; `steps` has 1-128 entries and is
 applied in the order written. `undo_after` is optional and sets the confirmation
 duration in seconds from 30 to 3600, counted from before the first change; it is
 part of the declaration and its fingerprint. All `wait` values together,
@@ -131,6 +142,18 @@ Each `directory` step has a unique `path` that follows the file path rules and a
 four-digit octal `mode` with the same restrictions as files. It creates only the
 last path component; the parent must already exist or be created by an earlier
 `directory` step.
+
+A `file` or `directory` step with `owner` or `group` follows the safety rule
+below. Without them it keeps the root:root behaviour. Paths whose parents are all
+safe root-owned directories are in root's place: Setright works as root, sets the
+new entry's owner and group through its open file handle before publication, and
+never changes ownership by path. If the first parent owned by the declared owner
+is reached after safe root-owned parents, the path is in the owner's place:
+Setright changes its effective groups, gid and uid to the owner's for planning,
+apply observation, writing, pending cleanup and reading back, then restores root
+before anything else runs; if restore fails the process exits. Work below that
+parent uses verified directory handles, so an owner swapping files for links,
+hard links or pipes only reaches what the owner could reach alone.
 
 A `line` step has a `path` that follows the file path rules and is unique across
 steps. `key` is a literal prefix and `line` must start with it; both are single
@@ -291,7 +314,8 @@ system --version
 `--version` prints the release version, or `0.0.0` for a build without one.
 
 `preview` prints target, action, old/new mode and owner, and removed/added
-lines. It escapes backslash as `\\`, tab/CR/LF as `\t`, `\r`, `\n`, other C0
+lines. Owner names come from local accounts and groups when known and fall back
+to numeric ids; public plan, preview and reply never include internal owner ids. It escapes backslash as `\\`, tab/CR/LF as `\t`, `\r`, `\n`, other C0
 and DEL as `\xHH`, and C1 controls U+0080-U+009F as `\xHH`. A line without a
 trailing newline adds a literal `\ No newline at end of file` marker. Review
 reasons name the target; unexpected content adds its SHA-256 digest for
@@ -490,6 +514,35 @@ test.
 | Root-owned directory with another mode | `correct` the mode |
 | Other owner, symlink, regular file, other type | `review` |
 | Unsafe parent, or missing parent without an earlier directory step | `review` |
+
+For a `file` or `directory` step with `owner` or `group`, the first parent
+owned by the declared owner is the boundary. Every parent above it must pass
+the root safety rule, and every parent below it must be a real directory of the
+same owner; anything else stops for `review`. A root-owned target in the
+owner's folder, a third user's file or folder, a folder with setgid whose group
+is not root, and a symlink among the parents also stop for `review`.
+
+| Existing owned target | Decision |
+| --- | --- |
+| Missing | `create` with the declared owner and group |
+| Declared content with right owner, group and mode | `none` |
+| Declared or listed content with right owner but another mode or group | `correct` |
+| Root-owned file with declared or listed content in root's place | `replace` by rename with the new owner |
+| Root-owned empty directory in root's place | `correct` owner, group and mode |
+| Root-owned directory with entries | `review` |
+| Any other owner, or unlisted file content | `review` |
+
+A pending file in the owner's place is accepted for removal only when it is a
+regular file of the declared owner with one hard link; otherwise it stops for
+`review`. In root's place a pending file is accepted only as the expected
+root:root prefix or with the declared owner and metadata. Error or kill never
+leaves a pending file with another owner: the next plan recognises the leftover
+and the next run removes or finishes it. A missing account, group or home folder
+is `pending` only when an earlier user or group step creates it; at its turn
+apply looks again and may only create, never replace. A file `test` is refused
+in the owner's folder because a root-run test could read a swapped file, while
+`once` works in both places. With `undo_after`, a file or directory step with
+`owner` or `group` stops for `review` before any change.
 
 For a `line` step, the target must already exist as a root-owned regular file
 with one link, at most 64 KiB, valid UTF-8 and an accepted mode; otherwise
