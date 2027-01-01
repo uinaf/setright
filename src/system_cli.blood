@@ -4,12 +4,13 @@ namespace lab
 // Commands print JSON except preview, which prints escaped lines for a person.
 
 fn system_help_text() -> str {
-    let out = "usage: system preview FILE | system plan FILE | system apply FILE --plan FINGERPRINT\n"
-    out.push("Declaration: {\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/example.d/10-example\",\"text\":\"one\\n\",\"mode\":\"0644\",\"replaces\":[\"sha256\"]},{\"kind\":\"line\",\"path\":\"/etc/default/example\",\"key\":\"EXAMPLE_FLAG=\",\"line\":\"EXAMPLE_FLAG=true\",\"replaces\":[\"EXAMPLE_FLAG=false\"]},{\"kind\":\"absent\",\"path\":\"/etc/example.old\",\"replaces\":[\"sha256\"]},{\"kind\":\"link\",\"path\":\"/etc/example\",\"to\":\"/usr/share/example/a\"},{\"kind\":\"setting\",\"name\":\"net.ipv4.tcp_congestion_control\",\"value\":\"bbr\",\"replaces\":[\"cubic\"]},{\"kind\":\"unit\",\"name\":\"example.service\"},{\"kind\":\"unit\",\"name\":\"example.timer\",\"enabled\":true,\"active\":true}]}\n")
+    let out = "usage: system preview FILE | system plan FILE | system apply FILE --plan FINGERPRINT | system confirm FILE --plan FINGERPRINT | system undo\n"
+    out.push("Declaration: {\"version\":2,\"undo_after\":120,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/example.d/10-example\",\"text\":\"one\\n\",\"mode\":\"0644\",\"replaces\":[\"sha256\"]},{\"kind\":\"line\",\"path\":\"/etc/default/example\",\"key\":\"EXAMPLE_FLAG=\",\"line\":\"EXAMPLE_FLAG=true\",\"replaces\":[\"EXAMPLE_FLAG=false\"]},{\"kind\":\"absent\",\"path\":\"/etc/example.old\",\"replaces\":[\"sha256\"]},{\"kind\":\"link\",\"path\":\"/etc/example\",\"to\":\"/usr/share/example/a\"},{\"kind\":\"setting\",\"name\":\"net.ipv4.tcp_congestion_control\",\"value\":\"bbr\",\"replaces\":[\"cubic\"]},{\"kind\":\"unit\",\"name\":\"example.service\"},{\"kind\":\"unit\",\"name\":\"example.timer\",\"enabled\":true,\"active\":true}]}\n")
     out.push("1-32 steps, applied in the order written. Owner is root:root. Modes are four-digit octal without setuid, setgid, sticky or group/other write.\n")
     out.push("File text is at most 64 KiB; line edits one matching line in an existing file; absent removes a listed file or empty directory. Parents must be root-owned directories, not symlinks, not writable by group or others.\n")
     out.push("File, line and link pending files are hidden .NAME.setright-pending siblings. review stops the whole plan before any write.\n")
     out.push("plan prints one JSON reply with changes and a fingerprint. apply loads the declaration once under /run/setright-system.lock, rechecks boot and disk, and refuses stale approvals.\n")
+    out.push("undo_after is the configured confirmation duration in seconds, counted from before the first change; the apply reply repeats it.\n")
     out.push("Links are absolute canonical destinations; settings are live kernel values under /proc/sys. Units without enabled and active only reload and load the unit; units with both may reload, enable, start or restart; restart_on on services watches earlier file or line steps.\n")
     out.push("Result values: current, change_required, applied, stale_plan, review, incomplete, invalid_input.\n")
     move out
@@ -157,40 +158,65 @@ fn system_apply_planned(declaration: SystemDeclaration, planned: SystemReply,
 }
 
 fn system_apply_loaded(declaration: SystemDeclaration, raw: str, expected: str) -> SystemReply
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, SystemChangeHook, UnitSystem } {
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, SystemUndo } {
+    let declaration_digest = digest(raw.clone())
     match system_plan_state(declaration, raw) {
         .Stop { reply } => reply,
-        .Ready { planned, observations } => system_apply_planned(declaration, planned, observations, expected)
+        .Ready { planned, observations } =>
+            system_undo_apply(declaration, declaration_digest, planned, observations, expected)
+    }
+}
+
+enum SystemLockState { Ready { fd: std.os.Fd }, Stop { reply: SystemReply } }
+
+fn system_lock_ready() -> SystemLockState needs { std.sys.Fs, std.os.Libc } {
+    if system_root_stop() is .Some(reply) { return .Stop { reply: reply } }
+    match system_lock_step() {
+        .Failed { reason } => .Stop { reply: SystemReply { result: .review, reason: move reason } },
+        .Acquired { fd } => .Ready { fd: move fd }
     }
 }
 
 fn system_apply_now(file: str, expected: str) -> SystemReply
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, SystemChangeHook, UnitSystem } {
-    match system_root_stop() {
-        .Some(reply) => return reply,
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, SystemUndo } {
+    let lock = match system_lock_ready() { .Stop { reply } => return reply, .Ready { fd } => fd }
+    defer std.sys.close_quiet(move lock)
+    match system_undo_pending() {
+        .Some(reason) => return SystemReply { result: .review, reason: move reason },
         .None => {}
     }
-    let lock = match system_lock_step() {
-        .Failed { reason } => return SystemReply { result: .review, reason: move reason },
-        .Acquired { fd } => fd
-    }
-    defer std.sys.close_quiet(move lock)
     match system_load_declaration(file) {
         .Invalid { reason } => SystemReply { result: .invalid_input, reason: move reason },
         .Ok { raw, declaration } => system_apply_loaded(declaration, raw, expected)
     }
 }
 
+fn system_confirm_now(file: str, expected: str) -> SystemReply
+    needs { std.sys.Fs, std.os.Libc, SystemUndo } {
+    let lock = match system_lock_ready() { .Stop { reply } => return reply, .Ready { fd } => fd }
+    defer std.sys.close_quiet(move lock)
+    system_confirm_locked(file, expected)
+}
+
+fn system_undo_now() -> SystemReply needs { std.sys.Fs, std.os.Libc, SystemUndo } {
+    let lock = match system_lock_ready() { .Stop { reply } => return reply, .Ready { fd } => fd }
+    defer std.sys.close_quiet(move lock)
+    system_undo_locked()
+}
+
 fn system_command(args: Vec<str>) -> SystemReply
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, SystemChangeHook, UnitSystem } {
-    let usage = "usage: system preview FILE | system plan FILE | system apply FILE --plan FINGERPRINT"
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, SystemUndo } {
+    let usage = "usage: system preview FILE | system plan FILE | system apply FILE --plan FINGERPRINT | system confirm FILE --plan FINGERPRINT | system undo"
     if args.len() == 2 && args[0] == "plan" && args[1].len() > 0 && args[1].len() <= 1024 {
         return system_public_reply(system_plan_now(args[1]))
     }
-    if args.len() == 4 && args[0] == "apply" && args[2] == "--plan" && hex64(args[3]) &&
-        args[1].len() > 0 && args[1].len() <= 1024 {
-        return system_public_reply(system_apply_now(args[1], args[3]))
+    if args.len() == 4 && (args[0] == "apply" || args[0] == "confirm") && args[2] == "--plan" &&
+        hex64(args[3]) && args[1].len() > 0 && args[1].len() <= 1024 {
+        let reply = if args[0] == "apply" { system_apply_now(args[1], args[3]) }
+            else { system_confirm_now(args[1], args[3]) }
+        return system_public_reply(reply)
     }
+    if args.len() == 1 && args[0] == "undo" { return system_public_reply(system_undo_now()) }
     SystemReply { result: .invalid_input, reason: usage }
 }
 
@@ -203,7 +229,7 @@ fn system_preview_command(args: Vec<str>) -> str needs { std.sys.Fs, std.os.Libc
 }
 
 pub fn system.main() fails { std.sys.IoError } {
-    provide { std.sys.Host, std.os.Libc, SystemQuietChanges, UnitSystemLive } {
+    provide { std.sys.Host, std.os.Libc, SystemQuietChanges, UnitSystemLive, SystemUndoLive } {
         let args = std.os.args()
         if args == ["--help"] {
             std.sys.Stdio.write_out(system_help_text())?
@@ -214,8 +240,10 @@ pub fn system.main() fails { std.sys.IoError } {
             std.sys.Stdio.write_out(text)?
             return
         }
+        let undo = args == ["undo"]
         let reply = system_command(args)
         let encoded = std.json.encode(reply)
         std.sys.Stdio.write_out("$encoded\n")?
+        if undo && reply.result != .applied && reply.result != .current { std.sys.Process.exit(1) }
     }
 }
