@@ -156,10 +156,9 @@ The judge launches copies of itself as fixtures. It gives them an empty environm
 Each run prints its evidence directory under `.lab`. Keep it until you review the result.
 Remove the disposable checkout to discard the store and evidence.
 
-To reproduce one timing group, append `-- time-local` (startup, inspect, check, current and slowdown),
-`-- time-probes` (upgrade and resume) or `-- time-rollback` (rollback) to the lab command.
-Omit the argument to run all groups in one checkout. Append `-- work` to run process supervision and
-the deterministic controls without paired timing measurements.
+The lab times one fixture against itself and against a planted slowdown, and must tell them apart.
+This proves the timing policy, not the speed of a build. Append `-- work` to run process
+supervision and the deterministic controls without timing.
 
 Pull requests run the package tests and the local file labs. Start the
 [Labs](.github/workflows/labs.yml) workflow by hand for every macOS, timing, SSH, container
