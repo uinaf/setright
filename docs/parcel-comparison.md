@@ -54,7 +54,7 @@ cleanup fails the job. The trial never retries a mutation.
 ## Measure and replay
 
 Use the **Parcel comparison** workflow only on disposable hosted CI.
-Pull requests and pushes run the untimed proof. Manual `smoke` adds
+The [Labs](../.github/workflows/labs.yml) workflow runs the untimed proof. Manual `smoke` adds
 two pairs per series and checks all 12 with the reader, without a verdict. Manual
 `full` distributes the verified image to 15 runners. Each repeats the proof
 before collecting two batches of eight pairs per series. Each pair runs

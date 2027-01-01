@@ -158,8 +158,13 @@ Remove the disposable checkout to discard the store and evidence.
 To reproduce one timing group, append `-- time-local` (startup, inspect, check, current and slowdown),
 `-- time-probes` (upgrade and resume) or `-- time-rollback` (rollback) to the lab command.
 Omit the argument to run all groups in one checkout. Append `-- work` to run process supervision and
-the deterministic controls without paired timing measurements. CI runs `work` on every PR and runs
-the three timing groups only when timing inputs change or on `workflow_dispatch`.
+the deterministic controls without paired timing measurements.
+
+Pull requests run the package tests and the local file labs. Start the
+[Labs](.github/workflows/labs.yml) workflow by hand for every macOS, timing, SSH, container
+and guest lab: `gh workflow run labs.yml --ref BRANCH`.
+Nothing else runs them. Before merging a change to SSH, boot, service, container, process or
+timing behavior, start it once on the final commit and wait for it to pass.
 
 Run `blood --db .lab/store run -- descendants` to check process cleanup. Timeout, abort and
 output overflow must stop the whole fixture group. After a successful exit, the lab contrasts

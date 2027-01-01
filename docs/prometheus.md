@@ -1,7 +1,7 @@
 # Verify a Prometheus reload
 
 Run the [trial](../examples/src/prometheus_lab.blood) only as an unprivileged user
-on a disposable GitHub-hosted Linux x86_64 runner. The [workflow](../.github/workflows/verify.yml) stages
+on a disposable GitHub-hosted Linux x86_64 runner. The [workflow](../.github/workflows/labs.yml) stages
 `.lab/setright`, node_exporter and Prometheus
 from the checkout and verified release archives. Both servers bind ephemeral
 IPv4 loopback ports. The Prometheus lifecycle endpoint allows local clients to
