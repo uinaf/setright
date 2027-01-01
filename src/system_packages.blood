@@ -8,7 +8,9 @@ pub struct PackageItem {
 
 @derive(Eq, std.Json)
 pub struct PackageState {
-    name: str, status: str, version: str = "", architecture: str = ""
+    name: str, status: str, version: str = "", architecture: str = "",
+    // Whether apt may remove it once nothing else needs it.
+    auto: bool = false
 }
 
 @derive(Eq, std.Json)
@@ -226,6 +228,26 @@ fn system_package_missing_names(states: Vec<PackageState>) -> Vec<str> {
     move names
 }
 
+fn system_packages_read_auto(mut states: Vec<PackageState>) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = ["showauto"]
+    for state in states {
+        if system_package_condition(state.status) == .installed { args.push(state.name.clone()) }
+    }
+    if args.len() == 1 { return true }
+    let .Finished { status, stdout, .. } = system_command_run("/usr/bin/apt-mark", move args,
+        move system_packages_env(), 30_000_000_000, 65536) else { return false }
+    if status != .Code(0) { return false }
+    let names = stdout.split("\n")
+    for i in 0u64..states.len() { states[i].auto = names.contains(states[i].name) }
+    true
+}
+
+fn system_packages_auto_names(states: Vec<PackageState>) -> Vec<str> {
+    let names: Vec<str> = []
+    for state in states { if state.auto { names.push(state.name.clone()) } }
+    move names
+}
+
 fn system_package_automatic(approved: Vec<PackageItem>, declared: Vec<PackageState>) -> Vec<str> {
     let names: Vec<str> = []
     for item in approved {
@@ -313,6 +335,9 @@ fn system_packages_observe(names: Vec<str>) -> SystemObserveStep
         .Some(states) => states,
         .None => return .Failed { reason: "cannot read dpkg state" }
     }
+    if !system_packages_read_auto(mut states) {
+        return .Failed { reason: "cannot read which packages apt may remove" }
+    }
     let missing = system_package_missing_names(states)
     let sim = if missing.is_empty() { PackageSim {} } else {
         system_packages_simulate(missing, architecture.clone())
@@ -331,12 +356,17 @@ fn system_packages_decide(observed: SystemObservation, prior: Vec<SystemChange> 
         return system_review(change, "packages: dpkg has unfinished work; run dpkg --configure -a")
     }
     let installed: Vec<PackageItem> = []
+    let auto: Vec<PackageItem> = []
     let missing: Vec<str> = []
     for state in obs.names {
         match system_package_condition(state.status) {
             .missing => missing.push(state.name.clone()),
-            .installed => installed.push(PackageItem { name: state.name.clone(),
-                version: state.version.clone(), architecture: state.architecture.clone() }),
+            .installed => {
+                let item = PackageItem { name: state.name.clone(),
+                    version: state.version.clone(), architecture: state.architecture.clone() }
+                if state.auto { auto.push(item.clone()) }
+                installed.push(item)
+            },
             .held => return system_review(change, "packages: ${state.name} is held"),
             .partial => return system_review(change,
                 "packages: ${state.name} is only partly installed; run dpkg --configure -a"),
@@ -345,6 +375,11 @@ fn system_packages_decide(observed: SystemObservation, prior: Vec<SystemChange> 
         }
     }
     if missing.is_empty() {
+        if !auto.is_empty() {
+            change.action = .correct
+            change.packages = move auto
+            return change
+        }
         change.packages = move installed
         return change
     }
@@ -385,6 +420,10 @@ fn system_packages_preview(change: SystemChange) -> str {
     let out = "packages: ${system_action_name(change.action)}\n"
     if change.action == .review || change.action == .pending {
         out.push("  reason: ${system_escape(change.reason)}\n")
+        return out
+    }
+    if change.action == .correct {
+        for item in change.packages { out.push("  mark ${system_escape(item.name)} as manually installed\n") }
         return out
     }
     for item in change.packages {
@@ -458,9 +497,9 @@ fn system_packages_install_result(result: SystemCommandResult, err: str) -> Syst
     system_packages_install_outcome(spawn_failed, timed_out, ok, err)
 }
 
-fn system_packages_mark_automatic(names: Vec<str>) -> bool needs { std.sys.Process } {
+fn system_packages_mark(mark: str, names: Vec<str>) -> bool needs { std.sys.Process } {
     if names.is_empty() { return true }
-    let args: Vec<str> = ["auto"]
+    let args: Vec<str> = [mark.clone()]
     for name in names { args.push(name.clone()) }
     let .Finished { status, .. } = system_command_run("/usr/bin/apt-mark", move args,
         move system_packages_env(), 30_000_000_000, 65536) else { return false }
@@ -502,6 +541,10 @@ fn system_packages_apply(change: SystemChange, fresh: SystemObservation)
     let .Some(obs) = fresh.package else {
         return .Incomplete { reason: "packages: package state is missing" }
     }
+    if change.action == .correct {
+        if system_packages_mark("manual", system_packages_auto_names(obs.names)) { return .Applied }
+        return .Incomplete { reason: "packages: cannot mark packages as manually installed" }
+    }
     let missing = system_package_missing_names(obs.names)
     if missing.is_empty() {
         return .Stale { reason: "packages: package state changed before install" }
@@ -526,12 +569,15 @@ fn system_packages_apply(change: SystemChange, fresh: SystemObservation)
     let outcome = system_packages_install_result(result, err)
     if outcome != .Applied {
         // The mirror no longer has what the lists promise. Without the record, the next plan refreshes them.
-        if system_packages_fetch_failed(err) { system_packages_remove_file(system_package_lists_marker_path()) }
+        if system_packages_fetch_failed(err) { system_package_lists_forget() }
         return outcome
     }
     let automatic = system_package_automatic(change.packages, obs.names)
-    if !system_packages_mark_automatic(automatic) {
+    if !system_packages_mark("auto", automatic) {
         return .Incomplete { reason: "packages: cannot mark dependencies automatic" }
+    }
+    if !system_packages_mark("manual", system_packages_auto_names(obs.names)) {
+        return .Incomplete { reason: "packages: cannot mark packages as manually installed" }
     }
     match system_packages_verify(change.packages, obs.architecture) {
         .Some(true) => .Applied,
@@ -566,29 +612,28 @@ fn system_package_later_names(steps: Vec<SystemStep>, index: u64) -> Vec<str> {
     move names
 }
 
-// An earlier packages step may already have installed part of what this one plans. The rest stays
-// approved as long as it is a part of the same set; anything else is a different plan.
-fn system_packages_narrowed(approved: SystemObservation, fresh: SystemObservation,
-    prior: Vec<SystemChange>) -> bool {
-    let .Some(planned) = approved.package else { return false }
-    let .Some(actual) = fresh.package else { return false }
+// What an earlier packages step must have installed for the rest of this step's approved set to
+// stay approved. None when the rest isn't a part of that set; then it's a different plan.
+fn system_packages_brought(approved: SystemObservation, fresh: SystemObservation,
+    prior: Vec<SystemChange>) -> Option<Vec<PackageItem>> {
+    let .Some(planned) = approved.package else { return .None }
+    let .Some(actual) = fresh.package else { return .None }
     if !unit_prior_installs_packages(prior) || planned.architecture != actual.architecture ||
-        planned.names.len() != actual.names.len() { return false }
+        planned.names.len() != actual.names.len() { return .None }
     for i in 0u64..planned.names.len() {
-        let before = planned.names[i]
-        let now = actual.names[i]
-        if before == now { continue }
-        if before.name != now.name || system_package_condition(before.status) != .missing ||
-            system_package_condition(now.status) != .installed { return false }
-        let promised = false
-        for item in planned.sim.items {
-            if item.name == now.name && item.version == now.version &&
-                item.architecture == now.architecture { promised = true }
-        }
-        if !promised { return false }
+        if planned.names[i] != actual.names[i] && !system_package_missing(planned.names[i]) { return .None }
     }
-    for item in actual.sim.items { if !planned.sim.items.contains(item) { return false } }
-    true
+    for item in actual.sim.items { if !planned.sim.items.contains(item) { return .None } }
+    let brought: Vec<PackageItem> = []
+    for item in planned.sim.items { if !actual.sim.items.contains(item) { brought.push(item.clone()) } }
+    .Some(move brought)
+}
+
+fn system_packages_narrowed(approved: SystemObservation, fresh: SystemObservation,
+    prior: Vec<SystemChange>) -> bool needs { std.sys.Process, std.os.Libc } {
+    let .Some(brought) = system_packages_brought(approved, fresh, prior) else { return false }
+    let .Some(obs) = fresh.package else { return false }
+    system_packages_verify(brought, obs.architecture) == .Some(true)
 }
 
 fn system_prior_package_lists_refresh(prior: Vec<SystemChange>) -> bool {
@@ -779,6 +824,11 @@ fn system_package_lists_marker_read() -> Option<PackageListsMarker>
     let marker = text.trim()
     if !hex64(marker) { return .None }
     .Some(.Value { digest: marker.clone() })
+}
+
+fn system_package_lists_forget() needs { std.sys.Fs } {
+    system_packages_remove_file(system_package_lists_marker_path())
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/var/lib/setright"))
 }
 
 fn system_package_lists_marker_write(digest_text: str) -> bool
@@ -1869,17 +1919,28 @@ test "a later packages step goes on only with what is left of its approved set" 
         package_test_state("tool", "")].to_vec()
     let rest = package_test_obs(half.clone(), false, package_test_hook_sim([item_b.clone()]))
     let install: Vec<SystemChange> = [SystemChange { kind: "packages", target: "packages", action: .install }]
-    assert system_packages_narrowed(approved.clone(), rest.clone(), install.clone())
+    assert system_packages_brought(approved.clone(), rest.clone(), install.clone()) ==
+        .Some([package_test_item("liba", "1.0", "amd64", "Debian:12/stable")])
     let done = package_test_obs([package_test_state("liba", "install ok installed", "1.0", "amd64"),
         package_test_state("tool", "install ok installed", "1.0", "amd64")].to_vec(), false, PackageSim {})
-    assert system_packages_narrowed(approved.clone(), done, install.clone())
+    let .Some(all) = system_packages_brought(approved.clone(), done, install.clone()) else { assert false; return }
+    assert all.len() == 2
     // Nobody installed anything in this run, so something else changed the machine.
-    assert !system_packages_narrowed(approved.clone(), rest, [])
-    let another = package_test_obs([package_test_state("liba", "install ok installed", "2.0", "amd64"),
-        package_test_state("tool", "")].to_vec(), false, package_test_hook_sim([item_b.clone()]))
-    assert !system_packages_narrowed(approved.clone(), another, install.clone())
+    assert system_packages_brought(approved.clone(), rest, []) is .None
+    // Another version of a dependency isn't what was approved, whether the step names it or not.
+    assert !system_packages_match(all, [package_test_state("liba", "install ok installed", "2.0", "amd64"),
+        package_test_state("tool", "install ok installed", "1.0", "amd64")])
     let more = package_test_obs(half, false, package_test_hook_sim([item_b, other]))
-    assert !system_packages_narrowed(approved, more, install)
+    assert system_packages_brought(approved, more, install) is .None
+}
+
+test "a declared package that apt may remove is corrected" {
+    let state = PackageState { auto: true, ..package_test_state("restic", "install ok installed", "1.0", "amd64") }
+    let plain = package_test_state("sqlite3", "install ok installed", "3.0", "amd64")
+    let change = system_packages_decide(package_test_obs([state.clone(), plain], false, PackageSim {}))
+    assert change.action == .correct && change.packages == [package_test_item("restic", "1.0", "amd64")]
+    assert system_packages_preview(change) == "packages: correct\n  mark restic as manually installed\n"
+    assert system_packages_auto_names([state]) == ["restic"]
 }
 
 test "apt update failures name the source and treat error lines as failures" {

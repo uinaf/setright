@@ -79,8 +79,8 @@ Switching the link leaves any already running process alone.
 ## Try a role on two local hosts
 
 The [role example](../examples/src/role.blood) uses two disposable directories as hosts.
-Each host has its own cache and worker configuration. One [runner](../src/batch.blood)
-process handles both resources per invocation. From a clean disposable checkout:
+One [runner](../src/batch.blood) invocation manages a host's cache and worker
+configuration. From a clean disposable checkout:
 
 ```sh
 mkdir -p .lab
@@ -470,7 +470,8 @@ example uses `web`. Supply your own slot name for a different project.
 Discard earlier revision approvals and plan again. Approval binds the slot
 name and directory identity as well as the original and requested bytes.
 
-Keep the sandbox above. Edit [the profile](../examples/profile.json), then
+Keep `SANDBOX` from the [two-host example](#try-a-role-on-two-local-hosts).
+Edit [the profile](../examples/profile.json), then
 render and inspect the replacement:
 
 ```sh
@@ -502,9 +503,15 @@ the resource slots in the order each selected host should apply them:
 {"hosts":[{"name":"east","group":"archive"}],"slots":["spool","retention","index"]}
 ```
 
-Each slot reads `ROOT/HOST/SLOT/desired.json`. Use one to eight distinct
-slot names and one to six hosts. Select at most 18 host-slot pairs per
-request so the full progress report fits in 8192 bytes. Use a narrower
+Keep `inventory.json` private (`0600`, at most 4,096 bytes) inside a `0700`
+root. Use one controller and stable parents. `missing_declaration` at the
+root means `inventory.json` is missing.
+
+Use one to six uniquely named hosts and one to eight distinct slots.
+Host and group names follow the [slot rules](#try-a-role-on-two-local-hosts).
+Each selected host needs `ROOT/HOST/SLOT/desired.json` for every slot.
+Select at most 18 host-slot pairs per request so the full progress report
+fits in 8192 bytes. Use a narrower
 selector for larger inventories. `--limit` controls changes after preflight.
 
 **Migration:** local inventories that contain only `hosts` now fail before
@@ -512,27 +519,21 @@ any host is opened. For the worker example, add `"slots":["data","web"]`
 beside `hosts` and plan again. Changing slot order invalidates approval.
 SSH resource rollouts use this same shape. Service inventories remain host-only.
 
-The [inventory example](../examples/src/inventory.blood) prepares three private host
-directories. The [controller](../src/rollout.blood) runs the local role in process.
-The example resolves each field in [Blood](../examples/src/render.blood) before
-writing any declarations. Host settings override group settings. Unset fields
-inherit the group value or the default. Invalid values stop preparation even
-when an override would hide them.
+The [inventory example](../examples/src/inventory.blood) prepares three private
+host directories. Each setting comes from the host, then its group, then
+the defaults (port `8080`, two workers). Before writing declarations, the
+[renderer](../examples/src/render.blood) rejects invalid values even if an override hides them.
 
-The defaults are port `8080` and two workers. Group `blue` sets four workers.
-Host `one` overrides that count with two. Host `three` overrides the port with
-`9090` and inherits four workers. Host `two` uses the defaults in group `green`.
-Edit `inventory_spec` in the [inventory example](../examples/src/inventory.blood).
-For example, change the group on `three` to `green`. Rebuild and prepare a new
-sandbox. `three` now belongs to `green` and inherits two workers at port `9090`.
-Editing the inventory changes selection or execution order without regenerating declarations.
-The automated checks expect the original values.
+| Host | Group | Port | Workers |
+| --- | --- | --- | --- |
+| `one` | `blue` | 8080 | 2 (host override) |
+| `two` | `green` | 8080 | 2 (default) |
+| `three` | `blue` | 9090 (host override) | 4 (group setting) |
 
 To reuse the [worker renderer](../examples/src/worker_inventory.blood), pass a
 `WorkerInventory` to `render_inventory` for an in-memory preview or to
 `prepare_workers` with a fresh disposable root. Supply one to six named groups
-and one to six hosts. Each host names one group. Names start with a lowercase
-ASCII letter and allow lowercase letters, digits, `-` and `_` up to 32 bytes.
+and one to six hosts. Each host names one group. Group names must be unique.
 The renderer checks every group, even unused ones, before creating any files.
 The selection and declarations follow host order.
 
@@ -558,13 +559,13 @@ actions. Set `FINGERPRINT` to the top-level plan fingerprint. Then run:
 ```
 
 `one` and `three` should be current. `two` should still need changes.
-Edit a host's `web/desired.json` to try an update. A plan covers the exact
-inventory bytes, selector and ordered plans for the selected hosts.
-Names and groups follow the [slot rules](#try-a-role-on-two-local-hosts).
-Host names must be unique. Each selected host needs all the declared slots.
-`missing_declaration` at the inventory root means `inventory.json` is missing.
-Keep `inventory.json` private (`0600`, at most
-4,096 bytes) inside a `0700` root. Use one controller and stable parents.
+Edit a host's `web/desired.json` to try an update. Editing `inventory.json`
+changes selection or order without regenerating declarations. To regenerate
+them, move `three` to `green` in `inventory_spec`, rebuild and prepare a fresh
+sandbox. Expect two workers at port `9090`. Automated checks need the original values.
+
+The [controller](../src/rollout.blood) binds the exact inventory bytes,
+selector and ordered plans for the selected hosts.
 Before returning a plan and before each host in an apply, the controller
 checks that the root still matches the locked directory and the inventory
 bytes still match the preview. An inventory edit requires a fresh plan.
@@ -580,10 +581,10 @@ network and starts no services.
 
 ### Run two projects with the same controller
 
-The [gallery and queue](../examples/src/project_inputs.blood) each call
-their host `one`. The gallery manages a thumbnail directory and display
-settings. The queue manages worker settings and a JSON limit. Each has
-its own inventory root and ordered slots.
+The [gallery and queue](../examples/src/project_inputs.blood) both name
+their host `one` but have separate inventory roots and ordered slots.
+Use one controller and stable inputs through validation and apply.
+Calling `rollout` directly skips the [project checks](../examples/src/project_settings.blood).
 
 ```sh
 blood --db .lab/store build rollout.main -o .lab/rollout
@@ -591,40 +592,23 @@ blood --db .lab/store build rollout.main -o .lab/rollout
 .lab/project-rollout
 ```
 
-The [trial](../examples/src/project_rollout.blood) swaps approvals before
-deployment. Both attempts must stop without writing. After deployment it
-changes the gallery column count, checks that the old approval fails and
-repairs the file with a fresh plan. The queue's approval must still work.
-The [disk check](../examples/src/project_disk.blood) compares file identities,
-metadata and content hashes. Replacing a queue file with identical bytes
-must change the snapshot. Failed trials keep their printed evidence directory.
+Before writing `desired.json`, the gallery accepts 1–8 columns and the
+queue accepts 1 to `max` workers. `max` in the installed `limits.json` must be an integer
+from 1 to 64 (initially 12). Workers publish first. Before `apply`, the
+queue rereads both declarations and checks the proposed worker count
+against both the proposed limit and the installed limit, if present.
 
-The [project settings](../examples/src/project_settings.blood) validate
-proposals before writing `desired.json`. The gallery accepts 1–8 columns.
-The queue reads its installed `limits.json` and accepts a worker count
-between 1 and `max`, where `max` must be an integer from 1 to 64. The
-initial limit is 12. These rules belong to the callers. The
-rollout binary only sees the resulting declarations.
+| [Trial](../examples/src/project_rollout.blood) | Expected result |
+| --- | --- |
+| Swap approvals before deployment | Both stop without writes |
+| Change gallery columns after deployment | Old approval fails. Repair with a fresh plan. Queue approval still works |
+| Reject 9 columns, correct to 5, then reject 13 workers and correct to 6 | Each refusal leaves both projects unchanged. Old approvals fail even with original live bytes. Publish each correction with a fresh plan. Repeats change neither project |
+| Plan 10 workers and limit 8 together | Both old and fresh plans leave 6 workers and limit 12. Correct to 7 workers and get new approval for both files |
+| Remove the limit to simulate partial first apply without killing a process | If the installed worker matches the validated declaration, plan again for just the missing limit. Otherwise stop for review |
 
-The trial rejects 9 columns and 13 workers, checking both projects for
-writes after each refusal. It then checks each correction separately:
-5 columns and 6 workers. The previous approval must fail while the live
-file still has its original contents. Only a fresh plan can publish the
-correction. Both projects must remain unchanged on repeat.
-
-The queue then proposes 10 workers and lowers the proposed limit to 8.
-The file controller can plan those changes together. Before calling
-`apply`, the [queue caller](../examples/src/project_inputs.blood) reads
-both declarations again and checks the worker count against the proposed
-limit and the installed limit, if present. The worker file publishes first,
-so it must work with either limit. Both the old and fresh plans leave the
-live files at 6 workers and a limit of 12. Correcting the proposal to
-7 workers requires a new approval to publish both files.
-
-The trial also removes the limit file to simulate a partial first apply.
-If the installed worker matches the validated declaration, a fresh plan
-can publish just the missing limit. A mismatched worker stops the retry
-for review. This case plants the partial state without interrupting a process.
+The [disk check](../examples/src/project_disk.blood) compares identities,
+metadata and hashes. Replacing a queue file with identical bytes must change
+the snapshot. Failed trials retain the printed evidence directory.
 
 To [raise capacity](../examples/src/queue_capacity.blood) from 7 workers
 to 10, first raise the limit from 8 to 12. A single plan for both changes
@@ -635,10 +619,6 @@ would publish 10 workers while the limit is still 8. The caller refuses it.
 2. Set the worker count to 10. The combined plan and the earlier limit
    approval are stale. Obtain a new approval and publish only the worker
    file. Verify that the limit file and the gallery remain unchanged.
-
-This example assumes one controller and stable inputs during validation
-and apply. Invoking the generic file controller directly skips the caller's
-settings checks.
 
 ### Change one host at a time
 
