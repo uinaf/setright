@@ -1,0 +1,124 @@
+namespace lab
+
+@derive(Eq)
+enum SystemCommandResult {
+    CouldNotStart,
+    TimedOut,
+    TooMuchOutput,
+    NotUtf8 { at: u64 },
+    Finished { status: std.sys.Exit, stdout: str, stderr: str }
+}
+
+fn system_command_env() -> Vec<str> {
+    ["LC_ALL=C", "LANG=C"]
+}
+
+fn system_command_error(error: std.sys.IoError) -> SystemCommandResult {
+    if error.kind == .TimedOut { .TimedOut } else { .CouldNotStart }
+}
+
+fn system_command_outcome(move out: std.sys.BytesOutput) -> SystemCommandResult {
+    if out.spawn is .Some(_) { return .CouldNotStart }
+    if out.timed_out { return .TimedOut }
+    if out.truncated { return .TooMuchOutput }
+    let stdout = std.text.from_utf8(out.stdout) catch {
+        std.Malformed { at } => return .NotUtf8 { at: at }
+    }
+    let stderr = std.text.from_utf8(out.stderr) catch {
+        std.Malformed { at } => return .NotUtf8 { at: at }
+    }
+    let status = out.status
+    .Finished { status: status, stdout: move stdout, stderr: move stderr }
+}
+
+fn system_command_run(program: str, move args: Vec<str>, move env: Vec<str>, timeout_ns: u64, limit: u64)
+    -> SystemCommandResult needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.env = .Some(move env)
+    cmd.cwd = "/"
+    cmd.timeout_ns = timeout_ns
+    match try std.sys.run_bytes(cmd, limit) {
+        .Ok(out) => system_command_outcome(move out),
+        .Err(error) => system_command_error(error)
+    }
+}
+
+test "command results separate start, timeout, output, encoding and exit" {
+    let spawn = std.sys.BytesOutput {
+        status: .Code(0), stdout: [],
+        spawn: .Some(std.sys.IoError { kind: .NotFound, path: "/missing" })
+    }
+    assert system_command_outcome(move spawn) == .CouldNotStart
+    let timed = std.sys.BytesOutput { status: .Signal(9), stdout: [], timed_out: true, truncated: true }
+    assert system_command_outcome(move timed) == .TimedOut
+    let truncated = std.sys.BytesOutput {
+        status: .Signal(9), stdout: std.bytes.of_str("1234"), truncated: true
+    }
+    assert system_command_outcome(move truncated) == .TooMuchOutput
+    let bad_out = std.sys.BytesOutput { status: .Code(0), stdout: [255u8] }
+    assert system_command_outcome(move bad_out) == .NotUtf8 { at: 0 }
+    let bad_err = std.sys.BytesOutput { status: .Code(0), stdout: [], stderr: [255u8] }
+    assert system_command_outcome(move bad_err) == .NotUtf8 { at: 0 }
+    let finished = std.sys.BytesOutput {
+        status: .Code(1), stdout: std.bytes.of_str("out"), stderr: std.bytes.of_str("err")
+    }
+    assert system_command_outcome(move finished) == .Finished {
+        status: .Code(1), stdout: "out", stderr: "err"
+    }
+    assert system_command_error(std.sys.IoError { kind: .TimedOut, path: "" }) == .TimedOut
+    assert system_command_error(std.sys.IoError { kind: .Denied, path: "" }) == .CouldNotStart
+}
+
+test "command base environment keeps every variable callers need" {
+    let base = system_command_env()
+    assert base.len() == 2 && base.contains("LC_ALL=C") && base.contains("LANG=C")
+    let packages = system_packages_env()
+    for name in ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LC_ALL=C", "LANG=C",
+        "DEBIAN_FRONTEND=noninteractive"] {
+        assert packages.contains(name)
+    }
+    let install = system_packages_install_env()
+    for name in ["SYSTEMD_OFFLINE=1", "NEEDRESTART_SUSPEND=1", "APT_LISTCHANGES_FRONTEND=none"] {
+        assert install.contains(name)
+    }
+    let units = unit_env()
+    for name in ["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C", "SYSTEMD_COLORS=0"] {
+        assert units.contains(name)
+    }
+}
+
+test "command runner reports real process outcomes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let no_args: Vec<str> = []
+        assert system_command_run("/usr/bin/true", move no_args, move system_command_env(),
+            2_000_000_000, 1024) == .Finished { status: .Code(0), stdout: "", stderr: "" }
+        let no_args: Vec<str> = []
+        assert system_command_run("/usr/bin/false", move no_args, move system_command_env(),
+            2_000_000_000, 1024) == .Finished { status: .Code(1), stdout: "", stderr: "" }
+        let no_args: Vec<str> = []
+        assert system_command_run("/usr/bin/setright-missing-command", move no_args,
+            move system_command_env(), 2_000_000_000, 1024) == .CouldNotStart
+        let slow: Vec<str> = ["5"]
+        assert system_command_run("/bin/sleep", move slow, move system_command_env(),
+            100_000_000, 1024) == .TimedOut
+        let loud: Vec<str> = ["%01000d", "0"]
+        assert system_command_run("/usr/bin/printf", move loud, move system_command_env(),
+            2_000_000_000, 64) == .TooMuchOutput
+        let bad: Vec<str> = ["\\377"]
+        assert system_command_run("/usr/bin/printf", move bad, move system_command_env(),
+            2_000_000_000, 1024) == .NotUtf8 { at: 0 }
+        let pipe: Vec<str> = ["-c", "/bin/sleep 4 & exit 0"]
+        assert system_command_run("/bin/sh", move pipe, move system_command_env(),
+            2_000_000_000, 1024) == .Finished { status: .Code(0), stdout: "", stderr: "" }
+        let env_args: Vec<str> = []
+        let closed: Vec<str> = ["SETRIGHT_COMMAND_ENV=closed"]
+        assert system_command_run("/usr/bin/env", move env_args, move closed,
+            2_000_000_000, 1024) == .Finished {
+            status: .Code(0), stdout: "SETRIGHT_COMMAND_ENV=closed\n", stderr: ""
+        }
+        let both: Vec<str> = ["-c", "printf out; printf err >&2; exit 3"]
+        assert system_command_run("/bin/sh", move both, move system_command_env(),
+            2_000_000_000, 1024) == .Finished { status: .Code(3), stdout: "out", stderr: "err" }
+    }
+}
