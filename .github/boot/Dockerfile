@@ -11,7 +11,10 @@ RUN useradd --create-home --uid 1500 --user-group --shell /usr/sbin/nologin srgu
     && install -d /var/lib/systemd/linger && touch /var/lib/systemd/linger/srguest \
     && printf '/dev/vda / ext4 defaults 0 1\n' > /etc/fstab \
     && truncate -s 0 /etc/machine-id
-COPY setright-boot@.service setright-power@.service home-srguest-data.mount /etc/systemd/system/
+COPY setright-boot@.service setright-power@.service setright-undo-trial@.service setright-undo-demo.service home-srguest-data.mount /etc/systemd/system/
+COPY setright-undo-demo.conf /etc/setright-undo-demo.conf
+COPY --chmod=0755 undo-system /usr/local/bin/setright-system
+COPY --chmod=0755 undo-guest /usr/local/bin/setright-undo-trial
 COPY --chown=1500:1500 --chmod=0700 setright persistent-timer cycle-job boot-trial batch power-guest power-gate /home/srguest/.lab/
 
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS disk
@@ -30,6 +33,6 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && install -d -m 700 -o 1000 -g 1000 /vm/power
 COPY --from=disk --chown=1000:1000 --chmod=0600 /kernel /initrd /root.img /vm/
 COPY --from=disk --chown=1000:1000 --chmod=0600 /tmp/seed.img /vm/
-COPY --chown=1000:1000 --chmod=0700 power-vm /vm/
+COPY --chown=1000:1000 --chmod=0700 power-vm undo-vm /vm/
 USER 1000:1000
 WORKDIR /vm

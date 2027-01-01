@@ -615,3 +615,12 @@ mid-pending). The disposable trial helper
 after the Nth completed file, link, setting or unit change before printing a
 reply; it refuses unless `/proc/cmdline` marks the system disposable or it runs
 in the lab.
+
+The guest boot workflow [boot.yml](../.github/workflows/boot.yml) also runs the
+timed-undo power-cut trial: a root oneshot applies a line change and unit
+restart with `undo_after` 30, QEMU is killed from outside at its ready line,
+the first disk is checked offline with `e2fsck` and `debugfs`, and two parallel
+second boots of the same disk compare timer-driven undo with a control whose
+timer wants link was removed. Whoever changes `src/system_undo*.blood` or the
+boot files starts it on the branch before merging and links the run in the PR;
+see [CONTRIBUTING.md](../CONTRIBUTING.md).

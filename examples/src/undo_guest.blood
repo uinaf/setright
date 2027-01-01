@@ -1,0 +1,148 @@
+namespace example
+
+@derive(std.Json)
+priv struct UndoReply {
+    result: str, fingerprint: str = "", reason: str = "", undo_after: Option<u64> = .None
+}
+
+priv fn undo_systemctl(args: Vec<str>) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    power_tool("/usr/bin/systemctl", args)?
+}
+
+priv fn undo_wait_value(want: str, timeout_ns: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Failed } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        if std.sys.Fs.exists("/run/undo-demo.value")? && std.sys.Fs.read_text("/run/undo-demo.value")? == want { return }
+        if std.sys.Clock.now() >= deadline { fail Failed { reason: "demo value $want timeout" } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn undo_arm() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let _ = undo_systemctl(["enable", "--now", "setright-undo-demo.service"])?
+    expect(undo_systemctl(["is-enabled", "setright-undo-demo.service"])?.trim() == "enabled" &&
+        undo_systemctl(["is-active", "setright-undo-demo.service"])?.trim() == "active",
+        "demo service not enabled and active")?
+    undo_wait_value("VALUE=old\n", 10_000_000_000)?
+    let declaration = "{\"version\":2,\"undo_after\":30,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/setright-undo-demo.conf\",\"key\":\"VALUE=\",\"line\":\"VALUE=new\",\"replaces\":[\"VALUE=old\"]},{\"kind\":\"unit\",\"name\":\"setright-undo-demo.service\",\"enabled\":true,\"active\":true,\"restart_on\":[\"/etc/setright-undo-demo.conf\"]}]}"
+    std.sys.write_text("/run/undo-trial.json", declaration)?
+    let plan_opt: Option<UndoReply> = try std.json.decode(
+        power_tool("/usr/local/bin/setright-system", ["plan", "/run/undo-trial.json"])?)
+    let .Some(plan) = move plan_opt else { fail Failed { reason: "invalid undo plan reply" } }
+    expect(plan.result == "change_required", "undo plan failed: ${plan.result} ${plan.reason}")?
+    let key = project_key(.Some(plan.fingerprint.clone()), "undo plan")?
+    let applied_opt: Option<UndoReply> = try std.json.decode(power_tool("/usr/local/bin/setright-system",
+        ["apply", "/run/undo-trial.json", "--plan", key.clone()])?)
+    let .Some(applied) = move applied_opt else { fail Failed { reason: "invalid undo apply reply" } }
+    expect(applied.result == "applied" && applied.undo_after == .Some(30u64),
+        "undo apply failed: ${applied.result} ${applied.reason}")?
+    undo_wait_value("VALUE=new\n", 10_000_000_000)?
+    expect(std.sys.Fs.read_text("/etc/setright-undo-demo.conf")? == "VALUE=new\n", "config not new")?
+    expect(undo_systemctl(["is-enabled", "setright-undo.timer"])?.trim() == "enabled",
+        "undo timer not enabled")?
+    expect(std.sys.Fs.exists("/var/lib/setright/undo.json")? &&
+        std.sys.Fs.exists("/etc/systemd/system/setright-undo.timer")?, "undo record or timer missing")?
+    std.sys.Stdio.write_out("undo: ready ${kernel_boot_id()?}\n")?
+    std.sys.Stdio.write_out("power: hold ready\n")?
+    std.sys.Clock.sleep(std.time.millis(600_000))
+    fail Failed { reason: "first boot power cut did not arrive" }
+}
+
+priv fn undo_active(name: str) -> bool needs { std.sys.Process } {
+    try { power_tool("/usr/bin/systemctl", ["is-active", name.clone()])? == "active\n" } catch {
+        std.sys.IoError { .. } => false
+        std.Malformed { .. } => false
+        Failed { .. } => false
+    }
+}
+
+priv fn undo_restore() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let id = kernel_boot_id()?
+    let start = std.sys.Clock.now() + 15_000_000_000
+    loop {
+        if undo_active("setright-undo.timer") && std.sys.Fs.exists("/run/undo-demo.value")? &&
+            std.sys.Fs.read_text("/run/undo-demo.value")? == "VALUE=new\n" { break }
+        if std.sys.Clock.now() >= start { fail Failed { reason: "restore start timeout" } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    expect(std.sys.Fs.read_text("/etc/setright-undo-demo.conf")? == "VALUE=new\n", "config not new at start")?
+    std.sys.Stdio.write_out("undo: start $id new\n")?
+    let deadline = std.sys.Clock.now() + 60_000_000_000
+    loop {
+        if !std.sys.Fs.exists("/var/lib/setright/undo.json")? &&
+            !std.sys.Fs.exists("/etc/systemd/system/setright-undo.timer")? &&
+            !std.sys.Fs.exists("/etc/systemd/system/timers.target.wants/setright-undo.timer")? &&
+            std.sys.Fs.exists("/etc/setright-undo-demo.conf")? &&
+            std.sys.Fs.read_text("/etc/setright-undo-demo.conf")? == "VALUE=old\n" &&
+            std.sys.Fs.exists("/run/undo-demo.value")? && std.sys.Fs.read_text("/run/undo-demo.value")? == "VALUE=old\n" { break }
+        if std.sys.Clock.now() >= deadline { fail Failed { reason: "undo did not finish before deadline" } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    expect(undo_systemctl(["is-active", "setright-undo-demo.service"])?.trim() == "active",
+        "demo service not active after undo")?
+    std.sys.Stdio.write_out("undo: restored $id\n")?
+}
+
+priv fn undo_control() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let id = kernel_boot_id()?
+    let start = std.sys.Clock.now() + 15_000_000_000
+    loop {
+        if std.sys.Fs.exists("/run/undo-demo.value")? && std.sys.Fs.read_text("/run/undo-demo.value")? == "VALUE=new\n" { break }
+        if std.sys.Clock.now() >= start { fail Failed { reason: "control start timeout" } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    expect(std.sys.Fs.read_text("/etc/setright-undo-demo.conf")? == "VALUE=new\n", "config not new at start")?
+    std.sys.Stdio.write_out("undo: start $id new\n")?
+    std.sys.Clock.sleep(std.time.millis(40_000))
+    expect(std.sys.Fs.read_text("/etc/setright-undo-demo.conf")? == "VALUE=new\n" &&
+        std.sys.Fs.exists("/run/undo-demo.value")? && std.sys.Fs.read_text("/run/undo-demo.value")? == "VALUE=new\n", "control undo ran")?
+    expect(std.sys.Fs.exists("/var/lib/setright/undo.json")? &&
+        std.sys.Fs.exists("/etc/systemd/system/setright-undo.timer")?, "control record or timer missing")?
+    std.sys.Stdio.write_out("undo: control $id\n")?
+}
+
+priv fn undo_journal() needs { std.sys.Process, std.sys.Stdio } {
+    let text = power_tool("/usr/bin/journalctl", ["--no-pager", "-n", "80", "-u", "setright-undo.service",
+        "-u", "setright-undo.timer", "-u", "setright-undo-demo.service"], true) catch {
+        std.sys.IoError { .. } => return
+        std.Malformed { .. } => return
+        Failed { .. } => return
+    }
+    std.sys.Stdio.eprintln("undo: journal begin\n${text}undo: journal end")
+}
+
+pub fn undo_guest.main() fails { std.sys.IoError, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        let result = try {
+            expect(std.os.linux() && std.os.current_euid() == .Some(0u32), "expected root Linux guest")?
+            let modes: Vec<str> = ["arm", "restore", "control", "demo"]
+            expect(args.len() == 1 && modes.contains(args[0]), "wrong undo trial mode")?
+            match args[0] {
+                "arm" => undo_arm()?,
+                "restore" => undo_restore()?,
+                "control" => undo_control()?,
+                "demo" => {
+                    let text = std.sys.Fs.read_text("/etc/setright-undo-demo.conf")?
+                    std.sys.write_text("/run/undo-demo.value", text)?
+                    std.sys.Clock.sleep(std.time.millis(600_000))
+                }
+                _ => {}
+            }
+        } catch {
+            Failed { reason } => {
+                std.sys.Stdio.eprintln("undo: failed $reason")
+                undo_journal()
+                fail Failed { reason }
+            }
+            _ => ?
+        }
+        move result
+    }
+}
+
