@@ -215,6 +215,12 @@ priv fn system_lab_install(path: str, text: str, mode: u32)
     std.sys.Fs.sync(fd, .Stable)?
 }
 
+priv fn system_lab_program(path: str, mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.copy_file("/bin/true", path)?
+    system_lab_chmod(path, mode)?
+}
+
 priv fn system_lab_write_decl(base: str, name: str, steps: Vec<SystemStep>) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw = std.json.encode(SystemDeclaration { version: 2, steps: steps.clone() })
@@ -2134,6 +2140,129 @@ priv fn system_lab_checks(base: str)
         "check undo restore")?
 }
 
+priv fn system_lab_program_trust(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let root = "$base/check-trust"
+    std.sys.Fs.create_dir_mode(root.clone(), 493)?
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+
+    let group_dir = "$root/group"
+    std.sys.Fs.create_dir_mode(group_dir.clone(), 493)?
+    let group_prog = "$group_dir/program"
+    system_lab_program(group_prog.clone(), 509)?
+    let group_target = "$group_dir/10-file"
+    let group_decl = system_lab_write_decl(base, "trust-group", [
+        system_lab_file(group_target.clone(), "new\n", "0644"),
+        system_test_check("group", [group_prog.clone()])
+    ])?
+    let group_preview = system_lab_preview(group_decl.clone())?
+    require(group_preview.contains("group: review") &&
+        group_preview.contains("untrusted") &&
+        group_preview.contains("writable by group or others"), "trust group preview")?
+    let group_plan = system_lab_plan(group_decl.clone())?
+    require(group_plan.result == .review && group_plan.fingerprint == "" &&
+        group_plan.changes[0].action == .create && group_plan.changes[1].action == .review &&
+        group_plan.reason.contains("group") && group_plan.reason.contains("untrusted") &&
+        group_plan.reason.contains("writable by group or others"), "trust group plan")?
+    let group_applied = system_lab_apply(group_decl, zero)?
+    require(group_applied.result == .review && !std.sys.Fs.exists(group_target)? &&
+        group_applied.reason.contains("untrusted"), "trust group apply")?
+
+    let other_dir = "$root/other"
+    std.sys.Fs.create_dir_mode(other_dir.clone(), 493)?
+    let other_prog = "$other_dir/program"
+    system_lab_program(other_prog.clone(), 493)?
+    system_lab_chown(other_prog.clone(), "1000:1000")?
+    let other_decl = system_lab_write_decl(base, "trust-other", [
+        system_test_check("other", [other_prog.clone()])
+    ])?
+    let other_plan = system_lab_plan(other_decl)?
+    require(other_plan.result == .review && other_plan.reason.contains("other") &&
+        other_plan.reason.contains("untrusted") &&
+        other_plan.reason.contains("not owned by root"), "trust other plan")?
+
+    let parent_dir = "$root/parent"
+    std.sys.Fs.create_dir_mode(parent_dir.clone(), 511)?
+    system_lab_chmod(parent_dir.clone(), 511)?
+    let parent_prog = "$parent_dir/program"
+    system_lab_program(parent_prog.clone(), 493)?
+    let parent_decl = system_lab_write_decl(base, "trust-parent", [
+        system_test_check("parent", [parent_prog.clone()])
+    ])?
+    let parent_plan = system_lab_plan(parent_decl)?
+    require(parent_plan.result == .review && parent_plan.reason.contains("parent") &&
+        parent_plan.reason.contains("untrusted") && parent_plan.reason.contains(parent_dir) &&
+        parent_plan.reason.contains("writable by group or others"), "trust parent plan")?
+
+    let safe_dir = "$root/safe"
+    std.sys.Fs.create_dir_mode(safe_dir.clone(), 493)?
+    let unsafe_dir = "$root/unsafe"
+    std.sys.Fs.create_dir_mode(unsafe_dir.clone(), 511)?
+    system_lab_chmod(unsafe_dir.clone(), 511)?
+    let unsafe_prog = "$unsafe_dir/program"
+    system_lab_program(unsafe_prog.clone(), 493)?
+    let linked_prog = "$safe_dir/program"
+    std.sys.Fs.symlink(unsafe_prog.clone(), linked_prog.clone())?
+    let linked_decl = system_lab_write_decl(base, "trust-linked", [
+        system_test_check("linked", [linked_prog.clone()])
+    ])?
+    let linked_plan = system_lab_plan(linked_decl)?
+    require(linked_plan.result == .review && linked_plan.reason.contains("linked") &&
+        linked_plan.reason.contains("untrusted") && linked_plan.reason.contains(unsafe_dir) &&
+        linked_plan.reason.contains("writable by group or others"), "trust linked plan")?
+
+    let bin_decl = system_lab_write_decl(base, "trust-bin", [
+        system_test_check("bin", ["/bin/true"])
+    ])?
+    let bin_plan = system_lab_plan(bin_decl.clone())?
+    require(bin_plan.result == .current && bin_plan.changes[0].action == .none &&
+        bin_plan.fingerprint.len() == 64, "trust bin plan")?
+    let bin_apply = system_lab_apply(bin_decl, system_lab_fingerprint(bin_plan)?)?
+    require(bin_apply.result == .current, "trust bin apply")?
+
+    let alt = "$root/alternatives"
+    std.sys.Fs.create_dir_mode(alt.clone(), 493)?
+    std.sys.Fs.create_dir_mode("$alt/usr", 493)?
+    std.sys.Fs.create_dir_mode("$alt/usr/bin", 493)?
+    std.sys.Fs.create_dir_mode("$alt/etc", 493)?
+    std.sys.Fs.create_dir_mode("$alt/etc/alternatives", 493)?
+    std.sys.Fs.symlink("$alt/usr/bin", "$alt/bin")?
+    std.sys.Fs.symlink("$alt/etc/alternatives/tool", "$alt/usr/bin/tool")?
+    std.sys.Fs.symlink("/usr/bin/true", "$alt/etc/alternatives/tool")?
+    let alt_prog = "$alt/bin/tool"
+    let alt_decl = system_lab_write_decl(base, "trust-alt", [
+        system_test_check("alt", [alt_prog.clone()])
+    ])?
+    let alt_plan = system_lab_plan(alt_decl.clone())?
+    require(alt_plan.result == .current && alt_plan.changes[0].action == .none &&
+        alt_plan.fingerprint.len() == 64, "trust alt plan")?
+    let alt_apply = system_lab_apply(alt_decl, system_lab_fingerprint(alt_plan)?)?
+    require(alt_apply.result == .current, "trust alt apply")?
+
+    let race_dir = "$root/race"
+    std.sys.Fs.create_dir_mode(race_dir.clone(), 493)?
+    let race_target = "$race_dir/target"
+    let race_prog = "$race_dir/program"
+    std.sys.Fs.symlink(race_target.clone(), race_prog.clone())?
+    let race_decl = system_lab_write_decl(base, "trust-race", [
+        system_lab_link(race_target.clone(), unsafe_prog.clone()),
+        system_test_check("race", [race_prog.clone()])
+    ])?
+    let race_plan = system_lab_plan(race_decl.clone())?
+    require(race_plan.result == .change_required && race_plan.changes[0].action == .create &&
+        race_plan.changes[1].action == .pending, "trust race plan")?
+    let race_applied = system_lab_apply(race_decl.clone(), system_lab_key(race_plan)?)?
+    require(race_applied.result == .incomplete && race_applied.reason.contains("race") &&
+        race_applied.reason.contains("untrusted") &&
+        race_applied.reason.contains("writable by group or others"), "trust race apply")?
+    require(std.sys.Fs.lstat(race_target.clone())?.kind == .Symlink, "trust race link")?
+    let race_after = system_lab_plan(race_decl)?
+    require(race_after.result == .review && race_after.changes[0].action == .none &&
+        race_after.changes[1].action == .review && race_after.reason.contains("race") &&
+        race_after.reason.contains("untrusted"), "trust race after")?
+}
+
 priv fn system_lab_suite(base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -2160,6 +2289,7 @@ priv fn system_lab_suite(base: str)
     system_lab_absent_cases(base)?
     system_lab_directories(base)?
     system_lab_checks(base)?
+    system_lab_program_trust(base)?
     system_lab_settings(base)?
     system_lab_units(base)?
 }

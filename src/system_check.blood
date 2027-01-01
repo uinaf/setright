@@ -8,6 +8,7 @@ enum CheckOutcome {
     MissingContains { text: str },
     PresentLacks { text: str },
     CouldNotStart { missing: bool },
+    Untrusted { reason: str },
     TimedOut,
     TooMuchOutput,
     NotUtf8
@@ -122,23 +123,38 @@ fn system_check_program_missing(program: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-fn system_check_observe(name: str, run: Vec<str>, equals: Option<str>,
-    contains: Option<Vec<str>>, lacks: Option<Vec<str>>) -> SystemObserveStep
-    needs { std.sys.Process, std.sys.Fs } {
-    let program = run[0].clone()
-    let args: Vec<str> = []
-    for i in 1u64..run.len() { args.push(run[i].clone()) }
-    let contains_texts = match contains { .Some(texts) => texts.clone(), .None => [] }
-    let lacks_texts = match lacks { .Some(texts) => texts.clone(), .None => [] }
-    let outcome = match system_command_run(program.clone(), move args, move system_check_env(),
+fn system_check_command(program: str, move args: Vec<str>, equals: Option<str>,
+    contains: Vec<str>, lacks: Vec<str>) -> CheckOutcome needs { std.sys.Process, std.sys.Fs } {
+    match system_command_run(program.clone(), move args, move system_check_env(),
         system_check_timeout_ns(), system_check_limit()) {
         SystemCommandResult.Finished { status, stdout, .. } =>
-            system_check_finished(status, stdout, equals, contains_texts, lacks_texts),
+            system_check_finished(status, stdout, equals, contains, lacks),
         SystemCommandResult.CouldNotStart =>
             CheckOutcome.CouldNotStart { missing: system_check_program_missing(program) },
         SystemCommandResult.TimedOut => CheckOutcome.TimedOut,
         SystemCommandResult.TooMuchOutput => CheckOutcome.TooMuchOutput,
         SystemCommandResult.NotUtf8 { .. } => CheckOutcome.NotUtf8
+    }
+}
+
+fn system_check_observe(name: str, run: Vec<str>, equals: Option<str>,
+    contains: Option<Vec<str>>, lacks: Option<Vec<str>>) -> SystemObserveStep
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let program = run[0].clone()
+    let args: Vec<str> = []
+    for i in 1u64..run.len() { args.push(run[i].clone()) }
+    let contains_texts = match contains { .Some(texts) => texts.clone(), .None => [] }
+    let lacks_texts = match lacks { .Some(texts) => texts.clone(), .None => [] }
+    // Run the declared path, not the resolved one: busybox and alternatives
+    // dispatch on argv[0]. Validation followed every symlink and required every
+    // directory traversed and the final file to be root-owned and not writable
+    // by group or others, so no other user can swap a link or target before exec.
+    let trust = system_program_trust(program.clone())
+    let outcome = match trust {
+        ProgramTrust.Missing => CheckOutcome.CouldNotStart { missing: true },
+        ProgramTrust.Untrusted { reason } => CheckOutcome.Untrusted { reason: reason.clone() },
+        ProgramTrust.Trusted { .. } => system_check_command(program.clone(), move args,
+            equals, contains_texts, lacks_texts)
     }
     .Observed { observation: SystemObservation {
         target: name.clone(), check: .Some(move outcome)
@@ -155,6 +171,7 @@ fn system_check_reason(name: str, outcome: CheckOutcome) -> str {
         .CouldNotStart { missing } => if missing {
             "$name: check could not start: program not found"
         } else { "$name: check could not start" },
+        .Untrusted { reason } => "$name: check program is untrusted: $reason",
         .TimedOut => "$name: check timed out",
         .TooMuchOutput => "$name: check output exceeded 64 KiB",
         .NotUtf8 => "$name: check output is not UTF-8"
@@ -174,6 +191,7 @@ fn system_check_decide(name: str, observed: SystemObservation,
     let pending = match outcome {
         .CouldNotStart { missing } => missing && earlier,
         .ExitFailed { .. } | .EqualsMismatch | .MissingContains { .. } | .PresentLacks { .. } => earlier,
+        .Untrusted { .. } => false,
         _ => false
     }
     let reason = system_check_reason(name, outcome)
@@ -312,6 +330,13 @@ test "check decisions separate preconditions, pending checks, passes and command
     assert system_check_decide("exit", system_check_obs("exit", .EqualsMismatch), [check_only]).action == .review
     let review_prior: SystemChange = SystemChange { kind: "file", target: "/etc/b", action: .review }
     assert system_check_decide("exit", system_check_obs("exit", .EqualsMismatch), [review_prior]).action == .review
+    let untrusted = system_check_decide("tool", system_check_obs("tool",
+        .Untrusted { reason: "program /x is writable by group or others" }))
+    assert untrusted.action == .review && untrusted.reason.contains("untrusted") &&
+        untrusted.reason.contains("writable by group or others")
+    let untrusted_after = system_check_decide("tool", system_check_obs("tool",
+        .Untrusted { reason: "program /x is writable by group or others" }), [change.clone()])
+    assert untrusted_after.action == .review && untrusted_after.reason == untrusted.reason
 
     let errors: Vec<CheckOutcome> = [
         .CouldNotStart { missing: false },
@@ -395,6 +420,11 @@ test "check reasons and replies name the failed expectation without command outp
     assert equals.contains("equals") && !equals.contains(secret)
     let exit = system_check_reason_for(.ExitFailed { status: "exit code 7" })
     assert exit.contains("exit code 7") && !exit.contains(secret)
+    let untrusted = system_check_reason_for(.Untrusted {
+        reason: "program /x is not owned by root"
+    })
+    assert untrusted.contains("untrusted") && untrusted.contains("not owned by root") &&
+        !untrusted.contains(secret)
     let equals_outcome = system_check_finished(.Code(0), "SECRET-COMMAND-OUTPUT\n",
         .Some("other"), [], [])
     let equals_reason = system_check_reason("probe", equals_outcome)
@@ -447,6 +477,7 @@ test "check apply passes only passing observations and reports failures incomple
     }
     let errors: Vec<CheckOutcome> = [
         .CouldNotStart { missing: false }, .CouldNotStart { missing: true },
+        .Untrusted { reason: "program /x is not owned by root" },
         .TimedOut, .TooMuchOutput, .NotUtf8
     ]
     for outcome in errors {

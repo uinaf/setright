@@ -361,6 +361,15 @@ check and reason, and later steps do not run. After an interruption the next
 plan starts from live state; a failing check with nothing left to change stops
 for `review`, never `current`.
 
+Before running a check, Setright follows the declared path through symlinks
+and requires the final file and every directory traversed on both the declared
+and resolved paths to be root-owned and not writable by group or others; an
+untrusted program stops for `review` (never pending or a pass) and ends
+`incomplete` during apply. Arguments are not checked, including a script
+passed to `/bin/sh`; Setright runs the declared path to preserve `argv[0]` for
+busybox and alternatives, which is safe because no other user can replace any
+checked link or target.
+
 `restart_on` names targets of earlier file or line steps on a service unit. The
 unit restarts when one of them changes in this run, or when one changed after
 the running unit's main process started. Setright compares the file's inode
@@ -624,9 +633,11 @@ earlier change with later steps left undone, a check that passed in the plan
 but fails at its own place during apply, a missing check program pending only
 after an earlier change and ending `incomplete` during apply, too much check
 output and invalid UTF-8 check output, `contains` and `lacks` reasons that
-name declared text without command output, a kill between a file change and
-its check followed by a fresh plan and apply, check undo skipping, and an
-invalid unit step. The
+name declared text without command output, trusted program paths including
+group-writable files, foreign owners, writable parents, symlinks into writable
+directories, `/bin` and alternatives links, untrusted apply ending `incomplete`,
+a kill between a file change and its check followed by a fresh plan and apply,
+check undo skipping, and an invalid unit step. The
 [labs workflow](../.github/workflows/labs.yml) builds `system.main` and
 `system_lab.main` and runs the lab in a disposable root container, never as
 root on the runner's `/etc` and without writing settings.

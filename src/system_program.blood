@@ -1,0 +1,157 @@
+namespace lab
+
+@derive(Eq)
+enum ProgramTrust {
+    Trusted { resolved: str },
+    Missing,
+    Untrusted { reason: str }
+}
+
+@derive(Eq)
+priv enum ProgramEntry {
+    Found { entry: SystemEntry },
+    Missing,
+    Error { reason: str }
+}
+
+fn system_program_file_reason(entry: SystemEntry) -> str {
+    if entry.kind != .regular { return "is not a regular file" }
+    if entry.uid != 0 { return "is not owned by root" }
+    if (entry.mode & 18u64) != 0u64 { return "is writable by group or others" }
+    ""
+}
+
+fn system_program_append_part(base: str, part: str) -> str {
+    if base == "/" { "/$part" } else { "$base/$part" }
+}
+
+fn system_program_normalize(base: str, target: str) -> str {
+    let combined = if target.starts_with("/") {
+        target.clone()
+    } else {
+        system_program_append_part(base.clone(), target.clone())
+    }
+    let parts = std.text.split(combined, "/")
+    let out = "/"
+    for i in 1u64..parts.len() {
+        let part = parts[i]
+        if part.len() == 0 || part == "." { continue }
+        if part == ".." {
+            if out != "/" {
+                let at = std.text.rfind(out, "/") catch { std.NotFound {} => 0u64 }
+                out = if at == 0u64 { "/" } else { out[0..at].clone() }
+            }
+            continue
+        }
+        out = system_program_append_part(out.clone(), part.clone())
+    }
+    move out
+}
+
+priv fn system_program_lstat(path: str) -> ProgramEntry needs { std.os.Libc } {
+    let raw = std.os.lstat_bytes(path) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .Missing }
+            return .Error { reason: "cannot inspect $path" }
+        }
+    }
+    .Found { entry: system_entry_from_stat(raw) }
+}
+
+priv fn system_program_walk(path: str, depth: u64) -> ProgramTrust
+    needs { std.sys.Fs, std.os.Libc } {
+    if depth > 32u64 {
+        return .Untrusted { reason: "program symlink chain is too deep" }
+    }
+    match system_program_lstat("/") {
+        .Missing => return .Missing,
+        .Error { reason } => return .Untrusted { reason: reason.clone() },
+        .Found { entry } => {
+            let reason = system_directory_reason(entry.kind, entry.mode, entry.uid)
+            if reason.len() > 0 { return .Untrusted { reason: "program parent / $reason" } }
+        }
+    }
+    let parts = std.text.split(path, "/")
+    let current = "/"
+    for i in 1u64..parts.len() {
+        let part = parts[i]
+        if part.len() == 0 { continue }
+        let next = system_program_append_part(current.clone(), part.clone())
+        let last = i + 1u64 == parts.len()
+        match system_program_lstat(next.clone()) {
+            .Missing => return .Missing,
+            .Error { reason } => return .Untrusted { reason: reason.clone() },
+            .Found { entry } => {
+                if entry.kind == .symlink {
+                    let target = std.sys.Fs.read_link(next.clone()) catch {
+                        std.sys.IoError { kind, .. } => {
+                            if kind == .NotFound { return .Missing }
+                            return .Untrusted {
+                                reason: "cannot read program symlink $next: ${system_io_message(kind)}"
+                            }
+                        }
+                    }
+                    let target_path = system_program_normalize(current.clone(), target)
+                    let combined = if last {
+                        target_path
+                    } else {
+                        let suffix = ""
+                        for j in i + 1u64..parts.len() {
+                            let rest = parts[j]
+                            if rest.len() == 0 { continue }
+                            suffix = if suffix.len() == 0 { rest.clone() } else { "$suffix/$rest" }
+                        }
+                        if suffix.len() == 0 {
+                            target_path
+                        } else {
+                            system_program_normalize(target_path, suffix)
+                        }
+                    }
+                    return system_program_walk(combined, depth + 1u64)
+                }
+                if last {
+                    let reason = system_program_file_reason(entry)
+                    if reason.len() > 0 {
+                        return .Untrusted { reason: "program $next $reason" }
+                    }
+                    return .Trusted { resolved: next }
+                }
+                let reason = system_directory_reason(entry.kind, entry.mode, entry.uid)
+                if reason.len() > 0 {
+                    return .Untrusted { reason: "program parent $next $reason" }
+                }
+            }
+        }
+        current = next
+    }
+    .Untrusted { reason: "program path is empty" }
+}
+
+fn system_program_trust(program: str) -> ProgramTrust needs { std.sys.Fs, std.os.Libc } {
+    system_program_walk(program, 0u64)
+}
+
+test "program file rules and lexical normalization are exact" {
+    let safe = SystemEntry { kind: .regular, mode: 493, uid: 0, gid: 0 }
+    assert system_program_file_reason(safe) == ""
+    assert system_program_file_reason(SystemEntry { mode: 509, ..safe.clone() }) ==
+        "is writable by group or others"
+    assert system_program_file_reason(SystemEntry { mode: 501, ..safe.clone() }) ==
+        "is writable by group or others"
+    assert system_program_file_reason(SystemEntry { uid: 1000, ..safe.clone() }) ==
+        "is not owned by root"
+    assert system_program_file_reason(SystemEntry { kind: .directory, ..safe.clone() }) ==
+        "is not a regular file"
+    assert system_program_file_reason(SystemEntry { kind: .symlink, ..safe.clone() }) ==
+        "is not a regular file"
+    assert system_directory_reason(.directory, 493, 0) == ""
+    assert system_directory_reason(.directory, 509, 0) == "is writable by group or others"
+    assert system_directory_reason(.directory, 493, 1000) == "is not owned by root"
+    assert system_directory_reason(.symlink, 511, 0) == "is a symlink"
+    assert system_directory_reason(.regular, 493, 0) == "is not a directory"
+    assert system_program_normalize("/", "usr/bin/tool") == "/usr/bin/tool"
+    assert system_program_normalize("/usr/bin", "../lib/tool") == "/usr/lib/tool"
+    assert system_program_normalize("/usr/bin", "../../../tool") == "/tool"
+    assert system_program_normalize("/usr/bin", "/etc/alternatives/tool") == "/etc/alternatives/tool"
+    assert system_program_normalize("/usr/bin", "./../lib/./tool") == "/usr/lib/tool"
+}
