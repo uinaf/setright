@@ -79,9 +79,11 @@ unit; it is invalid with `enabled` or `active`, on a timer, and when `false`.
 A `packages` step installs named Debian or Ubuntu packages. A declaration may
 have at most one `packages` step. `names` has 1-64 unique Debian package names
 of 1-64 lowercase letters, digits, `+`, `-` or `.`, starting with a letter or
-digit. Versions, architectures and options are invalid. Every named package
-must end up installed; any installed version is accepted, and this kind never
-upgrades, downgrades or removes a package.
+digit. Versions, architectures and options are invalid. A package name means
+the package for the machine's own architecture or `all`; rows for other
+architectures do not satisfy it. Every named package must end up installed;
+any installed version is accepted, and this kind never upgrades, downgrades or
+removes a package.
 
 ## Commands
 
@@ -304,10 +306,10 @@ complete simulated set with name, version, architecture and origin when apt
 reports one. All names installed is `none`. Otherwise it plans `install`, and
 the preview lists every package with its version, dependencies included. It
 stops for `review` when the simulation would upgrade, downgrade or remove
-anything, including an upgrade a dependency needs, when a name has no
-candidate, when a package is not authenticated, when a name is held or only
-partly installed, or when dpkg has unfinished work; unfinished dpkg names
-`dpkg --configure -a`. Installed names are not simulated, so an installed
+anything, including an upgrade a dependency needs, when it includes a package
+for another architecture, when a name has no candidate, when a package is not
+authenticated, when a name is held or only partly installed, or when dpkg has
+unfinished work; unfinished dpkg names `dpkg --configure -a`. Installed names are not simulated, so an installed
 version with a newer candidate is left alone. The fingerprint covers the
 whole simulated set. Just before installing, Setright simulates the missing
 names again; any difference stops the run. Setright never runs `apt-get

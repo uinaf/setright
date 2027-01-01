@@ -19,7 +19,8 @@ pub struct PackageSim {
 
 @derive(Eq, std.Json)
 pub struct PackageObservation {
-    names: Vec<PackageState>, unfinished: bool = false, sim: PackageSim = PackageSim {}
+    names: Vec<PackageState>, unfinished: bool = false, sim: PackageSim = PackageSim {},
+    architecture: str = ""
 }
 
 fn system_package_name_valid(name: str) -> bool {
@@ -58,7 +59,7 @@ fn system_package_missing(state: PackageState) -> bool {
     parts.len() == 3 && (parts[2] == "config-files" || parts[2] == "not-installed")
 }
 
-fn system_package_states(names: Vec<str>, text: str) -> Option<Vec<PackageState>> {
+fn system_package_states(names: Vec<str>, text: str, architecture: str) -> Option<Vec<PackageState>> {
     let states: Vec<PackageState> = []
     for name in names { states.push(PackageState { name: name.clone(), status: "" }) }
     for line in text.split("\n") {
@@ -69,10 +70,12 @@ fn system_package_states(names: Vec<str>, text: str) -> Option<Vec<PackageState>
         let found = false
         for i in 0u64..names.len() {
             if names[i] == parts[0] {
-                if states[i].status != "" { return .None }
-                states[i] = PackageState { name: parts[0].clone(), status: parts[3].clone(),
-                    version: parts[1].clone(), architecture: parts[2].clone() }
                 found = true
+                if parts[2] == architecture || parts[2] == "all" {
+                    if states[i].status != "" { return .None }
+                    states[i] = PackageState { name: parts[0].clone(), status: parts[3].clone(),
+                        version: parts[1].clone(), architecture: parts[2].clone() }
+                }
             }
         }
         if !found { return .None }
@@ -140,7 +143,7 @@ fn system_packages_parse(text: str, err: str, ok: bool) -> PackageSim {
                 return sim
             }
             for item in sim.items {
-                if item.name == name {
+                if item.name == name && item.architecture == arch {
                     sim.error = "invalid apt simulation output"
                     return sim
                 }
@@ -167,7 +170,24 @@ fn system_packages_install_env() -> Vec<str> {
 
 fn system_packages_install_timeout_ns() -> u64 { 900_000_000_000 }
 
-fn system_packages_query(names: Vec<str>) -> Option<Vec<PackageState>> needs { std.sys.Process } {
+fn system_packages_architecture() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/dpkg")
+    cmd.args = ["--print-architecture"]
+    cmd.env = .Some(system_packages_env())
+    cmd.cwd = "/"
+    cmd.timeout_ns = 5_000_000_000
+    let out = std.sys.run_bytes(cmd, 4096) catch { std.sys.IoError { .. } => return .None }
+    if out.spawn is .Some(_) || out.timed_out || out.truncated || out.status != .Code(0) ||
+        out.stderr.len() != 0 { return .None }
+    let text = std.text.from_utf8(out.stdout) catch { std.Malformed { .. } => return .None }
+    let arch = text.trim()
+    if arch.len() == 0 || arch.len() > 32 || arch.contains(" ") ||
+        !system_package_printable(arch, 32) || arch == "all" { return .None }
+    .Some(arch.clone())
+}
+
+fn system_packages_query(names: Vec<str>, architecture: str) -> Option<Vec<PackageState>>
+    needs { std.sys.Process } {
     let args: Vec<str> = ["-W", r#"--showformat=${Package}|${Version}|${Architecture}|${Status}\n"#]
     for name in names { args.push(name.clone()) }
     let cmd = std.sys.command("/usr/bin/dpkg-query")
@@ -187,7 +207,7 @@ fn system_packages_query(names: Vec<str>) -> Option<Vec<PackageState>> needs { s
     }
     if out.status == .Code(0) && stderr.len() != 0 { return .None }
     if out.status == .Code(1) && stderr.len() == 0 { return .None }
-    system_package_states(names, stdout)
+    system_package_states(names, stdout, architecture)
 }
 
 fn system_packages_unfinished_status(text: str) -> Option<bool> {
@@ -268,15 +288,20 @@ fn system_packages_simulate(names: Vec<str>) -> PackageSim needs { std.sys.Proce
 
 fn system_packages_observe(names: Vec<str>) -> SystemObserveStep
     needs { std.sys.Process, std.os.Libc } {
+    let architecture = match system_packages_architecture() {
+        .Some(arch) => arch,
+        .None => return .Failed { reason: "cannot read dpkg architecture" }
+    }
     let updates = match system_packages_updates_pending() {
         .Some(value) => value,
         .None => return .Failed { reason: "cannot check dpkg for unfinished work" }
     }
     if updates {
         return .Observed { observation: SystemObservation { target: "packages",
-            package: .Some(PackageObservation { names: [], unfinished: true, sim: PackageSim {} }) } }
+            package: .Some(PackageObservation { names: [], unfinished: true, sim: PackageSim {},
+                architecture: architecture }) } }
     }
-    let states = match system_packages_query(names) {
+    let states = match system_packages_query(names, architecture.clone()) {
         .Some(states) => states,
         .None => return .Failed { reason: "cannot read dpkg state" }
     }
@@ -287,7 +312,8 @@ fn system_packages_observe(names: Vec<str>) -> SystemObserveStep
     let missing = system_package_missing_names(states)
     let sim = if missing.is_empty() { PackageSim {} } else { system_packages_simulate(missing) }
     .Observed { observation: SystemObservation { target: "packages",
-        package: .Some(PackageObservation { names: move states, unfinished: unfinished, sim: move sim }) } }
+        package: .Some(PackageObservation { names: move states, unfinished: unfinished, sim: move sim,
+            architecture: architecture }) } }
 }
 
 fn system_packages_decide(observed: SystemObservation) -> SystemChange {
@@ -332,6 +358,15 @@ fn system_packages_decide(observed: SystemObservation) -> SystemChange {
     if sim.unauthenticated {
         return system_review(change, "packages: apt simulation includes unauthenticated packages")
     }
+    if obs.architecture == "" {
+        return system_review(change, "packages: package architecture was not observed")
+    }
+    for item in sim.items {
+        if item.architecture != obs.architecture && item.architecture != "all" {
+            return system_review(change,
+                "packages: apt simulation includes foreign architecture ${item.name}:${item.architecture}")
+        }
+    }
     if sim.changes {
         return system_review(change, "packages: apt simulation would upgrade, downgrade or remove packages")
     }
@@ -370,7 +405,7 @@ fn system_packages_match(items: Vec<PackageItem>, states: Vec<PackageState>) -> 
     true
 }
 
-fn system_packages_verify(items: Vec<PackageItem>) -> Option<bool>
+fn system_packages_verify(items: Vec<PackageItem>, architecture: str) -> Option<bool>
     needs { std.sys.Process, std.os.Libc } {
     let updates = match system_packages_updates_pending() {
         .Some(value) => value,
@@ -379,7 +414,7 @@ fn system_packages_verify(items: Vec<PackageItem>) -> Option<bool>
     if updates { return .Some(false) }
     let names: Vec<str> = []
     for item in items { names.push(item.name.clone()) }
-    let states = match system_packages_query(names) {
+    let states = match system_packages_query(names, architecture) {
         .Some(states) => states,
         .None => return .None
     }
@@ -492,7 +527,7 @@ fn system_packages_apply(change: SystemChange, fresh: SystemObservation)
     if !system_packages_mark_automatic(automatic) {
         return .Incomplete { reason: "packages: cannot mark dependencies automatic" }
     }
-    match system_packages_verify(change.packages) {
+    match system_packages_verify(change.packages, obs.architecture) {
         .Some(true) => .Applied,
         .Some(false) => .Incomplete { reason: "packages: installed package state did not match the plan" },
         .None => .Incomplete { reason: "packages: cannot verify installed packages" }
@@ -542,14 +577,17 @@ priv fn package_test_lines(lines: Vec<str>) -> str {
     move out
 }
 
-priv fn package_test_states(names: Vec<str>, text: str) -> Vec<PackageState> {
-    let .Some(states) = system_package_states(names, text) else { assert false; return Vec.new<PackageState>() }
+priv fn package_test_states(names: Vec<str>, text: str, architecture: str = "amd64") -> Vec<PackageState> {
+    let .Some(states) = system_package_states(names, text, architecture) else {
+        assert false
+        return Vec.new<PackageState>()
+    }
     move states
 }
 
 priv fn package_test_obs(names: Vec<PackageState>, unfinished: bool, sim: PackageSim) -> SystemObservation {
     SystemObservation { target: "packages", package: .Some(PackageObservation {
-        names: names.clone(), unfinished: unfinished, sim: sim.clone() }) }
+        names: names.clone(), unfinished: unfinished, sim: sim.clone(), architecture: "amd64" }) }
 }
 
 test "packages steps decode with unique names and at most one step" {
@@ -599,8 +637,75 @@ test "dpkg-query state parsing covers installed, missing, held and malformed row
         "bash|5.2.15-2+b13|amd64|install ok installed\nbash|5.2.15-2+b13|amd64|install ok installed\n",
         "bash|5.2.15\t2|amd64|install ok installed\n"
     ] {
-        assert system_package_states(names.to_vec(), bad) is .None
+        assert system_package_states(names.to_vec(), bad, "amd64") is .None
     }
+}
+
+test "dpkg-query state parsing matches native and all architectures only" {
+    let rows = package_test_lines([
+        "setright-multiarch-probe|1.0|amd64|install ok installed",
+        "setright-multiarch-probe|1.0|i386|install ok installed"
+    ])
+    let states = package_test_states(["setright-multiarch-probe"], rows, "amd64")
+    assert states.len() == 1 && states[0].status == "install ok installed" &&
+        states[0].architecture == "amd64" && states[0].version == "1.0"
+    let foreign = package_test_lines([
+        "setright-multiarch-probe|1.0|i386|install ok installed"
+    ])
+    let foreign_states = package_test_states(["setright-multiarch-probe"], foreign, "amd64")
+    assert foreign_states.len() == 1 && foreign_states[0].status == "" &&
+        system_package_missing(foreign_states[0])
+    let both = package_test_lines([
+        "setright-multiarch-probe|1.0|amd64|install ok installed",
+        "setright-multiarch-probe|1.0|i386|install ok installed"
+    ])
+    let both_states = package_test_states(["setright-multiarch-probe"], both, "amd64")
+    assert both_states.len() == 1 && both_states[0].architecture == "amd64"
+    let duplicate = package_test_lines([
+        "setright-multiarch-probe|1.0|amd64|install ok installed",
+        "setright-multiarch-probe|1.0|amd64|install ok installed"
+    ])
+    assert system_package_states(["setright-multiarch-probe"], duplicate, "amd64") is .None
+    let all_rows = package_test_lines([
+        "setright-multiarch-probe|1.0|amd64|install ok installed",
+        "setright-multiarch-probe|1.0|all|install ok installed"
+    ])
+    assert system_package_states(["setright-multiarch-probe"], all_rows, "amd64") is .None
+    let all_row = package_test_lines(["setright-multiarch-probe|1.0|all|install ok installed"])
+    let all_states = package_test_states(["setright-multiarch-probe"], all_row, "amd64")
+    assert all_states.len() == 1 && all_states[0].architecture == "all"
+}
+
+test "package decisions treat foreign-only rows as missing and reject foreign simulations" {
+    let foreign = package_test_lines([
+        "setright-multiarch-probe|1.0|i386|install ok installed"
+    ])
+    let missing = package_test_states(["setright-multiarch-probe"], foreign, "amd64")
+    let install = system_packages_decide(package_test_obs(missing, false, PackageSim {
+        attempted: true, items: [package_test_item("setright-multiarch-probe", "1.0", "amd64")]
+    }))
+    assert install.action == .install && install.packages.len() == 1 &&
+        install.packages[0].name == "setright-multiarch-probe"
+    let installed = system_packages_decide(package_test_obs([
+        package_test_state("setright-multiarch-probe", "install ok installed", "1.0", "amd64")
+    ], false, PackageSim {}))
+    assert installed.action == .none
+
+    let sim_text = package_test_lines([
+        "The following NEW packages will be installed:",
+        "  hello:i386",
+        "0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.",
+        "Inst hello:i386 (2.10-3 Debian:12.15/oldstable [i386])",
+        "Conf hello:i386 (2.10-3 Debian:12.15/oldstable [i386])"
+    ])
+    let sim = system_packages_parse(sim_text, "", true)
+    assert sim.items.len() == 1 && sim.items[0].name == "hello" &&
+        sim.items[0].architecture == "i386"
+    let review = system_packages_decide(package_test_obs([
+        package_test_state("hello", "")
+    ], false, sim))
+    assert review.action == .review && review.reason.contains("foreign architecture") &&
+        review.reason.contains("hello:i386")
 }
 
 test "apt simulation parser reads the complete set and flags every refusal" {
