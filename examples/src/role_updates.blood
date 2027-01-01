@@ -2,6 +2,16 @@ namespace example
 
 fn role_auto_path() -> str { "/etc/apt/apt.conf.d/20auto-upgrades" }
 fn role_routine_path() -> str { "/etc/apt/apt.conf.d/52-routine-updates" }
+fn role_updates_script_path() -> str { package_updates_script_path() }
+fn role_updates_program_name() -> str { package_updates_program_name() }
+fn role_updates_held_package() -> str { package_updates_held_package() }
+fn role_updates_app_package() -> str { "example-app" }
+fn role_updates_app_old() -> str { "1.0" }
+fn role_updates_app_new() -> str { "2.0" }
+fn role_updates_tunnel_old() -> str { "1.0" }
+fn role_updates_pause_path() -> str { "/run/example-upgrade-pause" }
+fn role_updates_started_path() -> str { "/run/example-upgrade-started" }
+fn role_updates_finished_path() -> str { "/run/example-upgrade-finished" }
 
 fn role_auto_text() -> str {
     "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n"
@@ -29,6 +39,8 @@ fn role_units() -> Vec<str> {
 
 fn role_updates_targets() -> Vec<RoleTarget> {
     let targets: Vec<RoleTarget> = [
+        role_target("file", role_updates_script_path()),
+        role_target("program", role_updates_program_name()),
         role_target("file", role_auto_path()),
         role_target("file", role_routine_path())
     ]
@@ -49,12 +61,28 @@ fn role_updates_spec() -> RoleSpec {
         ansible_inventory: "/vm/updates.ini",
         ansible_playbook: "/vm/updates.yml",
         ansible_config: "/vm/updates.cfg",
-        cuts: 5
+        cuts: 7,
+        observe_packages: [role_updates_app_package(), role_updates_held_package()],
+        program_kill: .Some(RoleProgramKill {
+            script: role_updates_script_path(),
+            started: role_updates_started_path(),
+            finished: role_updates_finished_path()
+        }),
+        program_script: .Some(role_updates_script_path()),
+        setright_extra: ["kill-program"]
     }
 }
 
+fn role_updates_install_app_op() -> Vec<RolePrep> {
+    [.Run(["/bin/sh", "-c", "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install example-app=2.0"])]
+}
+
 fn role_updates_empty_ops() -> Vec<RolePrep> {
-    let ops: Vec<RolePrep> = [.Remove(role_auto_path()), .Remove(role_routine_path())]
+    let ops: Vec<RolePrep> = [
+        .Remove(role_updates_script_path()),
+        .Remove(role_auto_path()),
+        .Remove(role_routine_path())
+    ]
     for unit in role_units() {
         ops.push(.Disable(unit.clone()))
         ops.push(.Stop(unit.clone()))
@@ -64,32 +92,46 @@ fn role_updates_empty_ops() -> Vec<RolePrep> {
 
 fn role_updates_correct_ops() -> Vec<RolePrep> {
     let ops: Vec<RolePrep> = [
+        .Write(role_updates_script_path(), package_updates_script(), 493),
         .Write(role_auto_path(), role_auto_text(), 420),
         .Write(role_routine_path(), role_routine_text(), 420)
     ]
-    for unit in role_units() {
-        ops.push(.EnableNow(unit.clone()))
-    }
+    for op in role_updates_install_app_op() { ops.push(op.clone()) }
+    for unit in role_units() { ops.push(.EnableNow(unit.clone())) }
     move ops
 }
 
 fn role_updates_drifted_ops() -> Vec<RolePrep> {
-    let ops = role_updates_correct_ops()
-    ops.push(.Write(role_auto_path(), role_old_auto_text(), 420))
-    ops.push(.Chmod(role_routine_path(), 384))
-    ops.push(.Disable("apt-daily-upgrade.timer"))
-    ops.push(.Stop("apt-daily-upgrade.timer"))
+    let ops: Vec<RolePrep> = [
+        .Write(role_updates_script_path(), package_updates_script(), 493),
+        .Write(role_auto_path(), role_old_auto_text(), 420),
+        .Write(role_routine_path(), role_routine_text(), 384)
+    ]
+    let names = role_units()
+    ops.push(.EnableNow(names[0].clone()))
+    ops.push(.EnableNow(names[1].clone()))
+    ops.push(.Disable(names[2].clone()))
+    ops.push(.Stop(names[2].clone()))
     move ops
 }
 
 fn role_updates_unexpected_ops() -> Vec<RolePrep> {
-    let ops = role_updates_correct_ops()
+    let ops: Vec<RolePrep> = []
+    for op in role_updates_install_app_op() { ops.push(op.clone()) }
+    ops.push(.Write(role_updates_script_path(), package_updates_script(), 493))
+    ops.push(.Write(role_auto_path(), role_auto_text(), 420))
     ops.push(.Write(role_routine_path(), role_operator_text(), 420))
+    for unit in role_units() { ops.push(.EnableNow(unit.clone())) }
     move ops
 }
 
 fn role_updates_operator_second_ops() -> Vec<RolePrep> {
     [.Write(role_routine_path(), role_operator_second_text(), 420)]
+}
+
+fn role_updates_kill_ops() -> Vec<RolePrep> {
+    [.Remove(role_updates_started_path()), .Remove(role_updates_finished_path()),
+     .Write(role_updates_pause_path(), "1\n", 420)]
 }
 
 fn role_updates_missing(path: str) -> RoleFile {
@@ -123,93 +165,111 @@ fn role_updates_drifted_units() -> Vec<RoleUnit> {
      RoleUnit { name: names[2].clone(), enabled: "disabled", active: "inactive" }]
 }
 
+fn role_updates_package(name: str, version: str, want: str) -> RolePackage {
+    RolePackage { name: name.clone(), version: version.clone(), architecture: "all",
+        auto: false, installed: true, want: want.clone() }
+}
+
+fn role_updates_packages(app_version: str, tunnel_want: str) -> Vec<RolePackage> {
+    [role_updates_package(role_updates_app_package(), app_version, "install"),
+     role_updates_package(role_updates_held_package(), role_updates_tunnel_old(), tunnel_want)]
+}
+
+fn role_updates_old_packages() -> Vec<RolePackage> {
+    role_updates_packages(role_updates_app_old(), "install")
+}
+
+fn role_updates_desired_packages() -> Vec<RolePackage> {
+    role_updates_packages(role_updates_app_new(), "install")
+}
+
+fn role_updates_kill_packages() -> Vec<RolePackage> {
+    role_updates_packages(role_updates_app_new(), "hold")
+}
+
 fn role_updates_desired() -> RoleExpect {
     RoleExpect {
-        files: [role_updates_file(role_auto_path(), role_auto_text(), 420),
+        files: [role_updates_file(role_updates_script_path(), package_updates_script(), 493),
+            role_updates_file(role_auto_path(), role_auto_text(), 420),
             role_updates_file(role_routine_path(), role_routine_text(), 420)],
+        packages: role_updates_desired_packages(),
         units: role_updates_enabled_units()
     }
 }
 
 fn role_updates_mid() -> RoleExpect {
     RoleExpect {
-        files: [role_updates_file(role_auto_path(), role_auto_text(), 420),
+        files: [role_updates_missing(role_updates_script_path()),
+            role_updates_file(role_auto_path(), role_auto_text(), 420),
             role_updates_missing(role_routine_path())],
+        packages: role_updates_desired_packages(),
         units: role_updates_disabled_units()
     }
 }
 
 fn role_updates_start_fresh() -> RoleExpect {
     RoleExpect {
-        files: [role_updates_file(role_auto_path(), role_auto_text(), 420),
+        files: [role_updates_missing(role_updates_script_path()),
+            role_updates_file(role_auto_path(), role_auto_text(), 420),
             role_updates_missing(role_routine_path())],
+        packages: role_updates_old_packages(),
         units: role_updates_enabled_units()
     }
 }
 
 fn role_updates_start_empty() -> RoleExpect {
     RoleExpect {
-        files: [role_updates_missing(role_auto_path()), role_updates_missing(role_routine_path())],
+        files: [role_updates_missing(role_updates_script_path()),
+            role_updates_missing(role_auto_path()), role_updates_missing(role_routine_path())],
+        packages: role_updates_old_packages(),
         units: role_updates_disabled_units()
     }
 }
 
 fn role_updates_start_drifted() -> RoleExpect {
     RoleExpect {
-        files: [role_updates_file(role_auto_path(), role_old_auto_text(), 420),
+        files: [role_updates_file(role_updates_script_path(), package_updates_script(), 493),
+            role_updates_file(role_auto_path(), role_old_auto_text(), 420),
             role_updates_file(role_routine_path(), role_routine_text(), 384)],
+        packages: role_updates_old_packages(),
         units: role_updates_drifted_units()
     }
 }
 
 fn role_updates_start_unexpected() -> RoleExpect {
     RoleExpect {
-        files: [role_updates_file(role_auto_path(), role_auto_text(), 420),
+        files: [role_updates_file(role_updates_script_path(), package_updates_script(), 493),
+            role_updates_file(role_auto_path(), role_auto_text(), 420),
             role_updates_file(role_routine_path(), role_operator_text(), 420)],
+        packages: role_updates_desired_packages(),
         units: role_updates_enabled_units()
     }
 }
 
-fn role_updates_files(kind: str) -> Vec<RoleChange> {
-    match kind {
-        "fresh" => [role_change("file", role_auto_path(), "none"),
-            role_change("file", role_routine_path(), "create")],
-        "empty" => [role_change("file", role_auto_path(), "create"),
-            role_change("file", role_routine_path(), "create")],
-        "drifted" => [role_change("file", role_auto_path(), "replace"),
-            role_change("file", role_routine_path(), "correct")],
-        "noop" => [role_change("file", role_auto_path(), "none"),
-            role_change("file", role_routine_path(), "none")],
-        "review" => [role_change("file", role_auto_path(), "none"),
-            role_change("file", role_routine_path(), "review")],
-        "accepted" => [role_change("file", role_auto_path(), "none"),
-            role_change("file", role_routine_path(), "replace")],
-        _ => []
+fn role_updates_kill_mid() -> RoleExpect {
+    RoleExpect {
+        files: [role_updates_file(role_updates_script_path(), package_updates_script(), 493),
+            role_updates_missing(role_auto_path()), role_updates_missing(role_routine_path())],
+        packages: role_updates_kill_packages(),
+        units: role_updates_disabled_units()
     }
 }
 
-fn role_updates_unit_changes(kind: str) -> Vec<RoleChange> {
-    match kind {
-        "noop" => [role_change("unit", "unattended-upgrades.service", "none"),
-            role_change("unit", "apt-daily.timer", "none"),
-            role_change("unit", "apt-daily-upgrade.timer", "none")],
-        "empty" => [role_change("unit", "unattended-upgrades.service", "enable_and_start"),
-            role_change("unit", "apt-daily.timer", "enable_and_start"),
-            role_change("unit", "apt-daily-upgrade.timer", "enable_and_start")],
-        "drifted" => [role_change("unit", "unattended-upgrades.service", "none"),
-            role_change("unit", "apt-daily.timer", "none"),
-            role_change("unit", "apt-daily-upgrade.timer", "enable_and_start")],
-        _ => []
-    }
+fn role_updates_change(result: str, script: str, program: str, lines: Vec<str>,
+    auto: str, routine: str, units: Vec<str>) -> RoleChanges {
+    RoleChanges { result: result.clone(), changes: [
+        role_change("file", role_updates_script_path(), script),
+        role_change_lines("program", role_updates_program_name(), program, lines),
+        role_change("file", role_auto_path(), auto),
+        role_change("file", role_routine_path(), routine),
+        role_change("unit", role_units()[0], units[0]),
+        role_change("unit", role_units()[1], units[1]),
+        role_change("unit", role_units()[2], units[2])
+    ] }
 }
 
-fn role_updates_change(result: str, files: str, units: str) -> RoleChanges {
-    let changes: Vec<RoleChange> = []
-    let file_changes = role_updates_files(files)
-    for change in move file_changes { changes.push(change) }
-    let unit_changes = role_updates_unit_changes(units)
-    for change in move unit_changes { changes.push(change) }
-    RoleChanges { result: result.clone(), changes }
+fn role_updates_units_all(action: str) -> Vec<str> {
+    [action.clone(), action.clone(), action.clone()]
 }
 
 fn role_updates_record() -> RoleRecord {
@@ -221,7 +281,8 @@ fn role_updates_record() -> RoleRecord {
             RolePrepState { state: "correct", ops: role_updates_correct_ops() },
             RolePrepState { state: "drifted", ops: role_updates_drifted_ops() },
             RolePrepState { state: "unexpected", ops: role_updates_unexpected_ops() },
-            RolePrepState { state: "operator-second", ops: role_updates_operator_second_ops() }
+            RolePrepState { state: "operator-second", ops: role_updates_operator_second_ops() },
+            RolePrepState { state: "kill-program", ops: role_updates_kill_ops() }
         ],
         starts: [
             RoleStartState { state: "fresh", expect: role_updates_start_fresh() },
@@ -232,38 +293,65 @@ fn role_updates_record() -> RoleRecord {
             RoleStartState { state: "unexpected", expect: role_updates_start_unexpected() }
         ],
         changes: [
-            RoleChangesState { state: "fresh",
-                changes: role_updates_change("change_required", "fresh", "noop") },
-            RoleChangesState { state: "fresh-empty",
-                changes: role_updates_change("change_required", "empty", "empty") },
-            RoleChangesState { state: "correct",
-                changes: role_updates_change("current", "noop", "noop") },
-            RoleChangesState { state: "drifted",
-                changes: role_updates_change("change_required", "drifted", "drifted") },
-            RoleChangesState { state: "interrupted",
-                changes: role_updates_change("change_required", "empty", "empty") },
-            RoleChangesState { state: "unexpected",
-                changes: role_updates_change("review", "review", "noop") },
-            RoleChangesState { state: "accepted",
-                changes: role_updates_change("change_required", "accepted", "noop") },
-            RoleChangesState { state: "planted",
-                changes: role_updates_change("change_required", "accepted", "noop") }
+            RoleChangesState { state: "fresh", changes: role_updates_change("change_required",
+                "create", "pending", [], "none", "create",
+                role_updates_units_all("none")) },
+            RoleChangesState { state: "fresh-empty", changes: role_updates_change("change_required",
+                "create", "pending", [], "create", "create",
+                role_updates_units_all("enable_and_start")) },
+            RoleChangesState { state: "correct", changes: role_updates_change("current",
+                "none", "none", [], "none", "none",
+                role_updates_units_all("none")) },
+            RoleChangesState { state: "drifted", changes: role_updates_change("change_required",
+                "none", "run", ["refresh package lists", "upgrade example-app 1.0 -> 2.0"],
+                "replace", "correct", ["none", "none", "enable_and_start"]) },
+            RoleChangesState { state: "interrupted", changes: role_updates_change("change_required",
+                "create", "pending", [], "create", "create",
+                role_updates_units_all("enable_and_start")) },
+            RoleChangesState { state: "unexpected", changes: role_updates_change("review",
+                "none", "none", [], "none", "review",
+                role_updates_units_all("none")) },
+            RoleChangesState { state: "accepted", changes: role_updates_change("change_required",
+                "none", "none", [], "none", "replace",
+                role_updates_units_all("none")) },
+            RoleChangesState { state: "planted", changes: role_updates_change("change_required",
+                "none", "none", [], "none", "replace",
+                role_updates_units_all("none")) },
+            RoleChangesState { state: "kill-program", changes: role_updates_change("change_required",
+                "none", "run", ["release package hold: example-tunnel"], "create", "create",
+                role_updates_units_all("enable_and_start")) }
         ],
         desired: role_updates_desired(),
         mid: role_updates_mid(),
         review: RoleReview { file: role_routine_path(), text: role_operator_text(),
             preview: role_removed_lines(role_operator_text()) },
         accept: RoleAccept { files: [role_routine_path()], links: [] },
-        planted: .Some(RolePlanted { prep: "operator-second", changes: "planted" })
+        planted: .Some(RolePlanted { prep: "operator-second", changes: "planted" }),
+        cut_program_lines: ["refresh package lists", "upgrade example-app 1.0 -> 2.0"],
+        previews: [
+            RolePreview { state: "fresh", lines: ["upgrades: pending",
+                "  changes can't be shown yet",
+                "  script runs after those steps if its check asks"] },
+            RolePreview { state: "fresh-empty", lines: ["upgrades: pending",
+                "  changes can't be shown yet",
+                "  script runs after those steps if its check asks"] },
+            RolePreview { state: "drifted", lines: ["upgrades: run",
+                "  refresh package lists",
+                "  upgrade example-app 1.0 -> 2.0"] }
+        ],
+        kill_mid: .Some(role_updates_kill_mid())
     }
 }
 
-test "role guest texts match the role and end with one newline" {
-    assert role_auto_text() == "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n"
-    assert role_auto_text().ends_with(";\n") && !role_auto_text().ends_with("\n\n")
-    assert role_routine_text().contains("\"origin=Debian,codename=$${distro_codename}-updates,label=Debian\";")
-    assert role_routine_text().ends_with("\"false\";\n") && !role_routine_text().ends_with("\n\n")
-    assert role_old_auto_text() != role_auto_text()
-    assert role_operator_text() != role_routine_text()
-    assert role_units().len() == 3
+test "role updates declaration steps match targets in order" {
+    let decl = package_declaration(.Debian)
+    let spec = role_updates_spec()
+    assert decl.steps.len() == spec.targets.len()
+    for i in 0u64..decl.steps.len() {
+        assert role_step_matches(decl.steps[i], spec.targets[i].kind, spec.targets[i].target)
+    }
+    assert role_after_cut_changes("updates", 1)?.changes[1].action == "run" &&
+        role_after_cut_changes("updates", 1)?.changes[1].lines[1] == "upgrade example-app 1.0 -> 2.0"
+    assert role_after_cut_changes("updates", 2)?.changes[1].action == "none" &&
+        role_after_cut_changes("updates", 2)?.changes[2].action == "create"
 }
