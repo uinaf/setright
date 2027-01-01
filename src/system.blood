@@ -12,6 +12,7 @@ struct SystemObserveError { target: str, reason: str }
 struct SystemDeclaration {
     version: u64,
     files: Vec<SystemFileDecl>,
+    links: Vec<SystemLinkDecl> = [],
     units: Vec<UnitWant>
 }
 
@@ -21,6 +22,14 @@ struct SystemFileDecl {
     path: str,
     text: str,
     mode: str,
+    replaces: Vec<str> = []
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+struct SystemLinkDecl {
+    path: str,
+    to: str,
     replaces: Vec<str> = []
 }
 
@@ -80,6 +89,7 @@ struct SystemFileObservation {
 @derive(Eq)
 struct SystemObservation {
     files: Vec<SystemFileObservation>,
+    links: Vec<SystemFileObservation> = [],
     units: Vec<UnitState> = []
 }
 
@@ -97,6 +107,7 @@ struct SystemBinding {
     declaration: str,
     boot: str,
     files: Vec<SystemBindingFile>,
+    @std.Json(omit_empty) links: Vec<SystemBindingFile> = [],
     @std.Json(omit_empty) units: Vec<UnitState> = []
 }
 
@@ -118,6 +129,15 @@ struct SystemChange {
 }
 
 @derive(Eq, std.Json)
+struct SystemLinkChange {
+    target: str,
+    action: SystemAction = .none,
+    @std.Json(omit_empty) old_to: str = "",
+    @std.Json(omit_empty) new_to: str = "",
+    @std.Json(omit_empty) reason: str = ""
+}
+
+@derive(Eq, std.Json)
 struct SystemUnitChange {
     name: str,
     action: UnitAction = .none,
@@ -130,6 +150,7 @@ struct SystemReply {
     result: SystemResult = .invalid_input,
     @std.Json(omit_empty) fingerprint: str = "",
     @std.Json(omit_empty) changes: Vec<SystemChange> = [],
+    @std.Json(omit_empty) links: Vec<SystemLinkChange> = [],
     @std.Json(omit_empty) units: Vec<SystemUnitChange> = [],
     @std.Json(omit_empty) reason: str = ""
 }
@@ -163,7 +184,7 @@ fn system_owner(uid: u64, gid: u64) -> str {
     "$uid:$gid"
 }
 
-fn system_canonical_path(path: str) -> bool {
+fn system_canonical_path(path: str, file: bool = true) -> bool {
     if path.len() < 2 || path.len() > 1024 || !path.starts_with("/") || path.ends_with("/") {
         return false
     }
@@ -177,7 +198,11 @@ fn system_canonical_path(path: str) -> bool {
             if c < 32u8 || c == 127u8 { return false }
         }
     }
-    system_basename(path).len() <= 230
+    !file || system_basename(path).len() <= 230
+}
+
+fn system_link_destination(path: str) -> bool {
+    path == "/" || system_canonical_path(path, false)
 }
 
 fn system_basename(path: str) -> str {
@@ -231,6 +256,9 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
     if decl.files.is_empty() || decl.files.len() > 8 {
         fail SystemInvalid { reason: "files must contain 1 to 8 entries" }
     }
+    if decl.links.len() > 8 {
+        fail SystemInvalid { reason: "links must contain 0 to 8 entries" }
+    }
     if decl.units.len() > 8 {
         fail SystemInvalid { reason: "units must contain 0 to 8 entries" }
     }
@@ -258,6 +286,28 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
         for d in file.replaces {
             if !hex64(d) {
                 fail SystemInvalid { reason: "invalid replaces digest for ${file.path}" }
+            }
+        }
+    }
+    for i in 0u64..decl.links.len() {
+        let link = decl.links[i]
+        if !system_canonical_path(link.path) {
+            fail SystemInvalid { reason: "invalid link path: ${link.path}" }
+        }
+        if link.path == system_lock_path() {
+            fail SystemInvalid { reason: "link path is reserved for the system lock: ${link.path}" }
+        }
+        if paths.contains(link.path) {
+            fail SystemInvalid { reason: "duplicate link path: ${link.path}" }
+        }
+        paths.push(link.path.clone())
+        pending.push(system_pending_path(link.path))
+        if !system_link_destination(link.to) {
+            fail SystemInvalid { reason: "invalid link destination for ${link.path}: ${link.to}" }
+        }
+        for old in link.replaces {
+            if !system_link_destination(old) || old == link.to {
+                fail SystemInvalid { reason: "invalid replaces destination for ${link.path}: ${old}" }
             }
         }
     }
@@ -428,11 +478,12 @@ fn system_preview_text(reply: SystemReply) -> str {
         out.push("stale_plan: ${system_escape(reply.reason)}\n")
         return out
     }
-    if reply.result == .review && reply.changes.is_empty() && reply.units.is_empty() {
+    if reply.result == .review && reply.changes.is_empty() && reply.links.is_empty() &&
+        reply.units.is_empty() {
         out.push("review: ${system_escape(reply.reason)}\n")
         return out
     }
-    if reply.changes.is_empty() && reply.units.is_empty() {
+    if reply.changes.is_empty() && reply.links.is_empty() && reply.units.is_empty() {
         out.push("${system_action_name(.none)}\n")
         return out
     }
@@ -455,6 +506,16 @@ fn system_preview_text(reply: SystemReply) -> str {
         }
         if change.pending_removal {
             out.push("  remove pending: ${system_escape(change.pending_path)}\n")
+        }
+    }
+    for link in reply.links {
+        out.push("${system_escape(link.target)}: ${system_action_name(link.action)}\n")
+        if link.action == .review { out.push("  reason: ${system_escape(link.reason)}\n") }
+        if link.action == .none {
+            out.push("  to: ${system_escape(link.new_to)}\n")
+        } else {
+            if link.old_to.len() > 0 { out.push("  - ${system_escape(link.old_to)}\n") }
+            if link.new_to.len() > 0 { out.push("  + ${system_escape(link.new_to)}\n") }
         }
     }
     for unit in reply.units {
@@ -625,19 +686,91 @@ fn system_decide_file(decl: SystemFileDecl, observed: SystemFileObservation) -> 
     move change
 }
 
-fn system_binding_files(observation: SystemObservation) -> Vec<SystemBindingFile> {
-    let files: Vec<SystemBindingFile> = []
-    for item in observation.files {
-        files.push(SystemBindingFile {
+fn system_link_review(change: SystemLinkChange, reason: str) -> SystemLinkChange {
+    let review = change.clone()
+    review.action = .review
+    review.reason = reason.clone()
+    move review
+}
+
+fn system_link_change(decl: SystemLinkDecl, observed: SystemFileObservation) -> SystemLinkChange {
+    let target = decl.path.clone()
+    let change = SystemLinkChange { target: target.clone(), new_to: decl.to.clone() }
+    for parent in observed.parents {
+        if !parent.safe {
+            return system_link_review(change, "$target: parent ${parent.path} ${parent.reason}")
+        }
+    }
+    let entry = observed.target_entry
+    match entry.kind {
+        .missing => { change.action = .create },
+        .symlink => {
+            if entry.uid != 0 || entry.gid != 0 {
+                return system_link_review(change, "$target: link is not owned by root:root")
+            }
+            let .Some(old_to) = observed.target_text else {
+                let reason = if entry.len > 1024 {
+                    "$target: link text exceeds 1024 bytes"
+                } else { "$target: link text is not valid UTF-8" }
+                return system_link_review(change, reason)
+            }
+            change.old_to = old_to.clone()
+            if old_to == decl.to {
+                change.action = .none
+            } else if decl.replaces.contains(old_to) {
+                change.action = .replace
+            } else {
+                return system_link_review(change,
+                    "$target: link destination is not listed in replaces")
+            }
+        },
+        .regular => return system_link_review(change,
+            "$target: regular file at link path; move it away"),
+        .directory => return system_link_review(change, "$target: directory, not a symlink"),
+        .other => return system_link_review(change, "$target: unsupported entry type")
+    }
+    let pending_entry = observed.pending_entry
+    if pending_entry.kind != .missing {
+        let pending_path = system_pending_path(decl.path)
+        if pending_entry.kind != .symlink {
+            return system_link_review(change,
+                "$target: pending entry $pending_path is not a symlink")
+        }
+        if pending_entry.uid != 0 || pending_entry.gid != 0 {
+            return system_link_review(change,
+                "$target: pending link $pending_path is not owned by root:root")
+        }
+        let .Some(pending_to) = observed.pending_text else {
+            let reason = if pending_entry.len > 1024 {
+                "$target: pending link $pending_path exceeds 1024 bytes"
+            } else { "$target: pending link $pending_path is not valid UTF-8" }
+            return system_link_review(change, reason)
+        }
+        if pending_to != decl.to {
+            return system_link_review(change,
+                "$target: pending link $pending_path does not match the declared destination")
+        }
+    }
+    if pending_entry.kind != .missing && change.action == .none {
+        change.action = .replace
+    }
+    change
+}
+
+fn system_binding_files(items: Vec<SystemFileObservation>) -> Vec<SystemBindingFile> {
+    let entries: Vec<SystemBindingFile> = []
+    for item in items {
+        entries.push(SystemBindingFile {
             target: item.target.clone(), parents: item.parents.clone(),
             entry: item.target_entry.clone(), pending: item.pending_entry.clone()
         })
     }
-    files
+    entries
 }
 
 fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observation: SystemObservation) -> SystemReply {
     let changes: Vec<SystemChange> = []
+    let links: Vec<SystemLinkChange> = []
     let units: Vec<SystemUnitChange> = []
     let review_reason = ""
     let pending = false
@@ -650,6 +783,15 @@ fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observation: System
         if change.action != .none || change.pending_removal { pending = true }
         changes.push(move change)
     }
+    for i in 0u64..decl.links.len() {
+        let link = system_link_change(decl.links[i], observation.links[i])
+        if link.action == .review {
+            if review_reason.len() > 0 { review_reason.push("; ") }
+            review_reason.push(link.reason.clone())
+        }
+        if link.action != .none || observation.links[i].pending_entry.kind != .missing { pending = true }
+        links.push(move link)
+    }
     for i in 0u64..decl.units.len() {
         let unit = system_unit_change(decl.units[i], observation.units[i])
         if unit.action == .review {
@@ -661,17 +803,19 @@ fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observation: System
     }
     if review_reason.len() > 0 {
         return SystemReply {
-            result: .review, changes: move changes, units: move units, reason: move review_reason
+            result: .review, changes: move changes, links: move links,
+            units: move units, reason: move review_reason
         }
     }
     let binding = SystemBinding {
         declaration: raw.clone(), boot: boot.clone(),
-        files: system_binding_files(observation), units: observation.units.clone()
+        files: system_binding_files(observation.files),
+        links: system_binding_files(observation.links), units: observation.units.clone()
     }
     let fingerprint = digest(std.json.encode(binding))
     SystemReply {
         result: if pending { .change_required } else { .current },
-        fingerprint: move fingerprint, changes: move changes, units: move units
+        fingerprint: move fingerprint, changes: move changes, links: move links, units: move units
     }
 }
 
@@ -689,7 +833,8 @@ fn system_public_reply(reply: SystemReply) -> SystemReply {
     }
     SystemReply {
         version: reply.version, result: reply.result, fingerprint: reply.fingerprint.clone(),
-        changes: move changes, units: reply.units.clone(), reason: reply.reason.clone()
+        changes: move changes, links: reply.links.clone(), units: reply.units.clone(),
+        reason: reply.reason.clone()
     }
 }
 
@@ -1148,12 +1293,284 @@ test "fingerprint binds each complete unit state" {
 
 test "a later stop after any change is incomplete" {
     let change = SystemChange { target: "/etc/a", action: .create, new_mode: "0644", new_owner: "root:root" }
+    let link = SystemLinkChange { target: "/etc/l", action: .create, new_to: "/usr/share/a" }
     let unit = SystemUnitChange { name: "example.timer", action: .enable }
-    let before = system_stop(false, .review, "/etc/a: unsafe", [change.clone()], [unit.clone()])
-    assert before.result == .review && before.changes.len() == 1 && before.units.len() == 1
-    let review = system_stop(true, .review, "/etc/a: unsafe", [change.clone()], [unit.clone()])
-    assert review.result == .incomplete && review.reason == "/etc/a: unsafe"
+    let planned = SystemReply { changes: [change], links: [link], units: [unit] }
+    let before = system_stop(false, .review, "/etc/a: unsafe", planned.clone())
+    assert before.result == .review && before.changes.len() == 1 && before.links.len() == 1 &&
+        before.units.len() == 1
+    let review = system_stop(true, .review, "/etc/a: unsafe", planned.clone())
+    assert review.result == .incomplete && review.reason == "/etc/a: unsafe" && review.links.len() == 1
     let stale = system_stop(true, .stale_plan, "example.timer: unit state changed before apply",
-        [change], [unit])
+        planned)
     assert stale.result == .incomplete && stale.units[0].name == "example.timer"
+}
+
+priv fn system_obs_link(path: str, entry: SystemEntry, text: Option<str>,
+    pending: SystemEntry = SystemEntry {}, pending_text: Option<str> = .None,
+    parents: Vec<ParentObservation> = []) -> SystemFileObservation {
+    SystemFileObservation {
+        target: path.clone(), parents: parents.clone(),
+        target_entry: entry.clone(), target_text: text.clone(),
+        pending_entry: pending.clone(), pending_text: pending_text.clone()
+    }
+}
+
+test "links decode with bounded canonical paths and preserve old declarations" {
+    let old = "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"units\":[]}"
+    let old_decl = system_decode(old)?
+    assert old_decl.links.is_empty() && old_decl.files.len() == 1
+    let old_plan = system_plan(old_decl, old, "boot-a", SystemObservation {
+        files: [system_obs_file(old_decl.files[0], SystemEntry {}, .None)]
+    })
+    assert old_plan.result == .change_required && old_plan.links.is_empty() &&
+        !std.json.encode(system_public_reply(old_plan)).contains("\"links\"")
+
+    let raw = "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/example\",\"to\":\"/usr/share/example/a\",\"replaces\":[\"/usr/share/example/old\"]}],\"units\":[]}"
+    let decl = system_decode(raw)?
+    assert decl.links.len() == 1 && decl.links[0].path == "/etc/example" &&
+        decl.links[0].to == "/usr/share/example/a" && decl.links[0].replaces == ["/usr/share/example/old"]
+    let empty_links = "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[],\"units\":[]}"
+    assert system_decode(empty_links)?.links.is_empty()
+
+    let seg = std.text.repeat("a", 255)
+    let long_to = "/$seg/$seg/$seg/$seg"
+    assert long_to.len() == 1024 && system_link_destination(long_to)
+    assert system_link_destination("/")
+    assert system_canonical_path("/etc/${std.text.repeat("a", 230)}")
+    assert !system_canonical_path("/etc/${std.text.repeat("a", 231)}")
+
+    let bad: Vec<str> = [
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"etc/l\",\"to\":\"/usr/share/a\"}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/../l\",\"to\":\"/usr/share/a\"}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/run/setright-system.lock\",\"to\":\"/usr/share/a\"}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/a\",\"to\":\"/usr/share/a\"}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/.a.setright-pending\",\"to\":\"/usr/share/a\"}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/.l.setright-pending\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/l\",\"to\":\"/usr/share/a\"}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/l\",\"to\":\"/usr/share/a\"},{\"path\":\"/etc/l\",\"to\":\"/usr/share/b\"}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/l\",\"to\":\"usr/share/a\"}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/l\",\"to\":\"/usr/share/../a\"}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/l\",\"to\":\"/usr/share/a/\"}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/l\",\"to\":\"/$long_to/a\"}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/l\",\"to\":\"/usr/share/a\",\"replaces\":[\"usr/share/old\"]}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/l\",\"to\":\"/usr/share/a\",\"replaces\":[\"/usr/share/../old\"]}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/l\",\"to\":\"/usr/share/a\",\"replaces\":[\"/usr/share/a\"]}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/l\",\"to\":\"/usr/share/a\",\"extra\":true}],\"units\":[]}",
+        "{\"version\":1,\"files\":[{\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"links\":[{\"path\":\"/etc/l\"}],\"units\":[]}"
+    ]
+    for text in bad {
+        let accepted = try { let _ = system_decode(text)?; true } catch { SystemInvalid { .. } => false }
+        assert !accepted
+    }
+    let many: Vec<SystemLinkDecl> = []
+    for i in 0u64..9 { many.push(SystemLinkDecl { path: "/etc/l$i", to: "/usr/share/a" }) }
+    let too_many = std.json.encode(SystemDeclaration {
+        version: 1, files: [SystemFileDecl { path: "/etc/a", text: "x", mode: "0644" }],
+        links: move many, units: []
+    })
+    assert (try system_decode(too_many)) is .Err(_)
+}
+
+test "link decisions cover every row and pending recovery" {
+    let decl = SystemLinkDecl {
+        path: "/etc/example", to: "/usr/share/example/a",
+        replaces: ["/usr/share/example/old"]
+    }
+    let path = "/etc/example"
+    let missing = system_link_change(decl, system_obs_link(path, SystemEntry {}, .None))
+    assert missing.action == .create && missing.old_to == "" && missing.new_to == "/usr/share/example/a" &&
+        missing.reason == ""
+
+    let current = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest("/usr/share/example/a"), 20),
+        .Some("/usr/share/example/a")))
+    assert current.action == .none && current.old_to == "/usr/share/example/a" &&
+        current.new_to == "/usr/share/example/a"
+
+    let old = "/usr/share/example/old"
+    let replaced = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest(old), old.len()), .Some(old.clone())))
+    assert replaced.action == .replace && replaced.old_to == old &&
+        replaced.new_to == "/usr/share/example/a"
+
+    let other = "/usr/share/example/unlisted"
+    let unlisted = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest(other), other.len()), .Some(other.clone())))
+    assert unlisted.action == .review && unlisted.reason.contains("replaces") && unlisted.old_to == other
+
+    let regular = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("x"), 1), .Some("x")))
+    assert regular.action == .review && regular.reason.contains("regular file") &&
+        regular.reason.contains("move it away")
+    let directory = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.directory, 493, 0, 0, 2, "", 0), .None))
+    assert directory.action == .review && directory.reason.contains("directory")
+    let other_kind = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.other, 493, 0, 0, 1, "", 0), .None))
+    assert other_kind.action == .review && other_kind.reason.contains("unsupported")
+
+    let foreign = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.symlink, 511, 1000, 1000, 1, digest(old), old.len()), .Some(old.clone())))
+    assert foreign.action == .review && foreign.reason.contains("not owned by root:root")
+    let bad_parent = ParentObservation {
+        path: "/etc", kind: .directory, mode: 511, uid: 0, gid: 0,
+        dev: 1, inode: 1, inode_hi: 0, safe: false, reason: "is writable by group or others"
+    }
+    let unsafe = system_link_change(decl, system_obs_link(path, SystemEntry {}, .None,
+        SystemEntry {}, .None, [bad_parent]))
+    assert unsafe.action == .review && unsafe.reason.contains("/etc") &&
+        unsafe.reason.contains("writable")
+
+    let long = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.symlink, 511, 0, 0, 1, "", 1025), .None))
+    assert long.action == .review && long.reason.contains("exceeds 1024")
+    let non_utf8 = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.symlink, 511, 0, 0, 1, "", 10), .None))
+    assert non_utf8.action == .review && non_utf8.reason.contains("not valid UTF-8")
+
+    let pending_ok = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest(old), old.len()), .Some(old.clone()),
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest("/usr/share/example/a"), 20),
+        .Some("/usr/share/example/a")))
+    assert pending_ok.action == .replace && pending_ok.reason == ""
+    let pending_missing = system_link_change(decl, system_obs_link(path, SystemEntry {}, .None,
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest("/usr/share/example/a"), 20),
+        .Some("/usr/share/example/a")))
+    assert pending_missing.action == .create && pending_missing.reason == ""
+    let pending_current = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest("/usr/share/example/a"), 20),
+        .Some("/usr/share/example/a"),
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest("/usr/share/example/a"), 20),
+        .Some("/usr/share/example/a")))
+    assert pending_current.action == .replace && pending_current.reason == ""
+
+    let pending_name = system_pending_path(path)
+    let pending_other = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest(old), old.len()), .Some(old.clone()),
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest("/usr/share/example/other"), 24),
+        .Some("/usr/share/example/other")))
+    assert pending_other.action == .review && pending_other.reason.contains(pending_name) &&
+        pending_other.reason.contains("does not match")
+    let pending_long = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest(old), old.len()), .Some(old.clone()),
+        system_obs_entry(.symlink, 511, 0, 0, 1, "", 1025), .None))
+    assert pending_long.action == .review && pending_long.reason.contains("exceeds 1024")
+    let pending_file = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest(old), old.len()), .Some(old.clone()),
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("x"), 1), .Some("x")))
+    assert pending_file.action == .review && pending_file.reason.contains("not a symlink")
+    let pending_foreign = system_link_change(decl, system_obs_link(path,
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest(old), old.len()), .Some(old.clone()),
+        system_obs_entry(.symlink, 511, 1000, 1000, 1, digest("/usr/share/example/a"), 20),
+        .Some("/usr/share/example/a")))
+    assert pending_foreign.action == .review && pending_foreign.reason.contains("not owned by root:root")
+}
+
+test "fingerprint binds complete link observation" {
+    let decl = SystemDeclaration {
+        version: 1,
+        files: [SystemFileDecl { path: "/etc/a", text: "one\n", mode: "0644" }],
+        links: [SystemLinkDecl {
+            path: "/etc/l", to: "/usr/share/new", replaces: ["/usr/share/old"]
+        }],
+        units: []
+    }
+    let raw = std.json.encode(decl)
+    let file_obs = system_obs_file(decl.files[0],
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("one\n"), 4), .Some("one\n"))
+    let old = "/usr/share/old"
+    let link_entry = system_obs_entry(.symlink, 511, 0, 0, 1, digest(old), old.len())
+    let link_obs = system_obs_link("/etc/l", link_entry, .Some(old.clone()))
+    let base = system_plan(decl, raw.clone(), "boot-a", SystemObservation {
+        files: [file_obs.clone()], links: [link_obs.clone()]
+    })
+    assert base.result == .change_required && base.fingerprint.len() == 64 &&
+        base.links[0].action == .replace
+    let same = system_plan(decl, raw.clone(), "boot-a", SystemObservation {
+        files: [file_obs.clone()], links: [link_obs.clone()]
+    })
+    assert same.fingerprint == base.fingerprint
+    let new_text = "/usr/share/new"
+    let new_entry = system_obs_entry(.symlink, 511, 0, 0, 1, digest(new_text), new_text.len())
+    let current = system_plan(decl, raw.clone(), "boot-a", SystemObservation {
+        files: [file_obs.clone()], links: [system_obs_link("/etc/l", new_entry, .Some(new_text))]
+    })
+    assert current.result == .current && current.fingerprint != base.fingerprint
+    let moved = SystemEntry {
+        kind: .symlink, mode: 511, uid: 0, gid: 0, nlink: 1, dev: 9, inode: 99, inode_hi: 0,
+        len: old.len(), digest: digest(old.clone())
+    }
+    let moved_plan = system_plan(decl, raw.clone(), "boot-a", SystemObservation {
+        files: [file_obs.clone()], links: [system_obs_link("/etc/l", moved, .Some(old.clone()))]
+    })
+    assert moved_plan.fingerprint != base.fingerprint && moved_plan.links[0].action == .replace
+    let owner_entry = system_obs_entry(.symlink, 511, 1000, 1000, 1, digest(old), old.len())
+    let owner_obs = system_obs_link("/etc/l", owner_entry, .Some(old.clone()))
+    let owner_review = system_plan(decl, raw.clone(), "boot-a", SystemObservation {
+        files: [file_obs.clone()], links: [owner_obs.clone()]
+    })
+    assert owner_review.result == .review && owner_review.fingerprint == ""
+    let binding_entry = SystemBindingFile {
+        target: "/etc/l", parents: [], entry: owner_obs.target_entry, pending: SystemEntry {}
+    }
+    let owner_binding = SystemBinding {
+        declaration: raw.clone(), boot: "boot-a", files: [],
+        links: [binding_entry.clone()]
+    }
+    let owner_digest = digest(std.json.encode(owner_binding))
+    let root_binding = SystemBinding {
+        declaration: raw.clone(), boot: "boot-a", files: [],
+        links: [SystemBindingFile {
+            target: "/etc/l", parents: [], entry: link_entry, pending: SystemEntry {}
+        }]
+    }
+    assert owner_digest != digest(std.json.encode(root_binding))
+}
+
+test "link preview escapes old and new destinations and reply omits empty fields" {
+    let decl = SystemLinkDecl {
+        path: "/etc/example", to: "/usr/share/example/new", replaces: ["/usr/share/example/old"]
+    }
+    let old = "/usr/share/example/old"
+    let change = system_link_change(decl, system_obs_link("/etc/example",
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest(old), old.len()), .Some(old)))
+    let reply = SystemReply { result: .change_required, links: [change] }
+    let text = system_preview_text(reply.clone())
+    assert text == "/etc/example: replace\n  - /usr/share/example/old\n  + /usr/share/example/new\n"
+    let encoded = std.json.encode(system_public_reply(reply))
+    assert encoded.contains("\"links\":[{\"target\":\"/etc/example\",\"action\":\"replace\",\"old_to\":\"/usr/share/example/old\",\"new_to\":\"/usr/share/example/new\"}]")
+    assert !encoded.contains("\"reason\"")
+    let create = system_link_change(decl, system_obs_link("/etc/example", SystemEntry {}, .None))
+    let create_json = std.json.encode(SystemLinkChange {
+        target: create.target.clone(), action: create.action, new_to: create.new_to.clone()
+    })
+    assert create_json == "{\"target\":\"/etc/example\",\"action\":\"create\",\"new_to\":\"/usr/share/example/new\"}"
+    let escaped = SystemLinkChange {
+        target: "/etc/example", action: .replace,
+        old_to: "/usr/share/old\tline", new_to: "/usr/share/new\\path\n"
+    }
+    let none = system_link_change(decl, system_obs_link("/etc/example",
+        system_obs_entry(.symlink, 511, 0, 0, 1, digest("/usr/share/example/new"), 20),
+        .Some("/usr/share/example/new")))
+    let none_text = system_preview_text(SystemReply { result: .current, links: [none] })
+    assert none_text == "/etc/example: none\n  to: /usr/share/example/new\n"
+    let escaped_text = system_preview_text(SystemReply {
+        result: .change_required, links: [escaped]
+    })
+    assert escaped_text.contains("  - /usr/share/old\\tline\n") &&
+        escaped_text.contains("  + /usr/share/new\\\\path\\n\n")
+    let no_links = SystemReply { result: .current }
+    assert !std.json.encode(system_public_reply(no_links)).contains("\"links\"")
+    let review = system_preview_text(SystemReply {
+        result: .review, reason: "/etc/example: link destination is not listed in replaces",
+        links: [SystemLinkChange {
+            target: "/etc/example", action: .review,
+            old_to: "/usr/share/other", new_to: "/usr/share/example/new",
+            reason: "/etc/example: link destination is not listed in replaces"
+        }]
+    })
+    assert review.contains("/etc/example: review\n") &&
+        review.contains("  reason: /etc/example: link destination is not listed in replaces\n") &&
+        review.contains("  - /usr/share/other\n") &&
+        review.contains("  + /usr/share/example/new\n")
 }
