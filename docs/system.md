@@ -1,9 +1,9 @@
-# Guarded system files, lines, removals, links, settings and units
+# Guarded system steps
 
-The `system` binary previews, plans and applies root-owned files, line edits,
-removals, symlinks in system directories, live kernel settings and system-level
-systemd units. A trusted operator installs it and runs it as root on Linux;
-there is no daemon. The declaration is one JSON document:
+The `system` binary previews, plans and applies guarded changes to root-owned
+files, system directories, live kernel settings and systemd units. A trusted
+operator installs it and runs it as root on Linux; there is no daemon. The
+declaration is one JSON document:
 
 ```json
 {"version":2,"steps":[
@@ -19,20 +19,21 @@ Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
 applied in the order written. Unknown fields, unknown kinds, duplicate targets
 across kinds, duplicate paths including pending names, setting names or unit
 names, and relative or noncanonical paths are invalid. `replaces` is optional.
-For files and `absent` it lists lowercase SHA-256 digests of older text that may
-be overwritten or removed. Each file has UTF-8 `text` of at most 64 KiB and a
-four-digit octal `mode` such as `"0644"`; setuid, setgid, sticky and group/other
-write bits are invalid. The basename is at most 230 bytes so its hidden pending
-sibling fits a Linux name. The declaration path is read without following
-symlinks, bounded to 4 MiB, and must stay an unchanged regular file; otherwise
-it is `invalid_input`.
+For file and `absent` steps it lists lowercase SHA-256 digests of older text
+that may be overwritten or removed. Each file has UTF-8 `text` of at most
+64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid, sticky
+and group/other write bits are invalid. The basename is at most 230 bytes so
+its hidden pending sibling fits a Linux name. The declaration path is read
+without following symlinks, bounded to 4 MiB, and must stay an unchanged regular
+file; otherwise it is `invalid_input`.
 
 A `line` step has a `path` that follows the file path rules and is unique across
 steps. `key` is a literal prefix and `line` must start with it; both are single
 lines of 1-1024 bytes with no newline or control characters. Without `line`, the
 step removes the matching line. Each `replaces` entry is a single matching line
-of the same kind. A `line` step never changes the file mode, and a mode with
-setuid, setgid, sticky or group/other write bits stops for `review`.
+of the same kind and must not equal `line`. A `line` step never changes the file
+mode, and a mode with setuid, setgid, sticky or group/other write bits stops for
+`review`.
 
 An `absent` step has a unique `path` that follows the file path rules. Its
 optional `replaces` entries are lowercase SHA-256 digests. It removes only a
@@ -73,10 +74,11 @@ reasons name the target; unexpected content adds its SHA-256 digest for
 `replaces`. For unexpected UTF-8 content, `preview` shows removed/added lines;
 `plan` and `apply` JSON omit them. Preview prints one line per declared step in
 declaration order. File and line steps show target, action, old/new mode and
-owner, and line changes. An absent step shows target, action, old/new mode and
+owner, and line changes. An absent step shows target, action, current mode and
 owner for an existing target, and its removed lines; a missing target shows
-only `none`. A link step shows target and action, such as
-`/etc/example: replace` followed by `  - old` and `  + new` with the same
+only `none`. When there is no new mode or owner, preview prints just
+`mode: 0644` and `owner: root:root`. A link step shows target and action, such
+as `/etc/example: replace` followed by `  - old` and `  + new` with the same
 escaping. A setting step shows target and action, such as
 `net.ipv4.tcp_congestion_control: set` followed by `  - cubic` and `  + bbr`
 (or `  value: bbr` for `none`). A unit step shows target and action, for
@@ -86,7 +88,7 @@ review.
 `plan` prints one JSON line with every change in step order and a fingerprint:
 
 ```json
-{"version":2,"result":"change_required","fingerprint":"<sha256>","changes":[{"kind":"file","target":"/etc/example","action":"create","new_mode":"0644","new_owner":"root:root","pending_removal":false,"added_lines":["one"]},{"kind":"line","target":"/etc/default/example","action":"replace","old_mode":"0644","new_mode":"0644","old_owner":"root:root","new_owner":"root:root","pending_removal":false,"removed_lines":["EXAMPLE_FLAG=false"],"added_lines":["EXAMPLE_FLAG=true"]},{"kind":"absent","target":"/etc/example.old","action":"remove","old_mode":"0644","new_mode":"0644","old_owner":"root:root","new_owner":"root:root","removed_lines":["old"]},{"kind":"link","target":"/etc/a","action":"replace","old":"/usr/share/b","new":"/usr/share/a"},{"kind":"setting","target":"net.ipv4.tcp_congestion_control","action":"set","old":"cubic","new":"bbr"},{"kind":"unit","target":"example.timer","action":"enable_and_start"}]}
+{"version":2,"result":"change_required","fingerprint":"<sha256>","changes":[{"kind":"file","target":"/etc/example","action":"create","new_mode":"0644","new_owner":"root:root","pending_removal":false,"added_lines":["one"]},{"kind":"line","target":"/etc/default/example","action":"replace","old_mode":"0644","new_mode":"0644","old_owner":"root:root","new_owner":"root:root","pending_removal":false,"removed_lines":["EXAMPLE_FLAG=false"],"added_lines":["EXAMPLE_FLAG=true"]},{"kind":"absent","target":"/etc/example.old","action":"remove","old_mode":"0644","old_owner":"root:root","removed_lines":["old"]},{"kind":"link","target":"/etc/a","action":"replace","old":"/usr/share/b","new":"/usr/share/a"},{"kind":"setting","target":"net.ipv4.tcp_congestion_control","action":"set","old":"cubic","new":"bbr"},{"kind":"unit","target":"example.timer","action":"enable_and_start"}]}
 ```
 
 Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
@@ -101,11 +103,11 @@ records include `old_mode`, `new_mode`, `old_owner`, `new_owner`,
 `removed_lines`, `added_lines`, `removed_no_newline`, `added_no_newline`,
 `pending_path` and `pending_removal`. File and line changes always include
 `pending_removal`, true when a pending file is removed and false otherwise;
-other kinds omit it. Absent records include `old_mode`, `new_mode`,
-`old_owner`, `new_owner`, `removed_lines` and `removed_no_newline` for an
-existing target. Link and setting records put the previous and desired
-destination or value in `old` and `new`; unit records have only `target`,
-`action` and, for review, `reason`.
+other kinds omit it. Absent records include `old_mode`,
+`old_owner`, `removed_lines` and `removed_no_newline` for an existing target
+and never include `new_mode` or `new_owner`. Link and setting records put the
+previous and desired destination or value in `old` and `new`; unit records have
+only `target`, `action` and, for review, `reason`.
 Empty fields are omitted, and `reason` appears only for review. `plan` has a
 fingerprint for `current` and `change_required`; `review` and `invalid_input`
 have none. `apply` prints the same shape without a fingerprint; `system --help`
@@ -114,10 +116,9 @@ keep the target. `plan` and `preview` never write.
 
 ## Decisions
 
-Setright checks every parent directory of each file, line, absent or link
-target, including `/`: it must be a root-owned directory, not a symlink and not
-writable by group or others. Any unsafe parent stops for `review` naming the
-target and parent.
+Setright checks every parent directory of each target path, including `/`: it
+must be a root-owned directory, not a symlink and not writable by group or
+others. Any unsafe parent stops for `review` naming the target and parent.
 
 | Existing file target | Decision |
 | --- | --- |
@@ -187,11 +188,9 @@ settings stay ordinary files. Writing some settings makes the kernel do more,
 for example `net.ipv4.tcp_congestion_control` with `bbr` loads the `tcp_bbr`
 module; Setright reports only the setting and never runs `sysctl` or `modprobe`.
 
-One `review` anywhere, file, line, absent, link, setting or unit, stops the
-whole plan before any write. `apply` observes the whole declaration under the
-writer lock and returns `review` before its first write if any target, line,
-absent path, link, setting or unit is unsafe, even when the approval is also
-stale.
+One `review` anywhere stops the whole plan before any write. `apply` observes
+the whole declaration under the writer lock and returns `review` before its
+first write if any step is unsafe, even when the approval is also stale.
 
 A unit that is already enabled and active is `none`; otherwise Setright asks
 to `enable`, `start` or `enable_and_start`. Missing, masked, static, failed,
@@ -280,8 +279,8 @@ returns `incomplete`. If a
 file or line change alters a unit's state or `NeedDaemonReload`, the unit step
 stops as `incomplete` instead of guessing. An already correct system returns
 `current`, writes nothing and runs no `systemctl` command other than `show`.
-Before any change it reports `review` or `stale_plan`; once any file, line,
-removal, link, setting or unit has changed, any later stop reports `incomplete`.
+Before any change it reports `review` or `stale_plan`; once any step has
+changed, any later stop reports `incomplete`.
 Plan again to see only the remaining work.
 
 ## Lab
