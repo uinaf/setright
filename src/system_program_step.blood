@@ -1,0 +1,661 @@
+namespace lab
+
+@derive(Eq, std.Json)
+enum ProgramCheckOutcome {
+    Skipped,
+    Clean,
+    Run { lines: Vec<str> },
+    NoAnswer { reason: str }
+}
+
+@derive(Eq, std.Json)
+struct ProgramObservation {
+    digest: str = "",
+    check: ProgramCheckOutcome = .Skipped
+}
+
+@derive(Eq)
+priv enum ProgramScript {
+    Ok { digest: str },
+    NoAnswer { digest: str, reason: str }
+}
+
+@derive(Eq)
+priv enum ProgramShebang {
+    Ok,
+    Refused { reason: str }
+}
+
+@derive(Eq)
+priv enum ProgramLines {
+    Ok { lines: Vec<str> },
+    Invalid { reason: str }
+}
+
+fn system_program_check_timeout_ns() -> u64 { 30_000_000_000 }
+
+fn system_program_apply_timeout_ns() -> u64 { 900_000_000_000 }
+
+fn system_program_check_limit() -> u64 { 65536 }
+
+fn system_program_script_limit() -> u64 { 4_194_304 }
+
+fn system_program_output_limit() -> u64 { 8192 }
+
+fn system_program_lines_limit() -> u64 { 64 }
+
+fn system_program_run_limit() -> u64 { 64 }
+
+fn system_program_name_limit() -> u64 { 128 }
+
+fn system_program_text_limit() -> u64 { 1024 }
+
+fn system_program_after_limit() -> u64 { 32 }
+
+fn system_program_log_path() -> str { "/run/setright-program.log" }
+
+fn system_program_lock_path() -> str { "/run/setright-program.lock" }
+
+fn system_program_env() -> Vec<str> {
+    let env = system_command_env()
+    env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin")
+    env.push("HOME=/root")
+    move env
+}
+
+fn system_program_text_valid(text: str, max: u64) -> bool {
+    if text.len() == 0 || text.len() > max { return false }
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if c < 32u8 || c == 127u8 || (c == 194u8 && i + 1u64 < text.len() &&
+            text.byte(i + 1u64) >= 128u8 && text.byte(i + 1u64) <= 159u8) { return false }
+    }
+    true
+}
+
+fn system_program_valid(name: str, run: Vec<str>, after: Vec<str>) fails { SystemInvalid } {
+    if !system_program_text_valid(name, system_program_name_limit()) {
+        fail SystemInvalid { reason: "invalid program name" }
+    }
+    if run.len() < 1 || run.len() > system_program_run_limit() {
+        fail SystemInvalid { reason: "program $name run must contain 1 to 64 entries" }
+    }
+    if !system_canonical_path(run[0]) {
+        fail SystemInvalid { reason: "invalid program script for $name: ${system_escape(run[0])}" }
+    }
+    for i in 1u64..run.len() {
+        if !system_program_text_valid(run[i], system_program_text_limit()) {
+            fail SystemInvalid { reason: "invalid program argument for $name" }
+        }
+    }
+    if after.len() > system_program_after_limit() {
+        fail SystemInvalid { reason: "program $name after has too many entries" }
+    }
+    let seen: Vec<str> = []
+    for target in after {
+        if !system_program_text_valid(target, system_program_text_limit()) {
+            fail SystemInvalid { reason: "invalid program after target for $name" }
+        }
+        if seen.contains(target) {
+            fail SystemInvalid { reason: "duplicate program after target for $name: $target" }
+        }
+        seen.push(target.clone())
+    }
+}
+
+fn system_programs_check(steps: Vec<SystemStep>) fails { SystemInvalid } {
+    for i in 0u64..steps.len() {
+        let .program { name, after, .. } = steps[i] else { continue }
+        for target in after {
+            let found = false
+            for j in 0u64..i {
+                if system_step_target(steps[j]) == target { found = true }
+            }
+            if !found {
+                fail SystemInvalid { reason: "after must name an earlier step target: $target for $name" }
+            }
+        }
+    }
+}
+
+fn system_program_script_written(run: Vec<str>, prior: Vec<SystemChange>) -> bool {
+    for change in prior {
+        if change.target == run[0] && system_change_pending(change) { return true }
+    }
+    false
+}
+
+fn system_program_dependency_changed(run: Vec<str>, after: Vec<str>, prior: Vec<SystemChange>) -> bool {
+    for change in prior {
+        if system_change_pending(change) && after.contains(change.target) { return true }
+    }
+    system_program_script_written(run, prior)
+}
+
+fn system_program_observed(observed: SystemObservation) -> ProgramObservation {
+    match observed.program {
+        .Some(program) => program.clone(),
+        .None => ProgramObservation { check: .NoAnswer { reason: "program was not observed" } }
+    }
+}
+
+// The reason an approved program may no longer run, if any.
+fn system_program_moved(run: Vec<str>, change: SystemChange, approved: ProgramObservation,
+    fresh: ProgramObservation, prior: Vec<SystemChange>) -> Option<str> {
+    if fresh.digest != approved.digest && !system_program_script_written(run, prior) {
+        return .Some("program script changed before apply")
+    }
+    if change.action != .pending && fresh.check != approved.check {
+        return .Some("program answer changed before apply; if an earlier step caused it, name that step in after")
+    }
+    .None
+}
+
+priv fn system_program_parse_lines(stdout: str) -> ProgramLines {
+    if stdout.len() > system_program_output_limit() {
+        return .Invalid { reason: "program check output exceeded 8 KiB" }
+    }
+    if stdout.len() == 0 { return .Ok { lines: [] } }
+    let parts = std.text.split(stdout, "\n")
+    let count = if stdout.ends_with("\n") { parts.len() - 1u64 } else { parts.len() }
+    if count > system_program_lines_limit() {
+        return .Invalid { reason: "program check output exceeded 64 lines" }
+    }
+    let lines: Vec<str> = []
+    for i in 0u64..count {
+        let line = parts[i]
+        if line.len() == 0 {
+            return .Invalid { reason: "program check output contains an empty line" }
+        }
+        if !system_program_text_valid(line, system_program_output_limit()) {
+            return .Invalid { reason: "program check output is not printable UTF-8" }
+        }
+        lines.push(line.clone())
+    }
+    .Ok { lines: move lines }
+}
+
+fn system_program_check_finished(status: std.sys.Exit, stdout: str) -> ProgramCheckOutcome {
+    match status {
+        .Code { code } => {
+            if code == 0 { return .Clean }
+            if code == 10 {
+                match system_program_parse_lines(stdout) {
+                    .Invalid { reason } => return .NoAnswer { reason: reason },
+                    .Ok { lines } => {
+                        if lines.is_empty() {
+                            return .NoAnswer { reason: "program check asked for changes without text" }
+                        }
+                        return .Run { lines: lines }
+                    }
+                }
+            }
+            .NoAnswer { reason: "program check failed: exit code $code" }
+        },
+        .Signal { number } => .NoAnswer { reason: "program check failed: signal $number" },
+        .Unknown => .NoAnswer { reason: "program check failed: unknown exit status" }
+    }
+}
+
+fn system_program_check_result(script: str, args: Vec<str>) -> ProgramCheckOutcome
+    needs { std.sys.Process } {
+    let call: Vec<str> = ["check"]
+    for arg in args { call.push(arg.clone()) }
+    match system_command_run(script, move call, move system_program_env(),
+        system_program_check_timeout_ns(), system_program_check_limit()) {
+        SystemCommandResult.Finished { status, stdout, .. } =>
+            system_program_check_finished(status, stdout),
+        SystemCommandResult.CouldNotStart => .NoAnswer { reason: "program check could not start" },
+        SystemCommandResult.TimedOut => .NoAnswer { reason: "program check timed out" },
+        SystemCommandResult.TooMuchOutput =>
+            .NoAnswer { reason: "program check output exceeded 8 KiB" },
+        SystemCommandResult.NotUtf8 { .. } =>
+            .NoAnswer { reason: "program check output is not UTF-8" }
+    }
+}
+
+fn system_program_marker(text: str) -> bool {
+    let lines = std.text.split(text, "\n")
+    let limit = if lines.len() < 10u64 { lines.len() } else { 10u64 }
+    for i in 0u64..limit {
+        if lines[i] == "# setright: check apply" { return true }
+    }
+    false
+}
+
+priv fn system_program_shebang(text: str) -> ProgramShebang
+    needs { std.sys.Fs, std.os.Libc } {
+    let lines = std.text.split(text, "\n")
+    let first = lines[0]
+    let rest = first[2..].clone()
+    let spaced = rest.replace("\t", " ")
+    let interpreter = std.text.split(spaced.trim(), " ")[0].clone()
+    if !system_canonical_path(interpreter) {
+        return .Refused {
+            reason: "program script interpreter must be an absolute canonical path: ${system_escape(interpreter)}"
+        }
+    }
+    let resolved = match system_program_trust(interpreter.clone()) {
+        ProgramTrust.Missing =>
+            return .Refused { reason: "program interpreter not found: $interpreter" },
+        ProgramTrust.Untrusted { reason } =>
+            return .Refused { reason: "program interpreter is untrusted: $reason" },
+        ProgramTrust.Trusted { resolved } => resolved
+    }
+    for path in [interpreter.clone(), resolved] {
+        let program = system_basename(path)
+        if program == "env" {
+            return .Refused { reason: "program script must name its interpreter directly, not through env" }
+        }
+        if program.starts_with("python") {
+            return .Refused { reason: "python interpreter is refused: $interpreter" }
+        }
+    }
+    .Ok
+}
+
+fn system_program_text_ok(text: str) -> bool {
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if ((c < 32u8 && c != 9u8 && c != 10u8 && c != 13u8) || c == 127u8 ||
+            (c == 194u8 && i + 1u64 < text.len() && text.byte(i + 1u64) >= 128u8 &&
+                text.byte(i + 1u64) <= 159u8)) { return false }
+    }
+    true
+}
+
+priv fn system_program_inspect_script(script: str) -> ProgramScript
+    needs { std.sys.Fs, std.os.Libc } {
+    match system_program_trust(script) {
+        ProgramTrust.Missing => .NoAnswer { digest: "", reason: "program script not found" },
+        ProgramTrust.Untrusted { reason } =>
+            .NoAnswer { digest: "", reason: "program script is untrusted: $reason" },
+        ProgramTrust.Trusted { resolved } => {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(resolved,
+                system_program_script_limit()) catch {
+                std.sys.IoError { kind, .. } => return .NoAnswer {
+                    digest: "", reason: "cannot read program script: ${system_io_message(kind)}"
+                }
+            }
+            let script_digest = digest(bytes.view_of())
+            let text = std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
+                std.Malformed { .. } => return .NoAnswer { digest: script_digest.clone(),
+                    reason: "program script is a binary or not UTF-8 text; wrap it in a script"
+                }
+            }
+            if !system_program_text_ok(text.clone()) {
+                return .NoAnswer { digest: script_digest.clone(),
+                    reason: "program script is a binary or not text; wrap it in a script"
+                }
+            }
+            if !text.starts_with("#!") {
+                return .NoAnswer { digest: script_digest.clone(),
+                    reason: "program script must be a text script starting with #!"
+                }
+            }
+            if !system_program_marker(text.clone()) {
+                return .NoAnswer { digest: script_digest.clone(),
+                    reason: "program script is missing # setright: check apply in its first 10 lines"
+                }
+            }
+            match system_program_shebang(text) {
+                .Refused { reason } => .NoAnswer { digest: script_digest, reason: reason },
+                .Ok => .Ok { digest: script_digest }
+            }
+        }
+    }
+}
+
+fn system_program_observe_script(run: Vec<str>) -> ProgramObservation
+    needs { std.sys.Fs, std.os.Libc } {
+    match system_program_inspect_script(run[0].clone()) {
+        .Ok { digest } => ProgramObservation { digest: digest, check: .Skipped },
+        .NoAnswer { digest, reason } =>
+            ProgramObservation { digest: digest, check: .NoAnswer { reason: reason } }
+    }
+}
+
+fn system_program_observe(name: str, run: Vec<str>, after: Vec<str>) -> SystemObserveStep
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let script = run[0].clone()
+    let args: Vec<str> = []
+    for i in 1u64..run.len() { args.push(run[i].clone()) }
+    let observation = match system_program_inspect_script(script.clone()) {
+        .NoAnswer { digest, reason } => ProgramObservation {
+            digest: digest, check: .NoAnswer { reason: reason.clone() }
+        },
+        .Ok { digest } => ProgramObservation {
+            digest: digest,
+            check: system_program_check_result(script.clone(), args.clone())
+        }
+    }
+    .Observed { observation: SystemObservation {
+        target: name.clone(), program: .Some(move observation)
+    } }
+}
+
+fn system_program_decide(name: str, run: Vec<str>, after: Vec<str>,
+    observed: SystemObservation, prior: Vec<SystemChange> = []) -> SystemChange {
+    let change = SystemChange { kind: "program", target: name.clone() }
+    let observation = system_program_observed(observed)
+    if system_program_dependency_changed(run, after, prior) {
+        if observation.check is .NoAnswer { reason } && !system_program_script_written(run, prior) {
+            return system_review(change, "$name: $reason")
+        }
+        change.action = .pending
+        change.reason = "depends on earlier changes"
+        return change
+    }
+    match observation.check {
+        .Clean => change,
+        .Run { lines } => {
+            change.action = .run
+            change.lines = lines
+            change
+        },
+        .NoAnswer { reason } => system_review(change, "$name: $reason"),
+        .Skipped => system_review(change, "$name: program check was not observed")
+    }
+}
+
+fn system_program_exit_detail(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit code $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown exit status"
+    }
+}
+
+fn system_program_prepare_log() -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let path = system_program_log_path()
+    let _ = std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound { return .Some("cannot reset program log $path") }
+        }
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),
+        .ReadWriteCreateNew, 384) catch {
+        std.sys.IoError { kind, .. } => return .Some(
+            "cannot create program log $path: ${system_io_message(kind)}")
+    }
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 384) catch {
+        std.sys.IoError { kind, .. } => return .Some(
+            "cannot set program log mode: ${system_io_message(kind)}")
+    }
+    let raw = std.os.lstat_bytes(path) catch {
+        std.os.Errno { .. } => return .Some("cannot inspect program log $path")
+    }
+    let entry = system_entry_from_stat(raw)
+    let fd_raw = fd.fstat() catch {
+        std.os.Errno { .. } => return .Some("cannot inspect open program log $path")
+    }
+    let fd_entry = system_entry_from_stat(fd_raw)
+    if entry.kind != .regular || entry.uid != 0 || entry.gid != 0 || entry.nlink != 1 ||
+        (entry.mode & 4095u64) != 384 || fd_entry.kind != .regular ||
+        fd_entry.uid != 0 || fd_entry.gid != 0 || fd_entry.nlink != 1 ||
+        (fd_entry.mode & 4095u64) != 384 || fd_entry.dev != entry.dev ||
+        fd_entry.inode != entry.inode || fd_entry.inode_hi != entry.inode_hi {
+        return .Some("program log $path is not a root-owned mode 0600 regular file")
+    }
+    .None
+}
+
+priv fn system_test_program(name: str, run: Vec<str>, after: Vec<str> = []) -> SystemStep {
+    .program { name: name.clone(), run: run.clone(), after: after.clone() }
+}
+
+priv fn system_program_obs(digest: str, check: ProgramCheckOutcome) -> SystemObservation {
+    SystemObservation { target: "job", program: .Some(ProgramObservation {
+        digest: digest.clone(), check: check.clone()
+    }) }
+}
+
+test "program declarations validate script paths arguments and after targets" {
+    let good = r#"{"version":2,"steps":[{"kind":"file","path":"/etc/a","text":"x","mode":"0644"},{"kind":"program","name":"job","run":["/usr/bin/job","one"],"after":["/etc/a"]}]}"#
+    let decl = system_decode(good)?
+    assert decl.steps[1] == system_test_program("job", ["/usr/bin/job", "one"], ["/etc/a"])
+    let no_after = r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job"]}]}"#
+    assert system_decode(no_after)?.steps.len() == 1
+    let bad: Vec<str> = [
+        r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job"],"extra":1}]}"#,
+        r#"{"version":2,"steps":[{"kind":"program","run":["/usr/bin/job"]}]}"#,
+        r#"{"version":2,"steps":[{"kind":"program","name":"job"}]}"#,
+        r#"{"version":2,"steps":[{"kind":"program","name":"","run":["/usr/bin/job"]}]}"#,
+        r#"{"version":2,"steps":[{"kind":"program","name":"bad\nname","run":["/usr/bin/job"]}]}"#,
+        r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["usr/bin/job"]}]}"#,
+        r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/../bin/job"]}]}"#,
+        r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job",""]}]}"#,
+        r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job","a\nb"]}]}"#,
+        r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job"],"after":["/etc/a"]}]}"#,
+        r#"{"version":2,"steps":[{"kind":"file","path":"/etc/a","text":"x","mode":"0644"},{"kind":"program","name":"job","run":["/usr/bin/job"],"after":["/etc/a","/etc/a"]}]}"#,
+        r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job"],"after":["/etc/b"]},{"kind":"file","path":"/etc/b","text":"x","mode":"0644"}]}"#,
+        r#"{"version":2,"steps":[{"kind":"file","path":"/etc/a","text":"x","mode":"0644"},{"kind":"program","name":"job","run":["/usr/bin/job"],"after":["bad\ntarget"]}]}"#
+    ]
+    for raw in bad {
+        let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
+        assert !accepted
+    }
+    let many_run: Vec<str> = ["/usr/bin/job"]
+    for _ in 0..64 { many_run.push("a") }
+    assert (try system_decode(std.json.encode(SystemDeclaration { version: 2,
+        steps: [system_test_program("job", many_run, [])] }))) is .Err(_)
+    let long_name = std.text.repeat("a", 129)
+    let many_after: Vec<str> = []
+    for i in 0u64..33 { many_after.push("x$i") }
+    let steps: Vec<SystemStep> = []
+    for target in many_after { steps.push(system_test_file(target.clone(), "x", "0644")) }
+    steps.push(system_test_program("job", ["/usr/bin/job"], many_after.clone()))
+    assert (try system_decode(std.json.encode(SystemDeclaration { version: 2, steps: steps }))) is .Err(_)
+    let one = try { system_program_valid(long_name, ["/usr/bin/job"], [])?; true } catch {
+        SystemInvalid { .. } => false
+    }
+    assert !one
+}
+
+test "program marker is exact" {
+    assert system_program_marker("#!/bin/sh\n# setright: check apply\n")
+    let ten = "#!/bin/sh\n"
+    for _ in 0..8 { ten.push("x\n") }
+    ten.push("# setright: check apply\n")
+    assert system_program_marker(ten)
+    let eleven = "#!/bin/sh\n"
+    for _ in 0..9 { eleven.push("x\n") }
+    eleven.push("# setright: check apply\n")
+    assert !system_program_marker(eleven)
+    assert !system_program_marker("#!/bin/sh\n#  setright: check apply\n")
+    assert !system_program_marker("#!/bin/sh\n# setright: check apply \n")
+}
+
+test "program check outcomes require exit zero or ten with printable lines" {
+    assert system_program_check_finished(.Code(0), "") == .Clean
+    assert system_program_check_finished(.Code(0), "ignored\n") == .Clean
+    assert system_program_check_finished(.Code(10), "one\ntwo\n") ==
+        .Run { lines: ["one", "two"] }
+    assert system_program_check_finished(.Code(10), "one") == .Run { lines: ["one"] }
+    assert system_program_check_finished(.Code(10), "") ==
+        .NoAnswer { reason: "program check asked for changes without text" }
+    assert system_program_check_finished(.Code(10), "\n") ==
+        .NoAnswer { reason: "program check output contains an empty line" }
+    assert system_program_check_finished(.Code(2), "one\n") ==
+        .NoAnswer { reason: "program check failed: exit code 2" }
+    assert system_program_check_finished(.Signal(9), "") ==
+        .NoAnswer { reason: "program check failed: signal 9" }
+    assert system_program_check_finished(.Unknown, "") ==
+        .NoAnswer { reason: "program check failed: unknown exit status" }
+    let sixty_four = ""
+    for i in 0u64..64 { sixty_four.push("line$i\n") }
+    match system_program_check_finished(.Code(10), sixty_four) {
+        .Run { lines } => assert lines.len() == 64,
+        _ => assert false
+    }
+    let sixty_five = sixty_four
+    sixty_five.push("line64\n")
+    assert system_program_check_finished(.Code(10), sixty_five) ==
+        .NoAnswer { reason: "program check output exceeded 64 lines" }
+    let big = std.text.repeat("a", 8193)
+    assert system_program_check_finished(.Code(10), big) ==
+        .NoAnswer { reason: "program check output exceeded 8 KiB" }
+    assert system_program_check_finished(.Code(10), "a\tb\n") ==
+        .NoAnswer { reason: "program check output is not printable UTF-8" }
+    assert system_program_check_finished(.Code(10), "a\u{80}b\n") ==
+        .NoAnswer { reason: "program check output is not printable UTF-8" }
+    assert system_program_check_finished(.Code(10), "ok \u{e9}\n") ==
+        .Run { lines: ["ok \u{e9}"] }
+}
+
+test "program decisions cover clean run pending review and dependencies" {
+    let clean = system_program_decide("job", ["/usr/bin/job"], [],
+        system_program_obs("abc", .Clean))
+    assert clean.action == .none && clean.kind == "program" && clean.lines.is_empty()
+    let run = system_program_decide("job", ["/usr/bin/job"], [],
+        system_program_obs("abc", .Run { lines: ["one", "two"] }))
+    assert run.action == .run && run.lines == ["one", "two"]
+    let no_answer = system_program_decide("job", ["/usr/bin/job"], [],
+        system_program_obs("", .NoAnswer { reason: "program check timed out" }))
+    assert no_answer.action == .review && no_answer.reason.contains("job") &&
+        no_answer.reason.contains("timed out")
+    let skipped = system_program_decide("job", ["/usr/bin/job"], [],
+        system_program_obs("abc", .Skipped))
+    assert skipped.action == .review && skipped.reason.contains("not observed")
+    let missing = system_program_decide("job", ["/usr/bin/job"], [], SystemObservation { target: "job" })
+    assert missing.action == .review && missing.reason.contains("not observed")
+
+    let file_change = SystemChange { kind: "file", target: "/etc/a", action: .create }
+    let after = system_program_decide("job", ["/usr/bin/job"], ["/etc/a"],
+        system_program_obs("abc", .Run { lines: ["one"] }), [file_change.clone()])
+    assert after.action == .pending && after.reason.contains("depends") && after.lines.is_empty()
+    let own = system_program_decide("job", ["/usr/bin/job"], [],
+        system_program_obs("abc", .Clean), [SystemChange { kind: "file",
+            target: "/usr/bin/job", action: .replace }])
+    assert own.action == .pending
+    let check_prior = SystemChange { kind: "check", target: "/etc/a", action: .pending }
+    assert system_program_decide("job", ["/usr/bin/job"], ["/etc/a"],
+        system_program_obs("abc", .Run { lines: ["one"] }), [check_prior]).action == .run
+    let unchanged = SystemChange { kind: "file", target: "/etc/a", action: .none }
+    assert system_program_decide("job", ["/usr/bin/job"], ["/etc/a"],
+        system_program_obs("abc", .Run { lines: ["one"] }), [unchanged]).action == .run
+    let refused = system_program_obs("", .NoAnswer { reason: "program script not found" })
+    let absent = system_program_decide("job", ["/usr/bin/job"], ["/etc/a"], refused, [file_change])
+    assert absent.action == .review && absent.reason.contains("not found")
+    assert system_program_decide("job", ["/usr/bin/job"], [], refused, [SystemChange { kind: "file",
+        target: "/usr/bin/job", action: .create }]).action == .pending
+}
+
+test "program preview replies and fingerprints show lines without apply output" {
+    let change = SystemChange { kind: "program", target: "job", action: .run,
+        lines: ["one", "two"] }
+    let preview = system_preview_text(SystemReply { result: .change_required,
+        changes: [change.clone()] })
+    assert preview == "job: run\n  one\n  two\n"
+    let encoded = std.json.encode(system_public_reply(SystemReply {
+        result: .change_required, changes: [change]
+    }))
+    assert encoded.contains("\"kind\":\"program\"") && encoded.contains("\"action\":\"run\"") &&
+        encoded.contains("\"lines\":[\"one\",\"two\"]")
+    let pending = SystemChange { kind: "program", target: "job", action: .pending,
+        reason: "depends on earlier changes" }
+    let pending_preview = system_preview_text(SystemReply { result: .change_required,
+        changes: [pending] })
+    assert pending_preview.contains("job: pending") &&
+        pending_preview.contains("changes can't be shown yet") &&
+        pending_preview.contains("script runs after those steps if its check asks")
+    let review = SystemChange { kind: "program", target: "job", action: .review,
+        reason: "job: program check timed out" }
+    assert system_preview_text(SystemReply { result: .review, changes: [review.clone()] })
+        .contains("reason: job: program check timed out")
+    assert system_public_reply(SystemReply { result: .review, changes: [review] }).changes[0].reason
+        .contains("timed out")
+
+    let step = system_test_program("job", ["/usr/bin/job"])
+    let raw = std.json.encode(SystemDeclaration { version: 2, steps: [step.clone()] })
+    let clean_a = system_plan(SystemDeclaration { version: 2, steps: [step.clone()] }, raw.clone(),
+        "boot-a", [system_program_obs("aaa", .Clean)])
+    let clean_b = system_plan(SystemDeclaration { version: 2, steps: [step.clone()] }, raw.clone(),
+        "boot-a", [system_program_obs("bbb", .Clean)])
+    let run_a = system_plan(SystemDeclaration { version: 2, steps: [step.clone()] }, raw.clone(),
+        "boot-a", [system_program_obs("aaa", .Run { lines: ["one"] })])
+    let run_b = system_plan(SystemDeclaration { version: 2, steps: [step.clone()] }, raw.clone(),
+        "boot-a", [system_program_obs("aaa", .Run { lines: ["two"] })])
+    let clean_run = system_plan(SystemDeclaration { version: 2, steps: [step.clone()] }, raw.clone(),
+        "boot-a", [system_program_obs("aaa", .Clean)])
+    assert clean_a.result == .current && clean_a.fingerprint != clean_b.fingerprint
+    assert run_a.result == .change_required && run_a.fingerprint != run_b.fingerprint &&
+        run_a.fingerprint != clean_run.fingerprint
+    assert run_a.changes[0].action == .run && run_a.changes[0].lines == ["one"]
+}
+
+test "program limits log path and exit details are fixed" {
+    assert system_program_check_timeout_ns() == 30_000_000_000
+    assert system_program_apply_timeout_ns() == 900_000_000_000
+    assert system_program_log_path() == "/run/setright-program.log"
+    assert system_program_exit_detail(.Code(7)) == "exit code 7"
+    assert system_program_exit_detail(.Signal(9)) == "signal 9"
+    assert system_program_exit_detail(.Unknown) == "unknown exit status"
+}
+
+fn system_program_apply(name: str, run: Vec<str>, fresh: SystemObservation)
+    -> SystemPublishOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    match system_program_observed(fresh).check {
+        .Run { .. } => {},
+        .Clean => return .Stale { reason: "$name: program check no longer asks for changes" },
+        .NoAnswer { reason } => return .Incomplete { reason: "$name: $reason" },
+        .Skipped => return .Incomplete { reason: "$name: program check was not observed" }
+    }
+    let log = system_program_log_path()
+    match system_program_prepare_log() {
+        .Some(reason) => return .Incomplete { reason: "$name: $reason" },
+        .None => {}
+    }
+    let script = run[0].clone()
+    let args: Vec<str> = []
+    for i in 1u64..run.len() { args.push(run[i].clone()) }
+    // The script inherits the lock, so a script that outlives Setright keeps the next one out.
+    let shell_command = "umask 077; exec > $log 2>&1 9>> ${system_program_lock_path()}; flock -n 9 || { echo 'an earlier program step is still running'; exit 75; }; exec \"$@\""
+    let shell_args: Vec<str> = [
+        "-c", shell_command, "sh", script.clone(), "apply"
+    ]
+    for arg in args { shell_args.push(arg.clone()) }
+    let result = system_command_run("/bin/sh", move shell_args, move system_program_env(),
+        system_program_apply_timeout_ns(), 1024)
+    match result {
+        SystemCommandResult.Finished { status, .. } => {
+            if status != .Code(0) {
+                return .Incomplete {
+                    reason: "$name: program apply failed: ${system_program_exit_detail(status)}; log $log"
+                }
+            }
+            match system_program_inspect_script(script.clone()) {
+                .NoAnswer { reason, .. } => return .Incomplete {
+                    reason: "$name: program check failed after apply: $reason"
+                },
+                .Ok { .. } => {}
+            }
+            let after = system_program_check_result(script, args)
+            match after {
+                .Clean => .Applied,
+                .Run { .. } => .Incomplete {
+                    reason: "$name: program check still asks for changes after apply"
+                },
+                .NoAnswer { reason } => .Incomplete {
+                    reason: "$name: program check failed after apply: $reason"
+                },
+                .Skipped => .Incomplete {
+                    reason: "$name: program check was not observed after apply"
+                }
+            }
+        },
+        SystemCommandResult.TimedOut => .Incomplete {
+            reason: "$name: program apply timed out; log $log"
+        },
+        SystemCommandResult.CouldNotStart => .Incomplete {
+            reason: "$name: program apply could not start; log $log"
+        },
+        SystemCommandResult.TooMuchOutput => .Incomplete {
+            reason: "$name: program apply output exceeded capture limit; log $log"
+        },
+        SystemCommandResult.NotUtf8 { .. } => .Incomplete {
+            reason: "$name: program apply output is not UTF-8; log $log"
+        }
+    }
+}

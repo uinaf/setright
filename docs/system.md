@@ -2,8 +2,8 @@
 
 The `system` binary previews, plans and applies guarded changes to root-owned
 files, system directories, live kernel settings, Debian or Ubuntu packages,
-systemd units and checks. A trusted operator installs it and runs it as root on
-Linux; there is no daemon. The declaration is one JSON document:
+systemd units, checks and programs. A trusted operator installs it and runs it
+as root on Linux; there is no daemon. The declaration is one JSON document:
 
 ```json
 {"version":2,"steps":[
@@ -16,7 +16,8 @@ Linux; there is no daemon. The declaration is one JSON document:
  {"kind":"packages","names":["restic","sqlite3"]},
  {"kind":"unit","name":"example.service","idle":true},
  {"kind":"unit","name":"example.timer","enabled":true,"active":true},
- {"kind":"check","name":"architecture","run":["/usr/bin/dpkg","--print-architecture"],"equals":"amd64"}]}
+ {"kind":"check","name":"architecture","run":["/usr/bin/dpkg","--print-architecture"],"equals":"amd64"},
+ {"kind":"program","name":"locale","run":["/usr/local/sbin/locale-gen","/etc/locale.gen"],"after":["/etc/locale.gen"]}]}
 ```
 
 Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
@@ -140,7 +141,12 @@ reason. A `check` step shows its name and action, for example
 `architecture: none`, or `architecture: pending` followed by `fails now: ...`
 and `checked again after the changes above it`, or `architecture: review` with
 a reason. A check reason names the exit code or signal, `equals`, or the
-`contains` or `lacks` declaration text, and never includes command output.
+`contains` or `lacks` declaration text, and never includes command output. A
+`program` step shows its name and action, for example `locale: none`, or
+`locale: run` followed by the check lines, or `locale: pending` followed by
+`changes can't be shown yet` and `script runs after those steps if its check
+asks`, or `locale: review` with a reason. A program reason names the failed
+script check without apply output.
 
 `plan` prints one JSON line with every change in step order and a fingerprint:
 
@@ -151,15 +157,16 @@ a reason. A check reason names the exit code or signal, `equals`, or the
 Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
 `incomplete` and `invalid_input`. `changes` has one record per declared step in
 order, with `kind` (`directory`, `file`, `line`, `absent`, `link`, `setting`,
-`packages`, `unit` or `check`), `target` and `action`. File actions are `none`,
-`create`, `replace`, `correct` or `review`; directory actions are `none`,
-`create`, `correct` or `review`; line actions are `none`, `replace` or
+`packages`, `unit`, `check` or `program`), `target` and `action`. File actions
+are `none`, `create`, `replace`, `correct` or `review`; directory actions are
+`none`, `create`, `correct` or `review`; line actions are `none`, `replace` or
 `review`; absent actions are `none`, `remove` or `review`; link actions are
 `none`, `create`, `replace` or `review`; setting actions are `none`, `set` or
 `review`; `packages` actions are `none`, `install` or `review`; unit actions
 are `none`, `reload`, `enable`, `start`, `restart`, `enable_and_start`,
 `enable_and_restart` or `review`; check actions are `none`, `pending` or
-`review`. A `packages` record has target `packages`
+`review`; program actions are `none`, `run`, `pending` or `review`. A
+`packages` record has target `packages`
 and a `packages` array of `name`, `version`, `architecture` and, when apt
 reports one, `origin`; it lists the installed packages for `none` and the
 complete simulated install set, dependencies included, for `install`. Unit
@@ -177,8 +184,10 @@ and never include `new_mode` or `new_owner`. Link and setting records put the
 previous and desired destination or value in `old` and `new`; unit records
 otherwise have only `target`, `action` and, for review, `reason`. A check
 record has `target`, `action` and, for pending or review, `reason` naming the
-failed expectation without command output. Empty fields are omitted, and
-`reason` appears for review and for a pending check. `plan` has a fingerprint
+failed expectation without command output. A program record has `target`,
+`action`, `lines` with the check lines for `run`, and `reason` for pending or
+review; apply output never appears. Empty fields are omitted, and `reason`
+appears for review and for a pending check or program. `plan` has a fingerprint
 for `current` and `change_required`; `review` and `invalid_input` have none.
 `apply` prints the same shape without a fingerprint and includes
 `"undo_after":SECONDS`, the configured duration counted from before the first
@@ -370,6 +379,53 @@ passed to `/bin/sh`; Setright runs the declared path to preserve `argv[0]` for
 busybox and alternatives, which is safe because no other user can replace any
 checked link or target.
 
+A `program` step runs a one-off job only when its own check asks. `name` is
+1-128 bytes with no control characters and unique across targets. `run` has
+1-64 entries: an absolute canonical script path and arguments of 1-1024 bytes
+each. `after` is an optional list of up to 32 unique targets of earlier steps
+the script depends on. The script's own path counts as named when an earlier
+step writes it. A program has no shell, regex, JSON, retry or exit-code fields.
+
+Setright reads the script before running it. It must pass the same trust rule as
+a check program, be UTF-8 text starting with `#!`, and contain the line
+`# setright: check apply` within its first 10 lines; otherwise the plan stops
+for `review` and the script never runs. A binary or other non-text file is
+refused. The shebang interpreter must be an absolute canonical path and pass
+the trust rule too. `env` and every interpreter whose name starts with `python`
+are refused.
+
+Setright runs `SCRIPT check ARGS...` during `plan`. Exit 0 means nothing to do
+(`none`). Exit 10 means a change is needed and stdout must be 1-64 printable
+UTF-8 lines, at most 8 KiB, with no empty line; preview and the reply show
+those lines under `run`. Any other exit code, signal, timeout, missing text,
+too much output or unreadable output is no answer and stops for `review`, never
+`none`. **Check lines are shown in previews and replies, so never print secrets
+from a check.**
+
+If an earlier step named in `after`, or an earlier step writing the script's own
+path, would change, the plan marks the program `pending` without running the
+old script. Preview says the changes cannot be shown yet and that the script
+runs after those steps if its check asks. During apply Setright runs the script
+at its own place, after those changes: it checks, then applies only when the
+check asks. If an earlier step not named in `after` changes the check answer,
+apply ends `incomplete` and tells the operator to name that step in `after`.
+
+During apply Setright reads the script and runs its check again at the program's
+own place. Another script or other check lines stop the run before apply, except
+for a pending program whose script or dependency was replaced by an earlier
+step. After a successful `SCRIPT apply ARGS...`, the check must exit 0; otherwise
+apply ends `incomplete` and later steps do not run. The script's apply must be
+safe to rerun after an interruption. Check waits are 30 seconds and apply waits
+are 15 minutes; a timeout or kill ends `incomplete`, and the next plan starts
+over from the check. Apply output goes to the fixed root-owned mode 0600 log
+`/run/setright-program.log`, never to the reply; output does not limit or kill
+the script. A failed apply names its exit code or signal and that log path. If
+Setright is killed, the script may go on alone; it keeps
+`/run/setright-program.lock` until it ends, and another program step ends
+`incomplete` with exit code 75 meanwhile.
+Setright never shows apply output. With `undo_after`, a program that would run
+or is pending stops for `review` before any change, like packages.
+
 `restart_on` names targets of earlier file or line steps on a service unit. The
 unit restarts when one of them changes in this run, or when one changed after
 the running unit's main process started. Setright compares the file's inode
@@ -454,10 +510,10 @@ and raw content digest and stripped value, with procfs inode identity zeroed
 because the kernel allocates procfs inodes lazily; and each unit's complete
 `UnitState` (load state, unit-file state, active state, fragment, drop-ins,
 reload flag, invocation ID and main process start time) together with its
-watched file paths, presence and change times; and each check's outcome
-(passed or which expectation failed), never its command output. Changing the
-declaration, boot identity or any bound observation field changes the
-fingerprint.
+watched file paths, presence and change times; each check's outcome (passed or
+which expectation failed), never its command output; and each program's script
+SHA-256, check outcome and shown lines. Changing the declaration, boot identity
+or any bound observation field changes the fingerprint.
 
 `apply` opens `/run/setright-system.lock` without following symlinks, checks
 that it is a root-owned regular file with mode `0600` and one hard link, takes a
@@ -470,9 +526,14 @@ throughout; it does not re-read the declaration during or after publication.
 It observes every step, refuses a mismatched fingerprint as `stale_plan` before
 its first write, and re-observes each step immediately before acting. A fresh
 observation must equal the approved observation, except for the parent recheck
-allowances described in [Decisions](#decisions); checks are instead run again
-at their own place, where a pass is no change and a failure or unanswered
-check ends `incomplete`. Otherwise apply stops. Just
+allowances described in [Decisions](#decisions); checks and programs are
+instead read and checked again at their own place. A passing check is no
+change; a failing or unanswered check ends `incomplete`. A program runs its
+check again and applies only if it asks; another script or other check lines
+stop before apply, except for a pending program whose script or dependency was
+replaced by an earlier step. An earlier unnamed step that changes a program's
+answer ends `incomplete` and names `after`. After a program applies, its check
+must exit 0 or apply ends `incomplete`. Otherwise apply stops. Just
 before a unit acts, it may differ only in the reload flag, when this run changed
 its file or a drop-in; in the load state becoming `loaded`, the fragment becoming
 `/etc/systemd/system/NAME` and an empty unit-file state becoming disabled or
@@ -567,6 +628,8 @@ the directory and file private. Undo reuses the ordinary kinds and plan checks:
 | `setting`: set | `setting` with the old value |
 | `unit`: reload or restart, already enabled and active | unit name to restart |
 | `check`: pass or pending | not a restore step: skipped in the undo record; a failing check keeps apply `incomplete` and a fresh plan not `current`, so `confirm` refuses |
+| `program`: none | not a change: skipped in the undo record |
+| `program`: run or pending | not undoable: `review` before any change |
 | `packages`: install | not undoable: `review` before any change |
 | anything else: removed file or directory, created link, newly enabled or started unit, old file not root-owned or not UTF-8, or old mode refused by `file` or `directory` | not undoable: `review` before any change |
 
@@ -637,7 +700,17 @@ name declared text without command output, trusted program paths including
 group-writable files, foreign owners, writable parents, symlinks into writable
 directories, `/bin` and alternatives links, untrusted apply ending `incomplete`,
 a kill between a file change and its check followed by a fresh plan and apply,
-check undo skipping, and an invalid unit step. The
+check undo skipping, program `none` and `run` with check lines, apply output in
+the root-only log and never the reply including more than 64 KiB of output,
+pending programs after their own script is installed, replaced or changed
+through `after`, a realistic locale-gen script after a changed line, changed
+script and answer after approval, an undeclared dependency ending `incomplete`
+with `after`, failing apply naming exit code and log, a check still asking after
+apply, check timeout ending `incomplete`, a script killed during apply with the
+next plan finishing, missing marker proof that the script never ran, a binary
+script refused, Python refused directly and through `/usr/bin/env`, untrusted
+scripts and interpreters, program undo refusal before any change, and an
+invalid unit step. The
 [labs workflow](../.github/workflows/labs.yml) builds `system.main` and
 `system_lab.main` and runs the lab in a disposable root container, never as
 root on the runner's `/etc` and without writing settings.

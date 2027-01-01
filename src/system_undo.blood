@@ -60,8 +60,8 @@ fn system_undo_record_ok(record: SystemUndoRecord) fails { Rejected } {
     let targets: Vec<str> = []
     for step in record.declaration.steps {
         let kind = system_step_kind(step)
-        require(kind != "check" && kind != "unit" && kind != "packages",
-            "undo record declaration contains a check, unit or packages step")?
+        require(kind != "check" && kind != "program" && kind != "unit" && kind != "packages",
+            "undo record declaration contains a check, program, unit or packages step")?
         targets.push(system_step_target(step))
     }
     if !record.declaration.steps.is_empty() {
@@ -147,7 +147,8 @@ fn system_undo_build_step(step: SystemStep, change: SystemChange, observed: Syst
             return .Unit { name: name.clone() }
         },
         .packages { .. } => fail Rejected { reason: "packages: install cannot be undone" },
-        .check { .. } => .Skip
+        .check { .. } => .Skip,
+        .program { name, .. } => fail Rejected { reason: "$name: program cannot be undone" }
     }
 }
 
@@ -1322,4 +1323,58 @@ test "undo refuses package installs before arming anything" {
         Rejected { reason } => reason.contains("packages")
     }
     assert rejected
+}
+
+test "undo refuses program runs and pending programs before arming anything" {
+    let step = SystemStep.program { name: "job", run: ["/usr/bin/job"] }
+    let decl = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [step.clone()] }
+    let obs: Vec<SystemObservation> = [SystemObservation { target: "job",
+        program: .Some(ProgramObservation { digest: "abc", check: .Run { lines: ["one"] } }) }]
+    let planned = system_plan(decl.clone(), std.json.encode(decl.clone()), "boot-a", obs.clone())
+    assert planned.result == .change_required && planned.changes[0].action == .run
+    let key = planned.fingerprint.clone()
+    let (reply, log) = undo_test_apply(undo_test_config(), decl, planned, obs, key)
+    assert reply.result == .review && reply.reason.contains("job: program cannot be undone") &&
+        reply.changes.len() == 1 && log.is_empty()
+
+    let file = system_test_file("/etc/a", "x\n", "0644")
+    let pending_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64),
+        steps: [file.clone(), .program { name: "job", run: ["/usr/bin/job"], after: ["/etc/a"] }] }
+    let pending_obs: Vec<SystemObservation> = [
+        system_obs_file(file, SystemEntry {}, .None),
+        SystemObservation { target: "job", program: .Some(ProgramObservation { digest: "abc",
+            check: .Skipped }) }
+    ]
+    let pending_plan = system_plan(pending_decl.clone(), std.json.encode(pending_decl.clone()),
+        "boot-a", pending_obs.clone())
+    assert pending_plan.result == .change_required && pending_plan.changes[1].action == .pending
+    let pending_key = pending_plan.fingerprint.clone()
+    let (pending_reply, pending_log) = undo_test_apply(undo_test_config(), pending_decl,
+        pending_plan, pending_obs, pending_key)
+    assert pending_reply.result == .review &&
+        pending_reply.reason.contains("job: program cannot be undone") && pending_log.is_empty()
+
+    let record = SystemUndoRecord { plan: undo_test_key(), declaration_digest: undo_test_digest(),
+        declaration: SystemDeclaration { version: 2, steps: [step] }, units: [] }
+    let rejected = try { system_undo_record_ok(record)?; false } catch {
+        Rejected { reason } => reason.contains("program")
+    }
+    assert rejected
+
+    let clean_file = system_test_file("/etc/a", "x\n", "0644")
+    let clean_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64),
+        steps: [clean_file.clone(), .program { name: "job", run: ["/usr/bin/job"] }] }
+    let clean_obs: Vec<SystemObservation> = [
+        system_obs_file(clean_file, SystemEntry {}, .None),
+        SystemObservation { target: "job", program: .Some(ProgramObservation { digest: "abc",
+            check: .Clean }) }
+    ]
+    let clean_plan = system_plan(clean_decl.clone(), std.json.encode(clean_decl.clone()),
+        "boot-a", clean_obs.clone())
+    assert clean_plan.result == .change_required && clean_plan.changes[0].action == .create &&
+        clean_plan.changes[1].action == .none
+    let clean_key = clean_plan.fingerprint.clone()
+    let (clean_error, clean_log) = undo_test_arm(undo_test_config(), clean_decl, clean_obs,
+        clean_plan, clean_key)
+    assert clean_error is .None && clean_log.len() == 2
 }

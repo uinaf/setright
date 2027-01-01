@@ -5,7 +5,7 @@ namespace lab
 
 fn system_help_text() -> str {
     let out = "usage: system preview FILE | system plan FILE | system apply FILE --plan FINGERPRINT | system confirm FILE --plan FINGERPRINT | system undo\n"
-    out.push("Declaration: {\"version\":2,\"undo_after\":120,\"steps\":[{\"kind\":\"directory\",\"path\":\"/etc/example.d\",\"mode\":\"0755\"},{\"kind\":\"file\",\"path\":\"/etc/example.d/10-example\",\"text\":\"one\\n\",\"mode\":\"0644\",\"replaces\":[\"sha256\"]},{\"kind\":\"line\",\"path\":\"/etc/default/example\",\"key\":\"EXAMPLE_FLAG=\",\"line\":\"EXAMPLE_FLAG=true\",\"replaces\":[\"EXAMPLE_FLAG=false\"]},{\"kind\":\"absent\",\"path\":\"/etc/example.old\",\"replaces\":[\"sha256\"]},{\"kind\":\"link\",\"path\":\"/etc/example\",\"to\":\"/usr/share/example/a\"},{\"kind\":\"setting\",\"name\":\"net.ipv4.tcp_congestion_control\",\"value\":\"bbr\",\"replaces\":[\"cubic\"]},{\"kind\":\"packages\",\"names\":[\"restic\",\"sqlite3\"]},{\"kind\":\"unit\",\"name\":\"example.service\"},{\"kind\":\"unit\",\"name\":\"example.service\",\"idle\":true},{\"kind\":\"unit\",\"name\":\"example.timer\",\"enabled\":true,\"active\":true},{\"kind\":\"check\",\"name\":\"architecture\",\"run\":[\"/usr/bin/dpkg\",\"--print-architecture\"],\"equals\":\"amd64\"}]}\n")
+    out.push("Declaration: {\"version\":2,\"undo_after\":120,\"steps\":[{\"kind\":\"directory\",\"path\":\"/etc/example.d\",\"mode\":\"0755\"},{\"kind\":\"file\",\"path\":\"/etc/example.d/10-example\",\"text\":\"one\\n\",\"mode\":\"0644\",\"replaces\":[\"sha256\"]},{\"kind\":\"line\",\"path\":\"/etc/default/example\",\"key\":\"EXAMPLE_FLAG=\",\"line\":\"EXAMPLE_FLAG=true\",\"replaces\":[\"EXAMPLE_FLAG=false\"]},{\"kind\":\"absent\",\"path\":\"/etc/example.old\",\"replaces\":[\"sha256\"]},{\"kind\":\"link\",\"path\":\"/etc/example\",\"to\":\"/usr/share/example/a\"},{\"kind\":\"setting\",\"name\":\"net.ipv4.tcp_congestion_control\",\"value\":\"bbr\",\"replaces\":[\"cubic\"]},{\"kind\":\"packages\",\"names\":[\"restic\",\"sqlite3\"]},{\"kind\":\"unit\",\"name\":\"example.service\"},{\"kind\":\"unit\",\"name\":\"example.service\",\"idle\":true},{\"kind\":\"unit\",\"name\":\"example.timer\",\"enabled\":true,\"active\":true},{\"kind\":\"check\",\"name\":\"architecture\",\"run\":[\"/usr/bin/dpkg\",\"--print-architecture\"],\"equals\":\"amd64\"},{\"kind\":\"program\",\"name\":\"locale\",\"run\":[\"/usr/local/sbin/locale-gen\",\"/etc/locale.gen\"],\"after\":[\"/etc/locale.gen\"]}]}\n")
     out.push("1-32 steps, applied in the order written. Owner is root:root. Modes are four-digit octal without setuid, setgid, sticky or group/other write.\n")
     out.push("Directory steps create, accept or correct root-owned directories with exact mode whatever the umask; only the last component is created. File text is at most 64 KiB; line edits one matching line in an existing file; absent removes a listed file or empty directory. Parents must be root-owned directories, not symlinks, not writable by group or others; a missing parent is allowed only for file, link or directory steps when an earlier directory step creates it.\n")
     out.push("File, line and link pending files are hidden .NAME.setright-pending siblings. Directory steps have no pending file and are created or corrected through the verified parent handle, synced and read back; a competing creator stops the run. review stops the whole plan before any write.\n")
@@ -14,6 +14,7 @@ fn system_help_text() -> str {
     out.push("Links are absolute canonical destinations; settings are live kernel values under /proc/sys. Units without enabled and active only reload and load the unit; units with both may reload, enable, start or restart; restart_on on services watches earlier file or line steps; idle on a load-only service stops for review while it runs before earlier changes or a needed reload.\n")
     out.push("Packages steps install named Debian or Ubuntu packages once; at most one per declaration, exact versions from apt simulation, no recommends or removals, and services do not start. Setright never runs apt-get update; refresh lists before planning. An install cannot be undone, so undo_after stops for review before any change.\n")
     out.push("Check steps run a declared absolute program with arguments, require exit 0, and compare trimmed stdout with equals or search it literally for contains and lacks; give at most one of equals and contains. Only read commands may be declared: checks run during plan before approval and again during apply. A failing check with no earlier planned change stops for review; after an earlier change it is pending and checked again there. A failing or unanswered check ends incomplete during apply, and replies never include command output.\n")
+    out.push("Program steps run a one-off script only when its own check asks. The script must be trusted UTF-8 text starting with #! with the line # setright: check apply in its first 10 lines; its shebang interpreter must be trusted too, and Python, env and binaries are refused. Setright runs SCRIPT check ARGS: exit 0 is none, exit 10 with 1-64 printable UTF-8 stdout lines (at most 8 KiB) is run and shows those lines in preview and reply, and any other answer stops for review. Never print secrets from a check. After names earlier step targets the script depends on; the script's own path counts when an earlier step writes it. A changed dependency makes the program pending without running an old script, and apply checks and applies at its own place. An earlier unnamed step changing the answer ends incomplete and says to name it in after. After apply the check must exit 0. Check timeout is 30 seconds and apply timeout is 15 minutes; timeout or kill ends incomplete and the next plan starts from the check. Apply output goes to the root-only /run/setright-program.log log, never the reply; a failed apply names the exit code or signal and log. undo_after with a program that would run or is pending stops for review before any change.\n")
     out.push("Result values: current, change_required, applied, stale_plan, review, incomplete, invalid_input.\n")
     move out
 }
@@ -133,6 +134,24 @@ fn system_apply_planned(declaration: SystemDeclaration, planned: SystemReply,
                 .Applied => {}
                 .Incomplete { reason } | .Review { reason } | .Stale { reason } =>
                     return system_incomplete(reason, planned)
+            }
+            prior.push(change.clone())
+            continue
+        }
+        if change.kind == "program" {
+            let fresh_program = system_program_observed(fresh)
+            let run = match step { .program { run, .. } => run.clone(), _ => [] }
+            if system_program_moved(run, change, system_program_observed(observations[i]),
+                fresh_program, prior) is .Some(reason) {
+                return system_stop(applied_any, .stale_plan, "$target: $reason", planned)
+            }
+            if fresh_program.check != .Clean {
+                let outcome = system_step_apply(step, change.clone(), fresh)
+                match system_publish_result(mut applied_any, outcome, planned) {
+                    .Some(reply) => return reply,
+                    .None => {}
+                }
+                SystemChangeHook.completed()
             }
             prior.push(change.clone())
             continue

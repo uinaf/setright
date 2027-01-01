@@ -142,12 +142,24 @@ priv fn system_lab_command(program: str, args: Vec<str>) -> std.sys.Command
     move cmd
 }
 
-priv fn system_lab_cli(args: Vec<str>) -> str
+priv fn system_lab_cli_raw(args: Vec<str>, timeout_ns: u64) -> std.sys.BytesOutput
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound } {
+    let cmd = system_lab_command(system_lab_sibling("system")?, args)?
+    cmd.timeout_ns = timeout_ns
+    std.sys.run_bytes(cmd, 2_097_152)?
+}
+
+priv fn system_lab_cli_timeout(args: Vec<str>, timeout_ns: u64) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
-    let out = std.sys.run_bytes(system_lab_command(system_lab_sibling("system")?, args)?, 2_097_152)?
+    let out = system_lab_cli_raw(args, timeout_ns)?
     require(!out.timed_out && !out.truncated && out.status == .Code(0) && out.stderr.len() == 0,
         "system command failed")?
     std.text.from_utf8(out.stdout)?
+}
+
+priv fn system_lab_cli(args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    system_lab_cli_timeout(args, 15_000_000_000)?
 }
 
 priv fn system_lab_decode(raw: str) -> SystemReply fails { Rejected } {
@@ -219,6 +231,13 @@ priv fn system_lab_program(path: str, mode: u32)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let _ = std.sys.Fs.copy_file("/bin/true", path)?
     system_lab_chmod(path, mode)?
+}
+
+priv fn system_lab_program_script(path: str, body: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "#!/bin/sh\n# setright: check apply\n$body"
+    system_lab_install(path, text, 493)?
+    path.clone()
 }
 
 priv fn system_lab_write_decl(base: str, name: str, steps: Vec<SystemStep>) -> str
@@ -2276,6 +2295,420 @@ priv fn system_lab_program_trust(base: str)
         race_after.reason.contains("untrusted"), "trust race after")?
 }
 
+priv fn system_lab_program_log() -> str
+    needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let path = system_program_log_path()
+    let stat = std.sys.Fs.lstat(path.clone())?
+    let raw = std.os.lstat_bytes(path.clone())?
+    require(stat.kind == .File && stat.nlink == 1 &&
+        (stat.mode & 4095u16).to_u64() == 384u64 &&
+        std.sys.stat_uid(raw) == 0 && std.sys.stat_gid(raw) == 0,
+        "program log metadata")?
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn system_lab_programs(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let root = "$base/programs"
+    std.sys.Fs.create_dir_mode(root.clone(), 493)?
+    std.sys.Fs.create_dir_mode("$root/bin", 493)?
+    std.sys.Fs.create_dir_mode("$root/state", 493)?
+    std.sys.Fs.create_dir_mode("$root/etc", 493)?
+
+    let basic = "$root/bin/basic"
+    let basic_target = "$root/state/basic-target"
+    system_lab_program_script(basic.clone(), "case $$1 in\n  check)\n    if [ -f $$2 ] && [ $$(cat $$2) = done ]; then exit 0; fi\n    echo create $$2\n    echo write done\n    exit 10\n    ;;\n  apply)\n    echo apply-output-SECRET\n    /usr/bin/printf '%070000d' 0\n    echo\n    echo done > $$2\n    ;;\nesac\n")?
+    let basic_decl = system_lab_write_decl(base, "program-basic", [
+        system_test_program("job", [basic.clone(), basic_target.clone()])
+    ])?
+    let basic_plan = system_lab_plan(basic_decl.clone())?
+    require(basic_plan.result == .change_required && basic_plan.changes.len() == 1 &&
+        basic_plan.changes[0].kind == "program" && basic_plan.changes[0].action == .run &&
+        basic_plan.changes[0].lines == ["create $basic_target", "write done"],
+        "program run plan")?
+    let basic_preview = system_lab_preview(basic_decl.clone())?
+    require(basic_preview.contains("job: run\n  create $basic_target\n  write done\n"),
+        "program run preview")?
+    let basic_raw = system_lab_cli(["apply", basic_decl.clone(),
+        "--plan", system_lab_key(basic_plan)?])?
+    require(!basic_raw.contains("apply-output-SECRET"), "program apply output leaked")?
+    let basic_applied = system_lab_decode(basic_raw)?
+    require(basic_applied.result == .applied && basic_applied.changes[0].action == .run,
+        "program run apply")?
+    system_lab_expect_file(basic_target.clone(), "done\n", 384)?
+    let basic_log = system_lab_program_log()?
+    require(basic_log.contains("apply-output-SECRET") && basic_log.len() > 65536,
+        "program apply log output")?
+    let basic_current = system_lab_plan(basic_decl.clone())?
+    require(basic_current.result == .current && basic_current.changes[0].action == .none &&
+        basic_current.fingerprint.len() == 64, "program current plan")?
+    require(system_lab_preview(basic_decl.clone())?.contains("job: none"),
+        "program none preview")?
+    let basic_repeat = system_lab_apply(basic_decl,
+        system_lab_fingerprint(basic_current)?)?
+    require(basic_repeat.result == .current, "program current apply")?
+
+    let own_script = "$root/bin/own"
+    let own_target = "$root/state/own-target"
+    let own_body = "case $$1 in\n  check)\n    if [ -f $$2 ] && [ $$(cat $$2) = done ]; then exit 0; fi\n    echo own create $$2\n    exit 10\n    ;;\n  apply)\n    echo done > $$2\n    ;;\nesac\n"
+    let own_text = "#!/bin/sh\n# setright: check apply\n$own_body"
+    let own_decl = system_lab_write_decl(base, "program-own", [
+        system_lab_file(own_script.clone(), own_text.clone(), "0755"),
+        system_test_program("own", [own_script.clone(), own_target.clone()])
+    ])?
+    let own_preview = system_lab_preview(own_decl.clone())?
+    require(own_preview.contains("own: pending") &&
+        own_preview.contains("changes can't be shown yet") &&
+        own_preview.contains("script runs after those steps if its check asks"),
+        "program own pending preview")?
+    let own_plan = system_lab_plan(own_decl.clone())?
+    require(own_plan.result == .change_required && own_plan.changes[0].action == .create &&
+        own_plan.changes[1].action == .pending && own_plan.changes[1].lines.is_empty(),
+        "program own pending plan")?
+    let own_applied = system_lab_apply(own_decl.clone(), system_lab_key(own_plan)?)?
+    require(own_applied.result == .applied && own_applied.changes[1].action == .pending,
+        "program own pending apply")?
+    system_lab_expect_file(own_script, own_text, 493)?
+    system_lab_expect_file(own_target, "done\n", 384)?
+
+    let old_script = "$root/bin/replaced"
+    let old_proof = "$root/state/old-proof"
+    let old_target = "$root/state/replaced-target"
+    let old_text = "#!/bin/sh\n# setright: check apply\ncase $$1 in\n  check)\n    echo ran > $old_proof\n    echo old check\n    exit 10\n    ;;\n  apply)\n    echo ran > $old_proof\n    ;;\nesac\n"
+    system_lab_install(old_script.clone(), old_text.clone(), 493)?
+    let new_body = "case $$1 in\n  check)\n    if [ -f $$2 ] && [ $$(cat $$2) = done ]; then exit 0; fi\n    echo replaced create $$2\n    exit 10\n    ;;\n  apply)\n    echo done > $$2\n    ;;\nesac\n"
+    let new_text = "#!/bin/sh\n# setright: check apply\n$new_body"
+    let replaced_decl = system_lab_write_decl(base, "program-replaced", [
+        system_lab_file(old_script.clone(), new_text.clone(), "0755", [digest(old_text)]),
+        system_test_program("replaced", [old_script.clone(), old_target.clone()])
+    ])?
+    let replaced_plan = system_lab_plan(replaced_decl.clone())?
+    require(replaced_plan.result == .change_required &&
+        replaced_plan.changes[0].action == .replace &&
+        replaced_plan.changes[1].action == .pending, "program replaced plan")?
+    require(!std.sys.Fs.exists(old_proof.clone())?, "old program check ran during plan")?
+    let replaced_applied = system_lab_apply(replaced_decl.clone(),
+        system_lab_key(replaced_plan)?)?
+    require(replaced_applied.result == .applied, "program replaced apply")?
+    require(!std.sys.Fs.exists(old_proof.clone())?, "old program check ran during apply")?
+    system_lab_expect_file(old_target, "done\n", 384)?
+
+    let locale_config = "$root/etc/locale.gen"
+    let locale_output = "$root/state/locale.archive"
+    let locale_old_line = "en_US.UTF-8 UTF-8 # disabled"
+    let locale_new_line = "en_US.UTF-8 UTF-8\n"
+    system_lab_install(locale_config.clone(), "# Locales\n$locale_old_line\n", 420)?
+    let locale_script = "$root/bin/locale-gen"
+    system_lab_program_script(locale_script.clone(), "case $$1 in\n  check)\n    if /usr/bin/grep -qx 'en_US.UTF-8 UTF-8' $$2 && /usr/bin/grep -qx 'en_US.UTF-8 UTF-8' $$3 2>/dev/null; then exit 0; fi\n    echo enable en_US.UTF-8 in $$2\n    echo generate locale archive $$3\n    exit 10\n    ;;\n  apply)\n    /usr/bin/grep '^[a-zA-Z].* UTF-8$$' $$2 > $$3\n    ;;\nesac\n")?
+    let locale_decl = system_lab_write_decl(base, "program-locale", [
+        system_lab_line(locale_config.clone(), "en_US.UTF-8", .Some("en_US.UTF-8 UTF-8"),
+            [locale_old_line.clone()]),
+        system_test_program("locale", [locale_script.clone(), locale_config.clone(),
+            locale_output.clone()], [locale_config.clone()])
+    ])?
+    let locale_preview = system_lab_preview(locale_decl.clone())?
+    require(locale_preview.contains("locale: pending") &&
+        locale_preview.contains("changes can't be shown yet"),
+        "locale pending preview")?
+    let locale_plan = system_lab_plan(locale_decl.clone())?
+    require(locale_plan.result == .change_required && locale_plan.changes[0].action == .replace &&
+        locale_plan.changes[1].action == .pending, "locale pending plan")?
+    let locale_applied = system_lab_apply(locale_decl.clone(),
+        system_lab_key(locale_plan)?)?
+    require(locale_applied.result == .applied, "locale apply")?
+    system_lab_expect_file(locale_config.clone(), "# Locales\n$locale_new_line", 420)?
+    system_lab_expect_file(locale_output.clone(), locale_new_line.clone(), 384)?
+    require(system_lab_plan(locale_decl)?.result == .current, "locale current plan")?
+
+    let changed_script = "$root/bin/changed"
+    let changed_target = "$root/state/changed-target"
+    system_lab_program_script(changed_script.clone(), "case $$1 in\n  check)\n    echo changed check\n    exit 10\n    ;;\n  apply)\n    echo done > $$2\n    ;;\nesac\n")?
+    let changed_decl = system_lab_write_decl(base, "program-changed-script", [
+        system_test_program("changed", [changed_script.clone(), changed_target.clone()])
+    ])?
+    let changed_plan = system_lab_plan(changed_decl.clone())?
+    require(changed_plan.changes[0].action == .run, "changed script plan")?
+    system_lab_program_script(changed_script, "# second version\ncase $$1 in\n  check)\n    echo changed check\n    exit 10\n    ;;\n  apply)\n    echo done > $$2\n    ;;\nesac\n")?
+    let changed_applied = system_lab_apply(changed_decl,
+        system_lab_key(changed_plan)?)?
+    require(changed_applied.result == .stale_plan &&
+        changed_applied.reason.contains("changed since approval") &&
+        !std.sys.Fs.exists(changed_target.clone())?, "changed script apply")?
+
+    let answer_state = "$root/state/answer-state"
+    let answer_script = "$root/bin/answer"
+    let answer_target = "$root/state/answer-target"
+    system_lab_install(answer_state.clone(), "old\n", 420)?
+    system_lab_program_script(answer_script.clone(), "case $$1 in\n  check)\n    if [ -f $$3 ]; then exit 0; fi\n    echo state $$(cat $$2)\n    exit 10\n    ;;\n  apply)\n    echo done > $$3\n    ;;\nesac\n")?
+    let answer_decl = system_lab_write_decl(base, "program-changed-answer", [
+        system_test_program("answer", [answer_script.clone(), answer_state.clone(),
+            answer_target.clone()])
+    ])?
+    let answer_plan = system_lab_plan(answer_decl.clone())?
+    require(answer_plan.changes[0].action == .run &&
+        answer_plan.changes[0].lines == ["state old"], "answer plan")?
+    system_lab_install(answer_state, "new\n", 420)?
+    let answer_applied = system_lab_apply(answer_decl,
+        system_lab_key(answer_plan)?)?
+    require(answer_applied.result == .stale_plan &&
+        !std.sys.Fs.exists(answer_target.clone())?, "changed answer apply")?
+
+    let dep_config = "$root/etc/dep.conf"
+    let dep_old = "old\n"
+    let dep_new = "new\n"
+    let dep_script = "$root/bin/dep"
+    let dep_target = "$root/state/dep-target"
+    let dep_later = "$root/state/dep-later"
+    system_lab_install(dep_config.clone(), dep_old.clone(), 420)?
+    system_lab_program_script(dep_script.clone(), "case $$1 in\n  check)\n    if [ -f $$3 ]; then exit 0; fi\n    echo state $$(cat $$2)\n    exit 10\n    ;;\n  apply)\n    echo done > $$3\n    ;;\nesac\n")?
+    let dep_decl = system_lab_write_decl(base, "program-undeclared", [
+        system_lab_file(dep_config.clone(), dep_new.clone(), "0644", [digest(dep_old)]),
+        system_test_program("dep", [dep_script.clone(), dep_config.clone(), dep_target.clone()]),
+        system_lab_file(dep_later.clone(), "later\n", "0644")
+    ])?
+    let dep_plan = system_lab_plan(dep_decl.clone())?
+    require(dep_plan.result == .change_required && dep_plan.changes[0].action == .replace &&
+        dep_plan.changes[1].action == .run && dep_plan.changes[1].lines == ["state old"] &&
+        dep_plan.changes[2].action == .create, "undeclared dependency plan")?
+    let dep_applied = system_lab_apply(dep_decl,
+        system_lab_key(dep_plan)?)?
+    require(dep_applied.result == .incomplete &&
+        dep_applied.reason.contains("dep") &&
+        dep_applied.reason.contains("program answer changed before apply") &&
+        dep_applied.reason.contains("name that step in after"), "undeclared dependency apply")?
+    system_lab_expect_file(dep_config, dep_new, 420)?
+    require(!std.sys.Fs.exists(dep_target)? && !std.sys.Fs.exists(dep_later)?,
+        "undeclared dependency wrote")?
+
+    let fail_script = "$root/bin/fail"
+    let fail_target = "$root/state/fail-target"
+    system_lab_program_script(fail_script.clone(), "case $$1 in\n  check)\n    if [ -f $$2 ]; then exit 0; fi\n    echo fail create $$2\n    exit 10\n    ;;\n  apply)\n    echo APPLY-FAIL-SECRET\n    echo APPLY-FAIL-SECRET >&2\n    exit 7\n    ;;\nesac\n")?
+    let fail_decl = system_lab_write_decl(base, "program-fail", [
+        system_test_program("fail", [fail_script, fail_target.clone()])
+    ])?
+    let fail_plan = system_lab_plan(fail_decl.clone())?
+    let fail_raw = system_lab_cli(["apply", fail_decl,
+        "--plan", system_lab_key(fail_plan)?])?
+    require(!fail_raw.contains("APPLY-FAIL-SECRET"), "fail apply output leaked")?
+    let fail_applied = system_lab_decode(fail_raw)?
+    require(fail_applied.result == .incomplete &&
+        fail_applied.reason.contains("exit code 7") &&
+        fail_applied.reason.contains("/run/setright-program.log") &&
+        !std.sys.Fs.exists(fail_target)?, "failing apply")?
+    require(system_lab_program_log()?.contains("APPLY-FAIL-SECRET"), "fail apply log")?
+
+    let still_script = "$root/bin/still"
+    let still_target = "$root/state/still-target"
+    let still_later = "$root/state/still-later"
+    system_lab_program_script(still_script.clone(), "case $$1 in\n  check)\n    echo still asks\n    exit 10\n    ;;\n  apply)\n    echo done > $$2\n    ;;\nesac\n")?
+    let still_decl = system_lab_write_decl(base, "program-still", [
+        system_test_program("still", [still_script, still_target.clone()]),
+        system_lab_file(still_later.clone(), "later\n", "0644")
+    ])?
+    let still_plan = system_lab_plan(still_decl.clone())?
+    require(still_plan.changes[0].action == .run && still_plan.changes[1].action == .create,
+        "still asking plan")?
+    let still_applied = system_lab_apply(still_decl,
+        system_lab_key(still_plan)?)?
+    require(still_applied.result == .incomplete &&
+        still_applied.reason.contains("still asks for changes after apply") &&
+        !std.sys.Fs.exists(still_later)?, "still asking apply")?
+    system_lab_expect_file(still_target, "done\n", 384)?
+
+    let slow_dep = "$root/etc/slow.dep"
+    let slow_old = "old\n"
+    let slow_new = "new\n"
+    let slow_trigger = "$root/state/slow-trigger"
+    let slow_target = "$root/state/slow-target"
+    let slow_later = "$root/state/slow-later"
+    let slow_script = "$root/bin/slow"
+    system_lab_install(slow_dep.clone(), slow_old.clone(), 420)?
+    system_lab_program_script(slow_script.clone(), "case $$1 in\n  check)\n    if [ -f $$3 ]; then /bin/sleep 35; exit 10; fi\n    if [ -f $$2 ] && [ $$(cat $$2) = done ]; then exit 0; fi\n    echo timeout create $$2\n    exit 10\n    ;;\n  apply)\n    echo done > $$2\n    ;;\nesac\n")?
+    let slow_decl = system_lab_write_decl(base, "program-timeout", [
+        system_lab_file(slow_dep.clone(), slow_new, "0644", [digest(slow_old)]),
+        system_test_program("slow", [slow_script, slow_target.clone(), slow_trigger.clone()],
+            [slow_dep.clone()]),
+        system_lab_file(slow_later.clone(), "later\n", "0644")
+    ])?
+    let slow_plan = system_lab_plan(slow_decl.clone())?
+    require(slow_plan.result == .change_required && slow_plan.changes[0].action == .replace &&
+        slow_plan.changes[1].action == .pending && slow_plan.changes[2].action == .create,
+        "timeout plan")?
+    let slow_key = system_lab_key(slow_plan)?
+    system_lab_install(slow_trigger.clone(), "slow\n", 420)?
+    let slow_raw = system_lab_cli_timeout(["apply", slow_decl.clone(), "--plan", slow_key],
+        45_000_000_000)?
+    let slow_applied = system_lab_decode(slow_raw)?
+    require(slow_applied.result == .incomplete && slow_applied.reason.contains("slow") &&
+        slow_applied.reason.contains("timed out") &&
+        !std.sys.Fs.exists(slow_target.clone())? &&
+        !std.sys.Fs.exists(slow_later.clone())?, "timeout apply")?
+    std.sys.Fs.remove(slow_trigger)?
+    let slow_after = system_lab_plan(slow_decl.clone())?
+    require(slow_after.result == .change_required && slow_after.changes[0].action == .none &&
+        slow_after.changes[1].action == .run &&
+        slow_after.changes[1].lines == ["timeout create $slow_target"] &&
+        slow_after.changes[2].action == .create, "timeout next plan")?
+    let slow_finish = system_lab_apply(slow_decl,
+        system_lab_key(slow_after)?)?
+    require(slow_finish.result == .applied, "timeout resume apply")?
+    system_lab_expect_file(slow_target, "done\n", 384)?
+
+    let kill_script = "$root/bin/kill"
+    let kill_target = "$root/state/kill-target"
+    let kill_stage = "$root/state/kill-stage"
+    system_lab_program_script(kill_script.clone(), "case $$1 in\n  check)\n    if [ -f $$2 ] && [ $$(cat $$2) = done ]; then exit 0; fi\n    echo resume create $$2\n    exit 10\n    ;;\n  apply)\n    if [ ! -f $$3 ]; then\n      echo partial > $$3\n      kill -9 $$$$\n      exit 0\n    fi\n    echo done > $$2\n    ;;\nesac\n")?
+    let kill_decl = system_lab_write_decl(base, "program-kill", [
+        system_test_program("killed", [kill_script, kill_target.clone(), kill_stage.clone()])
+    ])?
+    let kill_plan = system_lab_plan(kill_decl.clone())?
+    let kill_applied = system_lab_apply(kill_decl.clone(),
+        system_lab_key(kill_plan)?)?
+    require(kill_applied.result == .incomplete &&
+        kill_applied.reason.contains("signal 9") &&
+        kill_applied.reason.contains("/run/setright-program.log") &&
+        std.sys.Fs.exists(kill_stage.clone())? &&
+        !std.sys.Fs.exists(kill_target.clone())?, "killed apply")?
+    let kill_after = system_lab_plan(kill_decl.clone())?
+    require(kill_after.result == .change_required && kill_after.changes[0].action == .run,
+        "killed next plan")?
+    let kill_finish = system_lab_apply(kill_decl,
+        system_lab_key(kill_after)?)?
+    require(kill_finish.result == .applied, "killed resume apply")?
+    system_lab_expect_file(kill_target, "done\n", 384)?
+
+    // This script kills Setright and keeps working, as it would after a real kill.
+    let alone_script = "$root/bin/alone"
+    let alone_target = "$root/state/alone-target"
+    let alone_stage = "$root/state/alone-stage"
+    system_lab_program_script(alone_script.clone(), "case $$1 in\n  check)\n    [ -f $$2 ] && exit 0\n    echo create $$2\n    exit 10\n    ;;\n  apply)\n    echo run >> $$3\n    kill -9 $$PPID\n    /bin/sleep 4\n    echo done > $$2\n    ;;\nesac\n")?
+    let alone_decl = system_lab_write_decl(base, "program-alone", [
+        system_test_program("alone", [alone_script, alone_target.clone(), alone_stage.clone()])
+    ])?
+    let alone_key = system_lab_key(system_lab_plan(alone_decl.clone())?)?
+    let alone_killed = system_lab_cli_raw(["apply", alone_decl.clone(), "--plan", alone_key.clone()],
+        15_000_000_000)?
+    require(alone_killed.status == .Signal(9) && alone_killed.stdout.len() == 0 &&
+        !std.sys.Fs.exists(alone_target.clone())?, "script kills Setright")?
+    let alone_second = system_lab_apply(alone_decl.clone(), alone_key)?
+    require(alone_second.result == .incomplete && alone_second.reason.contains("exit code 75") &&
+        system_lab_program_log()?.contains("still running"), "second script refused")?
+    let _ = std.sys.run_bytes(system_lab_command("/bin/sleep", ["5"])?, 1024)?
+    system_lab_expect_file(alone_stage, "run\n", 384)?
+    require(system_lab_plan(alone_decl)?.result == .current, "first script finished alone")?
+
+    let no_marker = "$root/bin/no-marker"
+    let no_marker_proof = "$root/state/no-marker-proof"
+    system_lab_install(no_marker.clone(),
+        "#!/bin/sh\necho ran > $no_marker_proof\nexit 10\n", 493)?
+    let no_marker_decl = system_lab_write_decl(base, "program-no-marker", [
+        system_test_program("marker", [no_marker])
+    ])?
+    let no_marker_plan = system_lab_plan(no_marker_decl.clone())?
+    require(no_marker_plan.result == .review && no_marker_plan.fingerprint == "" &&
+        no_marker_plan.reason.contains("marker") &&
+        no_marker_plan.reason.contains("check apply") &&
+        !std.sys.Fs.exists(no_marker_proof.clone())?, "missing marker plan")?
+    let no_marker_applied = system_lab_apply(no_marker_decl, zero)?
+    require(no_marker_applied.result == .review &&
+        !std.sys.Fs.exists(no_marker_proof)?, "missing marker apply")?
+
+    let binary_script = "$root/bin/binary"
+    system_lab_program(binary_script.clone(), 493)?
+    let binary_decl = system_lab_write_decl(base, "program-binary", [
+        system_test_program("binary", [binary_script])
+    ])?
+    let binary_plan = system_lab_plan(binary_decl)?
+    require(binary_plan.result == .review && binary_plan.reason.contains("binary"),
+        "binary script refused")?
+
+    let py_direct = "$root/bin/py-direct"
+    system_lab_install(py_direct.clone(),
+        "#!/usr/bin/python3\n# setright: check apply\nprint('no')\n", 493)?
+    let py_direct_decl = system_lab_write_decl(base, "program-python-direct", [
+        system_test_program("python-direct", [py_direct])
+    ])?
+    let py_direct_plan = system_lab_plan(py_direct_decl)?
+    require(py_direct_plan.result == .review &&
+        py_direct_plan.reason.contains("python interpreter is refused") &&
+        py_direct_plan.reason.contains("/usr/bin/python3"), "python direct refused")?
+    let py_env = "$root/bin/py-env"
+    system_lab_install(py_env.clone(),
+        "#!/usr/bin/env python3\n# setright: check apply\nprint('no')\n", 493)?
+    let py_env_decl = system_lab_write_decl(base, "program-python-env", [
+        system_test_program("python-env", [py_env])
+    ])?
+    let py_env_plan = system_lab_plan(py_env_decl)?
+    require(py_env_plan.result == .review &&
+        py_env_plan.reason.contains("not through env"), "env refused")?
+
+    let untrusted_script = "$root/bin/untrusted"
+    let untrusted_proof = "$root/state/untrusted-proof"
+    system_lab_install(untrusted_script.clone(),
+        "#!/bin/sh\n# setright: check apply\necho ran > $untrusted_proof\nexit 10\n", 509)?
+    let untrusted_decl = system_lab_write_decl(base, "program-untrusted", [
+        system_test_program("untrusted", [untrusted_script])
+    ])?
+    let untrusted_plan = system_lab_plan(untrusted_decl)?
+    require(untrusted_plan.result == .review &&
+        untrusted_plan.reason.contains("untrusted") &&
+        untrusted_plan.reason.contains("writable by group or others") &&
+        !std.sys.Fs.exists(untrusted_proof)?, "untrusted script plan")?
+
+    let bad_interp = "$root/bin/bad-interp"
+    let interp_script = "$root/bin/interp"
+    let interp_proof = "$root/state/interp-proof"
+    system_lab_program(bad_interp.clone(), 509)?
+    system_lab_install(interp_script.clone(),
+        "#!$bad_interp\n# setright: check apply\necho ran > $interp_proof\nexit 10\n", 493)?
+    let interp_decl = system_lab_write_decl(base, "program-untrusted-interp", [
+        system_test_program("interp", [interp_script])
+    ])?
+    let interp_plan = system_lab_plan(interp_decl)?
+    require(interp_plan.result == .review &&
+        interp_plan.reason.contains("interpreter is untrusted") &&
+        interp_plan.reason.contains("writable by group or others") &&
+        !std.sys.Fs.exists(interp_proof)?, "untrusted interpreter plan")?
+
+    let undo_script = "$root/bin/undo"
+    let undo_target = "$root/state/undo-target"
+    system_lab_program_script(undo_script.clone(), "case $$1 in\n  check)\n    if [ -f $$2 ]; then exit 0; fi\n    echo undo create $$2\n    exit 10\n    ;;\n  apply)\n    echo done > $$2\n    ;;\nesac\n")?
+    let undo_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [
+        system_test_program("undo-job", [undo_script.clone(), undo_target.clone()])
+    ] }
+    let undo_path = "$base/decl/program-undo.json"
+    system_lab_install(undo_path.clone(), std.json.encode(undo_decl), 384)?
+    let undo_plan = system_lab_plan(undo_path.clone())?
+    require(undo_plan.result == .change_required && undo_plan.changes[0].action == .run,
+        "program undo plan")?
+    let undo_applied = system_lab_apply(undo_path, system_lab_key(undo_plan)?)?
+    require(undo_applied.result == .review &&
+        undo_applied.reason.contains("undo-job: program cannot be undone") &&
+        !std.sys.Fs.exists(undo_target.clone())? &&
+        !std.sys.Fs.exists(system_undo_record_path())?, "program undo_after review")?
+
+    let undo_pending_file = "$root/etc/undo-pending.conf"
+    let undo_pending_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [
+        system_lab_file(undo_pending_file.clone(), "new\n", "0644"),
+        .program { name: "undo-pending", run: [undo_script, undo_target],
+            after: [undo_pending_file.clone()] }
+    ] }
+    let undo_pending_path = "$base/decl/program-undo-pending.json"
+    system_lab_install(undo_pending_path.clone(), std.json.encode(undo_pending_decl), 384)?
+    let undo_pending_plan = system_lab_plan(undo_pending_path.clone())?
+    require(undo_pending_plan.result == .change_required &&
+        undo_pending_plan.changes[1].action == .pending, "program undo pending plan")?
+    let undo_pending_applied = system_lab_apply(undo_pending_path,
+        system_lab_key(undo_pending_plan)?)?
+    require(undo_pending_applied.result == .review &&
+        undo_pending_applied.reason.contains("undo-pending: program cannot be undone") &&
+        !std.sys.Fs.exists(undo_pending_file.clone())? &&
+        !std.sys.Fs.exists(system_undo_record_path())?, "program undo_after pending review")?
+}
+
 priv fn system_lab_suite(base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -2303,6 +2736,7 @@ priv fn system_lab_suite(base: str)
     system_lab_directories(base)?
     system_lab_checks(base)?
     system_lab_program_trust(base)?
+    system_lab_programs(base)?
     system_lab_settings(base)?
     system_lab_units(base)?
 }
