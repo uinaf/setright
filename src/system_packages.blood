@@ -80,15 +80,20 @@ fn system_package_states(names: Vec<str>, text: str) -> Option<Vec<PackageState>
     .Some(move states)
 }
 
+fn system_packages_apt_error(text: str) -> str {
+    for line in text.split("\n") {
+        if line.starts_with("E: ") {
+            let e = line[3..line.len()].trim()
+            return if e.len() > 160 { e[0..160].clone() } else { e.clone() }
+        }
+    }
+    ""
+}
+
 fn system_packages_parse(text: str, err: str, ok: bool) -> PackageSim {
     let sim = PackageSim { attempted: true }
     if !ok {
-        for line in err.split("\n") {
-            if line.starts_with("E: ") && sim.error == "" {
-                let e = line[3..line.len()].trim()
-                sim.error = if e.len() > 160 { e[0..160].clone() } else { e.clone() }
-            }
-        }
+        sim.error = system_packages_apt_error(err)
         if sim.error == "" { sim.error = "apt-get simulation failed" }
         return sim
     }
@@ -225,6 +230,16 @@ fn system_packages_updates_pending() -> Option<bool> needs { std.os.Libc } {
 fn system_package_missing_names(states: Vec<PackageState>) -> Vec<str> {
     let names: Vec<str> = []
     for state in states { if system_package_missing(state) { names.push(state.name.clone()) } }
+    move names
+}
+
+fn system_package_automatic(approved: Vec<PackageItem>, declared: Vec<PackageState>) -> Vec<str> {
+    let names: Vec<str> = []
+    for item in approved {
+        let found = false
+        for state in declared { if state.name == item.name { found = true } }
+        if !found { names.push(item.name.clone()) }
+    }
     move names
 }
 
@@ -384,9 +399,24 @@ fn system_packages_install_outcome(spawn_failed: bool, timed_out: bool, ok: bool
         if err.contains("Could not get lock") || err.contains("Unable to acquire the dpkg frontend lock") {
             return .Review { reason: "packages: dpkg lock is busy" }
         }
-        return .Incomplete { reason: "packages: apt-get install failed" }
+        let detail = system_packages_apt_error(err)
+        if detail == "" { return .Incomplete { reason: "packages: apt-get install failed" } }
+        return .Incomplete { reason: "packages: apt-get install failed: $detail" }
     }
     .Applied
+}
+
+fn system_packages_mark_automatic(names: Vec<str>) -> bool needs { std.sys.Process } {
+    if names.is_empty() { return true }
+    let args: Vec<str> = ["auto"]
+    for name in names { args.push(name.clone()) }
+    let cmd = std.sys.command("/usr/bin/apt-mark")
+    cmd.args = move args
+    cmd.env = .Some(system_packages_env())
+    cmd.cwd = "/"
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.run_bytes(cmd, 65536) catch { std.sys.IoError { .. } => return false }
+    out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Code(0)
 }
 
 fn system_packages_remove_log(path: str) needs { std.sys.Fs } {
@@ -458,6 +488,10 @@ fn system_packages_apply(change: SystemChange, fresh: SystemObservation)
     system_packages_remove_log(log)
     let outcome = system_packages_install_outcome(spawn_failed, timed_out, ok, err)
     if outcome != .Applied { return outcome }
+    let automatic = system_package_automatic(change.packages, obs.names)
+    if !system_packages_mark_automatic(automatic) {
+        return .Incomplete { reason: "packages: cannot mark dependencies automatic" }
+    }
     match system_packages_verify(change.packages) {
         .Some(true) => .Applied,
         .Some(false) => .Incomplete { reason: "packages: installed package state did not match the plan" },
@@ -847,6 +881,33 @@ test "installed verification requires exact versions and architectures" {
     assert !system_packages_match([item], [])
 }
 
+test "automatic dependencies exclude declared names" {
+    let approved: Vec<PackageItem> = [
+        package_test_item("needs", "1.0", "all"),
+        package_test_item("dep", "1.0", "all")
+    ]
+    let declared: Vec<PackageState> = [package_test_state("needs", "")]
+    let automatic = system_package_automatic(approved.clone(), declared)
+    assert automatic.len() == 1 && automatic[0] == "dep"
+    let all_declared: Vec<PackageState> = [
+        package_test_state("needs", ""), package_test_state("dep", "")
+    ]
+    assert system_package_automatic(approved, all_declared).is_empty()
+}
+
+test "apt error line is shared and bounded" {
+    assert system_packages_apt_error("Reading package lists...\nE: first error\nE: second error\n") ==
+        "first error"
+    assert system_packages_apt_error("no apt error\n") == ""
+    assert system_packages_apt_error("E:   spaced  \n") == "spaced"
+    let long = "E: "
+    long.push("x".repeat(200))
+    long.push("\n")
+    assert system_packages_apt_error(long).len() == 160
+    let sim = system_packages_parse("", "noise\nE: Unable to locate package restic\n", false)
+    assert sim.error == "Unable to locate package restic"
+}
+
 test "package install outcomes map lock, failure and timeout" {
     let env = system_packages_install_env()
     assert env.contains("SYSTEMD_OFFLINE=1") && env.contains("NEEDRESTART_SUSPEND=1")
@@ -861,6 +922,9 @@ test "package install outcomes map lock, failure and timeout" {
     let front = "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?\n"
     assert system_packages_install_outcome(false, false, false, front) ==
         .Review { reason: "packages: dpkg lock is busy" }
-    assert system_packages_install_outcome(false, false, false, "E: Sub-process /usr/bin/dpkg returned an error code (1)\n") ==
+    assert system_packages_install_outcome(false, false, false,
+        "noise\nE: Sub-process /usr/bin/dpkg returned an error code (1)\nmore\n") ==
+        .Incomplete { reason: "packages: apt-get install failed: Sub-process /usr/bin/dpkg returned an error code (1)" }
+    assert system_packages_install_outcome(false, false, false, "no E line\n") ==
         .Incomplete { reason: "packages: apt-get install failed" }
 }

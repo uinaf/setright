@@ -462,11 +462,14 @@ capture, so output cannot block or kill apt; Setright reads only a bounded
 tail for the failure reason. The install wait is 900 seconds so a slow
 download or unpack is not killed; if it expires, Setright kills apt. apt runs
 dpkg in its own process group, so dpkg may keep configuring after apt is
-killed. After apt exits successfully, Setright reads dpkg again and requires
-every approved package to be `install ok installed` with the approved version
-and architecture and no unfinished work; otherwise it returns `incomplete`. A
-timed-out or failed install returns `incomplete` with a short reason. Setright
-does not repair dpkg.
+killed. After apt exits successfully, Setright marks the approved packages that were
+not declared with `apt-mark auto`, so `apt autoremove` can remove dependencies
+later; if that fails, it returns `incomplete`. It then reads dpkg again and
+requires every approved package to be `install ok installed` with the approved
+version and architecture and no unfinished work; otherwise it returns
+`incomplete`. A timed-out or failed install returns `incomplete` with a short
+reason, including the first `E: ` line from the apt output tail when present,
+bounded to 160 bytes. Setright does not repair dpkg.
 
 ## Timed undo
 
