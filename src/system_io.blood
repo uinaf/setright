@@ -179,7 +179,7 @@ fn system_observe_parents(path: str) -> Vec<ParentObservation>
     parents
 }
 
-fn system_observe_entry(dir: std.os.DirFd, name: str) -> SystemObserved
+fn system_observe_entry(dir: std.os.DirFd, name: str, procfs: bool = false) -> SystemObserved
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let raw = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
         e => {
@@ -213,13 +213,14 @@ fn system_observe_entry(dir: std.os.DirFd, name: str) -> SystemObserved
             std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
         defer std.sys.close_quiet(move fd)
         require(std.sys.stat_meta(fd.fstat()?) == meta, "file changed")?
-        let bytes = std.bytes.Bytes.with_capacity(if meta.len > 0 { meta.len } else { 130 })
+        let bytes = std.bytes.Bytes.with_capacity(
+            if meta.len > 0 { meta.len } else if procfs { 130 } else { 0 })
         let n = if meta.len > 0 {
             std.sys.Fs.read_at(fd, 0, meta.len, mut bytes)?
-        } else {
+        } else if procfs {
             std.sys.Fs.read_some_max(fd, mut bytes, 130)?
-        }
-        require((n == meta.len || meta.len == 0u64) &&
+        } else { 0u64 }
+        require((n == meta.len || (procfs && meta.len == 0u64)) &&
             std.sys.stat_meta(fd.fstat()?) == meta &&
             std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) == meta,
             "file changed")?
@@ -305,7 +306,7 @@ fn system_setting_walk(dir: std.os.DirFd, path: str, parts: Vec<str>, at: u64,
         defer std.os.DirFd.close_quiet(move child)
         return system_setting_walk(child, "$path/${parts[at]}", parts, at + 1u64, next)?
     }
-    let leaf = system_observe_entry(dir, parts[at])?
+    let leaf = system_observe_entry(dir, parts[at], true)?
     SystemFileObservation { target: "$path/${parts[at]}", parents: move next, target_entry: move leaf.entry, target_text: move leaf.text, pending_entry: SystemEntry {} }
 }
 
@@ -313,15 +314,8 @@ fn system_observe_setting(decl: SystemSettingDecl) -> SystemFileObservation
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let root = std.os.DirFd.open_dir_nofollow("/proc/sys")?
     defer std.os.DirFd.close_quiet(move root)
-    let parts = std.text.split(decl.name, ".")
-    let observed = system_setting_walk(root, "/proc/sys", parts, 0, []) catch {
-        std.os.Errno { code } => if code == std.os.ENOENT {
-            let full = "/proc/sys"
-            for part in parts { full.push("/"); full.push(part) }
-            return SystemFileObservation { target: move full, parents: [], target_entry: SystemEntry {}, pending_entry: SystemEntry {} }
-        } else { fail std.os.Errno { code: code } },
-        _ => ?
-    }
+    let observed = system_setting_walk(root, "/proc/sys",
+        std.text.split(decl.name, "."), 0, [])?
     let .Some(text) = observed.target_text else { return observed }
     let value = if text.ends_with("\n") { text[0..text.len() - 1u64].clone() } else { text.clone() }
     observed.target_text = .Some(value.clone())
@@ -331,8 +325,12 @@ fn system_observe_setting(decl: SystemSettingDecl) -> SystemFileObservation
 fn system_observe_setting_step(decl: SystemSettingDecl) -> SystemObserveStep
     needs { std.sys.Fs, std.os.Libc } {
     let observation = system_observe_setting(decl) catch {
-        std.sys.IoError { kind, .. } => return .Failed { reason: "cannot observe setting: ${system_io_message(kind)}" },
-        std.os.Errno { code } => return .Failed { reason: "cannot observe setting: ${std.os.Errno.name(std.os.Errno { code: code })}" },
+        std.sys.IoError { kind, .. } => return .Failed {
+            reason: "cannot observe setting: ${system_io_message(kind)}"
+        },
+        std.os.Errno { code } => return .Failed {
+            reason: "cannot observe setting: ${std.os.Errno.name(std.os.Errno { code: code })}"
+        },
         Rejected { reason } => return .Failed { reason: reason.clone() }
     }
     .Observed { observation: move observation }
@@ -340,20 +338,30 @@ fn system_observe_setting_step(decl: SystemSettingDecl) -> SystemObserveStep
 
 fn system_apply_setting(decl: SystemSettingDecl, fresh: SystemFileObservation)
     -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh.target), .WriteOnlyNoFollow, 0) catch {
-        std.sys.IoError { kind, .. } => return .Incomplete { reason: "${decl.name}: cannot open for writing: ${system_io_message(kind)}" }
+    let fd = std.os.open(fresh.target,
+        std.os.O_WRONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0) catch {
+        std.os.Errno { code } => return .Review {
+            reason: "${decl.name}: cannot open for writing: ${std.os.Errno.name(std.os.Errno { code: code })}"
+        }
     }
     defer std.sys.close_quiet(move fd)
     let payload = std.bytes.of_str(decl.value)
     let refused = ""
     let _ = std.os.Libc.write(fd.borrow().raw_fd(), payload.view_of()) catch {
-        std.os.Errno { code } => { refused = std.os.Errno.name(std.os.Errno { code: code }); 0i64 }
+        std.os.Errno { code } => {
+            refused = std.os.Errno.name(std.os.Errno { code: code })
+            0i64
+        }
     }
     let back = try { system_observe_setting(decl)?.target_text } catch {
-        std.sys.IoError { .. } => .None, std.os.Errno { .. } => .None, Rejected { .. } => .None
+        std.sys.IoError { .. } => .None,
+        std.os.Errno { .. } => .None,
+        Rejected { .. } => .None
     }
     if refused.len() > 0 {
-        if back == fresh.target_text.clone() { return .Review { reason: "${decl.name}: write refused: $refused" } }
+        if back == fresh.target_text.clone() {
+            return .Review { reason: "${decl.name}: write refused: $refused" }
+        }
         return .Incomplete { reason: "${decl.name}: write refused: $refused; read-back differs" }
     }
     if back == .Some(decl.value.clone()) { return .Applied }

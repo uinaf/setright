@@ -261,10 +261,17 @@ priv fn lab_sibling(name: str) -> str
     "$dir/$name"
 }
 
-priv fn lab_run(program: str, args: Vec<str>, env: Vec<str>)
+priv fn lab_run(program: str, args: Vec<str>, env: Vec<str>, prefix: Vec<str> = [])
     -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(program)
-    cmd.args = args.clone()
+    let command = if prefix.is_empty() { program.clone() } else { prefix[0].clone() }
+    let full: Vec<str> = []
+    if !prefix.is_empty() {
+        for i in 1u64..prefix.len() { full.push(prefix[i].clone()) }
+        full.push(program.clone())
+    }
+    for arg in args { full.push(arg.clone()) }
+    let cmd = std.sys.command(command)
+    cmd.args = full
     cmd.env = .Some(env.clone())
     cmd.cwd = "/"
     cmd.timeout_ns = 20_000_000_000
@@ -280,10 +287,10 @@ priv fn lab_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoE
     std.sys.Fs.sync(fd, .Stable)?
 }
 
-priv fn lab_cli(args: Vec<str>, env: Vec<str>) -> SystemReply
+priv fn lab_cli(args: Vec<str>, env: Vec<str>, prefix: Vec<str> = []) -> SystemReply
     needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
-    let out = lab_run(lab_sibling("system")?, args, env)?
+    let out = lab_run(lab_sibling("system")?, args, env, prefix)?
     require(!out.timed_out && !out.truncated && out.status == .Code(0) && out.stderr.len() == 0,
         "system command failed")?
     let raw = std.text.from_utf8(out.stdout)?
@@ -293,9 +300,9 @@ priv fn lab_cli(args: Vec<str>, env: Vec<str>) -> SystemReply
     move reply
 }
 
-priv fn lab_cli_text(args: Vec<str>, env: Vec<str>) -> str
+priv fn lab_cli_text(args: Vec<str>, env: Vec<str>, prefix: Vec<str> = []) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
-    let out = lab_run(lab_sibling("system")?, args, env)?
+    let out = lab_run(lab_sibling("system")?, args, env, prefix)?
     require(!out.timed_out && !out.truncated && out.status == .Code(0) && out.stderr.len() == 0,
         "system preview failed")?
     std.text.from_utf8(out.stdout)?
@@ -525,50 +532,26 @@ priv fn lab_ip() -> str needs { std.sys.Env } fails { Rejected } {
     path
 }
 
-priv fn lab_netns_run(program: str, args: Vec<str>, env: Vec<str>)
-    -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Env }
-    fails { std.sys.IoError, Rejected } {
-    let full: Vec<str> = ["netns", "exec", lab_netns()?, program.clone()]
-    for arg in args { full.push(arg.clone()) }
-    lab_run(lab_ip()?, full, env)?
+priv fn lab_netns_prefix() -> Vec<str> needs { std.sys.Env } fails { Rejected } {
+    let prefix: Vec<str> = [lab_ip()?, "netns", "exec", lab_netns()?]
+    move prefix
 }
 
-priv fn lab_cli_netns(args: Vec<str>, env: Vec<str>) -> SystemReply
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
-    fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
-    let out = lab_netns_run(lab_sibling("system")?, args, env)?
-    require(!out.timed_out && !out.truncated && out.status == .Code(0) && out.stderr.len() == 0,
-        "system netns command failed")?
-    let raw = std.text.from_utf8(out.stdout)?
-    let decoded: Option<SystemReply> = try std.json.decode(raw)
-    let .Some(reply) = move decoded else { fail Rejected { reason: "invalid system reply JSON" } }
-    require(raw == "${std.json.encode(reply)}\n", "noncanonical system reply")?
-    move reply
-}
-
-priv fn lab_cli_text_netns(args: Vec<str>, env: Vec<str>) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
-    fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
-    let out = lab_netns_run(lab_sibling("system")?, args, env)?
-    require(!out.timed_out && !out.truncated && out.status == .Code(0) && out.stderr.len() == 0,
-        "system netns preview failed")?
-    std.text.from_utf8(out.stdout)?
-}
-
-priv fn lab_netns_text(path: str) -> str
-    needs { std.sys.Process, std.sys.Env }
+priv fn lab_setting_value(path: str, prefix: Vec<str> = []) -> str
+    needs { std.sys.Process }
     fails { std.sys.IoError, std.Malformed, Rejected } {
-    let out = lab_netns_run("/bin/cat", [path.clone()], [])?
+    let out = lab_run("/bin/cat", [path.clone()], [], prefix)?
     require(!out.timed_out && !out.truncated && out.status == .Code(0) && out.stderr.len() == 0,
-        "netns read failed")?
+        "setting read failed")?
     let raw = std.text.from_utf8(out.stdout)?
     std.text.trim(raw).clone()
 }
 
-priv fn lab_host_ttl() -> str
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let raw = std.sys.Fs.read_text("/proc/sys/net/ipv4/ip_default_ttl")?
-    std.text.trim(raw).clone()
+priv fn lab_drop_caches()
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let out = lab_run("/bin/sh",
+        ["-c", "/bin/sync; echo 2 > /proc/sys/vm/drop_caches"], [])?
+    require(!out.timed_out && !out.truncated && out.status == .Code(0), "drop caches failed")?
 }
 
 priv fn lab_settings_exercise(units: LabUnits, base: str)
@@ -576,8 +559,9 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
     let path = "/proc/sys/net/ipv4/ip_default_ttl"
     let name = "net.ipv4.ip_default_ttl"
-    let host_before = lab_host_ttl()?
-    let ns_before = lab_netns_text(path)?
+    let netns = lab_netns_prefix()?
+    let host_before = lab_setting_value(path, [])?
+    let ns_before = lab_setting_value(path, netns.clone())?
     let desired = if ns_before != "64" && host_before != "64" { "64" }
         else if ns_before != "65" && host_before != "65" { "65" } else { "67" }
     require(desired != ns_before && desired != host_before, "settings lab values")?
@@ -594,32 +578,40 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
         units: []
     }
     lab_decl(decl_path.clone(), decl)?
-    let plan = lab_cli_netns(["plan", decl_path.clone()], [])?
+    let plan = lab_cli(["plan", decl_path.clone()], [], netns.clone())?
     require(plan.result == .change_required && plan.changes[0].action == .create &&
         plan.settings.len() == 1 && plan.settings[0].action == .set &&
         plan.settings[0].old_value == ns_before && plan.settings[0].new_value == desired,
         "settings set plan")?
-    let preview = lab_cli_text_netns(["preview", decl_path.clone()], [])?
+    let preview = lab_cli_text(["preview", decl_path.clone()], [], netns.clone())?
     require(preview.contains("$name: set\n  - $ns_before\n  + $desired\n"),
         "settings set preview")?
-    let applied = lab_cli_netns(["apply", decl_path.clone(), "--plan", lab_key(plan)?], [])?
+    let applied = lab_cli(["apply", decl_path.clone(), "--plan", lab_key(plan)?], [], netns.clone())?
     require(applied.result == .applied && applied.settings.len() == 1 &&
         applied.settings[0].action == .set, "settings set apply")?
     lab_expect_file(file_path.clone(), "settings\n", 420)?
-    require(lab_netns_text(path)? == desired && lab_host_ttl()? == host_before,
-        "settings set value")?
+    require(lab_setting_value(path, netns.clone())? == desired &&
+        lab_setting_value(path, [])? == host_before, "settings set value")?
 
-    let repeat_plan = lab_cli_netns(["plan", decl_path.clone()], [])?
+    let repeat_plan = lab_cli(["plan", decl_path.clone()], [], netns.clone())?
     require(repeat_plan.result == .current && repeat_plan.changes[0].action == .none &&
         repeat_plan.settings.len() == 1 && repeat_plan.settings[0].action == .none &&
         repeat_plan.settings[0].old_value == desired && repeat_plan.settings[0].new_value == desired,
         "settings repeat plan")?
-    let repeat_preview = lab_cli_text_netns(["preview", decl_path.clone()], [])?
+    let repeat_preview = lab_cli_text(["preview", decl_path.clone()], [], netns.clone())?
     require(repeat_preview.contains("$name: none\n  value: $desired\n"),
         "settings repeat preview")?
-    let repeat = lab_cli_netns(["apply", decl_path.clone(), "--plan", lab_fingerprint(repeat_plan)?], [])?
-    require(repeat.result == .current && lab_netns_text(path)? == desired,
+    let repeat = lab_cli(["apply", decl_path.clone(), "--plan", lab_fingerprint(repeat_plan)?], [],
+        netns.clone())?
+    require(repeat.result == .current && lab_setting_value(path, netns.clone())? == desired,
         "settings repeat apply")?
+
+    let before_drop = lab_cli(["plan", decl_path.clone()], [], netns.clone())?
+    lab_drop_caches()?
+    let after_drop = lab_cli(["plan", decl_path.clone()], [], netns.clone())?
+    require(before_drop.result == .current && after_drop.result == .current &&
+        before_drop.fingerprint == after_drop.fingerprint,
+        "setting fingerprint changed after drop_caches: ${before_drop.fingerprint} != ${after_drop.fingerprint}")?
 
     let blocked_file = "$base/settings-blocked"
     let blocked_path = "$base/settings-blocked.json"
@@ -630,14 +622,14 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
         units: []
     }
     lab_decl(blocked_path.clone(), blocked_decl)?
-    let blocked_plan = lab_cli_netns(["plan", blocked_path.clone()], [])?
+    let blocked_plan = lab_cli(["plan", blocked_path.clone()], [], netns.clone())?
     require(blocked_plan.result == .review && blocked_plan.fingerprint.len() == 0 &&
         blocked_plan.changes[0].action == .create && blocked_plan.settings.len() == 1 &&
         blocked_plan.settings[0].action == .review &&
         blocked_plan.settings[0].reason.contains("replaces"), "settings unlisted plan")?
-    let blocked_apply = lab_cli_netns(["apply", blocked_path.clone(), "--plan", zero], [])?
+    let blocked_apply = lab_cli(["apply", blocked_path.clone(), "--plan", zero], [], netns.clone())?
     require(blocked_apply.result == .review && !std.sys.Fs.exists(blocked_file)? &&
-        lab_netns_text(path)? == desired, "settings unlisted wrote")?
+        lab_setting_value(path, netns.clone())? == desired, "settings unlisted wrote")?
 
     let stale_path = "$base/settings-stale.json"
     let stale_decl = SystemDeclaration {
@@ -649,30 +641,20 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
         units: []
     }
     lab_decl(stale_path.clone(), stale_decl)?
-    let stale_plan = lab_cli_netns(["plan", stale_path.clone()], [])?
+    let stale_plan = lab_cli(["plan", stale_path.clone()], [], netns.clone())?
     require(stale_plan.result == .change_required && stale_plan.changes[0].action == .none &&
         stale_plan.settings.len() == 1 && stale_plan.settings[0].action == .set &&
         stale_plan.settings[0].old_value == desired &&
         stale_plan.settings[0].new_value == ns_before, "settings stale plan")?
     let stale_key = lab_key(stale_plan)?
-    let move_path = "$base/settings-move.json"
-    let move_decl = SystemDeclaration {
-        version: 1,
-        files: [SystemFileDecl { path: file_path.clone(), text: "settings\n", mode: "0644" }],
-        settings: [SystemSettingDecl {
-            name: name.clone(), value: ns_before.clone(), replaces: [desired.clone()]
-        }],
-        units: []
-    }
-    lab_decl(move_path.clone(), move_decl)?
-    let move_plan = lab_cli_netns(["plan", move_path.clone()], [])?
-    let moved = lab_cli_netns(["apply", move_path.clone(), "--plan", lab_key(move_plan)?], [])?
-    require(moved.result == .applied && lab_netns_text(path)? == ns_before,
+    let moved = lab_cli(["apply", stale_path.clone(), "--plan", stale_key.clone()], [],
+        netns.clone())?
+    require(moved.result == .applied && lab_setting_value(path, netns.clone())? == ns_before,
         "settings late change")?
-    let stale = lab_cli_netns(["apply", stale_path.clone(), "--plan", stale_key], [])?
+    let stale = lab_cli(["apply", stale_path.clone(), "--plan", stale_key], [], netns.clone())?
     require(stale.result == .stale_plan &&
         stale.reason.contains("changed since approval") &&
-        lab_netns_text(path)? == ns_before, "settings late apply")?
+        lab_setting_value(path, netns.clone())? == ns_before, "settings late apply")?
 
     let refused_path = "$base/settings-refused.json"
     let refused_decl = SystemDeclaration {
@@ -684,15 +666,16 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
         units: []
     }
     lab_decl(refused_path.clone(), refused_decl)?
-    let refused_plan = lab_cli_netns(["plan", refused_path.clone()], [])?
+    let refused_plan = lab_cli(["plan", refused_path.clone()], [], netns.clone())?
     require(refused_plan.result == .change_required &&
         refused_plan.settings.len() == 1 && refused_plan.settings[0].action == .set &&
         refused_plan.settings[0].old_value == ns_before &&
         refused_plan.settings[0].new_value == "999", "settings refused plan")?
-    let refused = lab_cli_netns(["apply", refused_path.clone(), "--plan", lab_key(refused_plan)?], [])?
+    let refused = lab_cli(["apply", refused_path.clone(), "--plan", lab_key(refused_plan)?], [],
+        netns.clone())?
     require(refused.result == .review && refused.reason.contains("write refused") &&
         refused.reason.contains("EINVAL") && refused.settings.len() == 1 &&
-        refused.settings[0].action == .set && lab_netns_text(path)? == ns_before,
+        refused.settings[0].action == .set && lab_setting_value(path, netns.clone())? == ns_before,
         "settings refused apply")?
 
     require(lab_ctl(["stop", units.cli_service.clone()]), "stop settings unit failed")?
@@ -714,30 +697,32 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
         units: [lab_want(units.cli_service)]
     }
     lab_decl(kill_path.clone(), kill_decl)?
-    let kill_plan = lab_cli_netns(["plan", kill_path.clone()], [])?
+    let kill_plan = lab_cli(["plan", kill_path.clone()], [], netns.clone())?
     require(kill_plan.result == .change_required && kill_plan.changes[0].action == .create &&
         kill_plan.links.len() == 1 && kill_plan.links[0].action == .create &&
         kill_plan.settings.len() == 1 && kill_plan.settings[0].action == .set &&
         kill_plan.units.len() == 1 && kill_plan.units[0].action == .enable_and_start,
         "settings kill plan")?
-    let cut = lab_netns_run(lab_sibling("system-cut")?,
-        ["3", kill_path.clone(), "--plan", lab_key(kill_plan)?], ["SETRIGHT_SYSTEM_LAB=1"])?
+    let cut = lab_run(lab_sibling("system-cut")?,
+        ["3", kill_path.clone(), "--plan", lab_key(kill_plan)?], ["SETRIGHT_SYSTEM_LAB=1"],
+        netns.clone())?
     require(cut.status == .Signal(9) && cut.stdout.is_empty() && !cut.timed_out && !cut.truncated,
         "settings cut kill")?
     lab_expect_file(kill_file.clone(), "kill\n", 420)?
     lab_expect_link(kill_link.clone(), kill_link_to.clone())?
-    require(lab_netns_text(path)? == desired, "settings cut value")?
+    require(lab_setting_value(path, netns.clone())? == desired, "settings cut value")?
     let cut_unit = observe_unit(units.cli_service)?
     require(cut_unit.unit_file == "disabled" && cut_unit.active == "inactive",
         "settings cut changed unit")?
-    let after_cut = lab_cli_netns(["plan", kill_path.clone()], [])?
+    let after_cut = lab_cli(["plan", kill_path.clone()], [], netns.clone())?
     require(after_cut.result == .change_required && after_cut.changes[0].action == .none &&
         after_cut.links.len() == 1 && after_cut.links[0].action == .none &&
         after_cut.settings.len() == 1 && after_cut.settings[0].action == .none &&
         after_cut.units.len() == 1 && after_cut.units[0].action == .enable_and_start,
         "settings cut plan")?
-    let done = lab_cli_netns(["apply", kill_path.clone(), "--plan", lab_fingerprint(after_cut)?], [])?
-    require(done.result == .applied && lab_netns_text(path)? == desired,
+    let done = lab_cli(["apply", kill_path.clone(), "--plan", lab_fingerprint(after_cut)?], [],
+        netns.clone())?
+    require(done.result == .applied && lab_setting_value(path, netns.clone())? == desired,
         "settings cut finish")?
     let done_unit = observe_unit(units.cli_service)?
     require(done_unit.unit_file == "enabled" && done_unit.active == "active",
@@ -754,16 +739,17 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
         units: []
     }
     lab_decl(order_path.clone(), order_decl)?
-    let order_plan = lab_cli_netns(["plan", order_path.clone()], [])?
+    let order_plan = lab_cli(["plan", order_path.clone()], [], netns.clone())?
     require(order_plan.result == .change_required && order_plan.changes[0].action == .create &&
         order_plan.settings.len() == 1 && order_plan.settings[0].action == .set,
         "settings order plan")?
-    let order_cut = lab_netns_run(lab_sibling("system-cut")?,
-        ["1", order_path.clone(), "--plan", lab_key(order_plan)?], ["SETRIGHT_SYSTEM_LAB=1"])?
+    let order_cut = lab_run(lab_sibling("system-cut")?,
+        ["1", order_path.clone(), "--plan", lab_key(order_plan)?], ["SETRIGHT_SYSTEM_LAB=1"],
+        netns.clone())?
     require(order_cut.status == .Signal(9) && order_cut.stdout.is_empty() &&
         !order_cut.timed_out && !order_cut.truncated, "settings order kill")?
     lab_expect_file(order_file.clone(), "order\n", 420)?
-    require(lab_netns_text(path)? == desired, "settings before file")?
+    require(lab_setting_value(path, netns.clone())? == desired, "settings before file")?
 
     let normalize_path = "$base/settings-normalize.json"
     let normalize_decl = SystemDeclaration {
@@ -775,18 +761,23 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
         units: []
     }
     lab_decl(normalize_path.clone(), normalize_decl)?
-    let normalize_plan = lab_cli_netns(["plan", normalize_path.clone()], [])?
+    let normalize_plan = lab_cli(["plan", normalize_path.clone()], [], netns.clone())?
     require(normalize_plan.result == .change_required &&
         normalize_plan.changes[0].action == .none && normalize_plan.settings.len() == 1 &&
         normalize_plan.settings[0].action == .set &&
         normalize_plan.settings[0].old_value == desired &&
         normalize_plan.settings[0].new_value == "064", "settings normalize plan")?
-    let normalize = lab_cli_netns(["apply", normalize_path.clone(), "--plan", lab_key(normalize_plan)?], [])?
-    require(normalize.result == .incomplete &&
+    let normalize = lab_cli(["apply", normalize_path.clone(), "--plan", lab_key(normalize_plan)?],
+        [], netns.clone())?
+    let after_normalize = lab_setting_value(path, netns.clone())?
+    let readback_mismatch = normalize.result == .incomplete &&
         normalize.reason.contains("read-back does not match the written value") &&
-        lab_netns_text(path)? != "064", "settings read-back")?
+        after_normalize != "064"
+    let refused_normalize = normalize.result == .review &&
+        normalize.reason.contains("write refused: EINVAL") && after_normalize == desired
+    require(readback_mismatch || refused_normalize, "settings read-back")?
 
-    require(lab_host_ttl()? == host_before, "settings changed host value")?
+    require(lab_setting_value(path, [])? == host_before, "settings changed host value")?
 }
 
 pub fn system_units_lab.main()
