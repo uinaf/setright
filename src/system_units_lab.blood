@@ -1952,6 +1952,445 @@ priv fn lab_timed_created_directory(units: LabUnits, base: str)
     lab_timed_reset(units, base, baseline)?
 }
 
+struct LabPackages {
+    service_pkg: str, service_unit: str, service_script: str,
+    dep_pkg: str, dependent_pkg: str, candidate_pkg: str,
+    base_pkg: str, removal_pkg: str, failing_pkg: str,
+    cycle_a: str, cycle_b: str,
+    config: str, dropin_dir: str, dropin_path: str
+}
+
+struct LabRepoDeb { name: str, version: str, depends: str, conflicts: str, file: str }
+
+priv fn lab_packages(token: str, base: str) -> LabPackages {
+    let prefix = "setright-lab-$token"
+    let unit = "$prefix-pkg.service"
+    LabPackages {
+        service_pkg: "$prefix-svc",
+        service_unit: unit.clone(),
+        service_script: "/usr/libexec/$prefix-svc-start",
+        dep_pkg: "$prefix-dep",
+        dependent_pkg: "$prefix-needsdep",
+        candidate_pkg: "$prefix-candidate",
+        base_pkg: "$prefix-base",
+        removal_pkg: "$prefix-removal",
+        failing_pkg: "$prefix-fail",
+        cycle_a: "$prefix-cycle-a",
+        cycle_b: "$prefix-cycle-b",
+        config: "/etc/apt/apt.conf.d/99-$prefix",
+        dropin_dir: "/etc/systemd/system/$unit.d",
+        dropin_path: "/etc/systemd/system/$unit.d/10-lab.conf"
+    }
+}
+
+priv fn lab_packages_env() -> Vec<str> {
+    ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LC_ALL=C", "LANG=C", "DEBIAN_FRONTEND=noninteractive"]
+}
+
+priv fn lab_try_run(program: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(lab_packages_env())
+    cmd.cwd = "/"
+    cmd.timeout_ns = 20_000_000_000
+    let _ = std.sys.run_bytes(cmd, 2_097_152) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn lab_packages_cleanup(pkgs: LabPackages) needs { std.sys.Fs, std.sys.Process } {
+    let _ = lab_ctl(["stop", pkgs.service_unit.clone()])
+    let _ = lab_ctl(["disable", pkgs.service_unit.clone()])
+    let _ = lab_ctl(["reset-failed", pkgs.service_unit.clone()])
+    lab_remove_tree(pkgs.dropin_dir.clone())
+    lab_remove(pkgs.config.clone())
+    lab_try_run("/usr/bin/dpkg", ["--remove", "--force-remove-reinstreq",
+        pkgs.cycle_a.clone(), pkgs.cycle_b.clone()])
+    lab_try_run("/usr/bin/dpkg", ["--purge", pkgs.cycle_a.clone(), pkgs.cycle_b.clone()])
+    let names = [pkgs.service_pkg.clone(), pkgs.dependent_pkg.clone(), pkgs.dep_pkg.clone(),
+        pkgs.candidate_pkg.clone(), pkgs.base_pkg.clone(), pkgs.removal_pkg.clone(),
+        pkgs.failing_pkg.clone()]
+    for name in names {
+        lab_try_run("/usr/bin/dpkg", ["--remove", "--force-remove-reinstreq", name.clone()])
+        lab_try_run("/usr/bin/dpkg", ["--purge", name.clone()])
+    }
+    lab_remove("/etc/systemd/system/multi-user.target.wants/${pkgs.service_unit}")
+    lab_remove("/lib/systemd/system/${pkgs.service_unit}")
+    lab_remove("/usr/lib/systemd/system/${pkgs.service_unit}")
+    lab_remove(pkgs.service_script.clone())
+    lab_remove("/run/setright-apt.log")
+    let _ = lab_ctl(["daemon-reload"])
+}
+
+priv fn lab_package_control(name: str, version: str, depends: str, conflicts: str) -> str {
+    let out = "Package: $name\nVersion: $version\nArchitecture: all\nMaintainer: Setright Lab <lab@example.invalid>\n"
+    if depends.len() > 0 { out.push("Depends: $depends\n") }
+    if conflicts.len() > 0 { out.push("Conflicts: $conflicts\n") }
+    out.push("Description: Setright lab package $name\n")
+    move out
+}
+
+priv fn lab_package_build(dir: str, out: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let res = lab_run("/usr/bin/dpkg-deb", ["--build", dir.clone(), out.clone()], [])?
+    require(res.status == .Code(0) && !res.timed_out && !res.truncated,
+        "dpkg-deb failed for $out: status=${res.status} timeout=${res.timed_out} truncated=${res.truncated}")?
+    out.clone()
+}
+
+priv fn lab_package_simple(base: str, name: str, version: str, depends: str, conflicts: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = "$base/build/$name-$version"
+    std.os.mkdir_all("$dir/DEBIAN")?
+    std.os.mkdir_all("$dir/usr/share/$name")?
+    lab_write("$dir/DEBIAN/control", lab_package_control(name.clone(), version.clone(), depends, conflicts), 420)?
+    lab_write("$dir/usr/share/$name/marker", "$name $version\n", 420)?
+    lab_package_build(dir, "$base/repo/${name}_${version}_all.deb")?
+}
+
+priv fn lab_package_failing(base: str, name: str, version: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = "$base/build/$name-$version"
+    std.os.mkdir_all("$dir/DEBIAN")?
+    std.os.mkdir_all("$dir/usr/share/$name")?
+    lab_write("$dir/DEBIAN/control", lab_package_control(name.clone(), version.clone(), "", ""), 420)?
+    lab_write("$dir/usr/share/$name/marker", "$name $version\n", 420)?
+    lab_write("$dir/DEBIAN/postinst", "#!/bin/sh\nexit 1\n", 493)?
+    lab_package_build(dir, "$base/repo/${name}_${version}_all.deb")?
+}
+
+priv fn lab_package_service(base: str, pkgs: LabPackages, version: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = "$base/build/${pkgs.service_pkg}-$version"
+    std.os.mkdir_all("$dir/DEBIAN")?
+    std.os.mkdir_all("$dir/lib/systemd/system")?
+    std.os.mkdir_all("$dir/etc/systemd/system/multi-user.target.wants")?
+    std.os.mkdir_all("$dir/usr/libexec")?
+    lab_write("$dir/DEBIAN/control",
+        lab_package_control(pkgs.service_pkg.clone(), version.clone(), "", ""), 420)?
+    lab_write("$dir${pkgs.service_script}",
+        "#!/bin/sh\necho started > $base/pkg-service-started\nexec /usr/bin/sleep 300\n", 493)?
+    let unit = "[Unit]\nDescription=Setright lab package service\n\n[Service]\nExecStart=${pkgs.service_script}\nRestart=no\n\n[Install]\nWantedBy=multi-user.target\n"
+    lab_write("$dir/lib/systemd/system/${pkgs.service_unit}", unit, 420)?
+    std.sys.Fs.symlink("/lib/systemd/system/${pkgs.service_unit}",
+        "$dir/etc/systemd/system/multi-user.target.wants/${pkgs.service_unit}")?
+    let postinst = "#!/bin/sh\n/usr/bin/deb-systemd-invoke start ${pkgs.service_unit} >/dev/null 2>&1 || true\n/usr/bin/systemctl start ${pkgs.service_unit} >/dev/null 2>&1 || true\nexit 0\n"
+    lab_write("$dir/DEBIAN/postinst", postinst, 493)?
+    lab_package_build(dir, "$base/repo/${pkgs.service_pkg}_${version}_all.deb")?
+}
+
+priv fn lab_repo_deb(name: str, version: str, depends: str, conflicts: str) -> LabRepoDeb {
+    LabRepoDeb { name: name.clone(), version: version.clone(), depends: depends.clone(),
+        conflicts: conflicts.clone(), file: "${name}_${version}_all.deb" }
+}
+
+priv fn lab_repo_write(base: str, debs: Vec<LabRepoDeb>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    for deb in debs {
+        let bytes = std.sys.Fs.read_regular_bounded("$base/repo/${deb.file}", 1_048_576)?
+        text.push("Package: ${deb.name}\nVersion: ${deb.version}\nArchitecture: all\nMaintainer: Setright Lab <lab@example.invalid>\n")
+        if deb.depends.len() > 0 { text.push("Depends: ${deb.depends}\n") }
+        if deb.conflicts.len() > 0 { text.push("Conflicts: ${deb.conflicts}\n") }
+        text.push("Filename: ./${deb.file}\nSize: ${bytes.len()}\nSHA256: ${digest(bytes.view_of())}\nDescription: Setright lab package ${deb.name}\n\n")
+    }
+    lab_write("$base/repo/Packages", text, 420)?
+}
+
+priv fn lab_packages_repo_write(base: str, pkgs: LabPackages, candidate_version: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let debs = [
+        lab_repo_deb(pkgs.service_pkg.clone(), "1.0", "", ""),
+        lab_repo_deb(pkgs.dep_pkg.clone(), "1.0", "", ""),
+        lab_repo_deb(pkgs.dependent_pkg.clone(), "1.0", "${pkgs.dep_pkg} (= 1.0)", ""),
+        lab_repo_deb(pkgs.candidate_pkg.clone(), candidate_version.clone(), "", ""),
+        lab_repo_deb(pkgs.base_pkg.clone(), "1.0", "", ""),
+        lab_repo_deb(pkgs.removal_pkg.clone(), "1.0", "", pkgs.base_pkg.clone()),
+        lab_repo_deb(pkgs.failing_pkg.clone(), "1.0", "", ""),
+        lab_repo_deb(pkgs.cycle_a.clone(), "1.0", "${pkgs.cycle_b} (= 1.0)", ""),
+        lab_repo_deb(pkgs.cycle_b.clone(), "1.0", "${pkgs.cycle_a} (= 1.0)", "")
+    ].to_vec()
+    lab_repo_write(base, debs)?
+}
+
+priv fn lab_packages_update() needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let res = lab_run("/usr/bin/apt-get", ["update"], lab_packages_env())?
+    require(res.status == .Code(0) && !res.timed_out && !res.truncated,
+        "lab apt-get update failed: status=${res.status} timeout=${res.timed_out} truncated=${res.truncated}")?
+}
+
+priv fn lab_package_version(name: str) -> str needs { std.sys.Process } {
+    let res = lab_run("/usr/bin/dpkg-query", ["-W", r#"--showformat=${Version}"#, name.clone()], []) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    if res.status != .Code(0) || res.timed_out || res.truncated { return "" }
+    let text: Option<str> = try std.text.from_utf8(res.stdout)
+    text ?? ""
+}
+
+priv fn lab_packages_setup(pkgs: LabPackages, base: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    std.os.mkdir_all("$base/repo")?
+    std.os.mkdir_all("$base/apt-empty")?
+    std.os.mkdir_all("$base/apt-lists/partial")?
+    std.os.mkdir_all("$base/apt-cache/archives/partial")?
+    std.os.mkdir_all(pkgs.dropin_dir.clone())?
+    let config = "Dir::Etc::sourcelist \"$base/sources.list\";\nDir::Etc::sourceparts \"$base/apt-empty\";\nDir::State::lists \"$base/apt-lists\";\nDir::Cache \"$base/apt-cache\";\nAPT::Sandbox::User \"root\";\n"
+    lab_write(pkgs.config.clone(), config, 420)?
+    lab_write("$base/sources.list", "deb [trusted=yes] file:$base/repo ./\n", 420)?
+    let _ = lab_package_service(base.clone(), pkgs.clone(), "1.0")?
+    let _ = lab_package_simple(base.clone(), pkgs.dep_pkg.clone(), "1.0", "", "")?
+    let _ = lab_package_simple(base.clone(), pkgs.dependent_pkg.clone(), "1.0",
+        "${pkgs.dep_pkg} (= 1.0)", "")?
+    let _ = lab_package_simple(base.clone(), pkgs.candidate_pkg.clone(), "1.0", "", "")?
+    let _ = lab_package_simple(base.clone(), pkgs.base_pkg.clone(), "1.0", "", "")?
+    let _ = lab_package_simple(base.clone(), pkgs.removal_pkg.clone(), "1.0", "",
+        pkgs.base_pkg.clone())?
+    let _ = lab_package_failing(base.clone(), pkgs.failing_pkg.clone(), "1.0")?
+    let _ = lab_package_simple(base.clone(), pkgs.cycle_a.clone(), "1.0",
+        "${pkgs.cycle_b} (= 1.0)", "")?
+    let _ = lab_package_simple(base.clone(), pkgs.cycle_b.clone(), "1.0",
+        "${pkgs.cycle_a} (= 1.0)", "")?
+    lab_packages_repo_write(base, pkgs, "1.0")?
+    lab_packages_update()?
+}
+
+priv fn lab_packages_exercise(pkgs: LabPackages, base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    lab_packages_setup(pkgs.clone(), base.clone())?
+    let marker = "$base/pkg-service-started"
+
+    // Postinst starts nothing, even when it calls both deb-systemd-invoke and systemctl start.
+    let svc_path = "$base/pkg-service.json"
+    lab_decl(svc_path.clone(), SystemDeclaration { version: 2, steps: [
+        .packages { names: [pkgs.service_pkg.clone()] }
+    ]})?
+    let svc_plan = lab_cli(["plan", svc_path.clone()], [])?
+    require(svc_plan.result == .change_required && svc_plan.changes.len() == 1 &&
+        svc_plan.changes[0].kind == "packages" && svc_plan.changes[0].action == .install &&
+        svc_plan.changes[0].packages.len() == 1 &&
+        svc_plan.changes[0].packages[0].name == pkgs.service_pkg &&
+        svc_plan.changes[0].packages[0].version == "1.0" &&
+        svc_plan.changes[0].packages[0].origin == "localhost",
+        "package service plan: got ${lab_unit_reply_text(svc_plan)}")?
+    let svc_preview = lab_cli_text(["preview", svc_path.clone()], [])?
+    require(svc_preview.contains("packages: install\n") &&
+        svc_preview.contains("  ${pkgs.service_pkg} 1.0 all localhost\n"),
+        "package service preview: got '$svc_preview'")?
+    let svc_applied = lab_cli(["apply", svc_path.clone(), "--plan", lab_key(svc_plan)?], [])?
+    require(svc_applied.result == .applied && svc_applied.changes[0].action == .install,
+        "package service apply: expected applied, got ${lab_unit_reply_text(svc_applied)}")?
+    require(lab_absent(marker.clone()), "package service postinst started the service: $marker exists")?
+    require(!lab_ctl(["is-active", pkgs.service_unit.clone()]),
+        "package service is active after install")?
+    let installed_state = observe_unit(pkgs.service_unit.clone())?
+    require(installed_state.active != "active" && installed_state.active != "activating" &&
+        installed_state.active != "reloading" && installed_state.active != "deactivating",
+        "package service active state after install is '${installed_state.active}'")?
+    lab_try_run("/usr/bin/dpkg", ["--purge", pkgs.service_pkg.clone()])
+    require(lab_ctl(["daemon-reload"]), "package service purge reload failed")?
+    require(lab_absent(marker.clone()), "package service marker exists after purge")?
+
+    // Our drop-in and unit step start the service the package brought.
+    let dropin_text = "[Service]\nEnvironment=SETRIGHT_LAB_PKG=1\n"
+    let combined_path = "$base/pkg-combined.json"
+    lab_decl(combined_path.clone(), SystemDeclaration { version: 2, steps: [
+        .packages { names: [pkgs.service_pkg.clone()] },
+        system_lab_file(pkgs.dropin_path.clone(), dropin_text.clone(), "0644"),
+        .unit { name: pkgs.service_unit.clone(), enabled: .Some(true), active: .Some(true) }
+    ]})?
+    let combined_plan = lab_cli(["plan", combined_path.clone()], [])?
+    require(combined_plan.result == .change_required && combined_plan.changes.len() == 3 &&
+        combined_plan.changes[0].action == .install && combined_plan.changes[1].action == .create &&
+        combined_plan.changes[2].action == .enable_and_start &&
+        combined_plan.changes[2].reload == .Some(true) &&
+        combined_plan.changes[2].provided == "packages",
+        "package combined plan: got ${lab_unit_reply_text(combined_plan)}")?
+    let combined_preview = lab_cli_text(["preview", combined_path.clone()], [])?
+    require(combined_preview.contains("packages: install\n") &&
+        combined_preview.contains("  ${pkgs.service_pkg} 1.0 all localhost\n") &&
+        combined_preview.contains("${pkgs.dropin_path}: create\n") &&
+        combined_preview.contains("${pkgs.service_unit}: reload, enable_and_start (provided by earlier packages step)\n"),
+        "package combined preview: got '$combined_preview'")?
+    let combined_applied = lab_cli(["apply", combined_path.clone(),
+        "--plan", lab_key(combined_plan)?], [])?
+    require(combined_applied.result == .applied && combined_applied.changes.len() == 3 &&
+        combined_applied.changes[2].action == .enable_and_start,
+        "package combined apply: expected applied, got ${lab_unit_reply_text(combined_applied)}")?
+    lab_expect_file(pkgs.dropin_path.clone(), dropin_text.clone(), 420)?
+    require(!lab_absent(marker.clone()), "package service did not start after unit step")?
+    let started_state = observe_unit(pkgs.service_unit.clone())?
+    require(started_state.load == "loaded" && started_state.unit_file == "enabled" &&
+        started_state.active == "active" && unit_invocation_valid(started_state.invocation),
+        "package service state after unit step: load '${started_state.load}' file '${started_state.unit_file}' active '${started_state.active}'")?
+    let combined_repeat = lab_cli(["plan", combined_path.clone()], [])?
+    require(combined_repeat.result == .current && combined_repeat.changes.len() == 3 &&
+        combined_repeat.changes[0].action == .none && combined_repeat.changes[1].action == .none &&
+        combined_repeat.changes[2].action == .none,
+        "package combined repeat plan: got ${lab_unit_reply_text(combined_repeat)}")?
+    let combined_again = lab_cli(["apply", combined_path.clone(),
+        "--plan", lab_fingerprint(combined_repeat)?], [])?
+    require(combined_again.result == .current, "package combined repeat apply: expected current")?
+
+    // idle reviews while the service runs, then is idle after it stops.
+    let idle_target = "$base/pkg-idle-target"
+    let idle_path = "$base/pkg-idle.json"
+    lab_decl(idle_path.clone(), SystemDeclaration { version: 2, steps: [
+        system_lab_file(idle_target.clone(), "one\n", "0644"),
+        .unit { name: pkgs.service_unit.clone(), idle: .Some(true) }
+    ]})?
+    let idle_running = lab_cli(["plan", idle_path.clone()], [])?
+    require(idle_running.result == .review && idle_running.changes.len() == 2 &&
+        idle_running.changes[0].action == .create &&
+        idle_running.changes[1].action == .review &&
+        idle_running.changes[1].reason == "unit is running before a change",
+        "idle running plan: expected review, got ${lab_unit_reply_text(idle_running)}")?
+    let idle_preview = lab_cli_text(["preview", idle_path.clone()], [])?
+    require(idle_preview.contains("${pkgs.service_unit}: review: unit is running before a change\n"),
+        "idle running preview: got '$idle_preview'")?
+    require(lab_absent(idle_target.clone()), "idle running plan changed target")?
+    require(lab_ctl(["stop", pkgs.service_unit.clone()]), "package service stop failed")?
+    let idle_stopped = lab_cli(["plan", idle_path.clone()], [])?
+    require(idle_stopped.result == .change_required && idle_stopped.changes.len() == 2 &&
+        idle_stopped.changes[0].action == .create && idle_stopped.changes[1].action == .none,
+        "idle stopped plan: got ${lab_unit_reply_text(idle_stopped)}")?
+    let idle_applied = lab_cli(["apply", idle_path.clone(),
+        "--plan", lab_key(idle_stopped)?], [])?
+    require(idle_applied.result == .applied, "idle stopped apply: expected applied")?
+    lab_expect_file(idle_target.clone(), "one\n", 420)?
+    let idle_after = lab_cli(["plan", idle_path.clone()], [])?
+    require(idle_after.result == .current, "idle after plan: expected current")?
+
+    // A dependency is listed in the preview.
+    let dep_path = "$base/pkg-dep.json"
+    lab_decl(dep_path.clone(), SystemDeclaration { version: 2, steps: [
+        .packages { names: [pkgs.dependent_pkg.clone()] }
+    ]})?
+    let dep_plan = lab_cli(["plan", dep_path.clone()], [])?
+    require(dep_plan.result == .change_required && dep_plan.changes[0].action == .install &&
+        dep_plan.changes[0].packages.len() == 2,
+        "package dependency plan: got ${lab_unit_reply_text(dep_plan)}")?
+    let dep_preview = lab_cli_text(["preview", dep_path.clone()], [])?
+    require(dep_preview.contains("  ${pkgs.dep_pkg} 1.0 all localhost\n") &&
+        dep_preview.contains("  ${pkgs.dependent_pkg} 1.0 all localhost\n"),
+        "package dependency preview: got '$dep_preview'")?
+    let dep_applied = lab_cli(["apply", dep_path.clone(), "--plan", lab_key(dep_plan)?], [])?
+    require(dep_applied.result == .applied, "package dependency apply: expected applied")?
+    let dep_repeat = lab_cli(["plan", dep_path.clone()], [])?
+    require(dep_repeat.result == .current && dep_repeat.changes[0].action == .none,
+        "package dependency repeat: expected current")?
+
+    // Mutually dependent packages produce a ShortBreaks list in raw simulation.
+    let cycle_path = "$base/pkg-cycle.json"
+    lab_decl(cycle_path.clone(), SystemDeclaration { version: 2, steps: [
+        .packages { names: [pkgs.cycle_a.clone()] }
+    ]})?
+    let raw = lab_run("/usr/bin/apt-get", ["-o", "Debug::pkgAcquire::Auth=1",
+        "--no-install-recommends", "--simulate", "install", pkgs.cycle_a.clone()], lab_packages_env())?
+    require(raw.status == .Code(0) && !raw.timed_out && !raw.truncated,
+        "package cycle raw simulation failed")?
+    let raw_text = std.text.from_utf8(raw.stdout)?
+    require(raw_text.contains("localhost [all]) []\n"),
+        "package cycle raw simulation has no ShortBreaks list")?
+    let cycle_plan = lab_cli(["plan", cycle_path.clone()], [])?
+    require(cycle_plan.result == .change_required && cycle_plan.changes[0].action == .install &&
+        cycle_plan.changes[0].packages.len() == 2,
+        "package cycle plan: got ${lab_unit_reply_text(cycle_plan)}")?
+    let cycle_applied = lab_cli(["apply", cycle_path.clone(), "--plan", lab_key(cycle_plan)?], [])?
+    require(cycle_applied.result == .applied, "package cycle apply: expected applied")?
+    let cycle_repeat = lab_cli(["plan", cycle_path.clone()], [])?
+    require(cycle_repeat.result == .current && cycle_repeat.changes[0].action == .none,
+        "package cycle repeat: expected current")?
+
+    // Candidate changed between plan and apply.
+    let cand_path = "$base/pkg-candidate.json"
+    lab_decl(cand_path.clone(), SystemDeclaration { version: 2, steps: [
+        .packages { names: [pkgs.candidate_pkg.clone()] }
+    ]})?
+    let cand_plan = lab_cli(["plan", cand_path.clone()], [])?
+    require(cand_plan.result == .change_required && cand_plan.changes[0].action == .install &&
+        cand_plan.changes[0].packages[0].version == "1.0",
+        "candidate plan: expected 1.0 install, got ${lab_unit_reply_text(cand_plan)}")?
+    let cand_key = lab_key(cand_plan)?
+    let _ = lab_package_simple(base.clone(), pkgs.candidate_pkg.clone(), "2.0", "", "")?
+    lab_packages_repo_write(base.clone(), pkgs.clone(), "2.0")?
+    lab_packages_update()?
+    let cand_stale = lab_cli(["apply", cand_path.clone(), "--plan", cand_key], [])?
+    require(cand_stale.result == .stale_plan,
+        "candidate changed apply: expected stale_plan, got ${lab_result_name(cand_stale.result)} reason '${cand_stale.reason}'")?
+    require(lab_package_version(pkgs.candidate_pkg.clone()) == "",
+        "candidate changed apply installed the package")?
+    let cand_plan2 = lab_cli(["plan", cand_path.clone()], [])?
+    require(cand_plan2.result == .change_required &&
+        cand_plan2.changes[0].packages[0].version == "2.0",
+        "candidate replan: expected 2.0 install")?
+    let cand_applied = lab_cli(["apply", cand_path.clone(), "--plan", lab_key(cand_plan2)?], [])?
+    require(cand_applied.result == .applied, "candidate apply: expected applied")?
+    require(lab_package_version(pkgs.candidate_pkg.clone()) == "2.0",
+        "candidate installed version: expected 2.0, got '${lab_package_version(pkgs.candidate_pkg.clone())}'")?
+
+    // An install that needs a removal stops for review.
+    let base_path = "$base/pkg-base.json"
+    lab_decl(base_path.clone(), SystemDeclaration { version: 2, steps: [
+        .packages { names: [pkgs.base_pkg.clone()] }
+    ]})?
+    let base_plan = lab_cli(["plan", base_path.clone()], [])?
+    let base_applied = lab_cli(["apply", base_path.clone(), "--plan", lab_key(base_plan)?], [])?
+    require(base_applied.result == .applied, "conflict base apply: expected applied")?
+    let rem_path = "$base/pkg-removal.json"
+    lab_decl(rem_path.clone(), SystemDeclaration { version: 2, steps: [
+        .packages { names: [pkgs.removal_pkg.clone()] }
+    ]})?
+    let rem_plan = lab_cli(["plan", rem_path.clone()], [])?
+    require(rem_plan.result == .review && rem_plan.changes.len() == 1 &&
+        rem_plan.changes[0].action == .review &&
+        rem_plan.changes[0].reason.contains("upgrade, downgrade or remove"),
+        "removal plan: expected review, got ${lab_unit_reply_text(rem_plan)}")?
+    require(lab_package_version(pkgs.base_pkg.clone()) == "1.0" &&
+        lab_package_version(pkgs.removal_pkg.clone()) == "",
+        "removal plan changed packages")?
+
+    // A failing postinst ends incomplete; the next plan names dpkg --configure -a.
+    let fail_path = "$base/pkg-fail.json"
+    lab_decl(fail_path.clone(), SystemDeclaration { version: 2, steps: [
+        .packages { names: [pkgs.failing_pkg.clone()] }
+    ]})?
+    let fail_plan = lab_cli(["plan", fail_path.clone()], [])?
+    require(fail_plan.result == .change_required && fail_plan.changes[0].action == .install,
+        "failing postinst plan: expected install")?
+    let fail_applied = lab_cli(["apply", fail_path.clone(), "--plan", lab_key(fail_plan)?], [])?
+    require(fail_applied.result == .incomplete &&
+        fail_applied.reason.contains("apt-get install failed"),
+        "failing postinst apply: expected incomplete, got ${lab_result_name(fail_applied.result)} reason '${fail_applied.reason}'")?
+    let fail_after = lab_cli(["plan", fail_path.clone()], [])?
+    require(fail_after.result == .review && fail_after.reason.contains("dpkg --configure -a"),
+        "failing postinst next plan: expected review naming dpkg --configure -a, got ${lab_result_name(fail_after.result)} reason '${fail_after.reason}'")?
+    lab_try_run("/usr/bin/dpkg", ["--remove", "--force-remove-reinstreq", pkgs.failing_pkg.clone()])
+    lab_try_run("/usr/bin/dpkg", ["--purge", pkgs.failing_pkg.clone()])
+    lab_packages_cleanup(pkgs)
+    require(lab_absent(pkgs.config.clone()), "package lab apt config remains")?
+    require(lab_absent(pkgs.dropin_dir.clone()), "package lab drop-in dir remains")?
+    require(lab_absent(pkgs.dropin_path.clone()), "package lab drop-in remains")?
+    require(lab_absent("/run/setright-apt.log"), "package lab apt log remains")?
+    require(lab_absent("/etc/systemd/system/multi-user.target.wants/${pkgs.service_unit}"),
+        "package lab wants link remains")?
+    require(lab_absent("/lib/systemd/system/${pkgs.service_unit}") &&
+        lab_absent("/usr/lib/systemd/system/${pkgs.service_unit}"), "package lab unit file remains")?
+    require(lab_absent(pkgs.service_script.clone()), "package lab service script remains")?
+    for name in [pkgs.service_pkg.clone(), pkgs.dep_pkg.clone(), pkgs.dependent_pkg.clone(),
+        pkgs.candidate_pkg.clone(), pkgs.base_pkg.clone(), pkgs.removal_pkg.clone(),
+        pkgs.failing_pkg.clone(), pkgs.cycle_a.clone(), pkgs.cycle_b.clone()] {
+        require(lab_package_version(name.clone()) == "", "package lab package remains: $name")?
+    }
+    let updates: Vec<std.sys.DirEntry> = std.os.list_dir("/var/lib/dpkg/updates") catch {
+        std.os.Errno { .. } => []
+    }
+    require(updates.is_empty(), "package lab left dpkg updates entries")?
+}
+
 pub fn system_units_lab.main()
     fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected, std.os.Errno } {
     provide { std.sys.Host, std.os.Libc } {
@@ -1982,10 +2421,12 @@ pub fn system_units_lab.main()
             slow: "setright-lab-$token-slow.service"
         }
         let base = "/root/setright-system-lab-cli-$token"
+        let packages = lab_packages(token.clone(), base.clone())
         require(lab_absent(base.clone()), "cli lab base exists")?
         std.sys.Fs.create_dir_mode(base.clone(), 448)?
         defer std.sys.Fs.remove_tree(base)?
         defer lab_cleanup(units)?
+        defer lab_packages_cleanup(packages.clone())
         lab_setup(units)?
         lab_exercise(units, base.clone()) catch {
             Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
@@ -2008,6 +2449,10 @@ pub fn system_units_lab.main()
             _ => ?
         }
         lab_settings_exercise(units, base.clone()) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+            _ => ?
+        }
+        lab_packages_exercise(packages, base.clone()) catch {
             Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
             _ => ?
         }
@@ -2035,6 +2480,6 @@ pub fn system_units_lab.main()
                 fail Rejected { reason: "timed undo created directory lab failed with an unexpected error" }
             }
         }
-        std.sys.Stdio.write_out("system units lab: disabled+stopped, enabled+stopped, disabled+running, current, stale plan, masked, missing, failed, static, CLI file+link+unit order, owned reloads, restarts, network-namespace settings and timed undo lock-out/recovery verified\n")?
+        std.sys.Stdio.write_out("system units lab: disabled+stopped, enabled+stopped, disabled+running, current, stale plan, masked, missing, failed, static, CLI file+link+unit order, owned reloads, restarts, network-namespace settings, local-repo packages, idle services and timed undo lock-out/recovery verified\n")?
     }
 }

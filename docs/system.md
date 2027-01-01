@@ -1,9 +1,9 @@
 # Guarded system steps
 
 The `system` binary previews, plans and applies guarded changes to root-owned
-files, system directories, live kernel settings and systemd units. A trusted
-operator installs it and runs it as root on Linux; there is no daemon. The
-declaration is one JSON document:
+files, system directories, live kernel settings, Debian or Ubuntu packages and
+systemd units. A trusted operator installs it and runs it as root on Linux;
+there is no daemon. The declaration is one JSON document:
 
 ```json
 {"version":2,"steps":[
@@ -13,6 +13,8 @@ declaration is one JSON document:
  {"kind":"absent","path":"/etc/example.old","replaces":["<sha256>"]},
  {"kind":"link","path":"/etc/a","to":"/usr/share/a","replaces":["/usr/share/b"]},
  {"kind":"setting","name":"net.ipv4.tcp_congestion_control","value":"bbr","replaces":["cubic"]},
+ {"kind":"packages","names":["restic","sqlite3"]},
+ {"kind":"unit","name":"example.service","idle":true},
  {"kind":"unit","name":"example.timer","enabled":true,"active":true}]}
 ```
 
@@ -71,7 +73,17 @@ and activity. Give both `true` or neither. Unknown fields, false or non-boolean
 `invalid_input`. `restart_on` is an optional list of unique canonical paths
 naming targets of earlier `file` or `line` steps; it is invalid on a load-only
 unit, on a timer (timers have no main process), and when a target is not an
-earlier file or line step.
+earlier file or line step. `idle` may be `true` only on a load-only `.service`
+unit; it is invalid with `enabled` or `active`, on a timer, and when `false`.
+
+A `packages` step installs named Debian or Ubuntu packages. A declaration may
+have at most one `packages` step. `names` has 1-64 unique Debian package names
+of 1-64 lowercase letters, digits, `+`, `-` or `.`, starting with a letter or
+digit. Versions, architectures and options are invalid. A package name means
+the package for the machine's own architecture or `all`; rows for other
+architectures do not satisfy it. Every named package must end up installed;
+any installed version is accepted, and this kind never upgrades, downgrades or
+removes a package.
 
 ## Commands
 
@@ -103,7 +115,12 @@ escaping. A setting step shows target and action, such as
 example `apt-daily.timer: enable_and_start`, with a plain-English reason for
 review. When a unit reloads first, preview puts `reload, ` before its action,
 for example `example.timer: reload, enable_and_start`; a reload alone shows
-`reload`.
+`reload`. A missing unit allowed by an earlier `packages` step adds
+` (provided by earlier packages step)` after the action. A `packages` step
+shows `packages: install` (or `none`) followed by one line per package with
+its name, version, architecture and origin when apt gives one, for example
+`  restic 0.14.0-1+b5 amd64 Debian:12.15/oldstable`; a review shows only the
+reason.
 
 `plan` prints one JSON line with every change in step order and a fingerprint:
 
@@ -113,15 +130,21 @@ for example `example.timer: reload, enable_and_start`; a reload alone shows
 
 Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
 `incomplete` and `invalid_input`. `changes` has one record per declared step in
-order, with `kind` (`directory`, `file`, `line`, `absent`, `link`, `setting` or
-`unit`), `target` and `action`. File actions are `none`, `create`, `replace`,
-`correct` or `review`; directory actions are `none`, `create`, `correct` or
-`review`; line actions are `none`, `replace` or `review`; absent actions are
-`none`, `remove` or `review`; link actions are `none`, `create`, `replace` or
-`review`; setting actions are `none`, `set` or `review`; unit actions are
-`none`, `reload`, `enable`, `start`, `restart`, `enable_and_start`,
-`enable_and_restart` or `review`. Unit records also include `"reload":true`
-when the step reloads before its action; it is omitted otherwise. File and line
+order, with `kind` (`directory`, `file`, `line`, `absent`, `link`, `setting`,
+`packages` or `unit`), `target` and `action`. File actions are `none`, `create`,
+`replace`, `correct` or `review`; directory actions are `none`, `create`,
+`correct` or `review`; line actions are `none`, `replace` or `review`; absent
+actions are `none`, `remove` or `review`; link actions are `none`, `create`,
+`replace` or `review`; setting actions are `none`, `set` or `review`;
+`packages` actions are `none`, `install` or `review`; unit actions are `none`,
+`reload`, `enable`, `start`, `restart`, `enable_and_start`,
+`enable_and_restart` or `review`. A `packages` record has target `packages`
+and a `packages` array of `name`, `version`, `architecture` and, when apt
+reports one, `origin`; it lists the installed packages for `none` and the
+complete simulated install set, dependencies included, for `install`. Unit
+records also include `"reload":true` when the step reloads before its action
+and `"provided":"packages"` when a missing unit relies on an earlier `packages`
+step; they are omitted otherwise. File and line
 records include `old_mode`, `new_mode`, `old_owner`, `new_owner`,
 `removed_lines`, `added_lines`, `removed_no_newline`, `added_no_newline`,
 `pending_path` and `pending_removal`. File and line changes always include
@@ -255,13 +278,43 @@ plain-English reason.
 A unit owns its reload only when the same declaration has an earlier step
 targeting `/etc/systemd/system/NAME` or `/etc/systemd/system/NAME.d/*.conf`.
 Only then may a needed reload be planned instead of reviewed; removing such a
-drop-in with `absent` also plans a reload. A missing unit is planned only when
-an earlier step provides `/etc/systemd/system/NAME` itself; a drop-in alone, or
-an `absent` step for that file, stays `review`. The plan is made from one observation, before the
-earlier file exists: when an earlier step will create or change the unit's
-file, the plan says `reload` before the enable, start or restart that will
-follow. Reloading a changed unit file only reloads its definition: a running
-service keeps its old definition until the file is also listed in `restart_on`.
+drop-in with `absent` also plans a reload. A missing unit is planned when
+an earlier step provides `/etc/systemd/system/NAME` itself or an earlier
+`packages` step will install something; a drop-in alone, or an `absent` step
+for that file, stays `review`. The preview says when a packages step provides
+the unit. The plan is made from one observation, before the earlier file or
+package exists: when an earlier step will create or change the unit's file,
+or a packages step will install, the plan says `reload` before the enable,
+start or restart that will follow. Reloading a changed unit file only reloads
+its definition: a running service keeps its old definition until the file is
+also listed in `restart_on`.
+
+An `idle` unit is a load-only service guard. It stops for `review` while the
+unit is running (`active`, `activating`, `reloading` or `deactivating`) and an
+earlier step plans a change or a reload is needed; other running states also
+stop for review as not idle. `inactive` or `failed` is idle. The plan is made
+under the writer lock right before the first change, so the remaining window
+is the run itself: a service that starts after that observation is not
+caught. When idle, the step still reloads a unit that needs it; a running
+unit with no earlier change and no reload needed is `none`.
+
+For `packages`, Setright reads the dpkg state of every name and checks the
+status of all packages plus leftover entries in `/var/lib/dpkg/updates` for
+unfinished dpkg work. When a name is missing, it runs apt's own simulation of
+installing only the missing names, without recommended packages. It reads the
+complete simulated set with name, version, architecture and origin when apt
+reports one. All names installed is `none`. Otherwise it plans `install`, and
+the preview lists every package with its version, dependencies included. It
+stops for `review` when the simulation would upgrade, downgrade or remove
+anything, including an upgrade a dependency needs, when it includes a package
+for another architecture, when a name has no candidate, when a package is not
+authenticated, when a name is held or only partly installed, or when dpkg has
+unfinished work; unfinished dpkg names `dpkg --configure -a`. Installed names are not simulated, so an installed
+version with a newer candidate is left alone. The fingerprint covers the
+whole simulated set. Just before installing, Setright simulates the missing
+names again; any difference stops the run. Setright never runs `apt-get
+update`: the apt lists are part of the observed state, so refresh them before
+planning. A busy dpkg lock before any change is `review`.
 `daemon-reload` affects the whole manager, so Setright runs it once for each
 unit step that needs it.
 
@@ -369,8 +422,15 @@ its file or a drop-in; in the load state becoming `loaded`, the fragment becomin
 `/etc/systemd/system/NAME` and an empty unit-file state becoming disabled or
 static, when this run changed that file itself; in drop-in paths
 that this run's earlier steps changed, and nothing else; and in the presence
-and change time of watched files this run changed. Anything else, including a
-new invocation ID, stops as before. Steps are applied in declaration order. A
+and change time of watched files this run changed. When a unit was `not-found`
+at plan time and an earlier `packages` step installs, it may also become
+`loaded` with a fragment in `/usr/lib/systemd/system/NAME` or
+`/lib/systemd/system/NAME` and an empty unit-file state becoming `enabled` or
+`disabled`; it must still be inactive. A unit that was already loaded gets no
+new allowance. This works with a drop-in for that unit from an earlier `file`
+step. If the unit is still missing after the package install and reload, apply
+ends `incomplete`. Anything else, including a new invocation ID, stops as
+before. Steps are applied in declaration order. A
 setting write happens once in a single write call and is read back and
 compared; Setright never retries, rolls back or runs `sysctl` or `modprobe`. A
 setting that cannot be opened for writing returns `review` with the kernel
@@ -390,6 +450,28 @@ system returns `current`, writes nothing and runs no `systemctl` command other
 than `show`. Before any change it reports `review` or `stale_plan`; once any
 step has changed, any later stop reports `incomplete`.
 Plan again to see only the remaining work.
+
+A `packages` install runs `apt-get` noninteractively with `--no-install-recommends`,
+`--no-remove`, existing config files kept (`Dpkg::Options::=--force-confold`),
+unauthenticated packages refused (`APT::Get::AllowUnauthenticated=false`), and
+downgrades refused by apt (Setright never passes `--allow-downgrades`). It
+installs the exact approved `name:architecture=version` set, including
+dependencies. It runs apt with `SYSTEMD_OFFLINE=1`, which makes systemd ignore
+service start requests, and `NEEDRESTART_SUSPEND=1`, which stops apt's
+needrestart hook from restarting services; starting a service is a `unit`
+step's job. apt's output goes to a root-owned log file rather than a bounded
+capture, so output cannot block or kill apt; Setright reads only a bounded
+tail for the failure reason. The install wait is 900 seconds so a slow
+download or unpack is not killed; if it expires, Setright kills apt. apt runs
+dpkg in its own process group, so dpkg may keep configuring after apt is
+killed. After apt exits successfully, Setright marks the approved packages that were
+not declared with `apt-mark auto`, so `apt autoremove` can remove dependencies
+later; if that fails, it returns `incomplete`. It then reads dpkg again and
+requires every approved package to be `install ok installed` with the approved
+version and architecture and no unfinished work; otherwise it returns
+`incomplete`. A timed-out or failed install returns `incomplete` with a short
+reason, including the first `E: ` line from the apt output tail when present,
+bounded to 160 bytes. Setright does not repair dpkg.
 
 ## Timed undo
 
@@ -428,6 +510,7 @@ the directory and file private. Undo reuses the ordinary kinds and plan checks:
 | `link`: replace | `link` to the old destination |
 | `setting`: set | `setting` with the old value |
 | `unit`: reload or restart, already enabled and active | unit name to restart |
+| `packages`: install | not undoable: `review` before any change |
 | anything else: removed file or directory, created link, newly enabled or started unit, old file not root-owned or not UTF-8, or old mode refused by `file` or `directory` | not undoable: `review` before any change |
 
 Undo steps are in reverse order, so files created by the run are removed before
@@ -494,7 +577,16 @@ root on the runner's `/etc` and without writing settings.
 
 The hosted unit lab in [units.yml](../.github/workflows/units.yml) runs the real
 `system` binary against disposable `setright-lab-*` systemd units, a file and a
-link in a root-owned disposable directory: fresh apply of a file, link and unit
+link in a root-owned disposable directory. It also builds small packages with
+`dpkg-deb` and serves them from a local directory repository that is removed
+afterwards, without a public mirror: a package whose service postinst calls
+both `deb-systemd-invoke start` and `systemctl start` starts nothing, then an
+earlier drop-in and unit step start it; a dependency is listed in the preview;
+a candidate changed between plan and apply stops as `stale_plan`; an install
+that would need a removal stops for `review`; a failing postinst ends
+`incomplete` and the next plan names `dpkg --configure -a`; a repeat is
+`current`; and an `idle` service reviews while running and is idle after it
+stops. The existing cases are: fresh apply of a file, link and unit
 in one plan, repeat current without changing an invocation ID or link identity,
 new service and timer in one plan, repeat current with the same invocation ID,
 changed unit file, a line edit restarting a watched service, a removed drop-in
