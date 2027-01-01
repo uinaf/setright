@@ -60,7 +60,8 @@ fn system_undo_record_ok(record: SystemUndoRecord) fails { Rejected } {
     let targets: Vec<str> = []
     for step in record.declaration.steps {
         let kind = system_step_kind(step)
-        require(kind != "unit" && kind != "packages", "undo record declaration contains a unit or packages step")?
+        require(kind != "check" && kind != "unit" && kind != "packages",
+            "undo record declaration contains a check, unit or packages step")?
         targets.push(system_step_target(step))
     }
     if !record.declaration.steps.is_empty() {
@@ -145,7 +146,8 @@ fn system_undo_build_step(step: SystemStep, change: SystemChange, observed: Syst
                 "$name: unit was not already enabled and active")?
             return .Unit { name: name.clone() }
         },
-        .packages { .. } => fail Rejected { reason: "packages: install cannot be undone" }
+        .packages { .. } => fail Rejected { reason: "packages: install cannot be undone" },
+        .check { .. } => .Skip
     }
 }
 
@@ -988,6 +990,58 @@ test "confirm checks waiting key and current plan then deletes record before tim
     let (remove_failed, log) = undo_test_confirm(cannot_remove, "/etc/decl.json", undo_test_key())
     assert remove_failed.result == .incomplete && remove_failed.reason.contains("cannot remove timer")
     assert log == ["record_read", "plan_file /etc/decl.json", "record_delete", "timer_remove"]
+}
+
+test "checks stay out of undo records and a failing check blocks confirmation" {
+    let file = system_test_file("/etc/a", "new\n", "0644")
+    let check = system_test_check("content", ["/bin/cat", "/etc/a"], .Some("old"))
+    let decl = SystemDeclaration { version: 2, undo_after: .Some(30u64),
+        steps: [file.clone(), check.clone()] }
+    let observations: Vec<SystemObservation> = [
+        system_obs_file(file.clone(), SystemEntry {}, .None),
+        system_check_obs("content", .ExitFailed { status: "exit code 1" })
+    ]
+    let raw = std.json.encode(decl)
+    let planned = system_plan(decl.clone(), raw.clone(), "boot-a", observations.clone())
+    assert planned.result == .change_required && planned.changes[1].action == .pending
+    let record = system_undo_build(decl.clone(), digest(raw.clone()), observations.clone(),
+        planned.clone(), undo_test_key())?
+    assert record.declaration.steps.len() == 1
+    match record.declaration.steps[0] {
+        .absent { path, .. } => assert path == "/etc/a",
+        _ => assert false
+    }
+    let bad_record = undo_test_record(SystemDeclaration { version: 2, steps: [check] }, [])
+    let rejected = try { let _ = system_undo_decode(std.json.encode(bad_record))?; false } catch {
+        Rejected { .. } => true
+    }
+    assert rejected
+
+    let cfg = undo_test_config()
+    cfg.apply_reply = SystemReply { result: .incomplete, reason: "content: check failed: equals" }
+    let expected = planned.fingerprint.clone()
+    let (reply, log) = undo_test_apply(cfg, decl.clone(), planned.clone(), observations, expected.clone())
+    assert reply.result == .incomplete && reply.undo_after == .Some(30u64) &&
+        reply.reason.contains("content") && reply.reason.contains("equals")
+    assert log == ["timer_install 30", "record_write ${expected}", "apply_planned"]
+
+    let after_obs: Vec<SystemObservation> = [
+        system_obs_file(file, system_obs_entry(.regular, 420, 0, 0, 1, digest("new\n"), 4),
+            .Some("new\n")),
+        system_check_obs("content", .EqualsMismatch)
+    ]
+    let after_plan = system_plan(decl, raw, "boot-a", after_obs)
+    assert after_plan.result == .review && after_plan.reason.contains("content") &&
+        after_plan.reason.contains("equals")
+    let confirm_cfg = undo_test_config()
+    confirm_cfg.read = .Found { record: undo_test_record(
+        SystemDeclaration { version: 2, steps: [] }, []) }
+    confirm_cfg.plan = after_plan
+    confirm_cfg.plan_digest = undo_test_digest()
+    let (refused, log) = undo_test_confirm(confirm_cfg, "/etc/decl.json", undo_test_key())
+    assert refused.result == .review && refused.reason.starts_with("change is not complete: ") &&
+        refused.reason.contains("content") && refused.reason.contains("equals")
+    assert log == ["record_read", "plan_file /etc/decl.json"]
 }
 
 test "confirm refuses a shortened declaration after an incomplete apply" {

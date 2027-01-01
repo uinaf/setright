@@ -215,6 +215,12 @@ priv fn system_lab_install(path: str, text: str, mode: u32)
     std.sys.Fs.sync(fd, .Stable)?
 }
 
+priv fn system_lab_program(path: str, mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.copy_file("/bin/true", path)?
+    system_lab_chmod(path, mode)?
+}
+
 priv fn system_lab_write_decl(base: str, name: str, steps: Vec<SystemStep>) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw = std.json.encode(SystemDeclaration { version: 2, steps: steps.clone() })
@@ -1933,6 +1939,343 @@ priv fn system_lab_directories(base: str)
     system_lab_expect_dir(restore_root, 448)?
 }
 
+priv fn system_lab_checks(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let dir = system_lab_dir(base, "check-precondition")?
+    let target = "$dir/10-file"
+    let decl = system_lab_write_decl(base, "check-precondition", [
+        system_test_check("precondition", ["/bin/false"]),
+        system_lab_file(target.clone(), "written\n", "0644")
+    ])?
+    let before = system_lab_snapshot(dir.clone())?
+    let preview = system_lab_preview(decl.clone())?
+    require(preview.contains("precondition: review") && preview.contains("exit code 1"),
+        "check precondition preview")?
+    let plan = system_lab_plan(decl.clone())?
+    system_lab_expect_review(plan.clone(), "precondition", "exit code 1")?
+    require(plan.changes.len() == 2 && plan.changes[0].action == .review &&
+        plan.changes[1].action == .create, "check precondition plan")?
+    let applied = system_lab_apply(decl, zero)?
+    system_lab_expect_review(applied, "precondition", "exit code 1")?
+    require(!std.sys.Fs.exists(target)? && system_lab_snapshot(dir)? == before,
+        "check precondition wrote")?
+
+    let pass_decl = system_lab_write_decl(base, "check-current", [
+        system_test_check("passing", ["/usr/bin/true"])
+    ])?
+    let pass_plan = system_lab_plan(pass_decl.clone())?
+    require(pass_plan.result == .current && pass_plan.changes[0].action == .none &&
+        pass_plan.fingerprint.len() == 64, "check passing plan")?
+    let pass_apply = system_lab_apply(pass_decl, system_lab_fingerprint(pass_plan)?)?
+    require(pass_apply.result == .current, "check passing apply")?
+
+    let pass_dir = system_lab_dir(base, "check-pending-pass")?
+    let pass_target = "$pass_dir/10-file"
+    let pending_pass = system_lab_write_decl(base, "check-pending-pass", [
+        system_lab_file(pass_target.clone(), "new\n", "0644"),
+        system_test_check("content", ["/bin/cat", pass_target.clone()], .Some("new"))
+    ])?
+    let pending_preview = system_lab_preview(pending_pass.clone())?
+    require(pending_preview.contains("content: pending") &&
+        pending_preview.contains("fails now:") &&
+        pending_preview.contains("checked again after the changes above it") &&
+        pending_preview.contains("exit code 1"), "check pending preview")?
+    let pending_plan = system_lab_plan(pending_pass.clone())?
+    require(pending_plan.result == .change_required && pending_plan.fingerprint.len() == 64 &&
+        pending_plan.changes[0].action == .create && pending_plan.changes[1].action == .pending &&
+        pending_plan.changes[1].reason.contains("content") &&
+        pending_plan.changes[1].reason.contains("exit code 1"), "check pending plan")?
+    let pending_applied = system_lab_apply(pending_pass.clone(), system_lab_key(pending_plan)?)?
+    require(pending_applied.result == .applied, "check pending apply")?
+    system_lab_expect_file(pass_target.clone(), "new\n", 420)?
+    let pending_current = system_lab_plan(pending_pass.clone())?
+    require(pending_current.result == .current && pending_current.changes[0].action == .none &&
+        pending_current.changes[1].action == .none, "check pending current")?
+    let pending_repeat = system_lab_apply(pending_pass, system_lab_fingerprint(pending_current)?)?
+    require(pending_repeat.result == .current, "check pending repeat")?
+
+    let fail_dir = system_lab_dir(base, "check-pending-fail")?
+    let fail_target = "$fail_dir/10-file"
+    let fail_later = "$fail_dir/20-later"
+    let pending_fail = system_lab_write_decl(base, "check-pending-fail", [
+        system_lab_file(fail_target.clone(), "new\n", "0644"),
+        system_test_check("expected", ["/bin/cat", fail_target.clone()], .Some("old")),
+        system_lab_file(fail_later.clone(), "later\n", "0644")
+    ])?
+    let fail_plan = system_lab_plan(pending_fail.clone())?
+    require(fail_plan.result == .change_required && fail_plan.changes[1].action == .pending &&
+        fail_plan.changes[2].action == .create, "check pending fail plan")?
+    let fail_applied = system_lab_apply(pending_fail.clone(), system_lab_key(fail_plan)?)?
+    require(fail_applied.result == .incomplete && fail_applied.reason.contains("expected") &&
+        fail_applied.reason.contains("equals"), "check pending fail apply")?
+    system_lab_expect_file(fail_target, "new\n", 420)?
+    require(!std.sys.Fs.exists(fail_later)?, "check pending fail later wrote")?
+    let fail_after = system_lab_plan(pending_fail)?
+    require(fail_after.result == .review && fail_after.fingerprint == "" &&
+        fail_after.changes[0].action == .none && fail_after.changes[1].action == .review &&
+        fail_after.changes[2].action == .create && fail_after.reason.contains("expected") &&
+        fail_after.reason.contains("equals"), "check failed verification plan")?
+
+    let plan_dir = system_lab_dir(base, "check-passing-plan")?
+    let plan_target = "$plan_dir/10-file"
+    let plan_later = "$plan_dir/20-later"
+    system_lab_install(plan_target.clone(), "old\n", 420)?
+    let passing_decl = system_lab_write_decl(base, "check-passing-plan", [
+        system_lab_file(plan_target.clone(), "new\n", "0644", [digest("old\n")]),
+        system_test_check("content", ["/bin/cat", plan_target.clone()], .Some("old")),
+        system_lab_file(plan_later.clone(), "later\n", "0644")
+    ])?
+    let passing_plan = system_lab_plan(passing_decl.clone())?
+    require(passing_plan.result == .change_required && passing_plan.changes[0].action == .replace &&
+        passing_plan.changes[1].action == .none && passing_plan.changes[2].action == .create &&
+        passing_plan.fingerprint.len() == 64, "check passing plan")?
+    let passing_applied = system_lab_apply(passing_decl.clone(), system_lab_key(passing_plan)?)?
+    require(passing_applied.result == .incomplete && passing_applied.reason.contains("content") &&
+        passing_applied.reason.contains("equals"), "check passing plan apply")?
+    system_lab_expect_file(plan_target.clone(), "new\n", 420)?
+    require(!std.sys.Fs.exists(plan_later.clone())? &&
+        !std.sys.Fs.exists(system_pending_path(plan_target))?, "check passing plan later wrote")?
+    let passing_after = system_lab_plan(passing_decl)?
+    require(passing_after.result == .review && passing_after.changes[0].action == .none &&
+        passing_after.changes[1].action == .review && passing_after.changes[2].action == .create &&
+        passing_after.reason.contains("content") && passing_after.reason.contains("equals"),
+        "check passing plan after")?
+
+    let miss_dir = system_lab_dir(base, "check-missing")?
+    let miss_target = "$miss_dir/10-file"
+    let missing_decl = system_lab_write_decl(base, "check-missing", [
+        system_lab_file(miss_target.clone(), "new\n", "0644"),
+        system_test_check("tool", ["/usr/bin/setright-missing-check"])
+    ])?
+    let missing_plan = system_lab_plan(missing_decl.clone())?
+    require(missing_plan.result == .change_required && missing_plan.changes[1].action == .pending &&
+        missing_plan.changes[1].reason.contains("program not found"), "check missing plan")?
+    let missing_applied = system_lab_apply(missing_decl.clone(), system_lab_key(missing_plan)?)?
+    require(missing_applied.result == .incomplete && missing_applied.reason.contains("tool") &&
+        missing_applied.reason.contains("program not found"), "check missing apply")?
+    system_lab_expect_file(miss_target, "new\n", 420)?
+    let missing_after = system_lab_plan(missing_decl)?
+    require(missing_after.result == .review && missing_after.changes[1].action == .review &&
+        missing_after.reason.contains("tool") && missing_after.reason.contains("program not found"),
+        "check missing after")?
+
+    let loud_decl = system_lab_write_decl(base, "check-loud", [
+        system_test_check("loud", ["/usr/bin/printf", "%070000d", "0"])
+    ])?
+    let loud_preview = system_lab_preview(loud_decl.clone())?
+    require(loud_preview.contains("loud: review") &&
+        loud_preview.contains("output exceeded 64 KiB"), "check loud preview")?
+    let loud_plan = system_lab_plan(loud_decl)?
+    system_lab_expect_review(loud_plan, "loud", "output exceeded 64 KiB")?
+
+    let bad_decl = system_lab_write_decl(base, "check-bad-utf8", [
+        system_test_check("bytes", ["/usr/bin/printf", "\\377"])
+    ])?
+    let bad_plan = system_lab_plan(bad_decl)?
+    system_lab_expect_review(bad_plan, "bytes", "not UTF-8")?
+
+    let text_decl = system_lab_write_decl(base, "check-text", [
+        system_test_check("has", ["/usr/bin/printf", "SECRET-COMMAND-OUTPUT"], .None,
+            .Some(["declared-text"]), .None),
+        system_test_check("hasnot", ["/usr/bin/printf", "SECRET-COMMAND-OUTPUT forbidden"], .None,
+            .None, .Some(["forbidden"]))
+    ])?
+    let text_preview = system_lab_preview(text_decl.clone())?
+    require(text_preview.contains("has: review") &&
+        text_preview.contains("contains \"declared-text\"") &&
+        text_preview.contains("hasnot: review") &&
+        text_preview.contains("lacks \"forbidden\"") &&
+        !text_preview.contains("SECRET-COMMAND-OUTPUT"), "check text preview")?
+    let text_plan = system_lab_plan(text_decl)?
+    require(text_plan.result == .review && text_plan.reason.contains("has") &&
+        text_plan.reason.contains("contains") && text_plan.reason.contains("declared-text") &&
+        text_plan.reason.contains("hasnot") && text_plan.reason.contains("lacks") &&
+        text_plan.reason.contains("forbidden") &&
+        !text_plan.reason.contains("SECRET-COMMAND-OUTPUT"), "check text plan")?
+
+    let cut_dir = system_lab_dir(base, "check-cut")?
+    let cut_target = "$cut_dir/10-file"
+    let cut_decl = system_lab_write_decl(base, "check-cut", [
+        system_lab_file(cut_target.clone(), "new\n", "0644"),
+        system_test_check("content", ["/bin/cat", cut_target.clone()], .Some("new"))
+    ])?
+    let cut_key = system_lab_key(system_lab_plan(cut_decl.clone())?)?
+    system_lab_cut_killed(["between", cut_target.clone(), cut_decl.clone(), cut_key])?
+    system_lab_expect_file(cut_target.clone(), "new\n", 420)?
+    require(!std.sys.Fs.exists(system_pending_path(cut_target.clone()))?, "check cut pending")?
+    let cut_after = system_lab_plan(cut_decl.clone())?
+    require(cut_after.result == .current && cut_after.changes[0].action == .none &&
+        cut_after.changes[1].action == .none, "check cut current")?
+    let cut_applied = system_lab_apply(cut_decl, system_lab_fingerprint(cut_after)?)?
+    require(cut_applied.result == .current, "check cut apply")?
+
+    let undo_dir = system_lab_dir(base, "check-undo")?
+    let undo_target = "$undo_dir/10-file"
+    let undo_steps: Vec<SystemStep> = [
+        system_lab_file(undo_target.clone(), "new\n", "0644"),
+        system_test_check("expected", ["/bin/cat", undo_target.clone()], .Some("old"))
+    ]
+    let undo_decl = SystemDeclaration { version: 2, steps: undo_steps.clone() }
+    let undo_raw = std.json.encode(undo_decl)
+    let undo_path = "$base/decl/check-undo.json"
+    system_lab_install(undo_path.clone(), undo_raw.clone(), 384)?
+    let undo_plan = system_lab_plan(undo_path.clone())?
+    let undo_observations = system_observe_all(undo_decl.clone()) catch {
+        SystemObserveError { target, reason } => fail Rejected { reason: "$target: $reason" }
+    }
+    let undo_key = system_lab_key(undo_plan.clone())?
+    let undo_applied = system_lab_apply(undo_path, undo_key.clone())?
+    require(undo_applied.result == .incomplete, "check undo apply")?
+    let undo_record = system_undo_build(undo_decl, digest(undo_raw),
+        undo_observations, undo_plan, undo_key)?
+    require(undo_record.declaration.steps.len() == 1, "check undo record")?
+    match undo_record.declaration.steps[0] {
+        .absent { path, .. } => require(path == undo_target, "check undo path")?,
+        _ => fail Rejected { reason: "check undo step" }
+    }
+    let undone = system_lab_undo(undo_record)?
+    require(undone.result == .applied && !std.sys.Fs.exists(undo_target)?,
+        "check undo restore")?
+}
+
+priv fn system_lab_program_trust(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let root = "$base/check-trust"
+    std.sys.Fs.create_dir_mode(root.clone(), 493)?
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+
+    let group_dir = "$root/group"
+    std.sys.Fs.create_dir_mode(group_dir.clone(), 493)?
+    let group_prog = "$group_dir/program"
+    system_lab_program(group_prog.clone(), 509)?
+    let group_target = "$group_dir/10-file"
+    let group_decl = system_lab_write_decl(base, "trust-group", [
+        system_lab_file(group_target.clone(), "new\n", "0644"),
+        system_test_check("group", [group_prog.clone()])
+    ])?
+    let group_preview = system_lab_preview(group_decl.clone())?
+    require(group_preview.contains("group: review") &&
+        group_preview.contains("untrusted") &&
+        group_preview.contains("writable by group or others"), "trust group preview")?
+    let group_plan = system_lab_plan(group_decl.clone())?
+    require(group_plan.result == .review && group_plan.fingerprint == "" &&
+        group_plan.changes[0].action == .create && group_plan.changes[1].action == .review &&
+        group_plan.reason.contains("group") && group_plan.reason.contains("untrusted") &&
+        group_plan.reason.contains("writable by group or others"), "trust group plan")?
+    let group_applied = system_lab_apply(group_decl, zero)?
+    require(group_applied.result == .review && !std.sys.Fs.exists(group_target)? &&
+        group_applied.reason.contains("untrusted"), "trust group apply")?
+
+    let other_dir = "$root/other"
+    std.sys.Fs.create_dir_mode(other_dir.clone(), 493)?
+    let other_prog = "$other_dir/program"
+    system_lab_program(other_prog.clone(), 493)?
+    system_lab_chown(other_prog.clone(), "1000:1000")?
+    let other_decl = system_lab_write_decl(base, "trust-other", [
+        system_test_check("other", [other_prog.clone()])
+    ])?
+    let other_plan = system_lab_plan(other_decl)?
+    require(other_plan.result == .review && other_plan.reason.contains("other") &&
+        other_plan.reason.contains("untrusted") &&
+        other_plan.reason.contains("not owned by root"), "trust other plan")?
+
+    let parent_dir = "$root/parent"
+    std.sys.Fs.create_dir_mode(parent_dir.clone(), 511)?
+    system_lab_chmod(parent_dir.clone(), 511)?
+    let parent_prog = "$parent_dir/program"
+    system_lab_program(parent_prog.clone(), 493)?
+    let parent_decl = system_lab_write_decl(base, "trust-parent", [
+        system_test_check("parent", [parent_prog.clone()])
+    ])?
+    let parent_plan = system_lab_plan(parent_decl)?
+    require(parent_plan.result == .review && parent_plan.reason.contains("parent") &&
+        parent_plan.reason.contains("untrusted") && parent_plan.reason.contains(parent_dir) &&
+        parent_plan.reason.contains("writable by group or others"), "trust parent plan")?
+
+    let safe_dir = "$root/safe"
+    std.sys.Fs.create_dir_mode(safe_dir.clone(), 493)?
+    let unsafe_dir = "$root/unsafe"
+    std.sys.Fs.create_dir_mode(unsafe_dir.clone(), 511)?
+    system_lab_chmod(unsafe_dir.clone(), 511)?
+    let unsafe_prog = "$unsafe_dir/program"
+    system_lab_program(unsafe_prog.clone(), 493)?
+    let linked_prog = "$safe_dir/program"
+    std.sys.Fs.symlink(unsafe_prog.clone(), linked_prog.clone())?
+    let linked_decl = system_lab_write_decl(base, "trust-linked", [
+        system_test_check("linked", [linked_prog.clone()])
+    ])?
+    let linked_plan = system_lab_plan(linked_decl)?
+    require(linked_plan.result == .review && linked_plan.reason.contains("linked") &&
+        linked_plan.reason.contains("untrusted") && linked_plan.reason.contains(unsafe_dir) &&
+        linked_plan.reason.contains("writable by group or others"), "trust linked plan")?
+
+    // The kernel follows `jump` before `..`, so this runs unsafe/tool, not safe/tool.
+    std.sys.Fs.create_dir_mode("$unsafe_dir/sub", 493)?
+    system_lab_program("$unsafe_dir/tool", 493)?
+    system_lab_program("$safe_dir/tool", 493)?
+    std.sys.Fs.symlink("$unsafe_dir/sub", "$safe_dir/jump")?
+    std.sys.Fs.symlink("jump/../tool", "$safe_dir/dotted")?
+    let dotted_decl = system_lab_write_decl(base, "trust-dotted", [
+        system_test_check("dotted", ["$safe_dir/dotted"])
+    ])?
+    let dotted_plan = system_lab_plan(dotted_decl)?
+    require(dotted_plan.result == .review && dotted_plan.reason.contains(unsafe_dir),
+        "trust dotted plan")?
+
+    let bin_decl = system_lab_write_decl(base, "trust-bin", [
+        system_test_check("bin", ["/bin/true"])
+    ])?
+    let bin_plan = system_lab_plan(bin_decl.clone())?
+    require(bin_plan.result == .current && bin_plan.changes[0].action == .none &&
+        bin_plan.fingerprint.len() == 64, "trust bin plan")?
+    let bin_apply = system_lab_apply(bin_decl, system_lab_fingerprint(bin_plan)?)?
+    require(bin_apply.result == .current, "trust bin apply")?
+
+    let alt = "$root/alternatives"
+    std.sys.Fs.create_dir_mode(alt.clone(), 493)?
+    std.sys.Fs.create_dir_mode("$alt/usr", 493)?
+    std.sys.Fs.create_dir_mode("$alt/usr/bin", 493)?
+    std.sys.Fs.create_dir_mode("$alt/etc", 493)?
+    std.sys.Fs.create_dir_mode("$alt/etc/alternatives", 493)?
+    std.sys.Fs.symlink("$alt/usr/bin", "$alt/bin")?
+    std.sys.Fs.symlink("$alt/etc/alternatives/tool", "$alt/usr/bin/tool")?
+    std.sys.Fs.symlink("/usr/bin/true", "$alt/etc/alternatives/tool")?
+    let alt_prog = "$alt/bin/tool"
+    let alt_decl = system_lab_write_decl(base, "trust-alt", [
+        system_test_check("alt", [alt_prog.clone()])
+    ])?
+    let alt_plan = system_lab_plan(alt_decl.clone())?
+    require(alt_plan.result == .current && alt_plan.changes[0].action == .none &&
+        alt_plan.fingerprint.len() == 64, "trust alt plan")?
+    let alt_apply = system_lab_apply(alt_decl, system_lab_fingerprint(alt_plan)?)?
+    require(alt_apply.result == .current, "trust alt apply")?
+
+    let race_dir = "$root/race"
+    std.sys.Fs.create_dir_mode(race_dir.clone(), 493)?
+    let race_target = "$race_dir/target"
+    let race_prog = "$race_dir/program"
+    std.sys.Fs.symlink(race_target.clone(), race_prog.clone())?
+    let race_decl = system_lab_write_decl(base, "trust-race", [
+        system_lab_link(race_target.clone(), unsafe_prog.clone()),
+        system_test_check("race", [race_prog.clone()])
+    ])?
+    let race_plan = system_lab_plan(race_decl.clone())?
+    require(race_plan.result == .change_required && race_plan.changes[0].action == .create &&
+        race_plan.changes[1].action == .pending, "trust race plan")?
+    let race_applied = system_lab_apply(race_decl.clone(), system_lab_key(race_plan)?)?
+    require(race_applied.result == .incomplete && race_applied.reason.contains("race") &&
+        race_applied.reason.contains("untrusted") &&
+        race_applied.reason.contains("writable by group or others"), "trust race apply")?
+    require(std.sys.Fs.lstat(race_target.clone())?.kind == .Symlink, "trust race link")?
+    let race_after = system_lab_plan(race_decl)?
+    require(race_after.result == .review && race_after.changes[0].action == .none &&
+        race_after.changes[1].action == .review && race_after.reason.contains("race") &&
+        race_after.reason.contains("untrusted"), "trust race after")?
+}
+
 priv fn system_lab_suite(base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -1958,6 +2301,8 @@ priv fn system_lab_suite(base: str)
     system_lab_line_limit(base)?
     system_lab_absent_cases(base)?
     system_lab_directories(base)?
+    system_lab_checks(base)?
+    system_lab_program_trust(base)?
     system_lab_settings(base)?
     system_lab_units(base)?
 }
