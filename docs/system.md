@@ -20,7 +20,7 @@ as root on Linux; there is no daemon. The declaration is one JSON document:
  {"kind":"unit","name":"later.service","enabled":true},
  {"kind":"unit","name":"slow.service","enabled":true,"active":true,"wait":120},
  {"kind":"check","name":"architecture","run":["/usr/bin/dpkg","--print-architecture"],"equals":"amd64"},
- {"kind":"program","name":"example build","run":["/usr/local/sbin/example-build","/etc/default/example"],"after":["/etc/default/example"]}]}
+ {"kind":"program","name":"example build","run":["/usr/local/sbin/example-build","/etc/default/example"],"after":["/etc/default/example"],"user":"dev","wait":7200}]}
 ```
 
 Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
@@ -156,7 +156,8 @@ a reason. A check reason names the exit code or signal, `equals`, or the
 `locale: run` followed by the check lines, or `locale: pending` followed by
 `changes can't be shown yet` and `script runs after those steps if its check
 asks`, or `locale: review` with a reason. A program reason names the failed
-script check without apply output.
+script check without apply output. A program with `user` or `wait` also shows
+`  user: NAME` or `  wait: SECONDS seconds` before its lines or reason.
 
 `plan` prints one JSON line with every change in step order and a fingerprint:
 
@@ -196,7 +197,8 @@ otherwise have only `target`, `action` and, for review, `reason`. A check
 record has `target`, `action` and, for pending or review, `reason` naming the
 failed expectation without command output. A program record has `target`,
 `action`, `lines` with the check lines for `run`, and `reason` for pending or
-review; apply output never appears. Empty fields are omitted, and `reason`
+review; it also has `user` when declared and `wait` when declared. Apply output
+never appears. Empty fields are omitted, and `reason`
 appears for review and for a pending check or program. `plan` has a fingerprint
 for `current` and `change_required`; `review` and `invalid_input` have none.
 `apply` prints the same shape without a fingerprint and includes
@@ -412,7 +414,11 @@ A `program` step runs a one-off job only when its own check asks. `name` is
 1-64 entries: an absolute canonical script path and arguments of 1-1024 bytes
 each. `after` is an optional list of up to 32 unique targets of earlier steps
 the script depends on. The script's own path counts as named when an earlier
-step writes it. A program has no shell, regex, JSON, retry or exit-code fields.
+step writes it. `user` is an optional local account name of 1-32 lowercase
+letters, digits, `_` or `-`, starting with a letter or `_`, other than `root`.
+`wait` is optional, 1 to 7200 seconds, default 900, and limits the change only;
+the check timeout stays 30 seconds. A program has no shell, regex, JSON, retry
+or exit-code fields.
 
 Setright reads the script before running it. It must pass the same trust rule as
 a check program, be UTF-8 text starting with `#!`, and contain the line
@@ -423,6 +429,19 @@ the trust rule too. `env` and every interpreter whose name starts with `python`
 are refused. When an earlier `file` step writes the script, the same rules apply
 to its text, and its mode must be `0700`, `0750` or `0755`; anything else is
 `invalid_input` before the first change.
+
+With `user`, both the check and the change run as that account. The script and
+its interpreter still belong to root, and every directory on their paths plus
+the script and interpreter must let that user traverse, read and execute them;
+otherwise the plan stops for `review`. A missing account stops for `review`,
+unless an earlier `user` step plans to create it, in which case the program is
+`pending`. The program runs through `/usr/bin/setpriv` with the account's
+groups, its home directory as working directory, and exactly `HOME`, `USER`,
+`LOGNAME`, the usual `PATH`, `LC_ALL=C`, `LANG=C` and, only when `/run/user/UID`
+exists and belongs to the account, `XDG_RUNTIME_DIR`. It has no new privileges,
+capabilities or root rights, runs in a new session with no controlling terminal,
+and inherits only `/dev/null` stdin and its output descriptors. It cannot open
+the lock or log path.
 
 Setright runs `SCRIPT check ARGS...` during `plan`. Exit 0 means nothing to do
 (`none`). Exit 10 means a change is needed and stdout must be 1-64 printable
@@ -446,16 +465,18 @@ for a pending program whose script or dependency was replaced by an earlier
 step. After a successful `SCRIPT apply ARGS...`, the check must exit 0; otherwise
 apply ends `incomplete` and later steps do not run. The script's apply must be
 safe to rerun after an interruption. Check waits are 30 seconds and apply waits
-are 15 minutes; a timeout or kill ends `incomplete`, and the next plan starts
-over from the check. Apply output goes to the fixed root-owned mode 0600 log
-`/run/setright-program.log`, never to the reply; output does not limit or kill
-the script. A failed apply names its exit code or signal and that log path. If
-Setright is killed, the script may go on alone; it keeps
+are `wait` seconds, 900 by default; a timeout or kill ends `incomplete`, and the
+next plan starts over from the check. Apply output goes to the fixed root-owned
+mode 0600 log `/run/setright-program.log`, never to the reply; output does not
+limit or kill the script. A failed apply names its exit code or signal and that
+log path. If Setright is killed, the script may go on alone; it keeps
 `/run/setright-program.lock` until it ends, and another program step ends
-`incomplete` meanwhile and leaves its log alone. A background process that a
-script leaves behind keeps that lock too and blocks every later program step, so
-a script must not leave one running; start services through systemd. Scripts run
-with umask 022.
+`incomplete` meanwhile and leaves its log alone. A root program's script
+inherits the lock, so a background process it leaves behind keeps that lock too
+and blocks every later program step; a program with `user` runs under a root
+helper that holds the lock until the program exits, and the program itself gets
+no lock descriptor. Do not leave processes running; start services through
+systemd. Scripts run with umask 022.
 Setright never shows apply output. With `undo_after`, a program that would run
 or is pending stops for `review` before any change, like packages.
 
@@ -752,8 +773,12 @@ with `after`, failing apply naming exit code and log, a check still asking after
 apply, check timeout ending `incomplete`, a script killed during apply with the
 next plan finishing, missing marker proof that the script never ran, a binary
 script refused, Python refused directly and through `/usr/bin/env`, untrusted
-scripts and interpreters, program undo refusal before any change, and an
-invalid unit step. The
+scripts and interpreters, program undo refusal before any change, a program
+run as a local user with its groups, home, fixed environment, no capabilities,
+no sudo or setuid escalation, no lock or log access, no controlling terminal or
+inherited files, missing user review, unreadable or unexecutable user scripts,
+`wait` apply timeout and check timeout independence, a killed Setright during a
+long user program still keeping the lock, and an invalid unit step. The
 [labs workflow](../.github/workflows/labs.yml) builds `system.main` and
 `system_lab.main` and runs the lab in a disposable root container, never as
 root on the runner's `/etc` and without writing settings.
