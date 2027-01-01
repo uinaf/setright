@@ -606,6 +606,10 @@ fn system_owner_check(owner: OwnerObservation, target: str, prior: Vec<SystemCha
     .Ready
 }
 
+priv fn system_owner_world_writable(mode: u64) -> bool {
+    (mode & 2u64) != 0u64 && (mode & 512u64) == 0u64
+}
+
 fn system_owner_parent_review(target: str, parents: Vec<ParentObservation>,
     prior: Vec<SystemChange>, owner: OwnerObservation) -> Option<str> {
     let boundary: Option<u64> = .None
@@ -637,6 +641,9 @@ fn system_owner_parent_review(target: str, parents: Vec<ParentObservation>,
             }
             if parent.uid != owner.uid {
                 return .Some("$target: parent ${parent.path} is not owned by ${owner.owner_name}")
+            }
+            if system_owner_world_writable(parent.mode) {
+                return .Some("$target: parent ${parent.path} is writable by others without the sticky bit")
             }
         } else if !parent.safe {
             return .Some("$target: parent ${parent.path} ${parent.reason}")
@@ -801,6 +808,11 @@ priv fn system_owner_walk_below(dir: std.os.DirFd, target: str, parent_paths: Ve
     if observed.uid != desired_uid {
         return .Failed { reason: "parent $parent_path is not owned by the owner" }
     }
+    if system_owner_world_writable(observed.mode) {
+        return .Failed {
+            reason: "parent $parent_path is writable by others without the sticky bit"
+        }
+    }
     let valid = ParentObservation {
         path: observed.path.clone(), kind: observed.kind, mode: observed.mode,
         uid: observed.uid, gid: observed.gid, dev: observed.dev, inode: observed.inode,
@@ -864,6 +876,11 @@ fn system_owner_observe_path(path: str, owner_name: Option<str>, group_name: Opt
         }
         if parent.kind != .missing && parent.uid == owner.uid {
             if parent.kind == .directory {
+                if system_owner_world_writable(parent.mode) {
+                    review_reason = "$path: parent ${parent.path} is writable by others without the sticky bit"
+                    observed_parents.push(parent)
+                    break
+                }
                 let valid = ParentObservation {
                     path: parent.path.clone(), kind: parent.kind, mode: parent.mode,
                     uid: parent.uid, gid: parent.gid, dev: parent.dev, inode: parent.inode,
@@ -1082,6 +1099,29 @@ test "owner and group declarations decode and validate names" {
         let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
         assert !accepted
     }
+}
+
+test "world-writable owner folders without sticky are refused" {
+    let owner = owner_test_user(.Some("alice"), .Some("staff"))
+    owner.place = .owner
+    owner.place_reason = ""
+    let step = owner_test_file_step("/srv/app/a", "one\n", "0640", .Some("alice"),
+        .Some("staff"))
+    let root_parent = owner_test_parent("/srv", 0u64, 0u64, 493u64)
+    let empty = SystemEntry {}
+    let world = owner_test_parent("/srv/app", 1000u64, 1000u64, 511u64)
+    let boundary = system_step_decide(step, owner_test_obs("/srv/app/a", empty.clone(), .None,
+        [root_parent.clone(), world], owner.clone()))
+    assert boundary.action == .review && boundary.reason.contains("writable by others")
+    let top = owner_test_parent("/srv/app", 1000u64, 1000u64, 448u64)
+    let below_world = owner_test_parent("/srv/app/w", 1000u64, 1000u64, 511u64)
+    let below = system_step_decide(step, owner_test_obs("/srv/app/w/a", empty.clone(), .None,
+        [root_parent.clone(), top, below_world], owner.clone()))
+    assert below.action == .review && below.reason.contains("writable by others")
+    let sticky = owner_test_parent("/srv/app", 1000u64, 1000u64, 1023u64)
+    let allowed = system_step_decide(step, owner_test_obs("/srv/app/a", empty, .None,
+        [root_parent, sticky], owner))
+    assert allowed.action == .create
 }
 
 test "file owner decisions cover root and owner places" {
