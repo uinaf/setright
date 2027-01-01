@@ -938,7 +938,7 @@ attempts with no systemd start limit. If the timer fires while apply still
 holds the writer lock, undo cannot take the lock: it exits nonzero with
 `review` naming the busy lock, and the service retries every 2 seconds until
 apply releases the lock, so undo still happens then. A declaration whose
-`wait` values total `undo_after` or more is `invalid_input`. A timer without a record removes itself
+check and unit `wait` values total `undo_after` or more is `invalid_input`. A timer without a record removes itself
 and succeeds. If the apply loop ends `review`, `stale_plan` or `current`, apply
 removes the record and timer and returns no `undo_after`; only `applied` and
 `incomplete` keep them.
