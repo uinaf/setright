@@ -192,7 +192,7 @@ parent's kind, owner, mode and identity; every target's kind, owner, mode, link
 count, identity, length and content digest; every link's kind, owner, identity
 and exact link text (bound as a digest) including its pending entry; each
 setting's path, parent safety and metadata, entry kind, owner, mode and raw
-content digest, procfs magic and stripped value, with procfs inode identity
+content digest and stripped value, with procfs inode identity
 zeroed because the kernel allocates procfs inodes lazily; and each unit's
 complete `UnitState` (load state, unit-file state, active state, fragment,
 drop-ins, reload flag and invocation ID). Changing the declaration, boot
