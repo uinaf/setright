@@ -62,7 +62,9 @@ fn system_load_declaration(path: str) -> SystemDeclarationLoad needs { std.sys.F
     }
     if first.kind == .Symlink { return .Invalid { reason: "declaration must not be a symlink" } }
     if first.kind != .File { return .Invalid { reason: "declaration must be a regular file" } }
-    if first.len > 4_194_304 { return .Invalid { reason: "declaration exceeds 4 MiB" } }
+    if first.len > system_declaration_limit() {
+        return .Invalid { reason: "declaration exceeds ${system_declaration_mib()} MiB" }
+    }
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
         e => return .Invalid { reason: "cannot open declaration: ${system_io_message(e.kind)}" }
     }
@@ -70,7 +72,7 @@ fn system_load_declaration(path: str) -> SystemDeclarationLoad needs { std.sys.F
     let before = std.sys.Fs.stat_fd(fd) catch {
         e => return .Invalid { reason: "cannot inspect declaration: ${system_io_message(e.kind)}" }
     }
-    if before != first || before.kind != .File || before.len > 4_194_304 {
+    if before != first || before.kind != .File || before.len > system_declaration_limit() {
         return .Invalid { reason: "declaration changed or is invalid" }
     }
     let bytes = std.bytes.Bytes.with_capacity(before.len)
@@ -223,10 +225,13 @@ fn system_observe_path(path: str) -> SystemObservation
         dir_meta.inode_hi == last.inode_hi, "parent changed")?
     let target_obs = system_observe_entry(dir, system_basename(path))?
     let pending_obs = system_observe_entry(dir, system_pending_name(path))?
+    let backup_obs = system_observe_entry(dir, system_file_backup_name(path))?
+    let backup: Option<SystemEntry> = if backup_obs.entry.kind == .missing { .None } else { .Some(backup_obs.entry) }
     SystemObservation {
         target: path.clone(), parents: move parents,
         entry: move target_obs.entry, text: move target_obs.text,
-        pending: move pending_obs.entry, pending_text: move pending_obs.text
+        pending: move pending_obs.entry, pending_text: move pending_obs.text,
+        backup: move backup, backup_text: move backup_obs.text
     }
 }
 
@@ -242,35 +247,46 @@ fn system_observe_path_step(path: str) -> SystemObserveStep needs { std.sys.Fs, 
 fn system_step_observe(step: SystemStep, later_packages: Vec<str> = []) -> SystemObserveStep
     needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     match step {
-        .file { path, .. } | .directory { path, .. } | .link { path, .. } |
+        .file { path, text, mode, r#test, once, .. } =>
+            system_file_observe(path, text, mode, r#test, once == .Some(true)),
+        .directory { path, .. } | .link { path, .. } |
             .line { path, .. } => system_observe_path_step(path),
         .absent { path, .. } => system_absent_observe(path),
         .setting { name, .. } => system_setting_observe(name),
-        .unit { name, restart_on, .. } => system_unit_observe(name, restart_on),
+        .unit { name, restart_on, reload_on, .. } => system_unit_observe(name, restart_on, reload_on),
         .packages { names } => system_packages_observe(names),
         .package_lists { .. } => system_package_lists_observe(later_packages),
-        .check { name, run, equals, contains, lacks } =>
+        .check { name, run, equals, contains, lacks, .. } =>
             system_check_observe(name, run, equals, contains, lacks),
-        .program { name, run, after } => system_program_observe(name, run, after)
+        .program { name, run, after } => system_program_observe(name, run, after),
+        .group { name, gid, .. } => system_group_observe(name, gid),
+        .user { name, uid, group, groups, home, create_home, .. } =>
+            system_user_observe(name, uid, group, groups, home, create_home != .Some(false))
     }
 }
 
 fn system_step_apply(step: SystemStep, change: SystemChange, fresh: SystemObservation)
-    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem } {
+    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem, SystemChangeHook } {
     match step {
-        .file { path, text, mode, .. } => system_file_apply(path, text, mode, change, fresh),
+        .file { path, text, mode, r#test, .. } =>
+            system_file_step_apply(path, text, mode, r#test, change, fresh),
         .directory { path, mode } => system_directory_apply(path, mode, change, fresh),
         .line { path, key, line, replaces } => system_line_apply(path, key, line, replaces, change, fresh),
         .absent { path, .. } => system_absent_apply(path, fresh),
         .link { path, to, .. } => system_link_apply(path, to, change, fresh),
         .setting { name, value, .. } => system_setting_apply(name, value, fresh),
-        .unit { name, enabled, active, restart_on, idle, wait } =>
-            system_unit_apply(name, enabled, active, restart_on, idle == .Some(true),
+        .unit { name, enabled, active, restart_on, reload_on, idle, wait } =>
+            system_unit_apply(name, enabled, active, restart_on, reload_on, idle == .Some(true),
                 unit_wait_seconds(wait), change, fresh),
         .packages { .. } => system_packages_apply(change, fresh),
         .package_lists { .. } => system_package_lists_apply(change, fresh),
         .check { name, .. } => system_check_apply(name, fresh),
-        .program { name, run, .. } => system_program_apply(name, run, fresh)
+        .program { name, run, .. } => system_program_apply(name, run, fresh),
+        .group { name, gid, system, .. } =>
+            system_group_apply(name, gid, system == .Some(true), fresh),
+        .user { name, uid, group, groups, home, shell, comment, system, create_home, .. } =>
+            system_user_apply(name, uid, group, groups, home, shell, comment,
+                system == .Some(true), create_home, fresh)
     }
 }
 

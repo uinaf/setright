@@ -191,6 +191,14 @@ It counts version records, probe markers and their payload bytes. These counts e
 reporting and allocations. They cannot count arbitrary system calls. Crash cases exercise supervision at three fixture phases.
 For abrupt stops of the archive writer's guest, see the [guest power trial](#guest-power-trial).
 
+## Release
+
+A release starts only by hand, on `main`: `gh workflow run release.yml --ref main`.
+[release.yml](.github/workflows/release.yml) takes the version from the commits and publishes
+`system` for Linux x86_64 with a checksum and a build attestation. It first runs the PR checks,
+the systemd lab and the power-cut lab on that commit. A PR that changes the release files
+rehearses the build and publishes nothing.
+
 ## Recovery lab
 
 The CLI lab records file and directory interruptions in `resources/crash/resource.json`

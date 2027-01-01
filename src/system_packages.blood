@@ -26,7 +26,7 @@ pub struct PackageSim {
 @derive(Eq, std.Json)
 pub struct PackageObservation {
     names: Vec<PackageState>, unfinished: bool = false, sim: PackageSim = PackageSim {},
-    architecture: str = "", @std.Json(omit_empty) lists: str = ""
+    architecture: str = ""
 }
 
 @derive(Eq, std.Json)
@@ -36,7 +36,7 @@ struct PackageListsFile {
 
 @derive(Eq, std.Json)
 struct PackageListsObservation {
-    sources: Vec<PackageListsFile> = [], marker: str = "", lists: str = "",
+    sources: Vec<PackageListsFile> = [], marker: str = "",
     unknown: Vec<str> = []
 }
 
@@ -295,10 +295,6 @@ fn system_packages_observe(names: Vec<str>) -> SystemObserveStep
         .Some(arch) => arch,
         .None => return .Failed { reason: "cannot read dpkg architecture" }
     }
-    let lists = match system_package_lists_lists_state() {
-        .Some(state) => state,
-        .None => return .Failed { reason: "cannot read apt lists state" }
-    }
     let updates = match system_packages_updates_pending() {
         .Some(value) => value,
         .None => return .Failed { reason: "cannot check dpkg for unfinished work" }
@@ -306,7 +302,7 @@ fn system_packages_observe(names: Vec<str>) -> SystemObserveStep
     if updates {
         return .Observed { observation: SystemObservation { target: "packages",
             package: .Some(PackageObservation { names: [], unfinished: true, sim: PackageSim {},
-                architecture: architecture, lists: lists }) } }
+                architecture: architecture }) } }
     }
     let rows = match system_packages_query_all() {
         .Some(rows) => rows,
@@ -323,7 +319,7 @@ fn system_packages_observe(names: Vec<str>) -> SystemObserveStep
     }
     .Observed { observation: SystemObservation { target: "packages",
         package: .Some(PackageObservation { names: move states, unfinished: unfinished, sim: move sim,
-            architecture: architecture, lists: lists }) } }
+            architecture: architecture }) } }
 }
 
 fn system_packages_decide(observed: SystemObservation, prior: Vec<SystemChange> = []) -> SystemChange {
@@ -571,21 +567,6 @@ fn system_prior_package_lists_refresh(prior: Vec<SystemChange>) -> bool {
     false
 }
 
-fn system_prior_package_install(prior: Vec<SystemChange>) -> bool {
-    for change in prior {
-        if change.kind == "packages" && change.action == .install { return true }
-    }
-    false
-}
-
-fn system_package_prior_path(prior: Vec<SystemChange>, path: str) -> bool {
-    for change in prior {
-        if change.kind != "check" && change.target == path &&
-            change.action != .none && change.action != .review { return true }
-    }
-    false
-}
-
 fn system_packages_pending_reason(missing: Vec<str>) -> str {
     let out = "packages: waiting for apt lists refresh for "
     for i in 0u64..missing.len() {
@@ -605,11 +586,18 @@ fn system_package_lists_digest(files: Vec<PackageListsFile>) -> str {
     digest(out)
 }
 
-fn system_package_lists_prior_watched(prior: Vec<SystemChange>) -> bool {
+fn system_package_lists_watched_changed(prior: Vec<SystemChange>, path: str) -> bool {
+    if !system_package_lists_watched(path.clone()) { return false }
     for change in prior {
-        if change.kind == "check" { continue }
-        if change.action == .none || change.action == .review { continue }
-        if system_package_lists_watched(change.target.clone()) { return true }
+        if change.kind != "check" && change.action != .none && change.action != .review &&
+            change.target == path { return true }
+    }
+    false
+}
+
+fn system_package_lists_prior_watched(prior: Vec<SystemChange>) -> bool {
+    for change in prior.clone() {
+        if system_package_lists_watched_changed(prior, change.target.clone()) { return true }
     }
     false
 }
@@ -648,13 +636,13 @@ fn system_package_lists_kind_text(kind: std.sys.FileKind) -> str {
     }
 }
 
-fn system_package_lists_collect(dir: str, depth: u64, mut paths: Vec<str>, mut total: u64) -> bool
+fn system_package_lists_collect(dir: str, depth: u64, mut paths: Vec<str>, mut total: u64) -> Option<str>
     needs { std.sys.Fs } {
-    if depth > 6u64 { return true }
+    if depth > 6u64 { return .Some("watched apt files are nested too deeply under $dir") }
     let entries = std.sys.Fs.list(dir.clone()) catch {
         std.sys.IoError { kind, .. } => {
-            if kind == .NotFound { return true }
-            return false
+            if kind == .NotFound { return .None }
+            return .Some("cannot read watched directory: $dir")
         }
     }
     for entry in entries {
@@ -662,69 +650,59 @@ fn system_package_lists_collect(dir: str, depth: u64, mut paths: Vec<str>, mut t
         let meta = std.sys.Fs.lstat(path.clone()) catch {
             std.sys.IoError { kind, .. } => {
                 if kind == .NotFound { continue }
-                return false
+                return .Some("cannot read watched path: $path")
             }
         }
         if meta.kind == .Dir {
-            if !system_package_lists_collect(path, depth + 1u64, mut paths, mut total) { return false }
+            let problem = system_package_lists_collect(path, depth + 1u64, mut paths, mut total)
+            if problem is .Some(reason) { return .Some(reason) }
+        } else if meta.kind != .File && meta.kind != .Symlink {
+            return .Some("watched path is not a regular file or symlink: $path")
         } else {
-            if paths.len() >= 512u64 || meta.len > 1_048_576u64 { return false }
+            if paths.len() >= 512u64 { return .Some("too many watched files: $path") }
+            if meta.len > 1_048_576u64 { return .Some("watched file is too large: $path") }
             total += meta.len
-            if total > 4_194_304u64 { return false }
+            if total > 4_194_304u64 { return .Some("watched files are too large: $path") }
             paths.push(path)
         }
     }
-    true
+    .None
 }
 
-fn system_package_lists_sources() -> Option<Vec<PackageListsFile>> needs { std.sys.Fs } {
+enum PackageListsFilesResult {
+    Files { files: Vec<PackageListsFile> },
+    Failed { reason: str }
+}
+
+fn system_package_lists_sources() -> PackageListsFilesResult needs { std.sys.Fs } {
     let paths: Vec<str> = []
     let total = 0u64
-    if !system_package_lists_collect("/etc/apt", 0u64, mut paths, mut total) { return .None }
-    if !system_package_lists_collect("/usr/share/keyrings", 0u64, mut paths, mut total) { return .None }
+    let problem = system_package_lists_collect("/etc/apt", 0u64, mut paths, mut total)
+    if problem is .Some(reason) { return .Failed { reason: reason.clone() } }
+    let problem2 = system_package_lists_collect("/usr/share/keyrings", 0u64, mut paths, mut total)
+    if problem2 is .Some(reason) { return .Failed { reason: reason.clone() } }
     paths.sort()
     let files: Vec<PackageListsFile> = []
     for path in paths {
-        let meta = std.sys.Fs.lstat(path.clone()) catch { std.sys.IoError { .. } => return .None }
+        let meta = std.sys.Fs.lstat(path.clone()) catch {
+            std.sys.IoError { .. } => return .Failed { reason: "cannot read watched path: $path" }
+        }
         let file_digest = if meta.kind == .File {
             let bytes = std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 1_048_576u64) catch {
-                std.sys.IoError { .. } => return .None
+                std.sys.IoError { .. } => return .Failed { reason: "cannot read watched file: $path" }
             }
             digest(bytes.view_of())
         } else if meta.kind == .Symlink {
             let target = std.sys.Fs.read_link(path.clone()) catch {
-                std.sys.IoError { .. } => return .None
+                std.sys.IoError { .. } => return .Failed { reason: "cannot read watched link: $path" }
             }
             digest("link:$target")
         } else {
-            return .None
+            return .Failed { reason: "watched path is not a regular file or symlink: $path" }
         }
         files.push(PackageListsFile { path: path.clone(), digest: file_digest })
     }
-    .Some(move files)
-}
-
-fn system_package_lists_lists_state() -> Option<str> needs { std.sys.Fs } {
-    let dir = "/var/lib/apt/lists"
-    let root = std.sys.Fs.lstat(dir.clone()) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind == .NotFound { return .Some("missing") }
-            return .None
-        }
-    }
-    if root.kind != .Dir { return .None }
-    let entries = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => return .None }
-    let names: Vec<str> = []
-    for entry in entries { names.push(entry.name.clone()) }
-    names.sort()
-    let out = "|root:${system_package_lists_kind_text(root.kind)}:${root.mode & 4095u16}:${root.len}:${root.modified.ns}:${root.changed.ns}:${root.dev}:${root.inode}"
-    for name in names {
-        if name == "partial" || name == "lock" || name == "auxfiles" { continue }
-        let path = "$dir/$name"
-        let meta = std.sys.Fs.lstat(path.clone()) catch { std.sys.IoError { .. } => return .None }
-        out.push("|$name:${system_package_lists_kind_text(meta.kind)}:${meta.mode & 4095u16}:${meta.len}:${meta.modified.ns}:${meta.changed.ns}:${meta.dev}:${meta.inode}")
-    }
-    .Some(digest(out))
+    .Files { files: move files }
 }
 
 fn system_package_lists_unknown(names: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process } {
@@ -811,17 +789,13 @@ fn system_package_lists_marker_write(digest_text: str) -> bool
 fn system_package_lists_observe(later_names: Vec<str>) -> SystemObserveStep
     needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     let sources = match system_package_lists_sources() {
-        .Some(value) => value,
-        .None => return .Failed { reason: "cannot read apt source, key or preference files" }
+        .Files { files } => files,
+        .Failed { reason } => return .Failed { reason }
     }
     let marker = match system_package_lists_marker_read() {
         .Some(.Missing) => "",
         .Some(.Value { digest }) => digest.clone(),
         .None => return .Failed { reason: "cannot read apt refresh record" }
-    }
-    let lists = match system_package_lists_lists_state() {
-        .Some(value) => value,
-        .None => return .Failed { reason: "cannot read apt lists state" }
     }
     let unknown = match system_package_lists_unknown(later_names) {
         .Some(value) => value,
@@ -829,11 +803,7 @@ fn system_package_lists_observe(later_names: Vec<str>) -> SystemObserveStep
     }
     .Observed { observation: SystemObservation { target: "package_lists",
         package_lists: .Some(PackageListsObservation { sources: move sources, marker: marker.clone(),
-            lists: lists, unknown: move unknown }) } }
-}
-
-fn system_package_lists_path_changed(prior: Vec<SystemChange>, path: str) -> bool {
-    system_package_prior_path(prior, path)
+            unknown: move unknown }) } }
 }
 
 fn system_package_lists_sources_recheck(approved: Vec<PackageListsFile>,
@@ -843,14 +813,14 @@ fn system_package_lists_sources_recheck(approved: Vec<PackageListsFile>,
     while i < approved.len() || j < fresh.len() {
         if i < approved.len() && j < fresh.len() && approved[i].path == fresh[j].path {
             if approved[i].digest != fresh[j].digest &&
-                !system_package_lists_path_changed(prior, approved[i].path.clone()) { return false }
+                !system_package_lists_watched_changed(prior, approved[i].path.clone()) { return false }
             i += 1u64
             j += 1u64
         } else if j >= fresh.len() || (i < approved.len() && approved[i].path < fresh[j].path) {
-            if !system_package_lists_path_changed(prior, approved[i].path.clone()) { return false }
+            if !system_package_lists_watched_changed(prior, approved[i].path.clone()) { return false }
             i += 1u64
         } else {
-            if !system_package_lists_path_changed(prior, fresh[j].path.clone()) { return false }
+            if !system_package_lists_watched_changed(prior, fresh[j].path.clone()) { return false }
             j += 1u64
         }
     }
@@ -861,20 +831,8 @@ fn system_package_lists_recheck(approved: SystemObservation, fresh: SystemObserv
     prior: Vec<SystemChange>) -> bool {
     let .Some(a) = approved.package_lists else { return false }
     let .Some(f) = fresh.package_lists else { return false }
-    if a.marker != f.marker || a.lists != f.lists { return false }
-    if a.unknown != f.unknown &&
-        !system_prior_package_install(prior.clone()) &&
-        !system_package_lists_prior_watched(prior.clone()) { return false }
+    if a.marker != f.marker || a.unknown != f.unknown { return false }
     system_package_lists_sources_recheck(a.sources.clone(), f.sources.clone(), prior)
-}
-
-fn system_packages_recheck(approved: SystemObservation, fresh: SystemObservation,
-    prior: Vec<SystemChange>) -> bool {
-    let .Some(a) = approved.package else { return false }
-    let .Some(f) = fresh.package else { return false }
-    let expected = a.clone()
-    if system_prior_package_lists_refresh(prior) { expected.lists = f.lists.clone() }
-    expected == f
 }
 
 fn system_package_lists_verified(observed: SystemObservation) -> bool {
@@ -887,48 +845,42 @@ fn system_package_lists_update_timeout_ns() -> u64 { 900_000_000_000 }
 fn system_package_lists_update_limit() -> u64 { 1_048_576 }
 
 fn system_package_lists_cap(text: str, max: u64) -> str {
-    if text.len() > max { return text[0..max].clone() }
-    text.clone()
+    if text.len() <= max { return text.clone() }
+    let end = max
+    while end > 0 && (text.byte(end) & 192u8) == 128u8 { end -= 1u64 }
+    text[0..end].clone()
+}
+
+fn system_package_lists_failure_line(stdout: str, stderr: str) -> Option<str> {
+    let prefixes = ["Err:", "E: ", "W: Failed to fetch", "W: Some index files failed"]
+    for text in [stdout.clone(), stderr.clone()] {
+        for line in text.split("\n") {
+            for prefix in prefixes {
+                if line.starts_with(prefix) {
+                    let detail = if prefix == "Err:" {
+                        let rest = line[4..line.len()]
+                        let at = 0u64
+                        while at < rest.len() && rest.byte(at) >= 48 && rest.byte(at) <= 57 { at += 1u64 }
+                        rest[at..rest.len()].trim()
+                    } else {
+                        line[3..line.len()].trim()
+                    }
+                    return .Some(system_package_lists_cap(detail.clone(), 200))
+                }
+            }
+        }
+    }
+    .None
 }
 
 fn system_package_lists_output_failed(stdout: str, stderr: str) -> bool {
-    for text in [stdout.clone(), stderr.clone()] {
-        for line in text.split("\n") {
-            if line.starts_with("Err:") || line.starts_with("E: ") ||
-                line.starts_with("W: Failed to fetch") ||
-                line.starts_with("W: Some index files failed") { return true }
-        }
-    }
-    false
+    system_package_lists_failure_line(stdout, stderr) is .Some(_)
 }
 
 fn system_package_lists_failure_detail(stdout: str, stderr: str) -> str {
-    for text in [stdout.clone(), stderr.clone()] {
-        for line in text.split("\n") {
-            if line.starts_with("Err:") {
-                let rest = line[4..line.len()]
-                let at = 0u64
-                while at < rest.len() && rest.byte(at) >= 48 && rest.byte(at) <= 57 { at += 1u64 }
-                let detail = rest[at..rest.len()].trim()
-                if detail.len() > 0 { return system_package_lists_cap(detail.clone(), 200) }
-            }
-        }
-    }
-    for text in [stderr.clone(), stdout.clone()] {
-        for line in text.split("\n") {
-            if line.starts_with("E: ") {
-                let detail = line[3..line.len()].trim()
-                if detail.len() > 0 { return system_package_lists_cap(detail.clone(), 200) }
-            }
-        }
-    }
-    for text in [stderr.clone(), stdout.clone()] {
-        for line in text.split("\n") {
-            if line.starts_with("W: Failed to fetch") || line.starts_with("W: Some index files failed") {
-                let detail = line[3..line.len()].trim()
-                if detail.len() > 0 { return system_package_lists_cap(detail.clone(), 200) }
-            }
-        }
+    match system_package_lists_failure_line(stdout.clone(), stderr.clone()) {
+        .Some(detail) => if detail.len() > 0 { return detail },
+        .None => {}
     }
     let err = stderr.trim()
     if err.len() > 0 { return system_package_lists_cap(err.clone(), 200) }
@@ -1710,6 +1662,9 @@ test "package install outcomes map lock, failure and timeout" {
         .Incomplete { reason: "packages: apt-get install failed: Sub-process /usr/bin/dpkg returned an error code (1)" }
     assert system_packages_install_outcome(false, false, false, "no E line\n") ==
         .Incomplete { reason: "packages: apt-get install failed" }
+    let not_found = system_packages_install_outcome(false, false, false,
+        "E: Failed to fetch http://example.invalid/pkg_1.0_all.deb  404  Not Found\nE: Unable to fetch some archives\n")
+    assert not_found == .Incomplete { reason: "packages: apt-get install failed: Failed to fetch http://example.invalid/pkg_1.0_all.deb  404  Not Found" }
 }
 
 test "package install result never treats a timed out command as applied" {
@@ -1730,9 +1685,9 @@ priv fn package_test_lists_file(path: str, text: str) -> PackageListsFile {
 }
 
 priv fn package_test_lists_obs(sources: Vec<PackageListsFile>, marker: str,
-    lists: str = "lists-a", unknown: Vec<str> = []) -> SystemObservation {
+    unknown: Vec<str> = []) -> SystemObservation {
     SystemObservation { target: "package_lists", package_lists: .Some(PackageListsObservation {
-        sources: sources.clone(), marker: marker.clone(), lists: lists.clone(),
+        sources: sources.clone(), marker: marker.clone(),
         unknown: unknown.clone() }) }
 }
 
@@ -1754,7 +1709,7 @@ test "package_lists decides refresh on changed sources, watched changes and unkn
         [package_test_lists_file("/etc/apt/sources.list", "deb file:/other ./")], snapshot))
     assert changed.action == .refresh
     let unknown = system_package_lists_decide(package_test_lists_obs(files.clone(), snapshot.clone(),
-        "lists-a", ["newpkg"]))
+        ["newpkg"]))
     assert unknown.action == .refresh
     let prior_source = SystemChange { kind: "file", target: "/etc/apt/sources.list.d/new.list",
         action: .create }
@@ -1779,7 +1734,7 @@ test "package_lists decides refresh on changed sources, watched changes and unkn
     assert no_obs.action == .review && no_obs.reason.contains("not observed")
 }
 
-test "package_lists recheck allows earlier source changes but refuses external list refresh" {
+test "package_lists recheck binds marker, sources and unknown" {
     let files = [package_test_lists_file("/etc/apt/sources.list", "deb file:/repo ./")].to_vec()
     let snapshot = system_package_lists_digest(files.clone())
     let approved = package_test_lists_obs(files.clone(), snapshot.clone())
@@ -1798,30 +1753,29 @@ test "package_lists recheck allows earlier source changes but refuses external l
     let edit_source = SystemChange { kind: "file", target: "/etc/apt/sources.list", action: .replace }
     assert system_package_lists_recheck(approved.clone(), changed_file.clone(), [edit_source])
     assert !system_package_lists_recheck(approved.clone(), changed_file, [new_file.clone()])
-    let external_lists = package_test_lists_obs(files.clone(), snapshot.clone(), "lists-b")
-    assert !system_package_lists_recheck(approved.clone(), external_lists, [new_file.clone()])
     let marker_changed = package_test_lists_obs(files.clone(), digest("marker"))
     assert !system_package_lists_recheck(approved.clone(), marker_changed, [])
-    let unknown_changed = package_test_lists_obs(files.clone(), snapshot.clone(), "lists-a", ["pkg"].to_vec())
+    let unknown_changed = package_test_lists_obs(files.clone(), snapshot.clone(), ["pkg"].to_vec())
     let install = SystemChange { kind: "packages", target: "packages", action: .install }
-    assert system_package_lists_recheck(approved.clone(), unknown_changed.clone(), [install])
-    assert system_package_lists_recheck(approved.clone(), unknown_changed.clone(), [new_file.clone()])
+    assert !system_package_lists_recheck(approved.clone(), unknown_changed.clone(), [install])
+    assert !system_package_lists_recheck(approved.clone(), unknown_changed.clone(), [new_file.clone()])
     assert !system_package_lists_recheck(approved.clone(), unknown_changed, [])
     let no_obs = SystemObservation { target: "package_lists" }
     assert !system_package_lists_recheck(approved.clone(), no_obs, [])
     assert !system_package_lists_recheck(no_obs, same, [])
 
-    let pkg_a = SystemObservation { target: "packages", package: .Some(PackageObservation {
-        names: [], lists: "lists-a" }) }
-    let pkg_b = SystemObservation { target: "packages", package: .Some(PackageObservation {
-        names: [], lists: "lists-b" }) }
-    let refresh = SystemChange { kind: "package_lists", target: "package_lists", action: .refresh }
-    assert !system_packages_recheck(pkg_a.clone(), pkg_b.clone(), [])
-    assert system_packages_recheck(pkg_a.clone(), pkg_b.clone(), [refresh])
-    let pkg_c = SystemObservation { target: "packages", package: .Some(PackageObservation {
-        names: [package_test_state("p", "")], lists: "lists-b" }) }
-    assert !system_packages_recheck(pkg_a, pkg_c, [SystemChange { kind: "package_lists",
-        target: "package_lists", action: .refresh }])
+    let pkg_step = package_test_packages(["restic"])
+    let sim_a = package_test_hook_sim([
+        package_test_pkg_origin("restic", "1.0", "amd64", "Debian", "12", "stable")
+    ])
+    let sim_b = package_test_hook_sim([
+        package_test_pkg_origin("restic", "2.0", "amd64", "Debian", "12", "stable")
+    ])
+    let pkg_a = package_test_obs([package_test_state("restic", "")], false, sim_a.clone())
+    let pkg_same = package_test_obs([package_test_state("restic", "")], false, sim_a)
+    let pkg_b = package_test_obs([package_test_state("restic", "")], false, sim_b)
+    assert system_step_rechecked(pkg_step.clone(), pkg_a.clone(), pkg_same.clone(), [])
+    assert !system_step_rechecked(pkg_step, pkg_a, pkg_b, [])
 }
 
 test "packages pending after a refresh names packages and keeps every review limit" {
@@ -1887,9 +1841,14 @@ test "apt update failures name the source and treat error lines as failures" {
     assert system_package_lists_output_failed("Err:1 file:/tmp/lab ./ InRelease\n", "")
     assert system_package_lists_output_failed("", "W: Failed to fetch file:/tmp/lab\n")
     assert system_package_lists_failure_detail("", "W: Failed to fetch file:/tmp/lab\n").contains("file:/tmp/lab")
+    let long = "E: "
+    for i in 0u64..120u64 { long.push("é") }
+    long.push("\n")
+    let capped = system_package_lists_failure_detail("", long)
+    assert capped.len() <= 200 && capped.len() > 0 && capped.ends_with("é")
 }
 
-test "package_lists and package observations bind apt lists in the fingerprint" {
+test "package_lists and package observations bind what decisions read" {
     let step = SystemStep.package_lists {}
     let decl = SystemDeclaration { version: 2, steps: [step] }
     let raw = std.json.encode(decl)
@@ -1899,30 +1858,32 @@ test "package_lists and package observations bind apt lists in the fingerprint" 
         [package_test_lists_obs(files.clone(), snapshot.clone())])
     assert base.result == .current && base.fingerprint.len() == 64 &&
         base.changes[0].kind == "package_lists" && base.changes[0].action == .none
-    let changed_lists = system_plan(decl.clone(), raw.clone(), "boot-a",
-        [package_test_lists_obs(files.clone(), snapshot.clone(), "lists-b")])
-    assert changed_lists.fingerprint != base.fingerprint
     let changed_marker = system_plan(decl.clone(), raw.clone(), "boot-a",
         [package_test_lists_obs(files.clone(), "")])
     assert changed_marker.fingerprint != base.fingerprint && changed_marker.result == .change_required
-    let changed_unknown = system_plan(decl.clone(), raw.clone(), "boot-a",
-        [package_test_lists_obs(files.clone(), snapshot.clone(), "lists-a", ["newpkg"].to_vec())])
+    let changed_unknown = system_plan(decl.clone(), raw, "boot-a",
+        [package_test_lists_obs(files.clone(), snapshot.clone(), ["newpkg"].to_vec())])
     assert changed_unknown.fingerprint != base.fingerprint &&
         changed_unknown.result == .change_required
 
     let pkg_step = package_test_packages(["restic"])
-    let pkg_decl = SystemDeclaration { version: 2, steps: [pkg_step.clone()] }
+    let pkg_decl = SystemDeclaration { version: 2, steps: [pkg_step] }
     let pkg_raw = std.json.encode(pkg_decl)
-    let installed_names = [
-        package_test_state("restic", "install ok installed", "1.0", "amd64")
-    ].to_vec()
-    let installed_a = SystemObservation { target: "packages", package: .Some(PackageObservation {
-        names: installed_names.clone(), unfinished: false, sim: PackageSim {},
-        architecture: "amd64", lists: "lists-a" }) }
-    let installed_b = SystemObservation { target: "packages", package: .Some(PackageObservation {
-        names: installed_names.clone(), unfinished: false, sim: PackageSim {},
-        architecture: "amd64", lists: "lists-b" }) }
-    let pkg_base = system_plan(pkg_decl.clone(), pkg_raw.clone(), "boot-a", [installed_a])
-    let pkg_lists = system_plan(pkg_decl, pkg_raw, "boot-a", [installed_b])
-    assert pkg_lists.fingerprint != pkg_base.fingerprint && pkg_lists.result == .current
+    let sim_one = package_test_hook_sim([
+        package_test_pkg_origin("restic", "1.0", "amd64", "Debian", "12", "stable")
+    ])
+    let sim_two = package_test_hook_sim([
+        package_test_pkg_origin("restic", "2.0", "amd64", "Debian", "12", "stable")
+    ])
+    let missing = [package_test_state("restic", "")].to_vec()
+    let one = package_test_obs(missing.clone(), false, sim_one.clone())
+    let same = package_test_obs(missing.clone(), false, sim_one)
+    let two = package_test_obs(missing, false, sim_two)
+    let pkg_base = system_plan(pkg_decl.clone(), pkg_raw.clone(), "boot-a", [one.clone()])
+    let pkg_same = system_plan(pkg_decl.clone(), pkg_raw.clone(), "boot-a", [same])
+    let pkg_changed = system_plan(pkg_decl, pkg_raw, "boot-a", [two])
+    assert pkg_same.fingerprint == pkg_base.fingerprint &&
+        pkg_same.result == pkg_base.result
+    assert pkg_changed.fingerprint != pkg_base.fingerprint &&
+        pkg_changed.result == .change_required
 }
