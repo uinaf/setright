@@ -12,7 +12,19 @@ enum RolePrep {
     EnableNow(str),
     Disable(str),
     Stop(str),
-    SetSetting(str, str)
+    SetSetting(str, str),
+    Run(Vec<str>)
+}
+
+struct RoleProgramKill {
+    script: str,
+    started: str,
+    finished: str
+}
+
+struct RolePreview {
+    state: str,
+    lines: Vec<str>
 }
 
 @derive(Copy)
@@ -39,6 +51,11 @@ enum RoleStep {
         @std.Json(omit_empty) idle: Option<bool> = .None,
         @std.Json(omit_empty) restart_on: Option<Vec<str>> = .None,
         @std.Json(omit_empty) reload_on: Option<Vec<str>> = .None
+    },
+    program {
+        name: str,
+        run: Vec<str>,
+        @std.Json(omit_empty) after: Vec<str> = []
     },
     group {
         name: str,
@@ -84,7 +101,10 @@ struct RoleSpec {
     extra_states: Vec<str> = [],
     observe_packages: Vec<str> = [],
     settle_ms: u64 = 0,
-    settle_states: Vec<str> = []
+    settle_states: Vec<str> = [],
+    observed_dirs: Vec<str> = [],
+    program_kill: Option<RoleProgramKill> = .None,
+    program_script: Option<str> = .None
 }
 
 struct RoleExpect {
@@ -102,7 +122,7 @@ struct RoleOutcome {
     repeat: bool = true
 }
 
-struct RoleChange { kind: str, target: str, action: str }
+struct RoleChange { kind: str, target: str, action: str, lines: Vec<str> = [] }
 
 struct RoleChanges { result: str, changes: Vec<RoleChange> }
 
@@ -155,7 +175,10 @@ struct RoleRecord {
     review: RoleReview,
     accept: RoleAccept,
     planted: Option<RolePlanted>,
-    outcomes: Vec<RoleOutcome> = []
+    outcomes: Vec<RoleOutcome> = [],
+    cut_program_lines: Vec<str> = [],
+    previews: Vec<RolePreview> = [],
+    kill_mid: Option<RoleExpect> = .None
 }
 
 fn role_record(name: str) -> Option<RoleRecord> {
@@ -165,6 +188,7 @@ fn role_record(name: str) -> Option<RoleRecord> {
         "congestion" => .Some(role_congestion_record()),
         "uploader" => .Some(role_uploader_record()),
         "backup" => .Some(role_backup_record()),
+        "connections" => .Some(role_connections_record()),
         _ => .None
     }
 }
@@ -285,6 +309,24 @@ fn role_change(kind: str, target: str, action: str) -> RoleChange {
     RoleChange { kind: kind.clone(), target: target.clone(), action: action.clone() }
 }
 
+fn role_change_lines(kind: str, target: str, action: str, lines: Vec<str>) -> RoleChange {
+    RoleChange { kind: kind.clone(), target: target.clone(), action: action.clone(), lines: lines.clone() }
+}
+
+fn role_kill_mid_expect(role: str) -> Option<RoleExpect> {
+    match role_record(role) {
+        .Some(record) => record.kill_mid,
+        .None => .None
+    }
+}
+
+fn role_previews(role: str) -> Vec<RolePreview> {
+    match role_record(role) {
+        .Some(record) => record.previews,
+        .None => []
+    }
+}
+
 fn role_target(kind: str, target: str) -> RoleTarget {
     RoleTarget { kind: kind.clone(), target: target.clone() }
 }
@@ -305,6 +347,7 @@ fn role_step_matches(step: RoleStep, kind: str, target: str) -> bool {
         .link { path, .. } => kind == "link" && path == target,
         .setting { name, .. } => kind == "setting" && name == target,
         .unit { name, .. } => kind == "unit" && name == target,
+        .program { name, .. } => kind == "program" && name == target,
         .group { name, .. } => kind == "group" && name == target,
         .user { name, .. } => kind == "user" && name == target
     }
@@ -344,6 +387,8 @@ fn role_step_with_replaces(step: RoleStep, kind: str, target: str, new_value: st
         .unit { name, enabled, active, idle, restart_on, reload_on } => (
             .unit { name: name.clone(), enabled: enabled, active: active, idle: idle,
                 restart_on: restart_on.clone(), reload_on: reload_on.clone() }, false),
+        .program { name, run, after } => (
+            .program { name: name.clone(), run: run.clone(), after: after.clone() }, false),
         .group { name, gid, system } => (
             .group { name: name.clone(), gid: gid, system: system }, false),
         .user { name, uid, group, groups, home, shell, comment, system, create_home } => (
@@ -531,6 +576,12 @@ fn role_request_valid(role: str, request: str) -> bool {
     if !role_known(role) { return false }
     if request == "observe" || request == "write-declaration" || request == "timers" ||
         request == "finish" { return true }
+    if request == "kill-program" {
+        match role_spec(role) {
+            .Some(spec) => return spec.program_kill is .Some(_),
+            .None => return false
+        }
+    }
     if request.starts_with("prepare-") {
         let key = request.replace("prepare-", "")
         if key.len() == 0 { return false }
@@ -568,10 +619,30 @@ fn role_after_cut_changes(role: str, cut: u64) -> RoleChanges fails { Failed } {
             changes.push(change.clone())
         }
     }
+    let spec = role_require_spec(role)?
+    let record = role_record(role)
+    let .Some(record) = move record else { fail Failed { reason: "unknown role: $role" } }
+    let program_script = ""
+    match spec.program_script {
+        .Some(path) => program_script = path.clone(),
+        .None => {}
+    }
     let adjusted: Vec<RoleChange> = []
     for i in 0u64..changes.len() {
         let change = changes[i]
-        if change.kind == "unit" && change.action == "reload" {
+        if change.kind == "program" && change.action == "pending" && program_script.len() > 0 {
+            let script_done = false
+            for j in 0u64..i {
+                if changes[j].kind == "file" && changes[j].target == program_script &&
+                    changes[j].action == "none" { script_done = true }
+            }
+            if script_done {
+                adjusted.push(role_change_lines("program", change.target, "run",
+                    record.cut_program_lines))
+            } else {
+                adjusted.push(change.clone())
+            }
+        } else if change.kind == "unit" && change.action == "reload" {
             let path = "/etc/systemd/system/${change.target}"
             let file_done = false
             for j in 0u64..i {

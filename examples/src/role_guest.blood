@@ -14,7 +14,7 @@ struct RoleUnit {
 
 @derive(std.Json)
 struct RolePackage {
-    name: str, version: str, architecture: str, auto: bool, installed: bool
+    name: str, version: str, architecture: str, auto: bool, installed: bool, want: str = ""
 }
 
 @derive(std.Json)
@@ -49,9 +49,11 @@ priv fn role_guest_run(program: str, args: Vec<str>, limit: u64 = 65536) -> std.
 priv fn role_guest_ok(program: str, args: Vec<str>, limit: u64 = 65536) -> str
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let out = role_guest_run(program, args, limit)?
-    expect(out.spawn is .None && out.status == .Code(0) && !out.timed_out && !out.truncated,
-        "$program failed: ${out.status}")?
-    std.text.from_utf8(out.stdout)?
+    if out.spawn is .None && out.status == .Code(0) && !out.timed_out && !out.truncated {
+        return std.text.from_utf8(out.stdout)?
+    }
+    let stderr = std.text.from_utf8(out.stderr) catch { std.Malformed { .. } => "<non-UTF-8 stderr>" }
+    fail Failed { reason: "$program failed: ${out.status}: ${stderr.trim()}" }
 }
 
 priv fn role_guest_systemctl(args: Vec<str>) -> str
@@ -139,6 +141,11 @@ priv fn role_guest_prepare(role: str, state: str)
             .SetSetting(name, value) => {
                 let _ = role_guest_ok("/bin/sh",
                     ["-c", "printf '%s' '$value' > /proc/sys/${name.replace(".", "/")}"], 128)?
+            },
+            .Run(args) => {
+                let rest: Vec<str> = []
+                for i in 1u64..args.len() { rest.push(args[i].clone()) }
+                let _ = role_guest_ok(args[0].clone(), rest, 65536)?
             }
         }
     }
@@ -253,6 +260,11 @@ priv fn role_guest_repo() -> Vec<RoleRepoPackage>
     move packages
 }
 
+fn role_package_installed(status: str) -> bool {
+    let parts = std.text.split(status, " ")
+    parts.len() == 3 && parts[1] == "ok" && parts[2] == "installed"
+}
+
 priv fn role_guest_packages(names: Vec<str>) -> Vec<RolePackage>
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let packages: Vec<RolePackage> = []
@@ -260,15 +272,17 @@ priv fn role_guest_packages(names: Vec<str>) -> Vec<RolePackage>
         let installed = false
         let version = ""
         let architecture = ""
+        let want = ""
         let query = role_guest_run("/usr/bin/dpkg-query",
-            ["-W", "-f=$${Status}\t$${Version}\t$${Architecture}\n", name.clone()], 256)?
+            ["-W", "-f=$${Status}\t$${Version}\t$${Architecture}\t$${db:Status-Want}\n", name.clone()], 256)?
         if query.spawn is .None && query.status == .Code(0) && !query.timed_out && !query.truncated {
             let text = std.text.trim(std.text.from_utf8(query.stdout)?)
             let parts = std.text.split(text, "\t")
-            if parts.len() == 3 && parts[0] == "install ok installed" {
+            if parts.len() == 4 && role_package_installed(parts[0]) {
                 installed = true
                 version = parts[1].clone()
                 architecture = parts[2].clone()
+                want = parts[3].clone()
             }
         }
         let auto = false
@@ -279,7 +293,7 @@ priv fn role_guest_packages(names: Vec<str>) -> Vec<RolePackage>
             }
         }
         packages.push(RolePackage { name: name.clone(), version: move version,
-            architecture: move architecture, auto, installed })
+            architecture: move architecture, auto, installed, want: move want })
     }
     move packages
 }
@@ -345,6 +359,7 @@ priv fn role_guest_observe(role: str) -> RoleSnapshot
         else if item.kind == "directory" { dirs.push(role_guest_file(item.target)?) }
         else if item.kind == "unit" { unit_names.push(item.target.clone()) }
     }
+    for path in spec.observed_dirs { dirs.push(role_guest_file(path)?) }
     let repo: Vec<RoleRepoPackage> = []
     if spec.observe_packages.len() > 0 { repo = role_guest_repo()? }
     RoleSnapshot { boot: kernel_boot_id()?, files, links,
@@ -379,6 +394,26 @@ priv fn role_guest_finish()
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let _ = role_guest_ok("/usr/bin/systemd-run", ["--quiet", "--collect", "--unit=setright-role-finish",
         "--on-active=2s", "--timer-property=AccuracySec=100ms", "/usr/bin/systemctl", "poweroff"], 4096)?
+}
+
+priv fn role_guest_wait_file(path: str, limit: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let code = "i=0; while [ ! -e \"$$1\" ] && [ \"$$i\" -lt $$2 ]; do sleep 0.1; i=$$((i+1)); done; [ -e \"$$1\" ]"
+    let _ = role_guest_ok("/bin/sh", ["-c", code, "sh", path.clone(), limit.clone()], 128)?
+}
+
+priv fn role_guest_kill_program(role: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let spec = role_require_spec(role)?
+    let .Some(kill) = spec.program_kill else {
+        fail Failed { reason: "role has no program kill: $role" }
+    }
+    role_guest_wait_file(kill.started, "300")?
+    let pattern = "${kill.script} apply"
+    let _ = role_guest_ok("/usr/bin/pkill", ["-9", "-f", pattern], 128)?
+    role_guest_wait_file(kill.finished, "300")?
+    let code = "i=0; while ! flock -n \"$$1\" true 2>/dev/null && [ \"$$i\" -lt 100 ]; do sleep 0.1; i=$$((i+1)); done"
+    let _ = role_guest_ok("/bin/sh", ["-c", code, "sh", "/run/setright-program.lock"], 128)?
 }
 
 priv fn role_guest_write_declaration()
@@ -432,6 +467,9 @@ priv fn role_guest_request(role: str, request: str)
     } else if request == "finish" {
         role_guest_finish()?
         std.sys.Stdio.write_out("finished\n")?
+    } else if request == "kill-program" {
+        role_guest_kill_program(role)?
+        std.sys.Stdio.write_out("killed\n")?
     } else if request.starts_with("prepare-") {
         let state = request.replace("prepare-", "")
         role_guest_prepare(role, state)?
@@ -457,4 +495,12 @@ pub fn role_guest.main() fails { std.sys.IoError, std.Malformed, Failed } {
             _ => ?
         }
     }
+}
+
+test "role package status treats held packages as installed" {
+    assert role_package_installed("install ok installed")
+    assert role_package_installed("hold ok installed")
+    assert !role_package_installed("deinstall ok config-files")
+    assert !role_package_installed("install ok half-configured")
+    assert !role_package_installed("")
 }
