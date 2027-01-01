@@ -25,27 +25,17 @@ fn system_program_append_part(base: str, part: str) -> str {
     if base == "/" { "/$part" } else { "$base/$part" }
 }
 
-fn system_program_normalize(base: str, target: str) -> str {
-    let combined = if target.starts_with("/") {
-        target.clone()
-    } else {
-        system_program_append_part(base.clone(), target.clone())
-    }
-    let parts = std.text.split(combined, "/")
-    let out = "/"
-    for i in 1u64..parts.len() {
-        let part = parts[i]
-        if part.len() == 0 || part == "." { continue }
-        if part == ".." {
-            if out != "/" {
-                let at = std.text.rfind(out, "/") catch { std.NotFound {} => 0u64 }
-                out = if at == 0u64 { "/" } else { out[0..at].clone() }
-            }
-            continue
-        }
-        out = system_program_append_part(out.clone(), part.clone())
-    }
-    move out
+fn system_program_parent(path: str) -> str {
+    let at = std.text.rfind(path, "/") catch { std.NotFound {} => 0u64 }
+    if at == 0u64 { "/" } else { path[0..at].clone() }
+}
+
+// Like the kernel: `..` leaves the directory a link led to, not the link's own.
+fn system_program_follow(target: str, rest: Vec<str>) -> Vec<str> {
+    let parts: Vec<str> = []
+    for part in std.text.split(target, "/") { parts.push(part.clone()) }
+    for part in rest { parts.push(part.clone()) }
+    move parts
 }
 
 priv fn system_program_lstat(path: str) -> ProgramEntry needs { std.os.Libc } {
@@ -58,11 +48,7 @@ priv fn system_program_lstat(path: str) -> ProgramEntry needs { std.os.Libc } {
     .Found { entry: system_entry_from_stat(raw) }
 }
 
-priv fn system_program_walk(path: str, depth: u64) -> ProgramTrust
-    needs { std.sys.Fs, std.os.Libc } {
-    if depth > 32u64 {
-        return .Untrusted { reason: "program symlink chain is too deep" }
-    }
+priv fn system_program_walk(path: str) -> ProgramTrust needs { std.sys.Fs, std.os.Libc } {
     match system_program_lstat("/") {
         .Missing => return .Missing,
         .Error { reason } => return .Untrusted { reason: reason.clone() },
@@ -71,67 +57,56 @@ priv fn system_program_walk(path: str, depth: u64) -> ProgramTrust
             if reason.len() > 0 { return .Untrusted { reason: "program parent / $reason" } }
         }
     }
-    let parts = std.text.split(path, "/")
+    // `current` is a verified real directory, so it holds no links.
     let current = "/"
-    for i in 1u64..parts.len() {
-        let part = parts[i]
-        if part.len() == 0 { continue }
-        let next = system_program_append_part(current.clone(), part.clone())
-        let last = i + 1u64 == parts.len()
-        match system_program_lstat(next.clone()) {
+    let left = system_program_follow(path, [])
+    let links = 0u64
+    while !left.is_empty() {
+        let part = left[0].clone()
+        let rest: Vec<str> = []
+        for i in 1u64..left.len() { rest.push(left[i].clone()) }
+        left = move rest
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            current = system_program_parent(current)
+            continue
+        }
+        let next = system_program_append_part(current.clone(), part)
+        let entry = match system_program_lstat(next.clone()) {
             .Missing => return .Missing,
             .Error { reason } => return .Untrusted { reason: reason.clone() },
-            .Found { entry } => {
-                if entry.kind == .symlink {
-                    let target = std.sys.Fs.read_link(next.clone()) catch {
-                        std.sys.IoError { kind, .. } => {
-                            if kind == .NotFound { return .Missing }
-                            return .Untrusted {
-                                reason: "cannot read program symlink $next: ${system_io_message(kind)}"
-                            }
-                        }
-                    }
-                    let target_path = system_program_normalize(current.clone(), target)
-                    let combined = if last {
-                        target_path
-                    } else {
-                        let suffix = ""
-                        for j in i + 1u64..parts.len() {
-                            let rest = parts[j]
-                            if rest.len() == 0 { continue }
-                            suffix = if suffix.len() == 0 { rest.clone() } else { "$suffix/$rest" }
-                        }
-                        if suffix.len() == 0 {
-                            target_path
-                        } else {
-                            system_program_normalize(target_path, suffix)
-                        }
-                    }
-                    return system_program_walk(combined, depth + 1u64)
-                }
-                if last {
-                    let reason = system_program_file_reason(entry)
-                    if reason.len() > 0 {
-                        return .Untrusted { reason: "program $next $reason" }
-                    }
-                    return .Trusted { resolved: next }
-                }
-                let reason = system_directory_reason(entry.kind, entry.mode, entry.uid)
-                if reason.len() > 0 {
-                    return .Untrusted { reason: "program parent $next $reason" }
+            .Found { entry } => entry.clone()
+        }
+        if entry.kind == .symlink {
+            links += 1u64
+            if links > 32u64 { return .Untrusted { reason: "program symlink chain is too deep" } }
+            let target = std.sys.Fs.read_link(next.clone()) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == .NotFound { return .Missing }
+                    return .Untrusted { reason: "cannot read program symlink $next: ${system_io_message(kind)}" }
                 }
             }
+            if target.starts_with("/") { current = "/" }
+            left = system_program_follow(target, left)
+            continue
         }
+        if left.is_empty() {
+            let reason = system_program_file_reason(entry)
+            if reason.len() > 0 { return .Untrusted { reason: "program $next $reason" } }
+            return .Trusted { resolved: next }
+        }
+        let reason = system_directory_reason(entry.kind, entry.mode, entry.uid)
+        if reason.len() > 0 { return .Untrusted { reason: "program parent $next $reason" } }
         current = next
     }
-    .Untrusted { reason: "program path is empty" }
+    .Untrusted { reason: "program path is a directory" }
 }
 
 fn system_program_trust(program: str) -> ProgramTrust needs { std.sys.Fs, std.os.Libc } {
-    system_program_walk(program, 0u64)
+    system_program_walk(program)
 }
 
-test "program file rules and lexical normalization are exact" {
+test "program file rules and path steps are exact" {
     let safe = SystemEntry { kind: .regular, mode: 493, uid: 0, gid: 0 }
     assert system_program_file_reason(safe) == ""
     assert system_program_file_reason(SystemEntry { mode: 509, ..safe.clone() }) ==
@@ -149,9 +124,8 @@ test "program file rules and lexical normalization are exact" {
     assert system_directory_reason(.directory, 493, 1000) == "is not owned by root"
     assert system_directory_reason(.symlink, 511, 0) == "is a symlink"
     assert system_directory_reason(.regular, 493, 0) == "is not a directory"
-    assert system_program_normalize("/", "usr/bin/tool") == "/usr/bin/tool"
-    assert system_program_normalize("/usr/bin", "../lib/tool") == "/usr/lib/tool"
-    assert system_program_normalize("/usr/bin", "../../../tool") == "/tool"
-    assert system_program_normalize("/usr/bin", "/etc/alternatives/tool") == "/etc/alternatives/tool"
-    assert system_program_normalize("/usr/bin", "./../lib/./tool") == "/usr/lib/tool"
+    assert system_program_parent("/usr/bin") == "/usr"
+    assert system_program_parent("/usr") == "/"
+    assert system_program_parent("/") == "/"
+    assert system_program_follow("jump/../tool", ["rest"]) == ["jump", "..", "tool", "rest"]
 }
