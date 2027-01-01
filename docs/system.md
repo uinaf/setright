@@ -3,35 +3,93 @@
 The `system` binary previews, plans and applies guarded changes to root-owned
 files, system directories, live kernel settings, Debian or Ubuntu packages,
 systemd units, local accounts and groups, checks and programs. A trusted operator installs it and runs it
-as root on Linux; there is no daemon. The declaration is one JSON document:
+as root on Linux; there is no daemon. The declaration is one YAML file:
 
-```json
-{"version":2,"steps":[
- {"kind":"directory","path":"/etc/example.d","mode":"0755"},
- {"kind":"file","path":"/etc/example","text":"one\n","mode":"0644","replaces":["<sha256>"]},
- {"kind":"file","path":"/etc/example.d/10-example","text":"one\n","mode":"0440","test":["/usr/sbin/visudo","-cf","{}"]},
- {"kind":"file","path":"/etc/example.d/20-once","text":"one\n","mode":"0644","once":true},
- {"kind":"line","path":"/etc/default/example","key":"EXAMPLE_FLAG=","line":"EXAMPLE_FLAG=true","replaces":["EXAMPLE_FLAG=false"]},
- {"kind":"absent","path":"/etc/example.old","replaces":["<sha256>"]},
- {"kind":"link","path":"/etc/a","to":"/usr/share/a","replaces":["/usr/share/b"]},
- {"kind":"setting","name":"net.ipv4.tcp_congestion_control","value":"bbr","replaces":["cubic"]},
- {"kind":"package_lists"},
- {"kind":"packages","names":["restic","sqlite3"]},
- {"kind":"packages","names":["cowsay"]},
- {"kind":"group","name":"deploy","gid":1500},
- {"kind":"user","name":"deploy","uid":1500,"group":"deploy","groups":["docker"],"home":"/home/deploy","shell":"/bin/bash"},
- {"kind":"unit","name":"example.service","idle":true},
- {"kind":"unit","name":"example.timer","enabled":true,"active":true},
- {"kind":"unit","name":"old.timer","enabled":false,"active":false},
- {"kind":"unit","name":"later.service","enabled":true},
- {"kind":"unit","name":"slow.service","enabled":true,"active":true,"wait":120},
- {"kind":"unit","name":"ssh.service","enabled":true,"active":true,"reload_on":["/etc/default/example"]},
- {"kind":"unit","name":"active.service","active":true},
- {"kind":"unit","name":"backup@home.service","enabled":true,"active":true},
- {"kind":"check","name":"architecture","run":["/usr/bin/dpkg","--print-architecture"],"equals":"amd64"},
- {"kind":"check","name":"service answers","run":["/usr/bin/curl","-fsS","http://127.0.0.1:8080/health"],"wait":60},
- {"kind":"program","name":"example build","run":["/usr/local/sbin/example-build","/etc/default/example"],"after":["/etc/default/example"]}]}
+```yaml
+# Comments are allowed.
+version: 2
+undo_after: 600
+steps:
+  - kind: directory
+    path: /etc/example.d
+    mode: "0755"
+  - kind: file
+    path: /etc/example.d/10-example
+    mode: "0644"
+    text: |
+      one
+      two
+    replaces: [ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff]
+  - kind: file
+    path: /etc/sudoers.d/10-example
+    mode: "0440"
+    text: |
+      deploy ALL=(root) NOPASSWD: /usr/bin/id
+    test: [/usr/sbin/visudo, -cf, "{}"]
+  - kind: file
+    path: /etc/example.d/20-once
+    mode: "0644"
+    text: ""
+    once: true
+  - kind: line
+    path: /etc/default/example
+    key: EXAMPLE_FLAG=
+    line: EXAMPLE_FLAG=true
+    replaces: [EXAMPLE_FLAG=false]
+  - kind: absent
+    path: /etc/example.old
+    replaces: [ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff]
+  - kind: link
+    path: /etc/localtime
+    to: /usr/share/zoneinfo/Etc/UTC
+  - kind: setting
+    name: net.ipv4.ip_forward
+    value: "1"
+    replaces: ["0"]
+  - kind: package_lists
+  - kind: packages
+    names: [restic, sqlite3]
+  - kind: group
+    name: deploy
+    gid: 1500
+  - kind: user
+    name: deploy
+    uid: 1500
+    group: deploy
+    groups: [docker]
+    home: /home/deploy
+    shell: /bin/bash
+  - kind: unit
+    name: example.service
+    idle: true
+  - kind: unit
+    name: slow.service
+    enabled: true
+    active: true
+    wait: 120
+    restart_on: [/etc/example.d/10-example]
+    reload_on: [/etc/default/example]
+  - kind: unit
+    name: old.timer
+    enabled: false
+    active: false
+  - kind: check
+    name: service answers
+    run: [/usr/bin/curl, -fsS, "http://127.0.0.1:8080/health"]
+    contains: ["ok: true"]
+    wait: 60
+  - kind: program
+    name: example build
+    run: [/usr/local/sbin/example-build, /etc/default/example]
+    after: [/etc/default/example]
+    user: deploy
+    wait: 300
 ```
+
+The file holds one YAML 1.2 document. Comments are fine. Duplicate keys, anchors,
+aliases, tags, merge keys and JSON files are refused. YAML reads some unquoted
+text as another type, so Setright refuses `mode: 0644` and `value: 1` and asks for
+quotes. Errors name the line and column. Replies are JSON.
 
 Owner is always `root:root`; `version` is `2`; `steps` has 1-128 entries and is
 applied in the order written. `undo_after` is optional and sets the confirmation
@@ -242,11 +300,13 @@ A check reason names the exit code or signal, `equals`, or the
 `locale: run` followed by the check lines, or `locale: pending` followed by
 `changes can't be shown yet` and `script runs after those steps if its check
 asks`, or `locale: review` with a reason. A program reason names the failed
-script check without apply output. A `group` step shows target, action and gid,
-or `(system picks)`. A `user` step shows target, action, uid or
-`(system picks)`, main group, added groups, shell, home, comment when given,
-`create home: PATH` when it will create a missing home folder, and
-`remove pending: PATH` when it will remove a leftover home pending folder.
+script check without apply output. A program with `user` or `wait` also shows
+`  user: NAME` or `  wait: SECONDS seconds` before its lines or reason. A
+`group` step shows target, action and gid, or `(system picks)`. A `user` step
+shows target, action, uid or `(system picks)`, main group, added groups, shell,
+home, comment when given, `create home: PATH` when it will create a missing
+home folder, and `remove pending: PATH` when it will remove a leftover home
+pending folder.
 
 `plan` prints one JSON line with every change in step order and a fingerprint:
 
@@ -301,7 +361,8 @@ record has `target`, `action` and, for pending or review, `reason` naming the
 failed expectation without command output; a pending check with `wait` also has
 `wait`. A program record has `target`,
 `action`, `lines` with the check lines for `run`, and `reason` for pending or
-review; apply output never appears. Empty fields are omitted, and `reason`
+review; it also has `user` when declared and `wait` when declared. Apply output
+never appears. Empty fields are omitted, and `reason`
 appears for review and for a pending check or program. `plan` has a fingerprint
 for `current` and `change_required`; `review` and `invalid_input` have none.
 `apply` prints the same shape without a fingerprint and includes
@@ -619,7 +680,11 @@ A `program` step runs a one-off job only when its own check asks. `name` is
 1-64 entries: an absolute canonical script path and arguments of 1-1024 bytes
 each. `after` is an optional list of up to 128 unique targets of earlier steps
 the script depends on. The script's own path counts as named when an earlier
-step writes it. A program has no shell, regex, JSON, retry or exit-code fields.
+step writes it. `user` is an optional local account name of 1-32 lowercase
+letters, digits, `_` or `-`, starting with a letter or `_`, other than `root`.
+`wait` is optional, 1 to 7200 seconds, default 900, and limits the change only;
+the check timeout stays 30 seconds. A program has no shell, regex, JSON, retry
+or exit-code fields.
 
 Setright reads the script before running it. It must pass the same trust rule as
 a check program, be UTF-8 text starting with `#!`, and contain the line
@@ -630,6 +695,19 @@ the trust rule too. `env` and every interpreter whose name starts with `python`
 are refused. When an earlier `file` step writes the script, the same rules apply
 to its text, and its mode must be `0700`, `0750` or `0755`; anything else is
 `invalid_input` before the first change.
+
+With `user`, both the check and the change run as that account. A missing
+account or home folder stops for `review`, unless an earlier `user` step plans to create or
+correct it, in which case the program is `pending`. The program runs through
+`/usr/bin/setpriv` with the account's uid, gid and `--init-groups` groups, its
+home directory as working directory, and exactly `HOME`, `USER`, `LOGNAME`, the
+usual `PATH`, `LC_ALL=C`, `LANG=C` and, only when `/run/user/UID` exists and
+belongs to the account, `XDG_RUNTIME_DIR`. It has no new privileges,
+capabilities or root rights. The kernel decides whether that account can reach
+the script and interpreter: an unreadable or unexecutable script fails its check
+through `setpriv` with exit code 126 or 127 and stops for `review`, with a
+reason naming the user, exit code and bounded escaped first stderr line when
+captured.
 
 Setright runs `SCRIPT check ARGS...` during `plan`. Exit 0 means nothing to do
 (`none`). Exit 10 means a change is needed and stdout must be 1-64 printable
@@ -653,16 +731,18 @@ for a pending program whose script or dependency was replaced by an earlier
 step. After a successful `SCRIPT apply ARGS...`, the check must exit 0; otherwise
 apply ends `incomplete` and later steps do not run. The script's apply must be
 safe to rerun after an interruption. Check waits are 30 seconds and apply waits
-are 15 minutes; a timeout or kill ends `incomplete`, and the next plan starts
-over from the check. Apply output goes to the fixed root-owned mode 0600 log
-`/run/setright-program.log`, never to the reply; output does not limit or kill
-the script. A failed apply names its exit code or signal and that log path. If
-Setright is killed, the script may go on alone; it keeps
+are `wait` seconds, 900 by default; a timeout or kill ends `incomplete`, and the
+next plan starts over from the check. Apply output goes to the fixed root-owned
+mode 0600 log `/run/setright-program.log`, never to the reply; output does not
+limit or kill the script. A failed apply names its exit code or signal and that
+log path. If Setright is killed, the script may go on alone; it keeps
 `/run/setright-program.lock` until it ends, and another program step ends
-`incomplete` meanwhile and leaves its log alone. A background process that a
-script leaves behind keeps that lock too and blocks every later program step, so
-a script must not leave one running; start services through systemd. Scripts run
-with umask 022.
+`incomplete` meanwhile and leaves its log alone. Root and user programs inherit
+the program lock descriptor on fd 9 and any descriptor Setright inherited from
+its caller without close-on-exec; Setright opens its own descriptors
+close-on-exec except that lock and does not close caller descriptors. Do not
+leave processes running; start services through systemd. Scripts run with umask
+022.
 Setright never shows apply output. With `undo_after`, a program that would run
 or is pending stops for `review` before any change, like packages.
 
@@ -920,7 +1000,7 @@ attempts with no systemd start limit. If the timer fires while apply still
 holds the writer lock, undo cannot take the lock: it exits nonzero with
 `review` naming the busy lock, and the service retries every 2 seconds until
 apply releases the lock, so undo still happens then. A declaration whose
-`wait` values total `undo_after` or more is `invalid_input`. A timer without a record removes itself
+check and unit `wait` values total `undo_after` or more is `invalid_input`. A timer without a record removes itself
 and succeeds. If the apply loop ends `review`, `stale_plan` or `current`, apply
 removes the record and timer and returns no `undo_after`; only `applied` and
 `incomplete` keep them.
@@ -1041,7 +1121,13 @@ root on the runner's `/etc` and without writing settings.
 
 The hosted unit lab in [units.yml](../.github/workflows/units.yml) runs the real
 `system` binary against disposable `setright-lab-*` systemd units, a file and a
-link in a root-owned disposable directory. It also builds small packages with
+link in a root-owned disposable directory. It also runs the local account cases
+and user-program cases against disposable accounts: identity, groups, home,
+fixed environment, no capabilities, no sudo or setuid escalation, missing user
+review and pending behind an earlier `user` step, unreadable or unexecutable
+scripts stopping for review, `wait` apply timeout and check timeout
+independence, and a killed Setright during a long user program still keeping
+the lock. It also builds small packages with
 `dpkg-deb` and serves them from a local directory repository that is removed
 afterwards, without a public mirror: a package whose service postinst calls
 both `deb-systemd-invoke start` and `systemctl start` starts nothing, then an

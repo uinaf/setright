@@ -51,7 +51,9 @@ enum SystemStep {
     program {
         name: str,
         run: Vec<str>,
-        @std.Json(omit_empty) after: Vec<str> = []
+        @std.Json(omit_empty) after: Vec<str> = [],
+        @std.Json(omit_empty) user: Option<str> = .None,
+        @std.Json(omit_empty) wait: Option<u64> = .None
     },
     group {
         name: str,
@@ -171,8 +173,9 @@ struct SystemChange {
     @std.Json(omit_empty) added_no_newline: Option<bool> = .None,
     @std.Json(omit_empty) packages: Vec<PackageItem> = [],
     @std.Json(omit_empty) lines: Vec<str> = [],
-    @std.Json(omit_empty) provided: str = "",
+    @std.Json(omit_empty) user: str = "",
     @std.Json(omit_empty) wait: Option<u64> = .None,
+    @std.Json(omit_empty) provided: str = "",
     @std.Json(omit_empty) uid: Option<u64> = .None,
     @std.Json(omit_empty) gid: Option<u64> = .None,
     @std.Json(omit_empty) group: str = "",
@@ -349,7 +352,7 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
         .package_lists { .. } => {},
         .check { name, run, equals, contains, lacks, wait } =>
             system_check_valid(name, run, equals, contains, lacks, wait)?,
-        .program { name, run, after } => system_program_valid(name, run, after)?,
+        .program { name, run, after, user, wait } => system_program_valid(name, run, after, user, wait)?,
         .group { name, gid, .. } => system_group_valid(name, gid)?,
         .user { name, uid, group, groups, home, shell, comment, .. } =>
             system_user_valid(name, uid, group, groups, home, shell, comment)?
@@ -372,7 +375,7 @@ fn system_step_decide(step: SystemStep, observed: SystemObservation,
         .packages { .. } => system_packages_decide(observed, prior),
         .package_lists { .. } => system_package_lists_decide(observed, prior),
         .check { name, wait, .. } => system_check_decide(name, observed, prior, wait),
-        .program { name, run, after } => system_program_decide(name, run, after, observed, prior),
+        .program { name, run, after, user, wait } => system_program_decide(name, run, after, observed, prior, user, wait),
         .group { name, gid, .. } => system_group_decide(name, gid, observed),
         .user { name, uid, group, groups, home, shell, comment, create_home, .. } =>
             system_user_decide(name, uid, group, groups, home, shell, comment,
@@ -383,18 +386,15 @@ fn system_step_decide(step: SystemStep, observed: SystemObservation,
     move change
 }
 
-fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
-    if raw.len() == 0 || raw.len() > system_declaration_limit() {
-        fail SystemInvalid { reason: "declaration must be 1 byte to ${system_declaration_mib()} MiB" }
-    }
-    let probe: Option<SystemVersion> = try std.json.decode(raw)
-    let .Some(version) = move probe else {
-        fail SystemInvalid { reason: "invalid declaration JSON" }
+// Checks one declaration. source and marks say where its values stand in the YAML file.
+fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = []) -> SystemDeclaration
+    fails { SystemInvalid } {
+    let version: SystemVersion = std.json.decode(raw) catch {
+        bad => fail SystemInvalid { reason: system_yaml_bad(source, marks, bad) }
     }
     if version.version != 2 { fail SystemInvalid { reason: "version must be 2" } }
-    let decoded: Option<SystemDeclaration> = try std.json.decode(raw)
-    let .Some(decl) = move decoded else {
-        fail SystemInvalid { reason: "invalid declaration JSON" }
+    let decl: SystemDeclaration = std.json.decode(raw) catch {
+        bad => fail SystemInvalid { reason: system_yaml_bad(source, marks, bad) }
     }
     if decl.undo_after is .Some(seconds) && (seconds < 30 || seconds > 3600) {
         fail SystemInvalid { reason: "undo_after must be 30 to 3600 seconds" }
@@ -628,6 +628,8 @@ fn system_preview_text(reply: SystemReply) -> str {
             }
         } else if change.kind == "program" {
             out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
+            if change.user.len() > 0 { out.push("  user: ${system_escape(change.user)}\n") }
+            if change.wait is .Some(seconds) { out.push("  wait: ${seconds} seconds\n") }
             if change.action == .run {
                 for line in change.lines { out.push("  ${system_escape(line)}\n") }
             } else if change.action == .pending {
@@ -783,7 +785,7 @@ test "rejects invalid declarations at each boundary" {
     assert (try system_decode(oversized)) is .Err(_)
     let too_big = std.text.repeat("x", system_declaration_limit() + 1u64)
     let rejected_big = try {
-        let _ = system_decode(too_big)?; false
+        let _ = system_declaration_read(too_big)?; false
     } catch { SystemInvalid { reason } => reason.contains("declaration") }
     assert rejected_big
     let edge = std.text.repeat("x", 65536)
@@ -799,9 +801,9 @@ test "declaration size limit fits the largest allowed steps" {
     for i in 0u64..system_steps_limit() {
         steps.push(system_test_file("/etc/f$i", text, "0644"))
     }
-    let raw = std.json.encode(SystemDeclaration { version: 2, steps: move steps })
+    let raw = system_declaration_text(SystemDeclaration { version: 2, steps: move steps })
     assert raw.len() > system_steps_limit() * 65536u64 && raw.len() <= system_declaration_limit()
-    assert system_decode(raw)?.steps.len() == system_steps_limit()
+    assert system_declaration_read(raw)?.steps.len() == system_steps_limit()
 }
 
 test "declarations cannot target Setright's own files or units" {
