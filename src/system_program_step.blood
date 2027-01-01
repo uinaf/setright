@@ -15,10 +15,13 @@ struct ProgramObservation {
     @std.Json(omit_empty) user_problem: Option<ProgramUserProblem> = .None
 }
 
-// Why the program's user can't run it. An earlier user step can supply an absent
-// account or home folder, and nothing else.
+// What an earlier user step has to create before the program can run.
+@derive(Copy, Eq, std.Json)
+enum ProgramUserLack { nothing, account, home }
+
+// Why the program's user can't run it.
 @derive(Eq, std.Json)
-struct ProgramUserProblem { reason: str, absent: bool }
+struct ProgramUserProblem { reason: str, lacks: ProgramUserLack }
 
 @derive(Eq)
 struct ProgramAccount {
@@ -128,38 +131,38 @@ fn system_program_account(user: str) -> ProgramAccountLookup needs { std.sys.Fs 
     .Missing
 }
 
-priv fn system_program_user_problem(reason: str, absent: bool) -> ProgramUserReady {
-    .Problem { problem: ProgramUserProblem { reason: reason.clone(), absent } }
+priv fn system_program_user_problem(reason: str, lacks: ProgramUserLack) -> ProgramUserReady {
+    .Problem { problem: ProgramUserProblem { reason: reason.clone(), lacks } }
 }
 
 fn system_program_user_ready(user: str) -> ProgramUserReady needs { std.sys.Fs, std.os.Libc } {
     let account = match system_program_account(user.clone()) {
         .Found { account } => account,
-        .Missing => return system_program_user_problem("user $user not found", true),
-        .Invalid { reason } => return system_program_user_problem(reason, false)
+        .Missing => return system_program_user_problem("user $user not found", .account),
+        .Invalid { reason } => return system_program_user_problem(reason, .nothing)
     }
     if account.uid == 0u64 {
-        return system_program_user_problem("user $user is root", false)
+        return system_program_user_problem("user $user is root", .nothing)
     }
     let home = std.sys.Fs.stat(account.home.clone()) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .NotFound {
                 return system_program_user_problem(
-                    "user $user home directory ${account.home} is missing", true)
+                    "user $user home directory ${account.home} is missing", .home)
             }
             return system_program_user_problem(
-                "user $user home directory ${account.home} cannot be inspected: ${system_io_message(kind)}", false)
+                "user $user home directory ${account.home} cannot be inspected: ${system_io_message(kind)}", .nothing)
         }
     }
     if home.kind != .Dir {
         return system_program_user_problem(
-            "user $user home directory ${account.home} is not a directory", false)
+            "user $user home directory ${account.home} is not a directory", .nothing)
     }
     let setpriv = match system_program_trust("/usr/bin/setpriv") {
         .Trusted { resolved } => resolved,
-        .Missing => return system_program_user_problem("program user runner /usr/bin/setpriv is not found", false),
+        .Missing => return system_program_user_problem("program user runner /usr/bin/setpriv is not found", .nothing),
         .Untrusted { reason } =>
-            return system_program_user_problem("program user runner /usr/bin/setpriv is untrusted: $reason", false)
+            return system_program_user_problem("program user runner /usr/bin/setpriv is untrusted: $reason", .nothing)
     }
     .Ready { account: account, setpriv: setpriv }
 }
@@ -540,10 +543,11 @@ fn system_program_observe(name: str, run: Vec<str>, user: Option<str>)
     } }
 }
 
-fn system_program_user_planned(prior: Vec<SystemChange>, user: str) -> bool {
+fn system_program_user_planned(prior: Vec<SystemChange>, user: str, lacks: ProgramUserLack) -> bool {
     for item in prior {
-        if item.kind == "user" && item.target == user &&
-            (item.action == .create || item.action == .correct) { return true }
+        if item.kind != "user" || item.target != user { continue }
+        if (lacks == .account && item.action == .create) ||
+            (lacks == .home && item.create_home == .Some(true)) { return true }
     }
     false
 }
@@ -560,7 +564,7 @@ fn system_program_decide(name: str, run: Vec<str>, after: Vec<str>,
     let observation = system_program_observed(observed)
     let user_planned = false
     if observation.user_problem is .Some(problem) {
-        user_planned = problem.absent && system_program_user_planned(prior, account)
+        user_planned = system_program_user_planned(prior, account, problem.lacks)
         if !user_planned { return system_review(change, "$name: ${problem.reason}") }
     }
     if user_planned || system_program_dependency_changed(run, after, prior) {
@@ -856,19 +860,27 @@ test "program user names and wait bounds are exact" {
     assert waiting.action == .run && waiting.user == "dev" && waiting.wait == .Some(7200u64)
     let missing_obs = SystemObservation { target: "job", program: .Some(ProgramObservation {
         digest: "abc", check: .Skipped,
-        user_problem: .Some(ProgramUserProblem { reason: "user dev not found", absent: true })
+        user_problem: .Some(ProgramUserProblem { reason: "user dev not found", lacks: .account })
     }) }
     let missing = system_program_decide("job", ["/usr/bin/job"], [], missing_obs.clone(),
         [], .Some("dev"), .Some(60u64))
     assert missing.action == .review && missing.reason.contains("user dev not found")
     let pending_user = SystemChange { kind: "user", target: "dev", action: .create }
     let pending = system_program_decide("job", ["/usr/bin/job"], [], missing_obs.clone(),
-        [pending_user], .Some("dev"), .Some(60u64))
+        [pending_user.clone()], .Some("dev"), .Some(60u64))
     assert pending.action == .pending && pending.reason.contains("depends") &&
         pending.user == "dev" && pending.wait == .Some(60u64)
     let corrected_user = SystemChange { kind: "user", target: "dev", action: .correct }
-    assert system_program_decide("job", ["/usr/bin/job"], [], missing_obs.clone(),
-        [corrected_user.clone()], .Some("dev"), .None).action == .pending
+    let new_home = SystemChange { create_home: .Some(true), ..corrected_user.clone() }
+    let homeless = SystemObservation { target: "job", program: .Some(ProgramObservation {
+        digest: "abc", check: .Skipped,
+        user_problem: .Some(ProgramUserProblem { reason: "user dev home directory /home/dev is missing", lacks: .home })
+    }) }
+    assert system_program_decide("job", ["/usr/bin/job"], [], homeless.clone(),
+        [new_home], .Some("dev"), .None).action == .pending
+    // A change of groups alone brings no home.
+    assert system_program_decide("job", ["/usr/bin/job"], [], homeless,
+        [corrected_user.clone()], .Some("dev"), .None).action == .review
     let done_user = SystemChange { kind: "user", target: "dev", action: .none }
     assert system_program_decide("job", ["/usr/bin/job"], [], missing_obs.clone(),
         [done_user], .Some("dev"), .None).action == .review
@@ -877,10 +889,10 @@ test "program user names and wait bounds are exact" {
     assert system_program_decide("job", ["/usr/bin/job"], ["/etc/a"], missing_obs.clone(),
         [earlier.clone()], .Some("dev"), .None).action == .review
     assert system_program_decide("job", ["/usr/bin/job"], ["/etc/a"], missing_obs,
-        [earlier, corrected_user.clone()], .Some("dev"), .None).action == .pending
+        [earlier, pending_user.clone()], .Some("dev"), .None).action == .pending
     let root_obs = SystemObservation { target: "job", program: .Some(ProgramObservation {
         digest: "abc", check: .Skipped,
-        user_problem: .Some(ProgramUserProblem { reason: "user dev is root", absent: false })
+        user_problem: .Some(ProgramUserProblem { reason: "user dev is root", lacks: .nothing })
     }) }
     assert system_program_decide("job", ["/usr/bin/job"], [], root_obs,
         [corrected_user], .Some("dev"), .None).action == .review
@@ -1015,7 +1027,9 @@ fn system_program_apply_user(name: str, script: str, args: Vec<str>, timeout_ns:
 fn system_program_apply(name: str, run: Vec<str>, user: Option<str>, wait: Option<u64>,
     fresh: SystemObservation) -> SystemPublishOutcome
     needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
-    match system_program_observed(fresh).check {
+    let observed = system_program_observed(fresh)
+    if observed.user_problem is .Some(problem) { return .Incomplete { reason: "$name: ${problem.reason}" } }
+    match observed.check {
         .Run { .. } => {},
         .Clean => return .Stale { reason: "$name: program check no longer asks for changes" },
         .NoAnswer { reason } => return .Incomplete { reason: "$name: $reason" },
