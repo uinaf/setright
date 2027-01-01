@@ -3,7 +3,8 @@
 The `system` binary previews, plans and applies guarded changes to root-owned
 files, system directories, downloaded files, live kernel settings, Debian or
 Ubuntu packages, systemd units, local accounts and groups, checks and programs.
-A trusted operator installs it and runs it as root on Linux; there is no daemon. The declaration is one YAML file:
+A trusted operator installs it and runs it as root on Linux; there is no daemon.
+The declaration is one YAML file:
 
 ```yaml
 # Comments are allowed.
@@ -310,7 +311,8 @@ escaping. A setting step shows target and action, such as
 `net.ipv4.tcp_congestion_control: set` followed by `  - cubic` and `  + bbr`
 (or `  value: bbr` for `none`). A download step shows target, action, old/new
 mode and owner, and `sha256` of the installed file, without archive or file
-bytes. A unit step shows target and action, for
+bytes; ` (needs a program from an earlier packages step)` follows the action when
+that applies. A unit step shows target and action, for
 example `apt-daily.timer: enable_and_start` or `old.timer: disable_and_stop`,
 with a plain-English reason for review. When a unit reloads first, preview puts
 `reload, ` before its action,
@@ -543,7 +545,11 @@ pending file stops for `review` and is never deleted.
 Apply downloads with `/usr/bin/curl -q --fail --silent --show-error --location
 --proto =https --proto-redir =https --max-redirs 5`, so only HTTPS is allowed
 including every redirect. It uses `/usr/bin/tar` or `/usr/bin/unzip` for a
-member, each through the same program trust rule as check and program steps.
+member, and `/usr/bin/xz` for a `.tar.xz`, each through the same program trust
+rule as check and program steps. Only a `create` or `replace` from a `url` needs
+them. A missing program stops for `review`, unless an earlier `packages` step
+installs something; then the record has `"provided":"packages"` and apply looks
+again before it downloads. If the program is still missing, the run stops there.
 Limits are 512 MiB for the archive, direct file and extracted member, 300
 seconds for the download and 120 seconds for extraction; a direct download is
 also capped by curl. The write itself reports a full disk; a failed write

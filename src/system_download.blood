@@ -19,10 +19,14 @@ struct DownloadSourceObservation {
     reason: str = ""
 }
 
+// The first program this step needs but cannot use; empty when all are fine.
+@derive(Eq, std.Json)
+struct DownloadTools { reason: str = "", missing: bool = false }
+
 @derive(Eq, std.Json)
 struct DownloadObservation {
     source: DownloadSourceObservation = DownloadSourceObservation {},
-    tools: str = ""
+    tools: DownloadTools = DownloadTools {}
 }
 
 enum DownloadMember {
@@ -178,7 +182,6 @@ fn system_download_decide(path: str, url: Option<str>, sha256: str, member: Opti
     let .Some(download) = observed.download else {
         return system_review(change, "$path: download state was not observed")
     }
-    if download.tools.len() > 0 { return system_review(change, "$path: ${download.tools}") }
     if download.source.state != "url" && download.source.state != "ok" {
         let detail = if download.source.reason.len() > 0 {
             download.source.reason.clone()
@@ -217,6 +220,13 @@ fn system_download_decide(path: str, url: Option<str>, sha256: str, member: Opti
         .directory => return system_review(change, "$path: directory, not a regular file"),
         .other => return system_review(change, "$path: unsupported file type")
     }
+    // A file that is already right needs no download, so it needs no programs either.
+    if download.tools.reason.len() > 0 && (change.action == .create || change.action == .replace) {
+        if !download.tools.missing || !unit_prior_installs_packages(prior) {
+            return system_review(change, "$path: ${download.tools.reason}")
+        }
+        change.provided = "packages"
+    }
     change.new_mode = mode.clone()
     change.new_owner = "root:root"
     if link_window {
@@ -236,26 +246,46 @@ fn system_download_decide(path: str, url: Option<str>, sha256: str, member: Opti
     move change
 }
 
-fn system_download_tool_reason(tool: str) -> str needs { std.sys.Fs, std.os.Libc } {
-    match system_program_trust(tool.clone()) {
-        ProgramTrust.Missing => "required program $tool is missing",
-        ProgramTrust.Untrusted { reason } => "required program $tool $reason",
-        ProgramTrust.Trusted { .. } => ""
+fn system_download_programs(url: Option<str>, member: Option<str>) -> Vec<str> {
+    let .Some(link) = url else { return [] }
+    let programs: Vec<str> = ["/usr/bin/curl"]
+    match system_download_archive(link, member) {
+        .Some(.zip) => programs.push("/usr/bin/unzip"),
+        .Some(.tar_gz) => programs.push("/usr/bin/tar"),
+        .Some(.tar_xz) => { programs.push("/usr/bin/tar"); programs.push("/usr/bin/xz") },
+        _ => {}
     }
+    move programs
 }
 
-fn system_download_tools_reason(url: Option<str>, member: Option<str>) -> str
+fn system_download_tools(url: Option<str>, member: Option<str>) -> DownloadTools
     needs { std.sys.Fs, std.os.Libc } {
-    let .Some(link) = url else { return "" }
-    let curl_reason = system_download_tool_reason("/usr/bin/curl")
-    if curl_reason.len() > 0 { return curl_reason }
-    let .Some(name) = member else { return "" }
-    let tool = match system_download_archive(link.clone(), .Some(name.clone())) {
-        .Some(.zip) => "/usr/bin/unzip",
-        .Some(_) => "/usr/bin/tar",
-        .None => return "download archive type is invalid"
+    let found = DownloadTools {}
+    for tool in system_download_programs(url, member) {
+        match system_program_trust(tool.clone()) {
+            ProgramTrust.Missing => if found.reason.len() == 0 {
+                found = DownloadTools { reason: "required program $tool is missing", missing: true }
+            },
+            // Installing packages doesn't make this one safe, so it counts more than a missing one.
+            ProgramTrust.Untrusted { reason } =>
+                return DownloadTools { reason: "required program $tool $reason" },
+            ProgramTrust.Trusted { .. } => {}
+        }
     }
-    system_download_tool_reason(tool)
+    move found
+}
+
+// An earlier packages step may have brought the programs that were missing.
+fn system_download_rechecked(approved: SystemObservation, fresh: SystemObservation,
+    prior: Vec<SystemChange>) -> bool {
+    let expected = approved.clone()
+    if approved.download is .Some(planned) && fresh.download is .Some(actual) {
+        if planned.tools.missing && unit_prior_installs_packages(prior) {
+            expected.download = .Some(DownloadObservation {
+                source: planned.source.clone(), tools: actual.tools.clone() })
+        }
+    }
+    system_path_recheck(expected, fresh, prior)
 }
 
 fn system_download_source_untrusted(reason: str) -> DownloadSourceObservation {
@@ -306,7 +336,7 @@ fn system_download_observe(path: str, base: str, url: Option<str>, sha256: str,
         DownloadSourceObservation { state: "url" }
     }
     observation.download = .Some(DownloadObservation {
-        source: move source, tools: system_download_tools_reason(url, member)
+        source: move source, tools: system_download_tools(url, member)
     })
     .Observed { observation: move observation }
 }
@@ -372,7 +402,7 @@ fn system_download_staging_remove() needs { std.sys.Fs, std.os.Libc } {
 fn system_download_result_reason(result: SystemCommandResult) -> str {
     match result {
         .Finished { status, .. } => if status == .Code(0) { "" }
-            else { "exit ${system_program_exit_detail(status)}" },
+            else { system_program_exit_detail(status) },
         .TimedOut => "timed out",
         .CouldNotStart => "could not start",
         .TooMuchOutput => "produced too much output",
@@ -745,6 +775,9 @@ fn system_download_apply(path: str, url: Option<str>, sha256: str, member: Optio
     if change.action == .correct {
         return system_download_correct(target, target_name, dir, mode, file_sha, fresh)
     }
+    if fresh.download is .Some(download) && download.tools.reason.len() > 0 {
+        return .Review { reason: "$target: ${download.tools.reason}" }
+    }
     let source_path = if url is .Some(link) {
         match system_download_url_source(link.clone(), sha256.clone(), member.clone(),
             file_sha.clone()) {
@@ -904,6 +937,25 @@ test "download decisions cover every file and pending row" {
     let untrusted_tool = system_step_decide(step, system_test_download_url_obs(
         SystemEntry {}, SystemEntry {}, "required program /usr/bin/curl is missing"))
     assert untrusted_tool.action == .review && untrusted_tool.reason.contains("/usr/bin/curl")
+    let no_unzip = "required program /usr/bin/unzip is missing"
+    let current_file = system_test_download_entry(.regular, 493, file_sha.clone())
+    assert system_step_decide(step, system_test_download_url_obs(current_file, SystemEntry {}, no_unzip))
+        .action == .none
+    let installs: Vec<SystemChange> = [SystemChange { kind: "packages", target: "packages", action: .install }]
+    let absent_tool = system_test_download_url_obs(SystemEntry {}, SystemEntry {}, no_unzip)
+    let brought = system_step_decide(step, absent_tool.clone(), installs.clone())
+    assert brought.action == .create && brought.provided == "packages"
+    let unsafe_tool = system_test_download_url_obs(SystemEntry {}, SystemEntry {},
+        "required program /usr/bin/unzip is writable by group or others")
+    assert system_step_decide(step, unsafe_tool.clone(), installs.clone()).action == .review
+    let ready = system_test_download_url_obs(SystemEntry {})
+    assert system_step_rechecked(step, absent_tool.clone(), ready.clone(), installs.clone())
+    assert !system_step_rechecked(step, absent_tool, ready.clone(), [])
+    assert !system_step_rechecked(step, ready, unsafe_tool, installs)
+    assert system_download_programs(.Some("https://example.com/a.tar.xz"), .Some("a")) ==
+        ["/usr/bin/curl", "/usr/bin/tar", "/usr/bin/xz"]
+    assert system_download_programs(.Some("https://example.com/a.zip"), .None) == ["/usr/bin/curl"]
+    assert system_download_programs(.None, .None).is_empty()
 
     let pending_link_target = SystemEntry { kind: .regular, mode: 493, uid: 0, gid: 0,
         nlink: 2, dev: 7, inode: 9, inode_hi: 0, len: 7, digest: file_sha.clone() }
@@ -972,12 +1024,12 @@ test "download preview replies fingerprints and limits are exact" {
     let other_source = obs.clone()
     other_source.download = .Some(DownloadObservation {
         source: DownloadSourceObservation { state: "ok", digest: file_sha.clone() },
-        tools: ""
+        tools: DownloadTools {}
     })
     let same_source = other_source.clone()
     let different_digest = obs.clone()
     different_digest.download = .Some(DownloadObservation {
-        source: DownloadSourceObservation { state: "ok", digest: a.clone() }, tools: ""
+        source: DownloadSourceObservation { state: "ok", digest: a.clone() }, tools: DownloadTools {}
     })
     let first = system_plan(SystemDeclaration { version: 2, steps: [step.clone()] }, raw.clone(),
         "boot", [other_source])
@@ -1018,7 +1070,8 @@ priv fn system_test_download_obs(entry: SystemEntry, pending: SystemEntry,
             dev: 1, inode: 2, inode_hi: 0, safe: true, reason: ""
         }],
         entry: entry.clone(), pending: pending.clone(),
-        download: .Some(DownloadObservation { source: source.clone(), tools: tools.clone() })
+        download: .Some(DownloadObservation { source: source.clone(),
+            tools: DownloadTools { reason: tools.clone(), missing: tools.ends_with(" is missing") } })
     }
 }
 

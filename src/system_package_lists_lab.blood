@@ -220,7 +220,8 @@ priv fn lab_pl_declaration(path: str, repo: LabPackageLists, source_uri: str, ke
     lab_pl_write(path, system_declaration_text(decl), 384)?
 }
 
-priv fn lab_pl_build_deb(repo: LabPackageLists, name: str, version: str, depends: str = "")
+priv fn lab_pl_build_deb(repo: LabPackageLists, name: str, version: str, depends: str = "",
+    postinst: str = "")
     needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let dir = "${repo.base}/build/$name-$version"
     lab_pl_remove_tree(dir.clone())
@@ -228,6 +229,7 @@ priv fn lab_pl_build_deb(repo: LabPackageLists, name: str, version: str, depends
     std.os.mkdir_all("$dir/usr/share/$name")?
     let control = "Package: $name\nVersion: $version\nArchitecture: all\nMaintainer: Setright Lab <lab@example.invalid>\n${if depends.len() > 0 { "Depends: $depends\n" } else { "" }}Description: Setright lab package $name\n"
     lab_pl_write("$dir/DEBIAN/control", control, 420)?
+    if postinst.len() > 0 { lab_pl_write("$dir/DEBIAN/postinst", postinst, 493)? }
     lab_pl_write("$dir/usr/share/$name/marker", "$name $version\n", 420)?
     let out = "${repo.repo}/${name}_${version}_all.deb"
     let args: Vec<str> = ["--build", dir.clone(), out.clone()]
@@ -496,6 +498,43 @@ priv fn lab_pl_manual(name: str) -> bool needs { std.sys.Process } fails { std.s
     std.text.from_utf8(out.stdout)?.trim() == name
 }
 
+// The package brings unzip, which a later download needs. Nothing listens on the download's port:
+// reaching the network at all shows that the step found its program.
+priv fn lab_pl_exercise_download_tool(repo: LabPackageLists)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let tool = "/usr/bin/unzip"
+    let aside = "/usr/bin/unzip.setright-lab"
+    lab_pl_clean(repo.clone())
+    lab_pl_reset_lists(repo.clone())?
+    lab_pl_build_deb(repo.clone(), repo.pkg_a.clone(), "1.0", "", "#!/bin/sh\nset -e\nmv $aside $tool\n")?
+    lab_pl_repo_write(repo.clone(), [(repo.pkg_a.clone(), "1.0")].to_vec())?
+    let source_only = "${repo.base}/decl-source.yaml"
+    lab_pl_declaration(source_only.clone(), repo.clone(), "file:${repo.repo}", repo.key_path.clone(),
+        repo.source_path.clone(), [])?
+    require(lab_pl_apply(source_only.clone(), lab_pl_key(lab_pl_plan(source_only)?)?)?.result == .applied,
+        "download tool source")?
+    let decl = "${repo.base}/decl-download.yaml"
+    let target = "${repo.base}/downloaded"
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    lab_pl_write(decl.clone(), system_declaration_text(SystemDeclaration { version: 2, steps: [
+        .packages { names: [repo.pkg_a.clone()] },
+        .download { path: target.clone(), url: .Some("https://127.0.0.1:1/tool.zip"), sha256: zeros.clone(),
+            member: .Some("tool"), file_sha256: .Some(zeros), from: .None, mode: "0755", replaces: [] }
+    ] }), 384)?
+    std.sys.Fs.rename(tool, aside)?
+    defer { let _ = try std.sys.Fs.rename(aside, tool) }
+    let plan = lab_pl_plan(decl.clone())?
+    require(plan.result == .change_required && plan.changes[1].action == .create &&
+        plan.changes[1].provided == "packages",
+        "download tool plan: got ${std.json.encode(plan)}")?
+    let applied = lab_pl_apply(decl, lab_pl_key(plan)?)?
+    require(applied.result == .incomplete && applied.changes[0].action == .install &&
+        applied.reason.contains("download failed: exit code 7") && lab_pl_absent(target),
+        "download tool apply: got ${std.json.encode(applied)}")?
+    lab_pl_clean(repo)
+}
+
 // Two packages need the same third one, and a later step names that one itself.
 priv fn lab_pl_exercise_shared_dependency(repo: LabPackageLists)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
@@ -617,6 +656,10 @@ fn lab_package_lists_exercise(base: str)
     }
     lab_pl_exercise_shared_dependency(repo.clone()) catch {
         Rejected { reason } => { std.sys.Stdio.eprintln("package lists lab shared dependency: $reason"); fail Rejected { reason } },
+        _ => ?
+    }
+    lab_pl_exercise_download_tool(repo.clone()) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln("package lists lab download tool: $reason"); fail Rejected { reason } },
         _ => ?
     }
     lab_pl_cleanup(repo.clone())
