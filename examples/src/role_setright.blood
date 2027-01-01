@@ -19,6 +19,12 @@ priv fn role_check_reply(label: str, reply: RoleSystemReply, expected: RoleChang
         expect("${change.target} ${change.action}" == expected.files[i],
             "$label: file change $i is ${change.target} ${change.action}")?
     }
+    expect(reply.links.len() == expected.links.len(), "$label: wrong link change count")?
+    for i in 0u64..expected.links.len() {
+        let link = reply.links[i]
+        expect("${link.target} ${link.action}" == expected.links[i],
+            "$label: link change $i is ${link.target} ${link.action}")?
+    }
     expect(reply.units.len() == expected.units.len(), "$label: wrong unit change count")?
     for i in 0u64..expected.units.len() {
         let unit = reply.units[i]
@@ -38,6 +44,9 @@ priv fn role_remaining_entries(reply: RoleSystemReply) -> Vec<str> {
     let entries: Vec<str> = []
     for change in reply.changes {
         if change.action != "none" { entries.push("${change.target} ${change.action}") }
+    }
+    for link in reply.links {
+        if link.action != "none" { entries.push("${link.target} ${link.action}") }
     }
     for unit in reply.units {
         if unit.action != "none" { entries.push("${unit.name} ${unit.action}") }
@@ -74,10 +83,20 @@ priv fn role_render_declaration(role: str) -> str
         out.stderr.len() == 0, "${spec.declaration_program} failed: ${out.status}")?
     let raw = std.text.from_utf8(out.stdout)?
     expect(raw.len() > 1 && raw.ends_with("\n"), "invalid role declaration")?
-    let decoded: Option<Declaration> = try std.json.decode(raw)
+    let decoded: Option<RoleDeclaration> = try std.json.decode(raw)
     let .Some(decl) = move decoded else { fail Failed { reason: "invalid role declaration JSON" } }
-    expect(decl.version == 1 && decl.files.len() == spec.files.len() && decl.units.len() == spec.units.len(),
+    expect(decl.version == 1 && decl.files.len() == spec.files.len() &&
+        decl.links.len() == spec.links.len() && decl.units.len() == spec.units.len(),
         "unexpected role declaration")?
+    for i in 0u64..spec.files.len() {
+        expect(decl.files[i].path == spec.files[i], "unexpected declaration file")?
+    }
+    for i in 0u64..spec.links.len() {
+        expect(decl.links[i].path == spec.links[i], "unexpected declaration link")?
+    }
+    for i in 0u64..spec.units.len() {
+        expect(decl.units[i].name == spec.units[i], "unexpected declaration unit")?
+    }
     move raw
 }
 
@@ -163,6 +182,14 @@ priv fn role_expect_cut_state(role: str, cut: u64, snapshot: RoleSnapshot) fails
             files.push(start.files[i].clone())
         }
     }
+    let links: Vec<RoleFile> = []
+    for i in 0u64..desired.links.len() {
+        if role_entry_action(cut_changes.links[i].clone()) == "none" {
+            links.push(desired.links[i].clone())
+        } else {
+            links.push(start.links[i].clone())
+        }
+    }
     let units: Vec<RoleUnit> = []
     for i in 0u64..desired.units.len() {
         if role_entry_action(cut_changes.units[i].clone()) == "none" {
@@ -171,7 +198,7 @@ priv fn role_expect_cut_state(role: str, cut: u64, snapshot: RoleSnapshot) fails
             units.push(start.units[i].clone())
         }
     }
-    role_expect_state(label, snapshot, RoleExpect { files, units })?
+    role_expect_state(label, snapshot, RoleExpect { files, links, units })?
     for i in 0u64..cut_changes.units.len() {
         if role_entry_action(cut_changes.units[i].clone()) == "none" {
             expect(role_invocation_valid(snapshot.units[i].invocation),
@@ -190,6 +217,14 @@ priv fn role_check_completed(role: str, label: str, cut: u64, mid: RoleSnapshot,
         expect(a.path == b.path && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi &&
             a.modified_ns == b.modified_ns && a.changed_ns == b.changed_ns,
             "$label: completed file $i changed")?
+    }
+    for i in 0u64..cut_changes.links.len() {
+        if role_entry_action(cut_changes.links[i].clone()) != "none" { continue }
+        let a = mid.links[i]
+        let b = live.links[i]
+        expect(a.path == b.path && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi &&
+            a.modified_ns == b.modified_ns && a.changed_ns == b.changed_ns,
+            "$label: completed link $i changed")?
     }
     for i in 0u64..cut_changes.units.len() {
         if role_entry_action(cut_changes.units[i].clone()) != "none" { continue }
@@ -222,6 +257,20 @@ priv fn role_setright_intro(ev: str, boot_state: str, start_state: str,
     role_expect_start(role, start_state, initial)?
     role_guest_put_declaration(role, declaration)?
     initial
+}
+
+priv fn role_preview_review_lines(changes: RoleChanges, preview: str) -> bool {
+    for entry in changes.files {
+        if role_entry_action(entry) != "review" { continue }
+        let parts = std.text.split(entry, " ")
+        if !preview.contains("${parts[0]}: review\n") { return false }
+    }
+    for entry in changes.links {
+        if role_entry_action(entry) != "review" { continue }
+        let parts = std.text.split(entry, " ")
+        if !preview.contains("${parts[0]}: review\n") { return false }
+    }
+    true
 }
 
 priv fn role_setright_finish(ev: str, state: str, disk: str, mut guest: std.sys.IoChild,
@@ -399,7 +448,7 @@ priv fn role_setright_planted_overwrite(role: str, root: str, declaration: str)
         fail Failed { reason: "planted-overwrite: missing planted plan" }
     }
     let stale = RoleChanges { result: "stale_plan", files: planted_changes.files.clone(),
-        units: planted_changes.units.clone() }
+        links: planted_changes.links.clone(), units: planted_changes.units.clone() }
     let (apply_reply, apply_metric) = role_setright_apply(ev, "apply", stale, fp)?
     let after = role_observe(role)?
     std.sys.write_text("$ev/live.json", "${std.json.encode(after)}\n")?
@@ -407,6 +456,38 @@ priv fn role_setright_planted_overwrite(role: str, root: str, declaration: str)
     let steps: Vec<RoleStepMetric> = [plan_metric, apply_metric]
     role_setright_finish(ev, "planted-overwrite", disk, mut guest, role, move steps,
         "setright planted-overwrite: refused stale edit")?
+}
+
+priv fn role_setright_extra_case(key: RoleKey, root: str, declaration: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let role = key.role.clone()
+    let state = key.state.clone()
+    let ev = "$root/$state"
+    let disk = "$state.img"
+    let changes = role_changes(role, state)
+    let .Some(changes) = move changes else { fail Failed { reason: "$state: missing review plan" } }
+    expect(changes.result == "review", "$state: expected a review plan")?
+    let guest = role_setright_boot(ev, state, declaration)?
+    defer guest.abort()
+    let initial = role_setright_intro(ev, state, state, mut guest, role, declaration)?
+    let steps: Vec<RoleStepMetric> = []
+    let (preview, preview_metric) = role_setright_preview(ev, "preview")?
+    steps.push(move preview_metric)
+    expect(preview.len() > 0 && role_preview_review_lines(changes, preview),
+        "$state: preview does not name review")?
+    let (plan, plan_metric) = role_setright_plan(ev, "plan", changes)?
+    steps.push(move plan_metric)
+    expect(plan.fingerprint == "", "$state: review plan has a fingerprint")?
+    expect(plan.reason.len() > 0, "$state: review plan has no reason")?
+    let made_up = std.text.repeat("a", 64u64)
+    let (apply_reply, apply_metric) =
+        role_setright_apply(ev, "apply", role_apply_changes(changes), made_up)?
+    steps.push(move apply_metric)
+    let live = role_observe(role)?
+    std.sys.write_text("$ev/live.json", "${std.json.encode(live)}\n")?
+    role_expect_snapshot("$state review", initial, live)?
+    role_setright_finish(ev, state, disk, mut guest, role, move steps, "setright $state: recorded")?
 }
 
 priv fn role_setright_run(role: str, root: str)
@@ -427,6 +508,11 @@ priv fn role_setright_run(role: str, root: str)
     }
     role_setright_unexpected(role, root, declaration)?
     role_setright_planted_overwrite(role, root, declaration)?
+    let spec = role_require_spec(role)?
+    for state in spec.setright_extra {
+        role_setright_extra_case(RoleKey { role: role.clone(), state: state.clone() },
+            root, declaration)?
+    }
 }
 
 priv fn role_test_cut_reply(auto_action: str) -> RoleSystemReply {
@@ -490,7 +576,8 @@ test "role accepts operator content only by listed digest" {
     }
     let one = role_accept("updates", raw, first_snapshot)?
     let two = role_accept("updates", one, second_snapshot)?
-    let decoded: Option<Declaration> = try std.json.decode(two)
+    assert !two.contains("\"links\"")
+    let decoded: Option<RoleDeclaration> = try std.json.decode(two)
     let .Some(decl) = move decoded else { assert false; return }
     let found = false
     for file in decl.files {
