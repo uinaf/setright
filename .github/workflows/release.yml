@@ -1,0 +1,127 @@
+name: Release
+# Start a release: gh workflow run release.yml --ref main
+on:
+  workflow_dispatch:
+  # Rehearses the build when its own files change. It publishes nothing.
+  pull_request:
+    paths:
+      - .github/actions/blood/action.yml
+      - .github/blood.sha256
+      - .github/role/Dockerfile
+      - .github/workflows/release.yml
+      - src/system_cli.blood
+      - wax.json
+permissions: {}
+concurrency:
+  # Releases take turns. "release-REF" would collide with the called workflows.
+  group: setright-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: uinaf/.github/.github/workflows/plan-track.yml@a1e5c9e1ef50195b0cb77eebb17bd3a01bcb5e21 # v7.2.0
+
+  verify:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify.yml
+
+  units:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/units.yml
+
+  power-cut:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/boot.yml
+
+  build:
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.plan.outputs.version != '') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version || '0.0.1' }}
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the compiler
+        uses: ./.github/actions/blood
+      - name: Build
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(grep -c '"0\.0\.0"' src/system_cli.blood)" = 1
+          sed -i "s/\"0\.0\.0\"/\"$VERSION\"/" src/system_cli.blood
+          name="setright-$VERSION-linux-x86_64"
+          mkdir -p "dist/$name"
+          export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
+          BLOOD_CPU=generic blood --db .lab/store build system.main -o "dist/$name/system"
+          cp LICENSE "dist/$name/"
+          cp .lab/compiler/LICENSE "dist/$name/LICENSE-blood"
+          tar -czf "dist/$name.tar.gz" -C dist --owner=0 --group=0 "$name"
+          rm -r "dist/${name:?}"
+          (cd dist && sha256sum "$name.tar.gz" | tee SHA256SUMS)
+      # Debian 12 is the oldest system we support.
+      - name: Change a file on Debian 12 with the packed program
+        run: |
+          image=$(sed -n '1s/^FROM \([^ ]*\).*/\1/p' .github/role/Dockerfile)
+          docker run --rm -e VERSION -v "$PWD/dist:/dist:ro" "$image" sh -euc '
+            tar -xzf "/dist/setright-$VERSION-linux-x86_64.tar.gz" -C /opt
+            cd "/opt/setright-$VERSION-linux-x86_64"
+            test "$(./system --version)" = "$VERSION"
+            printf "%s" "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/setright-trial\",\"text\":\"one\",\"mode\":\"0644\"}]}" > /root/trial.json
+            fingerprint=$(./system plan /root/trial.json | sed -n "s/.*\"fingerprint\":\"\([0-9a-f]*\)\".*/\1/p")
+            ./system apply /root/trial.json --plan "$fingerprint" | tee /dev/stderr | grep -q "\"result\":\"applied\""
+            test "$(cat /etc/setright-trial)" = one
+            ./system plan /root/trial.json | tee /dev/stderr | grep -q "\"result\":\"current\""'
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+  attest:
+    needs: [plan, verify, units, power-cut, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          merge-multiple: true
+          path: dist
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
+  publish:
+    needs: [plan, build, attest]
+    permissions:
+      actions: read
+      contents: write
+      attestations: read
+    uses: uinaf/.github/.github/workflows/publish-track.yml@a1e5c9e1ef50195b0cb77eebb17bd3a01bcb5e21 # v7.2.0
+    with:
+      policy: ${{ needs.plan.outputs.policy }}
+      binding: ${{ needs.plan.outputs.binding }}
+      notes-id: ${{ needs.plan.outputs.notes-id }}
+      artifact-id: ${{ needs.build.outputs.artifact-id }}

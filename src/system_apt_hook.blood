@@ -1,0 +1,534 @@
+namespace lab
+
+// The system binary is also apt's JSON hook. apt starts it with
+// APT_HOOK_SOCKET and asks for protocol 0.2. We merge the repeated package
+// lists, wait for the bye notification, and publish one bounded answer file
+// into the directory named by SETRIGHT_APT_HOOK_DIR.
+
+@derive(Eq, std.Json)
+struct AptHookOrigin {
+    archive: Option<str> = .None,
+    codename: Option<str> = .None,
+    version: Option<str> = .None,
+    origin: Option<str> = .None,
+    label: Option<str> = .None,
+    site: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+struct AptHookVersion {
+    version: str,
+    architecture: str,
+    origins: Option<Vec<AptHookOrigin>> = .None
+}
+
+@derive(Eq, std.Json)
+struct AptHookVersions {
+    current: Option<AptHookVersion> = .None,
+    install: Option<AptHookVersion> = .None,
+    candidate: Option<AptHookVersion> = .None
+}
+
+@derive(Eq, std.Json)
+struct AptHookPackage {
+    name: str,
+    architecture: str,
+    mode: str,
+    versions: AptHookVersions
+}
+
+@derive(Eq, std.Json)
+struct AptHookParams {
+    command: Option<str> = .None,
+    packages: Option<Vec<AptHookPackage>> = .None,
+    versions: Option<Vec<str>> = .None
+}
+
+@derive(Eq, std.Json)
+struct AptHookMessage {
+    method: Option<str> = .None,
+    id: Option<u64> = .None,
+    params: Option<AptHookParams> = .None
+}
+
+@derive(Eq, std.Json)
+struct AptHookAnswer {
+    protocol: str,
+    packages: Vec<AptHookPackage>
+}
+
+fn system_apt_hook_frame_limit() -> u64 { 4_194_304 }
+
+fn system_apt_hook_answer_limit() -> u64 { 4_194_304 }
+
+fn system_apt_hook_packages_limit() -> u64 { 4096 }
+
+fn system_apt_hook_origins_limit() -> u64 { 16 }
+
+fn system_apt_hook_answers_limit() -> u64 { 32 }
+
+fn system_apt_hook_total_limit() -> u64 { 16_777_216 }
+
+fn system_apt_hook_program_ok(path: str) -> bool {
+    if path.len() == 0 || path.len() > 1024 { return false }
+    for i in 0u64..path.len() {
+        let c = path.byte(i)
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) ||
+            c == 47 || c == 46 || c == 95 || c == 45 || c == 43
+        if !ok { return false }
+    }
+    true
+}
+
+fn system_apt_hook_text_ok(text: str, max: u64) -> bool {
+    text.len() <= max && system_package_printable(text, max)
+}
+
+fn system_apt_hook_version_valid(version: AptHookVersion) -> bool {
+    if version.version.len() == 0 || !system_apt_hook_text_ok(version.version, 128) { return false }
+    if version.architecture.len() == 0 || version.architecture.len() > 32 ||
+        version.architecture.contains(" ") || !system_package_printable(version.architecture, 32) {
+        return false
+    }
+    if version.origins is .Some(origins) {
+        if origins.len() > system_apt_hook_origins_limit() { return false }
+        for origin in origins {
+            if origin.archive is .Some(v) && !system_apt_hook_text_ok(v, 128) { return false }
+            if origin.codename is .Some(v) && !system_apt_hook_text_ok(v, 128) { return false }
+            if origin.version is .Some(v) && !system_apt_hook_text_ok(v, 128) { return false }
+            if origin.origin is .Some(v) && !system_apt_hook_text_ok(v, 128) { return false }
+            if origin.label is .Some(v) && !system_apt_hook_text_ok(v, 128) { return false }
+            if origin.site is .Some(v) && !system_apt_hook_text_ok(v, 256) { return false }
+        }
+    }
+    true
+}
+
+fn system_apt_hook_package_valid(pkg: AptHookPackage) -> bool {
+    if !system_package_name_valid(pkg.name) { return false }
+    if pkg.architecture.len() == 0 || pkg.architecture.len() > 32 ||
+        pkg.architecture.contains(" ") || !system_package_printable(pkg.architecture, 32) {
+        return false
+    }
+    match pkg.mode {
+        "install" | "upgrade" | "downgrade" | "reinstall" | "deinstall" | "purge" | "keep" => {}
+        _ => return false
+    }
+    match pkg.versions.install {
+        .Some(v) => if !system_apt_hook_version_valid(v) { return false },
+        .None => {}
+    }
+    match pkg.versions.current {
+        .Some(v) => if !system_apt_hook_version_valid(v) { return false },
+        .None => {}
+    }
+    match pkg.versions.candidate {
+        .Some(v) => if !system_apt_hook_version_valid(v) { return false },
+        .None => {}
+    }
+    match pkg.mode {
+        "install" => if pkg.versions.install is .None { return false },
+        "upgrade" | "downgrade" | "reinstall" => {
+            if pkg.versions.install is .None || pkg.versions.current is .None { return false }
+        },
+        "deinstall" | "purge" => if pkg.versions.current is .None { return false },
+        _ => {}
+    }
+    true
+}
+
+fn system_apt_hook_key(pkg: AptHookPackage) -> str {
+    "${pkg.name}:${pkg.architecture}"
+}
+
+fn system_apt_hook_token(name: str, architecture: str, native: str) -> str {
+    if architecture.len() > 0 && architecture != "all" && architecture != native {
+        return "${name}:${architecture}"
+    }
+    name.clone()
+}
+
+fn system_apt_hook_origin(version: AptHookVersion) -> str {
+    let out = ""
+    if version.origins is .Some(origins) {
+        let first = true
+        for origin in origins {
+            let part = ""
+            if origin.origin is .Some(v) && v.len() > 0 { part.push(v) }
+            else if origin.label is .Some(v) && v.len() > 0 { part.push(v) }
+            if origin.version is .Some(v) && v.len() > 0 {
+                part.push(":")
+                part.push(v)
+            }
+            if origin.archive is .Some(v) && v.len() > 0 {
+                part.push("/")
+                part.push(v)
+            }
+            if part.len() > 0 {
+                if !first { out.push(", ") }
+                out.push(part)
+                first = false
+            }
+        }
+        if out.len() == 0 && origins.len() > 0 { out.push("localhost") }
+    }
+    move out
+}
+
+fn system_apt_hook_take(move pending: std.bytes.Bytes) -> (Option<Vec<u8>>, std.bytes.Bytes) {
+    let view = pending.view_of()
+    let at = 0u64
+    let found = false
+    while at + 1u64 < view.len() {
+        if view[at] == 10u8 && view[at + 1u64] == 10u8 {
+            found = true
+            break
+        }
+        at += 1u64
+    }
+    if !found { return (.None, pending) }
+    let frame = std.bytes.Bytes.with_capacity(at)
+    if at > 0 { frame.push_bytes(view[0..at]) }
+    let rest = std.bytes.Bytes.with_capacity(view.len() - at - 2u64)
+    if at + 2u64 < view.len() { rest.push_bytes(view[at + 2u64..view.len()]) }
+    (.Some(std.bytes.Bytes.into_vec(move frame)), move rest)
+}
+
+fn system_apt_hook_write(dir: str, encoded: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let pid = std.sys.Process.pid()
+    let tmp = "$dir/.tmp-${pid}"
+    let final = "$dir/hook-${pid}.json"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp.clone()),
+        .ReadWriteCreateNew, 384) catch { std.sys.IoError { .. } => return false }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(encoded)
+    let wrote = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.close_quiet(move fd)
+    if !wrote { return false }
+    let renamed = try {
+        std.sys.Fs.rename(tmp.clone(), final.clone())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    renamed
+}
+
+fn system_apt_hook_serve(sock: std.os.Fd, dir: str) -> bool
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let pending = std.bytes.Bytes.new()
+    let total = 0u64
+    let hello = false
+    let bye = false
+    let packages: Vec<AptHookPackage> = []
+    while true {
+        let chunk: [u8; 8192] = [0u8; 8192]
+        let n = std.os.read(sock, mut chunk) catch { std.os.Errno { .. } => return false }
+        if n == 0u64 { return false }
+        total += n
+        if total > system_apt_hook_frame_limit() { return false }
+        pending.push_bytes(chunk[0..n])
+        while true {
+            let (frame, rest) = system_apt_hook_take(move pending)
+            pending = move rest
+            let .Some(raw) = frame else { break }
+            let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => return false }
+            let decoded: Option<AptHookMessage> = try std.json.decode(text)
+            let .Some(msg) = move decoded else { return false }
+            let method = match msg.method {
+                .Some(m) => m.clone(),
+                .None => return false
+            }
+            if method == "org.debian.apt.hooks.hello" {
+                let .Some(id) = msg.id else { return false }
+                let .Some(params) = msg.params else { return false }
+                let .Some(versions) = params.versions else { return false }
+                if !versions.contains("0.2") { return false }
+                let response = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"version\":\"0.2\"}}\n\n"
+                let out = std.bytes.Bytes.new()
+                out.push_str(response)
+                std.os.write_all(sock, out.view_of()) catch { std.os.Errno { .. } => return false }
+                hello = true
+            } else if method == "org.debian.apt.hooks.bye" {
+                bye = true
+                break
+            } else if method == "org.debian.apt.hooks.install.fail" {
+                return false
+            } else if method.starts_with("org.debian.apt.hooks.install.") {
+                let .Some(params) = msg.params else { return false }
+                let .Some(command) = params.command else { return false }
+                if command != "install" { return false }
+                let .Some(list) = params.packages else { return false }
+                if list.len() > system_apt_hook_packages_limit() { return false }
+                for pkg in list {
+                    if !system_apt_hook_package_valid(pkg) { return false }
+                    let key = system_apt_hook_key(pkg)
+                    let found = false
+                    for existing in packages {
+                        if system_apt_hook_key(existing) == key {
+                            found = true
+                            if existing != pkg { return false }
+                        }
+                    }
+                    if !found {
+                        if packages.len() >= system_apt_hook_packages_limit() { return false }
+                        packages.push(pkg.clone())
+                    }
+                }
+            }
+        }
+        if bye { break }
+    }
+    if !hello || packages.is_empty() { return false }
+    let answer = AptHookAnswer { protocol: "0.2", packages: move packages }
+    let encoded = std.json.encode(answer)
+    if encoded.len() == 0 || encoded.len() > system_apt_hook_answer_limit() { return false }
+    system_apt_hook_write(dir, encoded)
+}
+
+fn system_apt_hook_main() -> bool
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } {
+    let fd_text = match std.sys.Env.var("APT_HOOK_SOCKET") {
+        .Some(v) => v,
+        .None => return false
+    }
+    let dir = match std.sys.Env.var("SETRIGHT_APT_HOOK_DIR") {
+        .Some(v) => v,
+        .None => return false
+    }
+    if dir.len() == 0 || dir.len() > 1024 || !system_package_printable(dir, 1024) ||
+        dir.contains(" ") { return false }
+    let fd_num = std.num.parse_u64(fd_text.clone()) catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false
+    }
+    if fd_num > 1024u64 { return false }
+    let sock = std.os.from_raw(fd_num.to_i32())
+    defer std.os.close_quiet(move sock)
+    system_apt_hook_serve(sock, dir)
+}
+
+fn system_packages_hook_sim(requested: Vec<str>, stderr: str, ok: bool, answers: Vec<str>,
+    architecture: str) -> PackageSim {
+    let sim = PackageSim { attempted: true }
+    if !ok {
+        sim.error = system_packages_apt_error(stderr)
+        if sim.error == "" { sim.error = "apt-get simulation failed" }
+        return sim
+    }
+    for line in stderr.split("\n") {
+        if line.starts_with("Checking index:") && line.ends_with("(Trusted=0)") {
+            sim.unauthenticated = true
+        }
+    }
+    if answers.is_empty() {
+        sim.error = "apt hook returned no answer"
+        return sim
+    }
+    let merged: Vec<AptHookPackage> = []
+    for text in answers {
+        if text.len() == 0 || text.len() > system_apt_hook_answer_limit() {
+            sim.error = "invalid apt hook answer"
+            return sim
+        }
+        let decoded: Option<AptHookAnswer> = try std.json.decode(text)
+        let .Some(answer) = move decoded else {
+            sim.error = "invalid apt hook answer"
+            return sim
+        }
+        if answer.protocol != "0.2" || answer.packages.is_empty() ||
+            answer.packages.len() > system_apt_hook_packages_limit() {
+            sim.error = "invalid apt hook answer"
+            return sim
+        }
+        for pkg in answer.packages {
+            if !system_apt_hook_package_valid(pkg) {
+                sim.error = "invalid apt hook answer"
+                return sim
+            }
+            let key = system_apt_hook_key(pkg)
+            let found = false
+            for existing in merged {
+                if system_apt_hook_key(existing) == key {
+                    found = true
+                    if existing != pkg {
+                        sim.error = "conflicting apt hook answers"
+                        return sim
+                    }
+                }
+            }
+            if !found {
+                if merged.len() >= system_apt_hook_packages_limit() {
+                    sim.error = "invalid apt hook answer"
+                    return sim
+                }
+                merged.push(pkg.clone())
+            }
+        }
+    }
+    for name in requested {
+        let found = false
+        for pkg in merged {
+            if pkg.name == name && pkg.mode == "install" { found = true }
+        }
+        if !found {
+            sim.error = "apt hook answer does not install $name"
+            return sim
+        }
+    }
+    for pkg in merged {
+        let mode = pkg.mode.clone()
+        if mode == "keep" { continue }
+        let install = pkg.versions.install.clone()
+        let current = pkg.versions.current.clone()
+        if mode == "deinstall" || mode == "purge" {
+            let old_version = ""
+            let arch = pkg.architecture.clone()
+            match current {
+                .Some(v) => {
+                    old_version = v.version.clone()
+                    arch = v.architecture.clone()
+                },
+                .None => {}
+            }
+            sim.change_items.push(PackageChange { action: "remove",
+                name: system_apt_hook_token(pkg.name.clone(), arch, architecture),
+                old_version: old_version })
+            continue
+        }
+        let .Some(inst) = install else {
+            sim.error = "invalid apt hook answer"
+            return sim
+        }
+        let origin = system_apt_hook_origin(inst.clone())
+        if !system_package_printable(origin, 256) {
+            sim.error = "invalid apt hook answer"
+            return sim
+        }
+        let token = system_apt_hook_token(pkg.name.clone(), inst.architecture.clone(), architecture)
+        if mode == "install" && current is .None {
+            sim.items.push(PackageItem { name: pkg.name.clone(), version: inst.version.clone(),
+                architecture: inst.architecture.clone(), origin: origin.clone() })
+            continue
+        }
+        let action = if mode == "install" { "change" } else { mode.clone() }
+        let old_version = match current {
+            .Some(v) => v.version.clone(),
+            .None => ""
+        }
+        sim.change_items.push(PackageChange { action: action,
+            name: token, old_version: old_version, new_version: inst.version.clone() })
+        sim.items.push(PackageItem { name: pkg.name.clone(), version: inst.version.clone(),
+            architecture: inst.architecture.clone(), origin: origin })
+    }
+    if sim.items.is_empty() && sim.change_items.is_empty() {
+        sim.error = "apt simulation returned no packages"
+    }
+    move sim
+}
+
+fn system_apt_hook_file_name(name: str) -> bool {
+    if !name.starts_with("hook-") || !name.ends_with(".json") { return false }
+    let inner = name[5u64..name.len() - 5u64].clone()
+    if inner.len() == 0 || inner.len() > 32 { return false }
+    for i in 0u64..inner.len() {
+        let c = inner.byte(i)
+        if c < 48 || c > 57 { return false }
+    }
+    true
+}
+
+fn system_apt_hook_collect(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    if entries.len() > system_apt_hook_answers_limit() { return .None }
+    let answers: Vec<str> = []
+    let total = 0u64
+    for entry in entries {
+        if !system_apt_hook_file_name(entry.name) { return .None }
+        let path = "$dir/${entry.name}"
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,
+            system_apt_hook_answer_limit()) catch { std.sys.IoError { .. } => return .None }
+        total += bytes.len()
+        if total > system_apt_hook_total_limit() { return .None }
+        let text = std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
+            std.Malformed { .. } => return .None
+        }
+        answers.push(move text)
+    }
+    .Some(move answers)
+}
+
+fn system_apt_hook_decimal(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 10 { return .None }
+    if text.len() > 1 && text.byte(0) == 48u8 { return .None }
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 { return .None }
+    }
+    let parsed = std.num.parse_u64(text) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None
+    }
+    .Some(parsed)
+}
+
+fn system_apt_hook_stale_pid(name: str) -> Option<u64> {
+    if !name.starts_with("setright-apt-") { return .None }
+    let rest = name[13u64..name.len()].clone()
+    let dash = std.text.split_once(rest, "-") catch { std.NotFound { .. } => return .None }
+    if dash.after.contains("-") { return .None }
+    let .Some(pid) = system_apt_hook_decimal(dash.before.clone()) else { return .None }
+    let .Some(slot) = system_apt_hook_decimal(dash.after.clone()) else { return .None }
+    if pid < 2u64 || pid > 4_294_967_295u64 || slot >= 32u64 { return .None }
+    .Some(pid)
+}
+
+fn system_apt_hook_stale_removable(name: str, kind: std.sys.FileKind, uid: u32, dead: bool) -> bool {
+    if !dead || kind != .Dir || uid != 0 { return false }
+    system_apt_hook_stale_pid(name) is .Some(_)
+}
+
+fn system_apt_hook_process_dead(pid: u64) -> bool needs { std.sys.Process } {
+    std.sys.Process.kill(pid, 0) catch { e => {
+        if e.code == std.os.ESRCH { return true }
+        return false
+    } }
+    false
+}
+
+fn system_apt_hook_cleanup_stale() needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let entries = std.sys.Fs.list("/run") catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let .Some(pid) = system_apt_hook_stale_pid(entry.name) else { continue }
+        let path = "/run/${entry.name}"
+        let raw = std.os.lstat(path.clone()) catch { std.os.Errno { .. } => continue }
+        let meta = std.sys.stat_meta(raw)
+        if !system_apt_hook_stale_removable(entry.name, meta.kind, std.sys.stat_uid(raw),
+            system_apt_hook_process_dead(pid)) {
+            continue
+        }
+        let _ = std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => continue }
+    }
+}
+
+fn system_apt_hook_dir() -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    system_apt_hook_cleanup_stale()
+    let pid = std.sys.Process.pid()
+    let i = 0u64
+    while i < 32u64 {
+        let path = "/run/setright-apt-${pid}-${i}"
+        let made = try {
+            std.sys.Fs.create_dir_mode(path.clone(), 448)?
+            true
+        } catch { std.sys.IoError { kind, .. } => {
+            if kind != .Exists { return .None }
+            false
+        } }
+        if made { return .Some(move path) }
+        i += 1u64
+    }
+    .None
+}

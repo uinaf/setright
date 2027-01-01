@@ -212,7 +212,8 @@ priv fn role_system_call(program: str, args: Vec<str>) -> std.sys.BytesOutput
     let cmd = std.sys.command("/usr/bin/ssh")
     cmd.args = role_system_ssh_args(program, args)?
     cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
-    cmd.timeout_ns = 90_000_000_000
+    // An apply may use the longest wait one step can declare.
+    cmd.timeout_ns = if args.contains("--plan") { 990_000_000_000 } else { 90_000_000_000 }
     std.sys.run_bytes(cmd, 131072)?
 }
 
@@ -232,8 +233,8 @@ struct RoleSystemChange {
     pending_path: str = "", pending_removal: bool = false,
     removed_lines: Vec<str> = [], added_lines: Vec<str> = [],
     removed_no_newline: bool = false, added_no_newline: bool = false,
-    packages: Vec<RolePackageItem> = [], lines: Vec<str> = [],
-    provided: str = "", reason: str = ""
+    packages: Vec<RolePackageItem> = [], lines: Vec<str> = [], provided: str = "", wait: Option<u64> = .None,
+    reason: str = ""
 }
 
 @derive(std.Json)
@@ -287,6 +288,14 @@ priv fn role_system_reply(label: str, raw: str) -> RoleSystemReply
             let ok = change.action == "none" || change.action == "run" ||
                 change.action == "pending" || change.action == "review"
             expect(ok, "$label: invalid program action ${change.action}")?
+        } else if change.kind == "check" {
+            let ok = change.action == "none" || change.action == "pending" ||
+                change.action == "review"
+            expect(ok, "$label: invalid check action ${change.action}")?
+            if change.wait is .Some(seconds) {
+                expect(change.action == "pending" && seconds >= 1 && seconds <= 900,
+                    "$label: invalid check wait")?
+            }
         } else {
             fail Failed { reason: "$label: invalid change kind ${change.kind}" }
         }
@@ -714,6 +723,21 @@ test "role system reply decodes unit reload and restart changes and rejects bad 
         Failed { reason } => reason.clone()
     }
     assert packages_reason.contains("invalid packages action remove")
+
+    let waiting_check = "{\"version\":2,\"result\":\"change_required\",\"fingerprint\":\"$fp\",\"changes\":[{\"kind\":\"check\",\"target\":\"answers\",\"action\":\"pending\",\"wait\":60,\"reason\":\"answers: check failed: exit code 1\"}]}\n"
+    let waiting = role_system_reply("test", waiting_check)?
+    assert waiting.changes[0].kind == "check" && waiting.changes[0].action == "pending" &&
+        waiting.changes[0].wait == .Some(60u64) && waiting.changes[0].reason.contains("exit code 1")
+    let bad_check = "{\"version\":2,\"result\":\"change_required\",\"changes\":[{\"kind\":\"check\",\"target\":\"answers\",\"action\":\"pending\",\"wait\":901}]}\n"
+    let check_reason = try { role_system_reply("test", bad_check)?; "" } catch {
+        Failed { reason } => reason.clone()
+    }
+    assert check_reason.contains("invalid check wait")
+    let bad_check_action = "{\"version\":2,\"result\":\"change_required\",\"changes\":[{\"kind\":\"check\",\"target\":\"answers\",\"action\":\"create\"}]}\n"
+    let action_reason = try { role_system_reply("test", bad_check_action)?; "" } catch {
+        Failed { reason } => reason.clone()
+    }
+    assert action_reason.contains("invalid check action create")
 
     let timed = "{\"version\":2,\"result\":\"applied\",\"undo_after\":120}\n"
     let pending = role_system_reply("test", timed)?

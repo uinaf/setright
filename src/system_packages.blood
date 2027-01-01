@@ -19,8 +19,8 @@ pub struct PackageChange {
 @derive(Eq, std.Json)
 pub struct PackageSim {
     attempted: bool = false, error: str = "", unauthenticated: bool = false,
-    changes: bool = false, items: Vec<PackageItem> = [],
-    change_items: Vec<PackageChange> = [], change_unknown: bool = false
+    items: Vec<PackageItem> = [],
+    change_items: Vec<PackageChange> = []
 }
 
 @derive(Eq, std.Json)
@@ -40,14 +40,8 @@ fn system_package_name_valid(name: str) -> bool {
     true
 }
 
-fn system_package_token_valid(token: str) -> bool {
-    if token.len() == 0 || !system_package_printable(token, 97) { return false }
-    let parts = std.text.split(token, ":")
-    if parts.len() == 1 { return system_package_name_valid(parts[0]) }
-    if parts.len() != 2 { return false }
-    system_package_name_valid(parts[0]) && parts[1].len() > 0 && parts[1].len() <= 32 &&
-        !parts[1].contains(" ") && system_package_printable(parts[1], 32)
-}
+@derive(Copy, Eq)
+enum PackageCondition { missing, installed, held, partial, malformed, unexpected }
 
 fn system_packages_valid(names: Vec<str>) fails { SystemInvalid } {
     if names.is_empty() || names.len() > 64 { fail SystemInvalid { reason: "packages must contain 1 to 64 names" } }
@@ -68,34 +62,60 @@ fn system_package_printable(text: str, max: u64) -> bool {
     true
 }
 
-fn system_package_missing(state: PackageState) -> bool {
-    if state.status == "" { return true }
-    let parts = state.status.split(" ")
-    parts.len() == 3 && (parts[2] == "config-files" || parts[2] == "not-installed")
+fn system_package_condition(status: str) -> PackageCondition {
+    if status == "" { return .missing }
+    let parts = std.text.split(status, " ")
+    if parts.len() != 3 { return .malformed }
+    if parts[1] != "ok" || parts[2] == "half-installed" || parts[2] == "unpacked" ||
+        parts[2] == "half-configured" || parts[2] == "triggers-awaited" ||
+        parts[2] == "triggers-pending" { return .partial }
+    if parts[0] == "hold" { return .held }
+    if parts[2] == "config-files" || parts[2] == "not-installed" { return .missing }
+    if parts[0] == "install" && parts[2] == "installed" { return .installed }
+    return .unexpected
 }
 
-fn system_package_states(names: Vec<str>, text: str, architecture: str) -> Option<Vec<PackageState>> {
-    let states: Vec<PackageState> = []
-    for name in names { states.push(PackageState { name: name.clone(), status: "" }) }
+fn system_package_missing(state: PackageState) -> bool {
+    system_package_condition(state.status) == .missing
+}
+
+fn system_package_rows(text: str) -> Option<Vec<PackageState>> {
+    let rows: Vec<PackageState> = []
     for line in text.split("\n") {
         if line.len() == 0 { continue }
         let parts = line.split("|")
-        if parts.len() != 4 || !system_package_printable(parts[1], 128) ||
-            !system_package_printable(parts[2], 32) || !system_package_printable(parts[3], 64) { return .None }
-        let found = false
+        if parts.len() != 4 || !system_package_name_valid(parts[0]) ||
+            !system_package_printable(parts[1], 1024) || !system_package_printable(parts[2], 32) ||
+            !system_package_printable(parts[3], 64) { return .None }
+        if system_package_condition(parts[3]) == .malformed { return .None }
+        rows.push(PackageState { name: parts[0].clone(), status: parts[3].clone(),
+            version: parts[1].clone(), architecture: parts[2].clone() })
+    }
+    .Some(move rows)
+}
+
+fn system_package_select(rows: Vec<PackageState>, names: Vec<str>,
+    architecture: str) -> Option<Vec<PackageState>> {
+    let states: Vec<PackageState> = []
+    for name in names { states.push(PackageState { name: name.clone(), status: "" }) }
+    for row in rows {
         for i in 0u64..names.len() {
-            if names[i] == parts[0] {
-                found = true
-                if parts[2] == architecture || parts[2] == "all" {
-                    if states[i].status != "" { return .None }
-                    states[i] = PackageState { name: parts[0].clone(), status: parts[3].clone(),
-                        version: parts[1].clone(), architecture: parts[2].clone() }
-                }
+            if names[i] == row.name &&
+                (row.architecture == architecture || row.architecture == "all") {
+                if states[i].status != "" { return .None }
+                states[i] = PackageState { name: row.name.clone(), status: row.status.clone(),
+                    version: row.version.clone(), architecture: row.architecture.clone() }
             }
         }
-        if !found { return .None }
     }
     .Some(move states)
+}
+
+fn system_package_rows_unfinished(rows: Vec<PackageState>) -> bool {
+    for row in rows {
+        if system_package_condition(row.status) == .partial { return true }
+    }
+    false
 }
 
 fn system_packages_apt_error(text: str) -> str {
@@ -108,265 +128,36 @@ fn system_packages_apt_error(text: str) -> str {
     ""
 }
 
-fn system_package_short_breaks_valid(text: str) -> bool {
-    if text.len() == 0 { return true }
-    if !text.starts_with(" [") || !text.ends_with("]") { return false }
-    let inner = text[2u64..text.len() - 1u64].clone()
-    if inner.len() == 0 { return true }
-    if !inner.ends_with(" ") { return false }
-    let entries = std.text.split(inner[0u64..inner.len() - 1u64].clone(), " ")
-    for entry in entries {
-        let parts = std.text.split(entry, ":")
-        if parts.len() != 2 || !system_package_name_valid(parts[0]) ||
-            parts[1].len() == 0 || parts[1].contains(" ") ||
-            !system_package_printable(parts[1], 32) { return false }
-    }
-    true
-}
-
-fn system_packages_count(text: str) -> Option<u64> {
-    if text.len() == 0 { return .None }
-    for i in 0u64..text.len() {
-        let c = text.byte(i)
-        if c < 48 || c > 57 { return .None }
-    }
-    let parsed = std.num.parse_u64(text) catch {
-        std.Malformed { .. } => return .None,
-        std.Overflow { .. } => return .None
-    }
-    .Some(parsed)
-}
-
-fn system_packages_summary_counts(line: str) -> Option<(u64, u64, u64)> {
-    if !line.ends_with(" not upgraded.") { return .None }
-    let parts = std.text.split(line, ", ")
-    if parts.len() < 3 { return .None }
-    let up = std.text.split(parts[0], " ")
-    if up.len() != 2 || up[1] != "upgraded" { return .None }
-    let .Some(upgraded) = system_packages_count(up[0]) else { return .None }
-    let last = parts[parts.len() - 1u64]
-    let remove = std.text.split_once(last, " to remove and ") catch {
-        std.NotFound { .. } => return .None
-    }
-    let .Some(removed) = system_packages_count(remove.before) else { return .None }
-    let downgraded = 0u64
-    let i = 1u64
-    while i < parts.len() - 1u64 {
-        let fields = std.text.split_once(parts[i], " ") catch {
-            std.NotFound { .. } => return .None
-        }
-        let .Some(n) = system_packages_count(fields.before) else { return .None }
-        if fields.after == "newly installed" || fields.after == "reinstalled" { }
-        else if fields.after == "downgraded" { downgraded = n }
-        else { return .None }
-        i += 1u64
-    }
-    .Some((upgraded, downgraded, removed))
-}
-
 fn system_packages_change_entry(change: PackageChange) -> str {
     if change.action == "remove" {
         if change.old_version.len() > 0 { return "${change.name} (${change.old_version})" }
         return change.name.clone()
     }
-    "${change.name} (${change.old_version} to ${change.new_version})"
-}
-
-fn system_packages_change_group(changes: Vec<PackageChange>, action: str) -> str {
-    let entries: Vec<PackageChange> = []
-    for change in changes {
-        if change.action == action { entries.push(change.clone()) }
+    if change.old_version.len() > 0 || change.new_version.len() > 0 {
+        return "${change.name} (${change.old_version} to ${change.new_version})"
     }
-    let verb = if action == "version" { "change the version of" } else { action.clone() }
-    let out = "${verb} "
-    let named = if entries.len() > 3u64 { 3u64 } else { entries.len() }
-    for i in 0u64..named {
-        if i > 0 {
-            if i + 1u64 == named && entries.len() == named { out.push(" and ") }
-            else { out.push(", ") }
-        }
-        out.push(system_packages_change_entry(entries[i].clone()))
-    }
-    if entries.len() > named {
-        if named > 0 { out.push(" and ") }
-        out.push("${entries.len() - named} more")
-    }
-    move out
+    change.name.clone()
 }
 
 fn system_packages_changes_reason(changes: Vec<PackageChange>) -> str {
-    let out = "packages: apt would "
-    let first = true
-    for action in ["remove", "downgrade", "upgrade", "version"] {
-        let any = false
-        for change in changes { if change.action == action { any = true } }
-        if any {
-            if !first { out.push("; ") }
-            out.push(system_packages_change_group(changes, action))
-            first = false
+    let ordered: Vec<PackageChange> = []
+    for action in ["remove", "downgrade", "upgrade", "reinstall", "change"] {
+        for change in changes {
+            if change.action == action { ordered.push(change.clone()) }
         }
+    }
+    let out = "packages: apt would "
+    let named = if ordered.len() > 8u64 { 8u64 } else { ordered.len() }
+    for i in 0u64..named {
+        if i > 0 { out.push(", ") }
+        let change = ordered[i]
+        out.push("${change.action} ")
+        out.push(system_packages_change_entry(change))
+    }
+    if ordered.len() > named {
+        out.push(" and ${ordered.len() - named} more")
     }
     move out
-}
-
-fn system_packages_removal(line: str) -> Option<(str, str)> {
-    let rest = line[5..line.len()].clone()
-    if rest.len() == 0 { return .None }
-    let sep = rest.find(" ") catch { std.NotFound { .. } => {
-        if system_package_token_valid(rest) { return .Some((rest.clone(), "")) }
-        return .None
-    } }
-    let token = rest[0..sep].clone()
-    let tail = rest[sep..rest.len()].clone()
-    if !system_package_token_valid(token) { return .None }
-    if system_package_short_breaks_valid(tail) { return .Some((token, "")) }
-    if !tail.starts_with(" [") { return .None }
-    let close = tail.find("]") catch { std.NotFound { .. } => return .None }
-    let version = tail[2u64..close].clone()
-    if version.len() == 0 || !system_package_printable(version, 128) { return .None }
-    let after = tail[close + 1u64..tail.len()].clone()
-    if after.len() == 0 || system_package_short_breaks_valid(after) {
-        return .Some((token, version))
-    }
-    .None
-}
-
-fn system_packages_parse(text: str, err: str, ok: bool) -> PackageSim {
-    let sim = PackageSim { attempted: true }
-    if !ok {
-        sim.error = system_packages_apt_error(err)
-        if sim.error == "" { sim.error = "apt-get simulation failed" }
-        return sim
-    }
-    for line in err.split("\n") {
-        if line.starts_with("Checking index:") && line.ends_with("(Trusted=0)") { sim.unauthenticated = true }
-    }
-    let summary_seen = false
-    let summary_up = 0u64
-    let summary_down = 0u64
-    let summary_rem = 0u64
-    for line in text.split("\n") {
-        if line.starts_with("Remv ") || line.starts_with("Purg ") {
-            sim.changes = true
-            let parsed = system_packages_removal(line)
-            if parsed is .Some(item) {
-                sim.change_items.push(PackageChange { action: "remove", name: item.0.clone(),
-                    old_version: item.1.clone() })
-            } else { sim.change_unknown = true }
-        }
-        else if line.ends_with(" not upgraded.") {
-            let counts = system_packages_summary_counts(line)
-            if counts is .Some(count) {
-                summary_seen = true
-                summary_up = count.0
-                summary_down = count.1
-                summary_rem = count.2
-                if summary_up + summary_down + summary_rem > 0 { sim.changes = true }
-            } else {
-                sim.change_unknown = true
-                if !line.starts_with("0 upgraded, ") || !line.contains(", 0 to remove and ") {
-                    sim.changes = true
-                }
-            }
-        }
-        else if line.starts_with("Inst ") {
-            let open = line.find("(") catch { std.NotFound { .. } => {
-                sim.error = "invalid apt simulation output"
-                return sim
-            } }
-            let close = std.text.rfind(line, ")") catch { std.NotFound { .. } => {
-                sim.error = "invalid apt simulation output"
-                return sim
-            } }
-            if close <= open || !system_package_short_breaks_valid(line[close + 1u64..line.len()]) {
-                sim.error = "invalid apt simulation output"
-                return sim
-            }
-            let tail = line[open + 1u64..close]
-            if !tail.ends_with("]") {
-                sim.error = "invalid apt simulation output"
-                return sim
-            }
-            let at = std.text.rfind(tail, " [") catch { std.NotFound { .. } => {
-                sim.error = "invalid apt simulation output"
-                return sim
-            } }
-            let inner = tail[0..at]
-            let arch = tail[at + 2u64..tail.len() - 1u64]
-            let head = line[5..open].trim().clone()
-            let head_parts = std.text.split(head, " ")
-            let token = if head_parts.len() > 0 { head_parts[0].clone() } else { "" }
-            let name = if token.contains(":") { token.split(":")[0].clone() } else { token.clone() }
-            let old_version = ""
-            let change_present = head.contains(" ")
-            let old_valid = true
-            if change_present {
-                sim.changes = true
-                if head_parts.len() == 2 && head_parts[1].starts_with("[") && head_parts[1].ends_with("]") {
-                    let old = head_parts[1][1u64..head_parts[1].len() - 1u64].clone()
-                    if old.len() == 0 || !system_package_printable(old, 128) { old_valid = false }
-                    else { old_version = old }
-                } else { old_valid = false }
-            }
-            let version = inner.clone()
-            let origin = ""
-            if inner.contains(" ") {
-                let pair = inner.split_once(" ") catch { std.NotFound { .. } => {
-                    sim.error = "invalid apt simulation output"
-                    return sim
-                } }
-                version = pair.before.clone()
-                origin = pair.after.trim().clone()
-            }
-            if !system_package_token_valid(token) || !system_package_name_valid(name) ||
-                version.len() == 0 || !system_package_printable(version, 128) ||
-                arch.len() == 0 || arch.contains(" ") || !system_package_printable(arch, 32) ||
-                !system_package_printable(origin, 256) {
-                sim.error = "invalid apt simulation output"
-                return sim
-            }
-            for item in sim.items {
-                if item.name == name && item.architecture == arch {
-                    sim.error = "invalid apt simulation output"
-                    return sim
-                }
-            }
-            if change_present {
-                if old_valid {
-                    sim.change_items.push(PackageChange { action: "version", name: token.clone(),
-                        old_version: old_version.clone(), new_version: version.clone() })
-                } else { sim.change_unknown = true }
-            }
-            sim.items.push(PackageItem { name: name.clone(), version: version.clone(),
-                architecture: arch.clone(), origin: origin.clone() })
-        }
-    }
-    if summary_seen && !sim.change_unknown {
-        let versions = 0u64
-        let removes = 0u64
-        for change in sim.change_items {
-            if change.action == "version" { versions += 1 }
-            else if change.action == "remove" { removes += 1 }
-        }
-        if versions != summary_up + summary_down || removes != summary_rem {
-            sim.change_unknown = true
-        } else if versions > 0 {
-            let action = if summary_up > 0 && summary_down > 0 { "version" }
-                else if summary_down > 0 { "downgrade" }
-                else { "upgrade" }
-            let resolved: Vec<PackageChange> = []
-            for change in sim.change_items {
-                let item_action = if change.action == "version" { action.clone() } else { change.action.clone() }
-                resolved.push(PackageChange { action: item_action, name: change.name.clone(),
-                    old_version: change.old_version.clone(), new_version: change.new_version.clone() })
-            }
-            sim.change_items = move resolved
-        }
-    } else if sim.changes {
-        sim.change_unknown = true
-    }
-    if sim.error == "" && sim.items.is_empty() && !sim.changes { sim.error = "apt simulation returned no packages" }
-    move sim
 }
 
 fn system_packages_env() -> Vec<str> {
@@ -398,43 +189,12 @@ fn system_packages_architecture() -> Option<str> needs { std.sys.Process } {
     .Some(arch.clone())
 }
 
-fn system_packages_query(names: Vec<str>, architecture: str) -> Option<Vec<PackageState>>
-    needs { std.sys.Process } {
+fn system_packages_query_all() -> Option<Vec<PackageState>> needs { std.sys.Process } {
     let args: Vec<str> = ["-W", r#"--showformat=${Package}|${Version}|${Architecture}|${Status}\n"#]
-    for name in names { args.push(name.clone()) }
     let .Finished { status, stdout, stderr } = system_command_run("/usr/bin/dpkg-query", move args,
-        move system_packages_env(), 5_000_000_000, 262144) else { return .None }
-    if status != .Code(0) && status != .Code(1) { return .None }
-    let prefix = "dpkg-query: no packages found matching "
-    for line in stderr.split("\n") {
-        if line.len() == 0 { continue }
-        if !line.starts_with(prefix) || !names.contains(line[prefix.len()..line.len()].trim()) { return .None }
-    }
-    if status == .Code(0) && stderr.len() != 0 { return .None }
-    if status == .Code(1) && stderr.len() == 0 { return .None }
-    system_package_states(names, stdout, architecture)
-}
-
-fn system_packages_unfinished_status(text: str) -> Option<bool> {
-    let unfinished = false
-    for line in text.split("\n") {
-        if line.len() == 0 { continue }
-        if !system_package_printable(line, 128) { return .None }
-        let parts = line.split(" ")
-        if parts.len() != 3 { return .None }
-        if parts[1] != "ok" || parts[2] == "half-installed" || parts[2] == "unpacked" ||
-            parts[2] == "half-configured" || parts[2] == "triggers-awaited" ||
-            parts[2] == "triggers-pending" { unfinished = true }
-    }
-    .Some(unfinished)
-}
-
-fn system_packages_status_query() -> Option<bool> needs { std.sys.Process } {
-    let args: Vec<str> = ["-W", r#"--showformat=${Status}\n"#]
-    let .Finished { status, stdout, stderr } = system_command_run("/usr/bin/dpkg-query", move args,
-        move system_packages_env(), 5_000_000_000, 1_048_576) else { return .None }
+        move system_packages_env(), 5_000_000_000, 4_194_304) else { return .None }
     if status != .Code(0) || stderr.len() != 0 { return .None }
-    system_packages_unfinished_status(stdout)
+    system_package_rows(stdout)
 }
 
 fn system_packages_updates_pending() -> Option<bool> needs { std.os.Libc } {
@@ -463,22 +223,61 @@ fn system_package_automatic(approved: Vec<PackageItem>, declared: Vec<PackageSta
     move names
 }
 
-fn system_packages_simulate(names: Vec<str>) -> PackageSim needs { std.sys.Process } {
-    let args: Vec<str> = ["-o", "Debug::pkgAcquire::Auth=1", "--no-install-recommends", "--simulate", "install"]
+fn system_packages_sim_limit() -> u64 { 8_388_608 }
+
+fn system_packages_simulate_in(dir: str, names: Vec<str>, architecture: str) -> PackageSim
+    needs { std.sys.Process, std.sys.Fs } {
+    let self_path = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => return PackageSim { attempted: true, error: "cannot locate apt hook program" }
+    }
+    if !system_apt_hook_program_ok(self_path) {
+        return PackageSim { attempted: true, error: "cannot locate apt hook program" }
+    }
+    let requested = names.clone()
+    let args: Vec<str> = ["-o", "Debug::pkgAcquire::Auth=1",
+        "-o", "AptCli::Hooks::Install::=${self_path} --apt-hook",
+        "--no-install-recommends", "--simulate", "install"]
     for name in names { args.push(name.clone()) }
-    match system_command_run("/usr/bin/apt-get", move args, move system_packages_env(),
-        30_000_000_000, 1_048_576) {
+    let env = system_packages_env()
+    env.push("SETRIGHT_APT_HOOK_DIR=$dir")
+    match system_command_run("/usr/bin/apt-get", move args, move env,
+        30_000_000_000, system_packages_sim_limit()) {
         .CouldNotStart => PackageSim { attempted: true, error: "cannot run apt-get" },
         .TimedOut => PackageSim { attempted: true, error: "apt-get simulation timed out" },
-        .TooMuchOutput => PackageSim { attempted: true, error: "apt-get simulation output exceeded 1 MiB" },
-        .NotUtf8 { .. } => PackageSim { attempted: true, error: "apt-get simulation output is not UTF-8" },
-        .Finished { status, stdout, stderr } =>
-            system_packages_parse(stdout, stderr, status == .Code(0))
+        .TooMuchOutput => PackageSim { attempted: true,
+            error: "apt-get simulation output exceeded 8 MiB" },
+        .NotUtf8 { .. } => PackageSim { attempted: true,
+            error: "apt-get simulation output is not UTF-8" },
+        .Finished { status, stderr, .. } => {
+            if status != .Code(0) {
+                return system_packages_hook_sim(requested, stderr, false, [], architecture)
+            }
+            let answers = match system_apt_hook_collect(dir) {
+                .Some(list) => list,
+                .None => return PackageSim { attempted: true, error: "invalid apt hook answer" }
+            }
+            system_packages_hook_sim(requested, stderr, true, answers, architecture)
+        }
     }
 }
 
+fn system_packages_simulate(names: Vec<str>, architecture: str) -> PackageSim
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let dir = match system_apt_hook_dir() {
+        .Some(dir) => dir,
+        .None => return PackageSim { attempted: true, error: "cannot create apt hook directory" }
+    }
+    let sim = system_packages_simulate_in(dir.clone(), names, architecture)
+    let cleaned = try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !cleaned { return PackageSim { attempted: true, error: "cannot clean apt hook directory" } }
+    move sim
+}
+
 fn system_packages_observe(names: Vec<str>) -> SystemObserveStep
-    needs { std.sys.Process, std.os.Libc } {
+    needs { std.sys.Process, std.os.Libc, std.sys.Fs } {
     let architecture = match system_packages_architecture() {
         .Some(arch) => arch,
         .None => return .Failed { reason: "cannot read dpkg architecture" }
@@ -492,16 +291,19 @@ fn system_packages_observe(names: Vec<str>) -> SystemObserveStep
             package: .Some(PackageObservation { names: [], unfinished: true, sim: PackageSim {},
                 architecture: architecture }) } }
     }
-    let states = match system_packages_query(names, architecture.clone()) {
+    let rows = match system_packages_query_all() {
+        .Some(rows) => rows,
+        .None => return .Failed { reason: "cannot read dpkg state" }
+    }
+    let unfinished = system_package_rows_unfinished(rows.clone())
+    let states = match system_package_select(rows, names, architecture.clone()) {
         .Some(states) => states,
         .None => return .Failed { reason: "cannot read dpkg state" }
     }
-    let unfinished = match system_packages_status_query() {
-        .Some(unfinished) => unfinished,
-        .None => return .Failed { reason: "cannot check dpkg for unfinished work" }
-    }
     let missing = system_package_missing_names(states)
-    let sim = if missing.is_empty() { PackageSim {} } else { system_packages_simulate(missing) }
+    let sim = if missing.is_empty() { PackageSim {} } else {
+        system_packages_simulate(missing, architecture.clone())
+    }
     .Observed { observation: SystemObservation { target: "packages",
         package: .Some(PackageObservation { names: move states, unfinished: unfinished, sim: move sim,
             architecture: architecture }) } }
@@ -518,25 +320,15 @@ fn system_packages_decide(observed: SystemObservation) -> SystemChange {
     let installed: Vec<PackageItem> = []
     let missing: Vec<str> = []
     for state in obs.names {
-        let parts = state.status.split(" ")
-        if state.status != "" && parts.len() != 3 {
-            return system_review(change, "packages: unexpected dpkg state for ${state.name}")
-        }
-        if state.status != "" && parts[0] == "hold" {
-            return system_review(change, "packages: ${state.name} is held")
-        }
-        if state.status != "" && (parts[1] != "ok" || parts[2] == "half-installed" ||
-            parts[2] == "unpacked" || parts[2] == "half-configured" ||
-            parts[2] == "triggers-awaited" || parts[2] == "triggers-pending") {
-            return system_review(change,
-                "packages: ${state.name} is only partly installed; run dpkg --configure -a")
-        }
-        if system_package_missing(state) { missing.push(state.name.clone()) }
-        else if state.status == "install ok installed" {
-            installed.push(PackageItem { name: state.name.clone(), version: state.version.clone(),
-                architecture: state.architecture.clone() })
-        } else {
-            return system_review(change, "packages: unexpected dpkg state for ${state.name}")
+        match system_package_condition(state.status) {
+            .missing => missing.push(state.name.clone()),
+            .installed => installed.push(PackageItem { name: state.name.clone(),
+                version: state.version.clone(), architecture: state.architecture.clone() }),
+            .held => return system_review(change, "packages: ${state.name} is held"),
+            .partial => return system_review(change,
+                "packages: ${state.name} is only partly installed; run dpkg --configure -a"),
+            .malformed | .unexpected => return system_review(change,
+                "packages: unexpected dpkg state for ${state.name}")
         }
     }
     if missing.is_empty() {
@@ -558,10 +350,7 @@ fn system_packages_decide(observed: SystemObservation) -> SystemChange {
                 "packages: apt simulation includes foreign architecture ${item.name}:${item.architecture}")
         }
     }
-    if sim.changes {
-        if sim.change_unknown || sim.change_items.is_empty() {
-            return system_review(change, "packages: apt simulation would upgrade, downgrade or remove packages")
-        }
+    if !sim.change_items.is_empty() {
         return system_review(change, system_packages_changes_reason(sim.change_items.clone()))
     }
     for name in missing {
@@ -593,7 +382,7 @@ fn system_packages_match(items: Vec<PackageItem>, states: Vec<PackageState>) -> 
     for i in 0u64..items.len() {
         let item = items[i]
         let state = states[i]
-        if state.name != item.name || state.status != "install ok installed" ||
+        if state.name != item.name || system_package_condition(state.status) != .installed ||
             state.version != item.version || state.architecture != item.architecture { return false }
     }
     true
@@ -608,15 +397,16 @@ fn system_packages_verify(items: Vec<PackageItem>, architecture: str) -> Option<
     if updates { return .Some(false) }
     let names: Vec<str> = []
     for item in items { names.push(item.name.clone()) }
-    let states = match system_packages_query(names, architecture) {
+    let rows = match system_packages_query_all() {
+        .Some(rows) => rows,
+        .None => return .None
+    }
+    let unfinished = system_package_rows_unfinished(rows.clone())
+    let states = match system_package_select(rows, names, architecture) {
         .Some(states) => states,
         .None => return .None
     }
     if !system_packages_match(items, states) { return .Some(false) }
-    let unfinished = match system_packages_status_query() {
-        .Some(value) => value,
-        .None => return .None
-    }
     .Some(!unfinished)
 }
 
@@ -680,6 +470,13 @@ fn system_packages_log_tail(path: str) -> str needs { std.sys.Fs } {
     text ?? ""
 }
 
+fn system_packages_resim_stale(expected: PackageSim, again: PackageSim) -> Option<SystemPublishOutcome> {
+    if again != expected {
+        return .Some(.Stale { reason: "packages: simulated package set changed before install" })
+    }
+    .None
+}
+
 fn system_packages_apply(change: SystemChange, fresh: SystemObservation)
     -> SystemPublishOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     let .Some(obs) = fresh.package else {
@@ -689,10 +486,9 @@ fn system_packages_apply(change: SystemChange, fresh: SystemObservation)
     if missing.is_empty() {
         return .Stale { reason: "packages: package state changed before install" }
     }
-    let again = system_packages_simulate(missing)
-    if again != obs.sim {
-        return .Stale { reason: "packages: simulated package set changed before install" }
-    }
+    let again = system_packages_simulate(missing, obs.architecture.clone())
+    let resim = system_packages_resim_stale(obs.sim.clone(), again)
+    if resim is .Some(outcome) { return outcome }
     let args: Vec<str> = ["-y", "--no-install-recommends", "--no-remove",
         "-o", "Dpkg::Options::=--force-confold",
         "-o", "APT::Get::AllowUnauthenticated=false", "install"]
@@ -763,8 +559,16 @@ priv fn package_test_lines(lines: Vec<str>) -> str {
     move out
 }
 
+priv fn package_test_states_opt(names: Vec<str>, text: str, architecture: str = "amd64") -> Option<Vec<PackageState>> {
+    let rows = match system_package_rows(text) {
+        .Some(rows) => rows,
+        .None => return .None
+    }
+    system_package_select(rows, names, architecture)
+}
+
 priv fn package_test_states(names: Vec<str>, text: str, architecture: str = "amd64") -> Vec<PackageState> {
-    let .Some(states) = system_package_states(names, text, architecture) else {
+    let .Some(states) = package_test_states_opt(names, text, architecture) else {
         assert false
         return Vec.new<PackageState>()
     }
@@ -774,6 +578,47 @@ priv fn package_test_states(names: Vec<str>, text: str, architecture: str = "amd
 priv fn package_test_obs(names: Vec<PackageState>, unfinished: bool, sim: PackageSim) -> SystemObservation {
     SystemObservation { target: "packages", package: .Some(PackageObservation {
         names: names.clone(), unfinished: unfinished, sim: sim.clone(), architecture: "amd64" }) }
+}
+priv fn package_test_version(version: str, architecture: str) -> AptHookVersion {
+    AptHookVersion { version: version.clone(), architecture: architecture.clone(), origins: .None }
+}
+
+priv fn package_test_pkg(name: str, mode: str, current: Option<str>, install: Option<str>,
+    version_arch: str = "all", package_arch: str = "amd64") -> AptHookPackage {
+    AptHookPackage { name: name.clone(), architecture: package_arch.clone(), mode: mode.clone(),
+        versions: AptHookVersions {
+            current: match current {
+                .Some(v) => .Some(package_test_version(v.clone(), version_arch.clone())),
+                .None => .None
+            },
+            install: match install {
+                .Some(v) => .Some(package_test_version(v.clone(), version_arch.clone())),
+                .None => .None
+            },
+            candidate: .None
+        } }
+}
+
+priv fn package_test_pkg_origin(name: str, version: str, architecture: str,
+    origin: str, origin_version: str, archive: str) -> AptHookPackage {
+    let origins: Vec<AptHookOrigin> = [AptHookOrigin { origin: .Some(origin.clone()),
+        version: .Some(origin_version.clone()), archive: .Some(archive.clone()) }].to_vec()
+    AptHookPackage { name: name.clone(), architecture: "amd64", mode: "install",
+        versions: AptHookVersions { install: .Some(AptHookVersion { version: version.clone(),
+            architecture: architecture.clone(), origins: .Some(origins) }) } }
+}
+
+priv fn package_test_answer(packages: Vec<AptHookPackage>) -> str {
+    std.json.encode(AptHookAnswer { protocol: "0.2", packages: packages.clone() })
+}
+
+priv fn package_test_hook_sim(packages: Vec<AptHookPackage>, architecture: str = "amd64",
+    stderr: str = "", ok: bool = true) -> PackageSim {
+    let requested: Vec<str> = []
+    for pkg in packages {
+        if pkg.mode == "install" && pkg.versions.current is .None { requested.push(pkg.name.clone()) }
+    }
+    system_packages_hook_sim(requested, stderr, ok, [package_test_answer(packages)], architecture)
 }
 
 test "packages steps decode with unique names and at most one step" {
@@ -804,26 +649,45 @@ test "dpkg-query state parsing covers installed, missing, held and malformed row
     let text = package_test_lines([
         "bash|5.2.15-2+b13|amd64|install ok installed",
         "libc6|2.36-9+deb12u14|amd64|install ok installed",
-        "held|1.0|all|hold ok installed"
+        "held|1.0|all|hold ok installed",
+        "unrelated|1.0|amd64|install ok installed"
     ])
-    let states = package_test_states(names.to_vec(), text)
+    let rows = match system_package_rows(text) {
+        .Some(rows) => rows,
+        .None => { assert false; Vec.new<PackageState>() }
+    }
+    assert rows.len() == 4 && !system_package_rows_unfinished(rows)
+    let states = package_test_states(names.to_vec(), package_test_lines([
+        "bash|5.2.15-2+b13|amd64|install ok installed",
+        "libc6|2.36-9+deb12u14|amd64|install ok installed",
+        "held|1.0|all|hold ok installed"
+    ]))
     assert states.len() == 4
     assert states[0].name == "bash" && states[0].status == "install ok installed" &&
         states[0].version == "5.2.15-2+b13" && states[0].architecture == "amd64"
     assert states[1].name == "restic" && states[1].status == ""
     assert states[2].name == "libc6" && states[2].version == "2.36-9+deb12u14"
     assert states[3].status == "hold ok installed"
+    assert system_package_condition("install ok installed") == .installed
+    assert system_package_condition("hold ok installed") == .held
+    assert system_package_condition("deinstall ok config-files") == .missing
+    assert system_package_condition("hold ok config-files") == .held
+    assert system_package_condition("hold ok not-installed") == .held
+    assert system_package_condition("install ok half-configured") == .partial
+    assert system_package_condition("deinstall ok installed") == .unexpected
+    assert system_package_condition("install ok") == .malformed
     assert system_package_missing(states[0]) == false && system_package_missing(states[1])
     assert system_package_missing(package_test_state("p", "deinstall ok config-files", "1", "all"))
     assert !system_package_missing(package_test_state("p", "install ok half-configured", "1", "all"))
     for bad in [
         "bash|5.2.15-2+b13|amd64\n",
         "bash|5.2.15-2+b13|amd64|install ok installed|extra\n",
-        "other|1|all|install ok installed\n",
-        "bash|5.2.15-2+b13|amd64|install ok installed\nbash|5.2.15-2+b13|amd64|install ok installed\n",
-        "bash|5.2.15\t2|amd64|install ok installed\n"
+        "Other|1|all|install ok installed\n",
+        "bash|5.2.15\t2|amd64|install ok installed\n",
+        "bash|5.2.15-2+b13|amd64|install ok\n",
+        "bash|5.2.15-2+b13|amd64|install ok installed\nbash|5.2.15-2+b13|amd64|install ok installed\n"
     ] {
-        assert system_package_states(names.to_vec(), bad, "amd64") is .None
+        assert package_test_states_opt(names.to_vec(), bad, "amd64") is .None
     }
 }
 
@@ -851,12 +715,12 @@ test "dpkg-query state parsing matches native and all architectures only" {
         "setright-multiarch-probe|1.0|amd64|install ok installed",
         "setright-multiarch-probe|1.0|amd64|install ok installed"
     ])
-    assert system_package_states(["setright-multiarch-probe"], duplicate, "amd64") is .None
+    assert package_test_states_opt(["setright-multiarch-probe"], duplicate, "amd64") is .None
     let all_rows = package_test_lines([
         "setright-multiarch-probe|1.0|amd64|install ok installed",
         "setright-multiarch-probe|1.0|all|install ok installed"
     ])
-    assert system_package_states(["setright-multiarch-probe"], all_rows, "amd64") is .None
+    assert package_test_states_opt(["setright-multiarch-probe"], all_rows, "amd64") is .None
     let all_row = package_test_lines(["setright-multiarch-probe|1.0|all|install ok installed"])
     let all_states = package_test_states(["setright-multiarch-probe"], all_row, "amd64")
     assert all_states.len() == 1 && all_states[0].architecture == "all"
@@ -877,15 +741,10 @@ test "package decisions treat foreign-only rows as missing and reject foreign si
     ], false, PackageSim {}))
     assert installed.action == .none
 
-    let sim_text = package_test_lines([
-        "The following NEW packages will be installed:",
-        "  hello:i386",
-        "0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.",
-        "Inst hello:i386 (2.10-3 Debian:12.15/oldstable [i386])",
-        "Conf hello:i386 (2.10-3 Debian:12.15/oldstable [i386])"
+    let sim = package_test_hook_sim([
+        package_test_pkg("hello", "install", .None, .Some("2.10-3"), "i386", "i386")
     ])
-    let sim = system_packages_parse(sim_text, "", true)
-    assert sim.items.len() == 1 && sim.items[0].name == "hello" &&
+    assert sim.error == "" && sim.items.len() == 1 && sim.items[0].name == "hello" &&
         sim.items[0].architecture == "i386"
     let review = system_packages_decide(package_test_obs([
         package_test_state("hello", "")
@@ -894,501 +753,238 @@ test "package decisions treat foreign-only rows as missing and reject foreign si
         review.reason.contains("hello:i386")
 }
 
-test "apt simulation parser accepts ShortBreaks lists after Inst candidates" {
-    let real = package_test_lines([
-        "Inst ruby3.3 (3.3.8-2ubuntu3.2 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64]) []",
-        "Inst emacs-el (1:30.2+1-2ubuntu1 Ubuntu:26.04/resolute [all]) []"
-    ])
-    let sim = system_packages_parse(real, "", true)
-    assert sim.error == "" && !sim.changes && sim.items.len() == 2
-    assert sim.items[0] == package_test_item("ruby3.3", "3.3.8-2ubuntu3.2", "amd64",
-        "Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security")
-    assert sim.items[1] == package_test_item("emacs-el", "1:30.2+1-2ubuntu1", "all",
-        "Ubuntu:26.04/resolute")
-    let plain = system_packages_parse(package_test_lines([
-        "Inst ruby3.3 (3.3.8-2ubuntu3.2 Ubuntu:26.04/resolute-updates [amd64])"
-    ]), "", true)
-    let listed = system_packages_parse(package_test_lines([
-        "Inst ruby3.3 (3.3.8-2ubuntu3.2 Ubuntu:26.04/resolute-updates [amd64]) [libruby3.3:amd64 ruby-rubygems:amd64 ]"
-    ]), "", true)
-    assert listed == plain
-    let real_nonempty = package_test_lines([
-        "Inst libc-gconv-modules-extra [2.43-2ubuntu2] (2.43-2ubuntu2.9 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64]) [libc6:amd64 ]",
-        "Inst gcc-16-base [16-20260322-1ubuntu1] (16-20260322-1ubuntu1.1 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64]) [libstdc++6:amd64 libgcc-s1:amd64 ]",
-        "Inst libgcc-s1 [16-20260322-1ubuntu1] (16-20260322-1ubuntu1.1 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64]) [libstdc++6:amd64 ]"
-    ])
-    let nonempty = system_packages_parse(real_nonempty, "", true)
-    assert nonempty.error == "" && nonempty.changes && nonempty.items.len() == 3
-    assert nonempty.items[0] == package_test_item("libc-gconv-modules-extra", "2.43-2ubuntu2.9",
-        "amd64", "Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security")
-    assert nonempty.items[1] == package_test_item("gcc-16-base", "16-20260322-1ubuntu1.1",
-        "amd64", "Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security")
-    assert nonempty.items[2] == package_test_item("libgcc-s1", "16-20260322-1ubuntu1.1",
-        "amd64", "Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security")
-    let other = system_packages_parse(package_test_lines([
-        "0 upgraded, 1 newly installed, 1 to remove and 0 not upgraded.",
-        "Remv old [1.0] []",
-        "Inst restic (0.14 Debian [amd64]) []",
-        "Conf restic (0.14 Debian [amd64]) []"
-    ]), "", true)
-    assert other.error == "" && other.changes && other.items.len() == 1
-    for bad in [
-        "Inst restic (0.14 Debian [amd64])[]",
-        "Inst restic (0.14 Debian [amd64]) []x",
-        "Inst restic (0.14 Debian [amd64]) [dep:amd64]",
-        "Inst restic (0.14 Debian [amd64]) [dep:amd64 ] extra",
-        "Inst restic (0.14 Debian [amd64]) [dep:amd64 ] [dep2:amd64 ]",
-        "Inst restic (0.14 Debian [amd64]) [dep:amd64  ]",
-        "Inst restic (0.14 Debian [amd64]) [dep]",
-        "Inst restic (0.14 Debian [amd64]) [dep: ]",
-        "Inst restic (0.14 Debian [amd64]) [ ]",
-        "Inst restic (0.14 Debian [amd64]) [dep:amd64",
-        "Inst restic (0.14 Debian [amd64]) [dep:amd64 on other:amd64]"
-    ] {
-        assert system_packages_parse(package_test_lines([bad.clone()]), "", true).error != ""
+test "apt hook JSON tolerates unknown fields and repeated answers" {
+    let raw = "{\"protocol\":\"0.2\",\"extra\":{\"a\":[1,2,3]},\"packages\":[{\"name\":\"cowsay\",\"architecture\":\"amd64\",\"mode\":\"install\",\"automatic\":false,\"unknown\":true,\"versions\":{\"candidate\":{\"version\":\"3.03+dfsg2-8\",\"architecture\":\"all\",\"pin\":500,\"origins\":[{\"origin\":\"Debian\",\"version\":\"12.15\",\"archive\":\"oldstable\",\"site\":\"deb.debian.org\",\"extra\":1}]},\"install\":{\"version\":\"3.03+dfsg2-8\",\"architecture\":\"all\",\"origins\":[{\"origin\":\"Debian\",\"version\":\"12.15\",\"archive\":\"oldstable\"}]}}}]}"
+    let sim = system_packages_hook_sim([], "", true, [raw.clone(), raw.clone()], "amd64")
+    assert sim.error == "" && sim.change_items.is_empty() && sim.items.len() == 1
+    assert sim.items[0] == package_test_item("cowsay", "3.03+dfsg2-8", "all", "Debian:12.15/oldstable")
+    for bad in ["", "{\"protocol\":\"0.2\"", "{\"protocol\":\"0.1\",\"packages\":[]}", "{\"protocol\":\"0.3\",\"packages\":[]}", "[]"] {
+        let bad_sim = system_packages_hook_sim([], "", true, [bad.clone()], "amd64")
+        assert bad_sim.error != "" && bad_sim.change_items.is_empty() && bad_sim.items.is_empty()
     }
+    let up = package_test_answer([package_test_pkg("cowsay", "upgrade", .Some("1.0"), .Some("2.0"))])
+    let down = package_test_answer([package_test_pkg("cowsay", "downgrade", .Some("2.0"), .Some("1.0"))])
+    assert system_packages_hook_sim([], "", true, [up.clone(), down], "amd64").error ==
+        "conflicting apt hook answers"
+    assert system_packages_hook_sim([], "", true, [up.clone(), up], "amd64").change_items.len() == 1
 }
 
-test "package review names real apt upgrades, downgrades, removals and cut-off lists" {
-    let upgrade = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following additional packages will be installed:",
-        "  exp-up",
-        "The following NEW packages will be installed:",
-        "  exp-needs-up",
-        "The following packages will be upgraded:",
-        "  exp-up",
-        "1 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.",
-        "Inst exp-up [1.0] (2.0 localhost [all])",
-        "Inst exp-needs-up (1.0 localhost [all])",
-        "Conf exp-up (2.0 localhost [all])",
-        "Conf exp-needs-up (1.0 localhost [all])"
+test "package review names JSON upgrades, downgrades, removals and cut-off lists" {
+    let up_sim = package_test_hook_sim([
+        package_test_pkg("exp-up", "upgrade", .Some("1.0"), .Some("2.0")),
+        package_test_pkg("exp-needs-up", "install", .None, .Some("1.0"))
     ])
-    let up_sim = system_packages_parse(upgrade, "", true)
-    assert up_sim.error == "" && up_sim.changes && up_sim.change_items.len() == 1
+    assert up_sim.error == "" && !up_sim.change_items.is_empty() && up_sim.change_items.len() == 1
     let up = system_packages_decide(package_test_obs([
         package_test_state("exp-needs-up", "")
     ], false, up_sim))
     assert up.action == .review && up.reason == "packages: apt would upgrade exp-up (1.0 to 2.0)"
 
-    let downgrade = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following additional packages will be installed:",
-        "  exp-down",
-        "The following NEW packages will be installed:",
-        "  exp-needs-down",
-        "The following packages will be DOWNGRADED:",
-        "  exp-down",
-        "0 upgraded, 1 newly installed, 1 downgraded, 0 to remove and 1 not upgraded.",
-        "Inst exp-down [2.0] (1.0 localhost [all])",
-        "Inst exp-needs-down (1.0 localhost [all])",
-        "Conf exp-down (1.0 localhost [all])",
-        "Conf exp-needs-down (1.0 localhost [all])"
+    let down_sim = package_test_hook_sim([
+        package_test_pkg("exp-down", "downgrade", .Some("2.0"), .Some("1.0")),
+        package_test_pkg("exp-needs-down", "install", .None, .Some("1.0"))
     ])
-    let down_sim = system_packages_parse(downgrade, "", true)
-    assert down_sim.error == "" && down_sim.changes && down_sim.change_items.len() == 1
+    assert down_sim.error == "" && !down_sim.change_items.is_empty() && down_sim.change_items.len() == 1
     let down = system_packages_decide(package_test_obs([
         package_test_state("exp-needs-down", "")
     ], false, down_sim))
     assert down.action == .review && down.reason == "packages: apt would downgrade exp-down (2.0 to 1.0)"
 
-    let removal = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following packages will be REMOVED:",
-        "  exp-old",
-        "The following NEW packages will be installed:",
-        "  exp-conflict",
-        "0 upgraded, 1 newly installed, 1 to remove and 1 not upgraded.",
-        "Remv exp-old [1.0]",
-        "Inst exp-conflict (1.0 localhost [all])",
-        "Conf exp-conflict (1.0 localhost [all])"
+    let rem_sim = package_test_hook_sim([
+        package_test_pkg("exp-old", "deinstall", .Some("1.0"), .None),
+        package_test_pkg("exp-conflict", "install", .None, .Some("1.0"))
     ])
-    let rem_sim = system_packages_parse(removal, "", true)
-    assert rem_sim.error == "" && rem_sim.changes && rem_sim.change_items.len() == 1
+    assert rem_sim.error == "" && !rem_sim.change_items.is_empty() && rem_sim.change_items.len() == 1
     let rem = system_packages_decide(package_test_obs([
         package_test_state("exp-conflict", "")
     ], false, rem_sim))
     assert rem.action == .review && rem.reason == "packages: apt would remove exp-old (1.0)"
 
-    let several = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following additional packages will be installed:",
-        "  exp-down exp-up",
-        "The following packages will be REMOVED:",
-        "  exp-old",
-        "The following NEW packages will be installed:",
-        "  exp-conflict exp-needs-down exp-needs-up",
-        "The following packages will be upgraded:",
-        "  exp-up",
-        "The following packages will be DOWNGRADED:",
-        "  exp-down",
-        "1 upgraded, 3 newly installed, 1 downgraded, 1 to remove and 0 not upgraded.",
-        "Remv exp-old [1.0]",
-        "Inst exp-conflict (1.0 localhost [all])",
-        "Inst exp-down [2.0] (1.0 localhost [all])",
-        "Inst exp-needs-down (1.0 localhost [all])",
-        "Inst exp-up [1.0] (2.0 localhost [all])",
-        "Inst exp-needs-up (1.0 localhost [all])",
-        "Conf exp-conflict (1.0 localhost [all])",
-        "Conf exp-down (1.0 localhost [all])",
-        "Conf exp-needs-down (1.0 localhost [all])",
-        "Conf exp-up (2.0 localhost [all])",
-        "Conf exp-needs-up (1.0 localhost [all])"
+    let several_sim = package_test_hook_sim([
+        package_test_pkg("exp-old", "purge", .Some("1.0"), .None),
+        package_test_pkg("exp-down", "downgrade", .Some("2.0"), .Some("1.0")),
+        package_test_pkg("exp-up", "upgrade", .Some("1.0"), .Some("2.0")),
+        package_test_pkg("exp-conflict", "install", .None, .Some("1.0"))
     ])
-    let several_sim = system_packages_parse(several, "", true)
-    assert several_sim.error == "" && several_sim.changes && several_sim.change_items.len() == 3
+    assert several_sim.error == "" && !several_sim.change_items.is_empty() && several_sim.change_items.len() == 3
     let both = system_packages_decide(package_test_obs([
-        package_test_state("exp-needs-up", ""), package_test_state("exp-needs-down", ""),
         package_test_state("exp-conflict", "")
     ], false, several_sim))
     assert both.action == .review &&
-        both.reason == "packages: apt would remove exp-old (1.0); change the version of exp-down (2.0 to 1.0) and exp-up (1.0 to 2.0)"
+        both.reason == "packages: apt would remove exp-old (1.0), downgrade exp-down (2.0 to 1.0), upgrade exp-up (1.0 to 2.0)"
 
-    let cutoff = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following packages will be REMOVED:",
-        "  exp-old2 exp-old3 exp-old4 exp-old5",
-        "The following NEW packages will be installed:",
-        "  exp-conflict-all",
-        "0 upgraded, 1 newly installed, 4 to remove and 1 not upgraded.",
-        "Remv exp-old2 [1.0]",
-        "Remv exp-old3 [1.0]",
-        "Remv exp-old4 [1.0]",
-        "Remv exp-old5 [1.0]",
-        "Inst exp-conflict-all (1.0 localhost [all])",
-        "Conf exp-conflict-all (1.0 localhost [all])"
-    ])
-    let cut_sim = system_packages_parse(cutoff, "", true)
-    assert cut_sim.error == "" && cut_sim.changes && cut_sim.change_items.len() == 4
+    let many: Vec<AptHookPackage> = []
+    for i in 0u64..4u64 {
+        many.push(package_test_pkg("old$i", "deinstall", .Some("1.0"), .None))
+    }
+    for i in 0u64..6u64 {
+        many.push(package_test_pkg("up$i", "upgrade", .Some("1.0"), .Some("2.0")))
+    }
+    let cut_sim = package_test_hook_sim(many)
+    assert cut_sim.error == "" && !cut_sim.change_items.is_empty() && cut_sim.change_items.len() == 10
     let cut = system_packages_decide(package_test_obs([
-        package_test_state("exp-conflict-all", "")
+        package_test_state("up0", "")
     ], false, cut_sim))
     assert cut.action == .review &&
-        cut.reason == "packages: apt would remove exp-old2 (1.0), exp-old3 (1.0), exp-old4 (1.0) and 1 more"
+        cut.reason == "packages: apt would remove old0 (1.0), remove old1 (1.0), remove old2 (1.0), remove old3 (1.0), upgrade up0 (1.0 to 2.0), upgrade up1 (1.0 to 2.0), upgrade up2 (1.0 to 2.0), upgrade up3 (1.0 to 2.0) and 2 more"
 
-    let unreadable = system_packages_parse(package_test_lines([
-        "1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded."
-    ]), "", true)
-    assert unreadable.changes && unreadable.change_unknown
+    let missing = system_packages_hook_sim([], "", true, [], "amd64")
+    assert missing.attempted && missing.error == "apt hook returned no answer"
     let fallback = system_packages_decide(package_test_obs([
         package_test_state("restic", "")
-    ], false, unreadable))
+    ], false, missing))
     assert fallback.action == .review &&
-        fallback.reason == "packages: apt simulation would upgrade, downgrade or remove packages"
+        fallback.reason == "packages: apt simulation failed: apt hook returned no answer"
 }
 
-test "package review groups removals first and caps each group" {
-    let many = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following additional packages will be installed:",
-        "  rev-up1 rev-up2 rev-up3 rev-up4 rev-up5",
-        "The following packages will be REMOVED:",
-        "  rev-old1",
-        "The following NEW packages will be installed:",
-        "  rev-needs-many",
-        "The following packages will be upgraded:",
-        "  rev-up1 rev-up2 rev-up3 rev-up4 rev-up5",
-        "5 upgraded, 1 newly installed, 1 to remove and 0 not upgraded.",
-        "Remv rev-old1 [1.0]",
-        "Inst rev-up1 [1.0] (2.0 localhost [all])",
-        "Inst rev-up2 [1.0] (2.0 localhost [all])",
-        "Inst rev-up3 [1.0] (2.0 localhost [all])",
-        "Inst rev-up4 [1.0] (2.0 localhost [all])",
-        "Inst rev-up5 [1.0] (2.0 localhost [all])",
-        "Inst rev-needs-many (1.0 localhost [all])",
-        "Conf rev-up1 (2.0 localhost [all])",
-        "Conf rev-up2 (2.0 localhost [all])",
-        "Conf rev-up3 (2.0 localhost [all])",
-        "Conf rev-up4 (2.0 localhost [all])",
-        "Conf rev-up5 (2.0 localhost [all])",
-        "Conf rev-needs-many (1.0 localhost [all])"
-    ])
-    let many_sim = system_packages_parse(many, "", true)
-    assert many_sim.error == "" && many_sim.changes && many_sim.change_items.len() == 6
-    let many_plan = system_packages_decide(package_test_obs([
-        package_test_state("rev-needs-many", "")
-    ], false, many_sim))
-    assert many_plan.action == .review &&
-        many_plan.reason == "packages: apt would remove rev-old1 (1.0); upgrade rev-up1 (1.0 to 2.0), rev-up2 (1.0 to 2.0), rev-up3 (1.0 to 2.0) and 2 more"
+test "apt hook bounds packages, origins and strings" {
+    let many: Vec<AptHookPackage> = []
+    for i in 0u64..4097u64 {
+        many.push(package_test_pkg("p$i", "install", .None, .Some("1.0")))
+    }
+    assert system_packages_hook_sim([], "", true, [package_test_answer(many)], "amd64").error ==
+        "invalid apt hook answer"
 
-    let groups = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following additional packages will be installed:",
-        "  rev-up1 rev-up2 rev-up3 rev-up4",
-        "The following packages will be REMOVED:",
-        "  rev-old1 rev-old2 rev-old3 rev-old4",
-        "The following NEW packages will be installed:",
-        "  rev-needs-groups",
-        "The following packages will be upgraded:",
-        "  rev-up1 rev-up2 rev-up3 rev-up4",
-        "4 upgraded, 1 newly installed, 4 to remove and 1 not upgraded.",
-        "Remv rev-old1 [1.0]",
-        "Remv rev-old2 [1.0]",
-        "Remv rev-old3 [1.0]",
-        "Remv rev-old4 [1.0]",
-        "Inst rev-up1 [1.0] (2.0 localhost [all])",
-        "Inst rev-up2 [1.0] (2.0 localhost [all])",
-        "Inst rev-up3 [1.0] (2.0 localhost [all])",
-        "Inst rev-up4 [1.0] (2.0 localhost [all])",
-        "Inst rev-needs-groups (1.0 localhost [all])",
-        "Conf rev-up1 (2.0 localhost [all])",
-        "Conf rev-up2 (2.0 localhost [all])",
-        "Conf rev-up3 (2.0 localhost [all])",
-        "Conf rev-up4 (2.0 localhost [all])",
-        "Conf rev-needs-groups (1.0 localhost [all])"
-    ])
-    let groups_sim = system_packages_parse(groups, "", true)
-    assert groups_sim.error == "" && groups_sim.changes && groups_sim.change_items.len() == 8
-    let groups_plan = system_packages_decide(package_test_obs([
-        package_test_state("rev-needs-groups", "")
-    ], false, groups_sim))
-    assert groups_plan.action == .review &&
-        groups_plan.reason == "packages: apt would remove rev-old1 (1.0), rev-old2 (1.0), rev-old3 (1.0) and 1 more; upgrade rev-up1 (1.0 to 2.0), rev-up2 (1.0 to 2.0), rev-up3 (1.0 to 2.0) and 1 more"
-
-    let mixed = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following additional packages will be installed:",
-        "  rev-down rev-up1",
-        "The following NEW packages will be installed:",
-        "  rev-needs-mixed",
-        "The following packages will be upgraded:",
-        "  rev-up1",
-        "The following packages will be DOWNGRADED:",
-        "  rev-down",
-        "1 upgraded, 1 newly installed, 1 downgraded, 0 to remove and 4 not upgraded.",
-        "Inst rev-down [2.0] (1.0 localhost [all])",
-        "Inst rev-up1 [1.0] (2.0 localhost [all])",
-        "Inst rev-needs-mixed (1.0 localhost [all])",
-        "Conf rev-down (1.0 localhost [all])",
-        "Conf rev-up1 (2.0 localhost [all])",
-        "Conf rev-needs-mixed (1.0 localhost [all])"
-    ])
-    let mixed_sim = system_packages_parse(mixed, "", true)
-    assert mixed_sim.error == "" && mixed_sim.changes && mixed_sim.change_items.len() == 2
-    let mixed_plan = system_packages_decide(package_test_obs([
-        package_test_state("rev-needs-mixed", "")
-    ], false, mixed_sim))
-    assert mixed_plan.action == .review &&
-        mixed_plan.reason == "packages: apt would change the version of rev-down (2.0 to 1.0) and rev-up1 (1.0 to 2.0)"
+    let origins: Vec<AptHookOrigin> = []
+    for i in 0u64..17u64 {
+        origins.push(AptHookOrigin { origin: .Some("Debian"), version: .Some("13"),
+            archive: .Some("stable") })
+    }
+    let over = AptHookPackage { name: "p", architecture: "amd64",
+        mode: "install", versions: AptHookVersions {
+            install: .Some(AptHookVersion { version: "1.0", architecture: "all",
+                origins: .Some(origins) }) } }
+    assert system_packages_hook_sim([], "", true, [package_test_answer([over])], "amd64").error ==
+        "invalid apt hook answer"
+    let long_version = "1.0".repeat(70)
+    let long = package_test_pkg("p", "install", .None, .Some(long_version))
+    assert system_packages_hook_sim([], "", true, [package_test_answer([long])], "amd64").error ==
+        "invalid apt hook answer"
 }
 
-test "removal lines accept ShortBreaks lists and keep package architecture" {
-    let cycle = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following packages will be REMOVED:",
-        "  cyc-a cyc-b",
-        "The following NEW packages will be installed:",
-        "  cyc-remove",
-        "0 upgraded, 1 newly installed, 2 to remove and 1 not upgraded.",
-        "Remv cyc-a [1.0] [cyc-b:amd64 ]",
-        "Remv cyc-b [1.0]",
-        "Inst cyc-remove (1.0 localhost [all])",
-        "Conf cyc-remove (1.0 localhost [all])"
+test "hook answer must install every requested missing name" {
+    let other = package_test_answer([package_test_pkg("other", "install", .None, .Some("1.0"))])
+    let missing = system_packages_hook_sim(["restic"], "", true, [other.clone()], "amd64")
+    assert missing.error == "apt hook answer does not install restic" &&
+        missing.change_items.is_empty() && missing.items.is_empty()
+    let kept = package_test_answer([
+        package_test_pkg("restic", "keep", .Some("1.0"), .None),
+        package_test_pkg("other", "install", .None, .Some("1.0"))
     ])
-    let cycle_sim = system_packages_parse(cycle, "", true)
-    assert cycle_sim.error == "" && cycle_sim.changes && cycle_sim.change_items.len() == 2
-    let cycle_plan = system_packages_decide(package_test_obs([
-        package_test_state("cyc-remove", "")
-    ], false, cycle_sim))
-    assert cycle_plan.action == .review &&
-        cycle_plan.reason == "packages: apt would remove cyc-a (1.0) and cyc-b (1.0)"
+    let kept_sim = system_packages_hook_sim(["restic"], "", true, [kept], "amd64")
+    assert kept_sim.error == "apt hook answer does not install restic"
+    let good = package_test_answer([package_test_pkg("restic", "install", .None, .Some("1.0"))])
+    let good_sim = system_packages_hook_sim(["restic"], "", true, [good], "amd64")
+    assert good_sim.error == "" && good_sim.items.len() == 1 && good_sim.items[0].name == "restic"
+}
 
-    let purge = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following packages will be REMOVED:",
-        "  cyc-a* cyc-b*",
-        "0 upgraded, 0 newly installed, 2 to remove and 1 not upgraded.",
-        "Purg cyc-a [1.0] [cyc-b:amd64 ]",
-        "Purg cyc-b [1.0]"
-    ])
-    let purge_sim = system_packages_parse(purge, "", true)
-    assert purge_sim.error == "" && purge_sim.changes && purge_sim.change_items.len() == 2
-    let purge_plan = system_packages_decide(package_test_obs([
-        package_test_state("cyc-a", "")
-    ], false, purge_sim))
-    assert purge_plan.action == .review &&
-        purge_plan.reason == "packages: apt would remove cyc-a (1.0) and cyc-b (1.0)"
+test "stale hook directories are recognized by name, owner and dead process" {
+    assert system_apt_hook_stale_pid("setright-apt-1234-0") == .Some(1234)
+    assert system_apt_hook_stale_pid("setright-apt-4294967295-31") == .Some(4294967295)
+    for bad in [
+        "setright-apt-1-0", "setright-apt-0-0", "setright-apt-01234-0",
+        "setright-apt-1234-00", "setright-apt-1234-32", "setright-apt-1234",
+        "setright-apt-1234-0-1", "setright-apt-1234-a", "setright-apt-4294967296-0",
+        "setright-apt-", "setright-apt--0", "other-1234-0"
+    ] {
+        assert system_apt_hook_stale_pid(bad) is .None
+    }
+    assert system_apt_hook_stale_removable("setright-apt-1234-0", .Dir, 0, true)
+    assert !system_apt_hook_stale_removable("setright-apt-1234-0", .Dir, 0, false)
+    assert !system_apt_hook_stale_removable("setright-apt-1234-0", .Dir, 1000, true)
+    assert !system_apt_hook_stale_removable("setright-apt-1234-0", .File, 0, true)
+    assert !system_apt_hook_stale_removable("setright-apt-1234-0", .Symlink, 0, true)
+    assert !system_apt_hook_stale_removable("other-1234-0", .Dir, 0, true)
+}
 
-    let multi = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following packages will be REMOVED:",
-        "  mprobe:i386 mprobe",
-        "The following NEW packages will be installed:",
-        "  mremove-all",
-        "0 upgraded, 1 newly installed, 2 to remove and 0 not upgraded.",
-        "Remv mprobe:i386 [1.0]",
-        "Remv mprobe [1.0]",
-        "Inst mremove-all (1.0 localhost [all])",
-        "Conf mremove-all (1.0 localhost [all])"
+test "package review keeps apt architecture and lists removals first" {
+    let sim = package_test_hook_sim([
+        package_test_pkg("mprobe", "deinstall", .Some("1.0"), .None, "i386", "i386"),
+        package_test_pkg("mprobe", "deinstall", .Some("1.0"), .None, "amd64", "amd64")
     ])
-    let multi_sim = system_packages_parse(multi, "", true)
-    assert multi_sim.error == "" && multi_sim.changes && multi_sim.change_items.len() == 2
-    let multi_plan = system_packages_decide(package_test_obs([
-        package_test_state("mremove-all", "")
-    ], false, multi_sim))
-    assert multi_plan.action == .review &&
-        multi_plan.reason == "packages: apt would remove mprobe:i386 (1.0) and mprobe (1.0)"
+    assert sim.error == "" && !sim.change_items.is_empty() && sim.change_items.len() == 2
+    let plan = system_packages_decide(package_test_obs([
+        package_test_state("mprobe", "")
+    ], false, sim))
+    assert plan.action == .review &&
+        plan.reason == "packages: apt would remove mprobe:i386 (1.0), remove mprobe (1.0)"
 
-    let upgrade = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following additional packages will be installed:",
-        "  mfoo:i386",
-        "The following NEW packages will be installed:",
-        "  mupgrade",
-        "The following packages will be upgraded:",
-        "  mfoo:i386",
-        "1 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.",
-        "Inst mfoo:i386 [1.0] (2.0 localhost [i386])",
-        "Inst mupgrade (1.0 localhost [all])",
-        "Conf mfoo:i386 (2.0 localhost [i386])",
-        "Conf mupgrade (1.0 localhost [all])"
+    let upgrade_sim = package_test_hook_sim([
+        package_test_pkg("mfoo", "upgrade", .Some("1.0"), .Some("2.0"), "i386", "i386")
     ])
-    let upgrade_sim = system_packages_parse(upgrade, "", true)
-    assert upgrade_sim.error == "" && upgrade_sim.changes && upgrade_sim.change_items.len() == 1
     let upgrade_plan = system_packages_decide(SystemObservation { target: "packages",
-        package: .Some(PackageObservation { names: [package_test_state("mupgrade", "")],
+        package: .Some(PackageObservation { names: [package_test_state("mfoo", "")],
             unfinished: false, sim: upgrade_sim, architecture: "i386" }) })
     assert upgrade_plan.action == .review &&
         upgrade_plan.reason == "packages: apt would upgrade mfoo:i386 (1.0 to 2.0)"
-
-    let forms = package_test_lines([
-        "0 upgraded, 0 newly installed, 2 to remove and 0 not upgraded.",
-        "Remv old [1.0] []",
-        "Purg purged:i386 [2.0] [dep:amd64 ]"
-    ])
-    let forms_sim = system_packages_parse(forms, "", true)
-    assert forms_sim.error == "" && forms_sim.changes && forms_sim.change_items.len() == 2
-    let forms_plan = system_packages_decide(package_test_obs([
-        package_test_state("old", "")
-    ], false, forms_sim))
-    assert forms_plan.action == .review &&
-        forms_plan.reason == "packages: apt would remove old (1.0) and purged:i386 (2.0)"
-
-    for bad in [
-        "Remv old [1.0] [] extra",
-        "Remv old [1.0] [dep:amd64]",
-        "Remv old [1.0] junk",
-        "Purg old [1.0] [dep:amd64 ] extra",
-        "Purg old [1.0] []x"
-    ] {
-        let sim = system_packages_parse(package_test_lines([bad.clone()]), "", true)
-        assert sim.changes && sim.change_unknown && sim.change_items.is_empty()
-    }
 }
 
-test "apt simulation parser reads the complete set and flags every refusal" {
-    let fresh = package_test_lines([
-        "Reading package lists...",
-        "Building dependency tree...",
-        "Reading state information...",
-        "The following NEW packages will be installed:",
-        "  restic",
-        "0 upgraded, 1 newly installed, 0 to remove and 63 not upgraded.",
-        "Inst restic (0.14.0-1+b5 Debian:12.15/oldstable [amd64])",
-        "Conf restic (0.14.0-1+b5 Debian:12.15/oldstable [amd64])"
+test "apt hook facts cover the complete set and flag every refusal" {
+    let fresh_sim = package_test_hook_sim([
+        package_test_pkg_origin("restic", "0.14.0-1+b5", "amd64", "Debian", "12.15", "oldstable")
     ])
-    let sim = system_packages_parse(fresh.clone(), "", true)
-    assert sim.attempted && sim.error == "" && !sim.changes && !sim.unauthenticated
-    assert sim.items.len() == 1 && sim.items[0] == package_test_item("restic", "0.14.0-1+b5", "amd64", "Debian:12.15/oldstable")
+    assert fresh_sim.attempted && fresh_sim.error == "" && fresh_sim.change_items.is_empty() && !fresh_sim.unauthenticated
+    assert fresh_sim.items.len() == 1 &&
+        fresh_sim.items[0] == package_test_item("restic", "0.14.0-1+b5", "amd64", "Debian:12.15/oldstable")
     let trusted = package_test_lines([
         "Checking index: http://deb.debian.org/debian bookworm/main amd64 Packages (/var/lib/apt/lists/x)(Trusted=1)"
     ])
-    assert !system_packages_parse(fresh.clone(), trusted, true).unauthenticated
+    assert !package_test_hook_sim([package_test_pkg("restic", "install", .None, .Some("0.14.0-1+b5"))],
+        "amd64", trusted.clone()).unauthenticated
 
-    let dep = package_test_lines([
-        "The following NEW packages will be installed:",
-        "  cowsay libtext-charwidth-perl",
-        "0 upgraded, 2 newly installed, 0 to remove and 63 not upgraded.",
-        "Inst libtext-charwidth-perl (0.04-11 Debian:12.15/oldstable [amd64])",
-        "Inst cowsay (3.03+dfsg2-8 Debian:12.15/oldstable [all])",
-        "Conf libtext-charwidth-perl (0.04-11 Debian:12.15/oldstable [amd64])",
-        "Conf cowsay (3.03+dfsg2-8 Debian:12.15/oldstable [all])"
+    let deps = package_test_hook_sim([
+        package_test_pkg("libtext-charwidth-perl", "install", .None, .Some("0.04-11"), "amd64"),
+        package_test_pkg("cowsay", "install", .None, .Some("3.03+dfsg2-8"), "all")
     ])
-    let deps = system_packages_parse(dep, "", true)
     assert deps.items.len() == 2 && deps.items[0].name == "libtext-charwidth-perl" &&
         deps.items[0].architecture == "amd64" && deps.items[1].name == "cowsay" &&
         deps.items[1].architecture == "all" && deps.items[1].version == "3.03+dfsg2-8"
 
-    let upgrade = package_test_lines([
-        "0 upgraded, 2 newly installed, 0 to remove and 61 not upgraded.",
-        "Inst libapt-pkg6.0 [2.6.1] (2.6.2 Debian-Security:12/oldstable-security [amd64])",
-        "Conf libapt-pkg6.0 (2.6.2 Debian-Security:12/oldstable-security [amd64])",
-        "Inst apt [2.6.1] (2.6.2 Debian-Security:12/oldstable-security [amd64])"
+    let upgrade = package_test_hook_sim([
+        package_test_pkg("libapt-pkg6.0", "upgrade", .Some("2.6.1"), .Some("2.6.2"), "amd64"),
+        package_test_pkg("apt", "upgrade", .Some("2.6.1"), .Some("2.6.2"), "amd64")
     ])
-    let upgraded = system_packages_parse(upgrade, "", true)
-    assert upgraded.changes && upgraded.error == "" && upgraded.items.len() == 2 &&
-        upgraded.items[1].version == "2.6.2" && upgraded.items[1].name == "apt"
-    let summary_upgrade = package_test_lines([
-        "2 upgraded, 0 newly installed, 0 to remove and 61 not upgraded."
+    assert !upgrade.change_items.is_empty() && upgrade.error == "" && upgrade.items.len() == 2 &&
+        upgrade.items[1].version == "2.6.2" && upgrade.items[1].name == "apt"
+    let removal = package_test_hook_sim([
+        package_test_pkg("libcurl4-openssl-dev", "deinstall", .Some("7.88.1-10+deb12u15"), .None, "amd64"),
+        package_test_pkg("libcurl4-gnutls-dev", "install", .None, .Some("7.88.1-10+deb12u15"), "amd64")
     ])
-    assert system_packages_parse(summary_upgrade, "", true).changes
-    let removal = package_test_lines([
-        "0 upgraded, 1 newly installed, 1 to remove and 63 not upgraded.",
-        "Remv libcurl4-openssl-dev [7.88.1-10+deb12u15]",
-        "Inst libcurl4-gnutls-dev (7.88.1-10+deb12u15 Debian:12.15/oldstable [amd64])"
+    assert !removal.change_items.is_empty() && removal.items.len() == 1 &&
+        removal.items[0].name == "libcurl4-gnutls-dev"
+    let keep = package_test_hook_sim([
+        package_test_pkg("kept", "keep", .Some("1.0"), .None)
     ])
-    let removed = system_packages_parse(removal, "", true)
-    assert removed.changes && removed.items.len() == 1 && removed.items[0].name == "libcurl4-gnutls-dev"
-    assert system_packages_parse("Purg old\n", "", true).changes
+    assert keep.error == "apt simulation returned no packages"
 
-    let missing = system_packages_parse("Reading package lists...\n", "E: Unable to locate package nosuchpkg-xyz\n", false)
-    assert missing.attempted && missing.error == "Unable to locate package nosuchpkg-xyz" && missing.items.is_empty()
-    let failed = system_packages_parse("", "", false)
+    let apt_err = "E: Unable to locate package nosuchpkg-xyz\n"
+    let missing = system_packages_hook_sim([], apt_err, false, [], "amd64")
+    assert missing.attempted && missing.error == "Unable to locate package nosuchpkg-xyz" &&
+        missing.items.is_empty()
+    let failed = system_packages_hook_sim([], "", false, [], "amd64")
     assert failed.error == "apt-get simulation failed"
     let unauth = package_test_lines([
         "Checking index: file:/tmp/probe/repo ./ Packages (/tmp/probe/lists3/x)(Trusted=0)"
     ])
-    assert system_packages_parse(fresh.clone(), unauth, true).unauthenticated
-
-    let local = package_test_lines([
-        "0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.",
-        "Inst setright-probe-a (1.0 localhost [all])"
+    assert package_test_hook_sim([package_test_pkg("restic", "install", .None, .Some("0.14.0-1+b5"))],
+        "amd64", unauth).unauthenticated
+    let no_origin = package_test_hook_sim([
+        package_test_pkg("setright-probe-a", "install", .None, .Some("1.0"))
     ])
-    let local_sim = system_packages_parse(local, "", true)
-    assert local_sim.items.len() == 1 && local_sim.items[0].origin == "localhost" &&
-        local_sim.items[0].architecture == "all"
-    let no_origin = package_test_lines([
-        "0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.",
-        "Inst setright-probe-a (1.0 [all])"
-    ])
-    assert system_packages_parse(no_origin, "", true).items[0].origin == ""
-
+    assert no_origin.items[0].origin == ""
     for bad in [
-        package_test_lines(["Inst restic"]),
-        package_test_lines(["Inst restic (0.14 Debian [amd64]"]),
-        package_test_lines(["Inst restic (0.14 Debian)"]),
-        package_test_lines(["Inst restic (0.14 Debian [amd64])", "Inst restic (0.14 Debian [amd64])"]),
-        package_test_lines(["Inst Restic (0.14 Debian [amd64])"]),
-        package_test_lines(["Inst restic (0.14\tbad Debian [amd64])"]),
-        package_test_lines(["Inst restic (0.14 Debian [am d64])"]),
-        package_test_lines(["Reading package lists..."])
+        "{\"protocol\":\"0.2\",\"packages\":[{\"name\":\"Restic\",\"architecture\":\"amd64\",\"mode\":\"install\",\"versions\":{\"install\":{\"version\":\"1.0\",\"architecture\":\"all\"}}}]}",
+        "{\"protocol\":\"0.2\",\"packages\":[{\"name\":\"restic\",\"architecture\":\"amd64\",\"mode\":\"bogus\",\"versions\":{\"install\":{\"version\":\"1.0\",\"architecture\":\"all\"}}}]}",
+        "{\"protocol\":\"0.2\",\"packages\":[{\"name\":\"restic\",\"architecture\":\"amd64\",\"mode\":\"upgrade\",\"versions\":{\"install\":{\"version\":\"1.0\",\"architecture\":\"all\"}}}]}"
     ] {
-        assert system_packages_parse(bad, "", true).error != ""
+        assert system_packages_hook_sim([], "", true, [bad.clone()], "amd64").error == "invalid apt hook answer"
     }
+    let repeated: Vec<str> = []
+    for i in 0u64..4u64 {
+        repeated.push(package_test_answer([package_test_pkg("restic", "install", .None, .Some("1.0"))]))
+    }
+    let four = system_packages_hook_sim([], "", true, repeated, "amd64")
+    assert four.error == "" && four.items.len() == 1
 }
 
 test "package decisions cover none, install and every review row" {
@@ -1401,12 +997,10 @@ test "package decisions cover none, install and every review row" {
     assert current.action == .none && current.kind == "packages" && current.target == "packages" &&
         current.reason == "" && current.packages.len() == 2 && current.packages[0].version == "0.14.0-1+b5"
 
-    let fresh = package_test_lines([
-        "0 upgraded, 2 newly installed, 0 to remove and 63 not upgraded.",
-        "Inst restic (0.14.0-1+b5 Debian:12.15/oldstable [amd64])",
-        "Inst sqlite3 (3.40.1-2 Debian:12.15/oldstable [amd64])"
+    let sim = package_test_hook_sim([
+        package_test_pkg_origin("restic", "0.14.0-1+b5", "amd64", "Debian", "12.15", "oldstable"),
+        package_test_pkg_origin("sqlite3", "3.40.1-2", "amd64", "Debian", "12.15", "oldstable")
     ])
-    let sim = system_packages_parse(fresh, "", true)
     let missing_obs = package_test_obs([
         package_test_state("restic", ""), package_test_state("sqlite3", "")
     ], false, sim.clone())
@@ -1448,11 +1042,12 @@ test "package decisions cover none, install and every review row" {
         package_test_state("restic", ""), package_test_state("sqlite3", "")
     ], false, unauth_sim))
     assert unauth.action == .review && unauth.reason.contains("unauthenticated")
-    let changed_sim = PackageSim { attempted: true, changes: true, items: sim.items.clone() }
+    let changed_sim = PackageSim { attempted: true, items: sim.items.clone(),
+        change_items: [PackageChange { action: "remove", name: "other" }] }
     let changed = system_packages_decide(package_test_obs([
         package_test_state("restic", ""), package_test_state("sqlite3", "")
     ], false, changed_sim))
-    assert changed.action == .review && changed.reason.contains("upgrade, downgrade or remove")
+    assert changed.action == .review && changed.reason.contains("remove other")
     let failed_sim = PackageSim { attempted: true, error: "Unable to locate package restic" }
     let failed = system_packages_decide(package_test_obs([
         package_test_state("restic", "")
@@ -1469,6 +1064,18 @@ test "package decisions cover none, install and every review row" {
     let no_observation = system_packages_decide(SystemObservation { target: "packages" })
     assert no_observation.action == .review && no_observation.reason.contains("was not observed")
     assert names.len() == 2
+}
+
+test "changed second simulation stops before install" {
+    let first = PackageSim { attempted: true, items: [
+        package_test_item("restic", "1.0", "amd64", "Debian:12.15/oldstable")
+    ] }
+    let second = PackageSim { attempted: true, items: [
+        package_test_item("restic", "2.0", "amd64", "Debian:12.15/oldstable")
+    ] }
+    assert system_packages_resim_stale(first.clone(), first.clone()) is .None
+    let stopped = system_packages_resim_stale(first, second)
+    assert stopped == .Some(.Stale { reason: "packages: simulated package set changed before install" })
 }
 
 test "package preview and public reply list versions and hide review work" {
@@ -1549,12 +1156,22 @@ test "package fingerprint covers dpkg state, unfinished work and the whole simul
 }
 
 test "dpkg all-package status and updates mark unfinished work" {
-    assert system_packages_unfinished_status("install ok installed\ndeinstall ok config-files\n") == .Some(false)
-    assert system_packages_unfinished_status("install ok half-configured\n") == .Some(true)
-    assert system_packages_unfinished_status("purge reinstreq half-installed\n") == .Some(true)
-    assert system_packages_unfinished_status("install ok triggers-pending\n") == .Some(true)
-    assert system_packages_unfinished_status("install ok\n") is .None
-    assert system_packages_unfinished_status("install ok installed extra\n") is .None
+    let clean = match system_package_rows(package_test_lines([
+        "a|1|amd64|install ok installed",
+        "b|1|all|deinstall ok config-files"
+    ])) { .Some(rows) => rows, .None => { assert false; Vec.new<PackageState>() } }
+    assert !system_package_rows_unfinished(clean)
+    for bad in [
+        "p|1|amd64|install ok half-configured\n",
+        "p|1|amd64|purge reinstreq half-installed\n",
+        "p|1|amd64|install ok triggers-pending\n"
+    ] {
+        let rows = match system_package_rows(bad) { .Some(rows) => rows, .None => { assert false; Vec.new<PackageState>() } }
+        assert system_package_rows_unfinished(rows)
+    }
+    assert system_package_rows("p|1|amd64|install ok\n") is .None
+    assert system_package_rows("local|1.0+ci.${std.text.repeat("1", 128u64)}|amd64|install ok installed\n") is .Some(_)
+    assert system_package_rows("p|1|amd64|install ok installed extra\n") is .None
 }
 
 test "missing names exclude installed versions and include config-files" {
@@ -1601,7 +1218,7 @@ test "apt error line is shared and bounded" {
     long.push("x".repeat(200))
     long.push("\n")
     assert system_packages_apt_error(long).len() == 160
-    let sim = system_packages_parse("", "noise\nE: Unable to locate package restic\n", false)
+    let sim = system_packages_hook_sim([], "noise\nE: Unable to locate package restic\n", false, [], "amd64")
     assert sim.error == "Unable to locate package restic"
 }
 
