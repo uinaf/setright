@@ -7,11 +7,12 @@ enum RolePrep {
     Chmod(str, u16),
     EnableNow(str),
     Disable(str),
-    Stop(str)
+    Stop(str),
+    SetSetting(str, str)
 }
 
 @derive(Copy)
-enum RoleObservation { NoValues, AptConfig, Zone }
+enum RoleObservation { NoValues, AptConfig, Zone, Congestion }
 
 @derive(std.Json)
 struct RoleDeclarationFile {
@@ -26,6 +27,12 @@ struct RoleDeclarationLink {
 }
 
 @derive(std.Json)
+struct RoleDeclarationSetting {
+    name: str, value: str,
+    @std.Json(omit_empty) replaces: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
 struct RoleDeclarationUnit { name: str, enabled: bool, active: bool }
 
 @derive(std.Json)
@@ -33,13 +40,17 @@ struct RoleDeclaration {
     version: u64,
     files: Vec<RoleDeclarationFile>,
     @std.Json(omit_empty) links: Vec<RoleDeclarationLink> = [],
+    @std.Json(omit_empty) settings: Vec<RoleDeclarationSetting> = [],
     units: Vec<RoleDeclarationUnit>
 }
+
+struct RoleSkip { state: str, reason: str }
 
 struct RoleSpec {
     name: str,
     files: Vec<str>,
     links: Vec<str>,
+    settings: Vec<str> = [],
     units: Vec<str>,
     listing_dir: Option<str>,
     observation: RoleObservation,
@@ -50,6 +61,8 @@ struct RoleSpec {
     ansible_playbook: str,
     ansible_config: str,
     cuts: u64,
+    skip: Option<RoleSkip> = .None,
+    reboot: bool = false,
     setright_extra: Vec<str> = []
 }
 
@@ -63,6 +76,7 @@ struct RoleChanges {
     result: str,
     files: Vec<str>,
     links: Vec<str> = [],
+    settings: Vec<str> = [],
     units: Vec<str>
 }
 
@@ -92,9 +106,12 @@ struct RoleReview {
     preview: Vec<str>
 }
 
+struct RoleAcceptSetting { name: str, value: str }
+
 struct RoleAccept {
     files: Vec<str>,
-    links: Vec<str>
+    links: Vec<str>,
+    settings: Vec<RoleAcceptSetting> = []
 }
 
 struct RolePlanted {
@@ -118,6 +135,7 @@ fn role_record(name: str) -> Option<RoleRecord> {
     match name {
         "updates" => .Some(role_updates_record()),
         "timezone" => .Some(role_timezone_record()),
+        "congestion" => .Some(role_congestion_record()),
         _ => .None
     }
 }
@@ -140,6 +158,23 @@ fn role_require_spec(name: str) -> RoleSpec fails { Failed } {
     match role_record(name) {
         .Some(record) => record.spec,
         .None => fail Failed { reason: "unknown role: $name" }
+    }
+}
+
+fn role_skip_reason(role: str, state: str) -> Option<str> {
+    match role_spec(role) {
+        .Some(spec) => match spec.skip {
+            .Some(skip) => if skip.state == state { .Some(skip.reason.clone()) } else { .None },
+            .None => .None
+        },
+        .None => .None
+    }
+}
+
+fn role_fresh_reboot(role: str, state: str) -> bool {
+    match role_spec(role) {
+        .Some(spec) => spec.reboot && state == "fresh",
+        .None => false
     }
 }
 
@@ -198,19 +233,23 @@ fn role_planted(role: str) -> Option<RolePlanted> {
     }
 }
 
+fn role_replaces_add(current: Option<Vec<str>>, value: str) -> Vec<str> {
+    let replaces: Vec<str> = []
+    match current {
+        .Some(items) => { for item in items { replaces.push(item.clone()) } }
+        .None => {}
+    }
+    if !replaces.contains(value) { replaces.push(value.clone()) }
+    move replaces
+}
+
 fn role_add_file_replaces(mut decl: RoleDeclaration, path: str, digest: str) fails { Failed } {
     expect(display_hex(digest), "invalid operator content digest")?
     let found = false
     for i in 0u64..decl.files.len() {
         if decl.files[i].path == path {
             found = true
-            let replaces: Vec<str> = []
-            match decl.files[i].replaces {
-                .Some(items) => { for item in items { replaces.push(item.clone()) } }
-                .None => {}
-            }
-            if !replaces.contains(digest) { replaces.push(digest.clone()) }
-            decl.files[i].replaces = .Some(move replaces)
+            decl.files[i].replaces = .Some(role_replaces_add(decl.files[i].replaces.clone(), digest))
         }
     }
     expect(found, "declaration has no $path file")?
@@ -222,16 +261,22 @@ fn role_add_link_replaces(mut decl: RoleDeclaration, path: str, destination: str
     for i in 0u64..decl.links.len() {
         if decl.links[i].path == path {
             found = true
-            let replaces: Vec<str> = []
-            match decl.links[i].replaces {
-                .Some(items) => { for item in items { replaces.push(item.clone()) } }
-                .None => {}
-            }
-            if !replaces.contains(destination) { replaces.push(destination.clone()) }
-            decl.links[i].replaces = .Some(move replaces)
+            decl.links[i].replaces = .Some(role_replaces_add(decl.links[i].replaces.clone(), destination))
         }
     }
     expect(found, "declaration has no $path link")?
+}
+
+fn role_add_setting_replaces(mut decl: RoleDeclaration, name: str, value: str) fails { Failed } {
+    expect(value.len() > 0 && !value.contains("\n"), "invalid operator setting value")?
+    let found = false
+    for i in 0u64..decl.settings.len() {
+        if decl.settings[i].name == name {
+            found = true
+            decl.settings[i].replaces = .Some(role_replaces_add(decl.settings[i].replaces.clone(), value))
+        }
+    }
+    expect(found, "declaration has no $name setting")?
 }
 
 fn role_accept(role: str, declaration: str, initial: RoleSnapshot) -> str fails { Failed } {
@@ -264,6 +309,7 @@ fn role_accept(role: str, declaration: str, initial: RoleSnapshot) -> str fails 
         expect(observed, "observed link missing for acceptance: $path")?
         role_add_link_replaces(mut decl, path, destination)?
     }
+    for item in record.accept.settings { role_add_setting_replaces(mut decl, item.name, item.value)? }
     std.json.encode(decl)
 }
 
@@ -321,6 +367,7 @@ fn role_planted_declaration(role: str, declaration: str) -> Option<str> fails { 
         expect(found, "unexpected start missing link: $path")?
         role_add_link_replaces(mut decl, path, destination)?
     }
+    for item in record.accept.settings { role_add_setting_replaces(mut decl, item.name, item.value)? }
     let prep = role_prep(role, planted.prep)
     let .Some(ops) = move prep else {
         fail Failed { reason: "missing planted prep for $role" }
@@ -346,6 +393,11 @@ fn role_planted_declaration(role: str, declaration: str) -> Option<str> fails { 
                     if found && desired != target {
                         role_add_link_replaces(mut decl, path, target)?
                     }
+                }
+            },
+            .SetSetting(name, value) => {
+                if record.spec.settings.contains(name) {
+                    role_add_setting_replaces(mut decl, name, value)?
                 }
             },
             _ => {}
@@ -388,9 +440,25 @@ fn role_noop_changes(role: str) -> RoleChanges fails { Failed } {
     for path in spec.files { files.push("$path none") }
     let links: Vec<str> = []
     for path in spec.links { links.push("$path none") }
+    let settings: Vec<str> = []
+    for name in spec.settings { settings.push("$name none") }
     let units: Vec<str> = []
     for unit in spec.units { units.push("$unit none") }
-    RoleChanges { result: "current", files, links, units }
+    RoleChanges { result: "current", files, links, settings, units }
+}
+
+fn role_after_cut_entries(entries: Vec<str>, left: u64) -> (Vec<str>, u64) {
+    let remaining = left
+    let out: Vec<str> = []
+    for entry in entries {
+        if remaining > 0 && role_entry_action(entry) != "none" {
+            out.push(role_entry_with_none(entry))
+            remaining -= 1
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    (move out, remaining)
 }
 
 fn role_after_cut_changes(role: str, cut: u64) -> RoleChanges fails { Failed } {
@@ -398,53 +466,33 @@ fn role_after_cut_changes(role: str, cut: u64) -> RoleChanges fails { Failed } {
     let .Some(base) = move base else {
         fail Failed { reason: "missing interrupted plan for $role" }
     }
-    let left = cut
-    let files: Vec<str> = []
-    for entry in base.files {
-        if left > 0 && role_entry_action(entry) != "none" {
-            files.push(role_entry_with_none(entry))
-            left -= 1
-        } else {
-            files.push(entry.clone())
-        }
-    }
-    let links: Vec<str> = []
-    for entry in base.links {
-        if left > 0 && role_entry_action(entry) != "none" {
-            links.push(role_entry_with_none(entry))
-            left -= 1
-        } else {
-            links.push(entry.clone())
-        }
-    }
-    let units: Vec<str> = []
-    for entry in base.units {
-        if left > 0 && role_entry_action(entry) != "none" {
-            units.push(role_entry_with_none(entry))
-            left -= 1
-        } else {
-            units.push(entry.clone())
-        }
-    }
+    let (files, after_files) = role_after_cut_entries(base.files, cut)
+    let (links, after_links) = role_after_cut_entries(base.links, after_files)
+    let (settings, after_settings) = role_after_cut_entries(base.settings, after_links)
+    let (units, _) = role_after_cut_entries(base.units, after_settings)
     let pending = false
     for entry in files { if role_entry_action(entry) != "none" { pending = true } }
     for entry in links { if role_entry_action(entry) != "none" { pending = true } }
+    for entry in settings { if role_entry_action(entry) != "none" { pending = true } }
     for entry in units { if role_entry_action(entry) != "none" { pending = true } }
     let result = if pending { "change_required" } else { "current" }
-    RoleChanges { result, files, links, units }
+    RoleChanges { result, files, links, settings, units }
+}
+
+fn role_append_pending(entries: Vec<str>, move out: Vec<str>) -> Vec<str> {
+    let merged = out
+    for entry in entries {
+        if role_entry_action(entry) != "none" { merged.push(entry.clone()) }
+    }
+    move merged
 }
 
 fn role_expected_remaining(changes: RoleChanges) -> Vec<str> {
     let entries: Vec<str> = []
-    for entry in changes.files {
-        if role_entry_action(entry) != "none" { entries.push(entry.clone()) }
-    }
-    for entry in changes.links {
-        if role_entry_action(entry) != "none" { entries.push(entry.clone()) }
-    }
-    for entry in changes.units {
-        if role_entry_action(entry) != "none" { entries.push(entry.clone()) }
-    }
+    entries = role_append_pending(changes.files, move entries)
+    entries = role_append_pending(changes.links, move entries)
+    entries = role_append_pending(changes.settings, move entries)
+    entries = role_append_pending(changes.units, move entries)
     move entries
 }
 
@@ -459,5 +507,5 @@ fn role_apply_changes(plan: RoleChanges) -> RoleChanges {
         plan.result.clone()
     }
     RoleChanges { result, files: plan.files.clone(), links: plan.links.clone(),
-        units: plan.units.clone() }
+        settings: plan.settings.clone(), units: plan.units.clone() }
 }

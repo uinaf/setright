@@ -25,6 +25,12 @@ priv fn role_check_reply(label: str, reply: RoleSystemReply, expected: RoleChang
         expect("${link.target} ${link.action}" == expected.links[i],
             "$label: link change $i is ${link.target} ${link.action}")?
     }
+    expect(reply.settings.len() == expected.settings.len(), "$label: wrong setting change count")?
+    for i in 0u64..expected.settings.len() {
+        let setting = reply.settings[i]
+        expect("${setting.name} ${setting.action}" == expected.settings[i],
+            "$label: setting change $i is ${setting.name} ${setting.action}")?
+    }
     expect(reply.units.len() == expected.units.len(), "$label: wrong unit change count")?
     for i in 0u64..expected.units.len() {
         let unit = reply.units[i]
@@ -47,6 +53,9 @@ priv fn role_remaining_entries(reply: RoleSystemReply) -> Vec<str> {
     }
     for link in reply.links {
         if link.action != "none" { entries.push("${link.target} ${link.action}") }
+    }
+    for setting in reply.settings {
+        if setting.action != "none" { entries.push("${setting.name} ${setting.action}") }
     }
     for unit in reply.units {
         if unit.action != "none" { entries.push("${unit.name} ${unit.action}") }
@@ -270,15 +279,24 @@ priv fn role_preview_review_lines(changes: RoleChanges, preview: str) -> bool {
         let parts = std.text.split(entry, " ")
         if !preview.contains("${parts[0]}: review\n") { return false }
     }
+    for entry in changes.settings {
+        if role_entry_action(entry) != "review" { continue }
+        let parts = std.text.split(entry, " ")
+        if !preview.contains("${parts[0]}: review\n") { return false }
+    }
     true
 }
 
 priv fn role_setright_finish(ev: str, state: str, disk: str, mut guest: std.sys.IoChild,
-    role: str, move steps: Vec<RoleStepMetric>, note: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    role: str, move steps: Vec<RoleStepMetric>, note: str, reboot: bool = false)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, Failed } {
     role_write_metrics(ev, "setright", state, move steps)?
-    role_stop_and_disk(ev, state, disk, mut guest, role)?
+    if reboot {
+        role_reboot_stop(ev, RoleKey { role: role.clone(), state: state.clone() }, disk, mut guest)?
+    } else {
+        role_stop_and_disk(ev, state, disk, mut guest, role)?
+    }
     std.sys.Stdio.write_out("$note\n")?
 }
 
@@ -325,7 +343,7 @@ priv fn role_setright_reconcile(key: RoleKey, root: str, declaration: str)
     } else {
         role_expect_snapshot("correct", initial, live)?
     }
-    role_setright_finish(ev, state, disk, mut guest, role, move steps, "setright $state: recorded")?
+    role_setright_finish(ev, state, disk, mut guest, role, move steps, "setright $state: recorded", role_fresh_reboot(role, state))?
 }
 
 priv fn role_setright_unexpected(role: str, root: str, declaration: str)
@@ -448,7 +466,8 @@ priv fn role_setright_planted_overwrite(role: str, root: str, declaration: str)
         fail Failed { reason: "planted-overwrite: missing planted plan" }
     }
     let stale = RoleChanges { result: "stale_plan", files: planted_changes.files.clone(),
-        links: planted_changes.links.clone(), units: planted_changes.units.clone() }
+        links: planted_changes.links.clone(), settings: planted_changes.settings.clone(),
+        units: planted_changes.units.clone() }
     let (apply_reply, apply_metric) = role_setright_apply(ev, "apply", stale, fp)?
     let after = role_observe(role)?
     std.sys.write_text("$ev/live.json", "${std.json.encode(after)}\n")?
@@ -495,10 +514,14 @@ priv fn role_setright_run(role: str, root: str)
     fails { std.sys.IoError, std.Malformed, Failed } {
     let declaration = role_render_declaration(role)?
     std.sys.write_text("$root/declaration.json", declaration)?
-    role_setright_reconcile(RoleKey { role: role.clone(), state: "fresh" }, root, declaration)?
-    role_setright_reconcile(RoleKey { role: role.clone(), state: "fresh-empty" }, root, declaration)?
-    role_setright_reconcile(RoleKey { role: role.clone(), state: "correct" }, root, declaration)?
-    role_setright_reconcile(RoleKey { role: role.clone(), state: "drifted" }, root, declaration)?
+    for state in ["fresh", "fresh-empty", "correct", "drifted"] {
+        let skip = role_skip_reason(role, state)
+        if skip is .Some(reason) {
+            std.sys.Stdio.write_out("setright $state: skipped ($reason)\n")?
+        } else {
+            role_setright_reconcile(RoleKey { role: role.clone(), state: state.clone() }, root, declaration)?
+        }
+    }
     std.sys.Fs.create_dir_mode("$root/interrupted", 448)?
     std.sys.write_text("$root/interrupted/declaration.json", declaration)?
     let cuts = role_cuts(role)
