@@ -76,6 +76,7 @@ struct SystemObservation {
     target: str,
     parents: Vec<ParentObservation> = [],
     entry: SystemEntry = SystemEntry {},
+    occupied: bool = false,
     text: Option<str> = .None,
     pending: SystemEntry = SystemEntry {},
     pending_text: Option<str> = .None,
@@ -571,10 +572,10 @@ priv fn system_obs_entry(kind: EntryKind, mode: u64, uid: u64, gid: u64, nlink: 
 
 priv fn system_obs_file(step: SystemStep, entry: SystemEntry, text: Option<str>,
     pending: SystemEntry = SystemEntry {}, pending_text: Option<str> = .None,
-    parents: Vec<ParentObservation> = []) -> SystemObservation {
+    parents: Vec<ParentObservation> = [], occupied: bool = false) -> SystemObservation {
     SystemObservation {
         target: system_step_target(step), parents: parents.clone(),
-        entry: entry.clone(), text: text.clone(),
+        entry: entry.clone(), occupied: occupied, text: text.clone(),
         pending: pending.clone(), pending_text: pending_text.clone()
     }
 }
@@ -1545,6 +1546,37 @@ test "line decisions append, replace, remove and review with exact lines" {
     assert bad_pending.action == .review && bad_pending.reason.contains("root:root")
 }
 
+test "line edits stop before growing past 64 KiB" {
+    let path = "/etc/default/limit"
+    let old_append = "${std.text.repeat("x", 65527)}\n"
+    assert old_append.len() == 65528u64
+    let append_ok = system_test_line(path, "KEY=", .Some("KEY=new"))
+    let append_change = system_step_decide(append_ok, system_obs_file(append_ok,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(old_append), old_append.len()),
+        .Some(old_append.clone())))
+    assert append_change.action == .replace && append_change.added_lines == ["KEY=new"]
+    let append_over = system_test_line(path, "KEY=", .Some("KEY=new2"))
+    let append_over_change = system_step_decide(append_over, system_obs_file(append_over,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(old_append), old_append.len()),
+        .Some(old_append.clone())))
+    assert append_over_change.action == .review && append_over_change.reason.contains(path) &&
+        append_over_change.reason.contains("edited file would exceed 64 KiB")
+
+    let old_replace = "KEY=old\n${std.text.repeat("x", 65523)}"
+    assert old_replace.len() == 65531u64
+    let replace_ok = system_test_line(path, "KEY=", .Some("KEY=newvalue"), ["KEY=old"])
+    let replace_change = system_step_decide(replace_ok, system_obs_file(replace_ok,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(old_replace), old_replace.len()),
+        .Some(old_replace.clone())))
+    assert replace_change.action == .replace && replace_change.added_lines == ["KEY=newvalue"]
+    let replace_over = system_test_line(path, "KEY=", .Some("KEY=newvaluex"), ["KEY=old"])
+    let replace_over_change = system_step_decide(replace_over, system_obs_file(replace_over,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(old_replace), old_replace.len()),
+        .Some(old_replace)))
+    assert replace_over_change.action == .review && replace_over_change.reason.contains(path) &&
+        replace_over_change.reason.contains("edited file would exceed 64 KiB")
+}
+
 test "absent decisions remove listed files and empty directories only" {
     let path = "/etc/example.old"
     let decl = system_test_absent(path, [digest("old\n")])
@@ -1622,12 +1654,29 @@ test "absent decisions remove listed files and empty directories only" {
         system_obs_entry(.directory, 493, 0, 0, 2, "", 0), .None))
     assert empty_dir.action == .remove && empty_dir.old_mode == "0755" && empty_dir.removed_lines.is_empty()
     let full_dir = system_step_decide(decl, system_obs_file(decl,
-        system_obs_entry(.directory, 493, 0, 0, 2, "nonempty", 0), .None))
+        system_obs_entry(.directory, 493, 0, 0, 2, "", 0), .None,
+        SystemEntry {}, .None, [], true))
     assert full_dir.action == .review && full_dir.reason.contains("directory") &&
         full_dir.reason.contains("empty")
     let foreign_dir = system_step_decide(decl, system_obs_file(decl,
         system_obs_entry(.directory, 493, 1000, 1000, 2, "", 0), .None))
     assert foreign_dir.action == .review && foreign_dir.reason.contains("root")
+}
+
+test "absent unlink maps type swaps to stale and occupied changes fingerprint" {
+    assert system_absent_unlink_stale(std.os.ENOENT)
+    assert system_absent_unlink_stale(std.os.EISDIR)
+    assert system_absent_unlink_stale(std.os.ENOTDIR)
+    assert system_absent_unlink_stale(std.os.ENOTEMPTY)
+    assert !system_absent_unlink_stale(std.os.EACCES)
+    let step = system_test_absent("/etc/empty")
+    let raw = std.json.encode(SystemDeclaration { version: 2, steps: [step.clone()] })
+    let entry = system_obs_entry(.directory, 493, 0, 0, 2, "", 0)
+    let empty = SystemBinding { declaration: raw.clone(), boot: "boot-a",
+        observations: [system_obs_file(step.clone(), entry.clone(), .None)] }
+    let occupied = SystemBinding { declaration: raw, boot: "boot-a",
+        observations: [system_obs_file(step, entry, .None, SystemEntry {}, .None, [], true)] }
+    assert digest(std.json.encode(empty)) != digest(std.json.encode(occupied))
 }
 
 test "line and absent previews and public replies follow file records" {

@@ -33,6 +33,7 @@ lines of 1-1024 bytes with no newline or control characters. Without `line`, the
 step removes the matching line. Each `replaces` entry is a single matching line
 of the same kind and must not equal `line`. A `line` step never changes the file
 mode, and a mode with setuid, setgid, sticky or group/other write bits stops for
+`review`. An append or replacement whose result exceeds 64 KiB stops for
 `review`.
 
 An `absent` step has a unique `path` that follows the file path rules. Its
@@ -141,6 +142,7 @@ with one link, at most 64 KiB, valid UTF-8 and an accepted mode; otherwise
 | One match listed in `replaces` | `replace` in place, keeping every other byte and the mode |
 | One match not listed in `replaces` | `review`, showing the line difference |
 | More than one match | `review` |
+| Append or replacement over 64 KiB | `review` |
 
 For an `absent` step, every parent that exists must be safe; a missing parent
 directory means `none`. A leftover pending sibling of the target path is
@@ -233,8 +235,8 @@ An `absent` removal opens the verified parent directory without following
 symlinks, checks the parent identity, re-observes the target through that
 handle and requires it to match the approved observation. A directory is
 removed with a non-recursive rmdir that also refuses a directory that became
-non-empty. Setright syncs the parent and reads the entry back to require it is
-gone.
+non-empty. A target that changes type before the call is treated as stale.
+Setright syncs the parent and reads the entry back to require it is gone.
 
 A missing link is created with `symlinkat` directly at the target, which never
 replaces an existing entry; `EEXIST` means a competing writer and stops. A
@@ -251,7 +253,7 @@ A plan fingerprint is SHA-256 over the exact declaration bytes, the Linux boot
 identity (`/proc/sys/kernel/random/boot_id`) and the complete observation: every
 parent's kind, owner, mode and identity; every target's kind, owner, mode, link
 count, identity, length and content digest, with an absent directory recording
-whether it is empty; every file and line pending entry; every link's kind,
+whether it is occupied; every file and line pending entry; every link's kind,
 owner, identity and exact link text (bound as a digest) including its pending
 entry; each setting's path, parent safety and metadata, entry kind, owner, mode
 and raw content digest and stripped value, with procfs inode identity zeroed
@@ -293,8 +295,9 @@ competing creators and partial publication, target and parent symlinks,
 writable and foreign parents, hard links, stale approval for declaration,
 observation and boot changes, termination between files, partial, declared-mode
 and two-link pending recovery, unsafe pending files, the writer lock, line
-replace, append, remove and current checks with preserved mode, line unexpected
-and multiple-match review, partial line recovery, line late edit and kill
+replace, append, remove and current checks with preserved mode, exact and
+oversized 64 KiB line edits, line unexpected and multiple-match review, partial
+line recovery, line late edit and kill
 between a line edit and an absent removal, absent listed file and empty
 directory removal, unlisted digest review, absent missing parent as `none`,
 unsafe parent, symlink, leftover pending sibling and non-empty directory
