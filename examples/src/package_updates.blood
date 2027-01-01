@@ -27,10 +27,147 @@ fn routine_updates(distribution: Distribution) -> str {
     "// Keep the distribution's security origins and add reviewed routine sources.\nUnattended-Upgrade::Origins-Pattern {\n${origin}    \"origin=Example Vendor,codename=$${distro_codename},site=packages.example.com\";\n};\n\nUnattended-Upgrade::Automatic-Reboot \"false\";\n"
 }
 
+fn package_updates_script_path() -> str { "/usr/local/sbin/example-package-upgrades" }
+fn package_updates_program_name() -> str { "upgrades" }
+fn package_updates_held_package() -> str { "example-tunnel" }
+
+fn package_updates_script() -> str {
+    r#"#!/bin/sh
+# setright: check apply
+set -eu
+if [ "$#" -ne 2 ]; then exit 2; fi
+mode=$1
+pkg=$2
+case "$pkg" in
+  ""|*[!a-z0-9+.-]*) exit 2 ;;
+esac
+case "$pkg" in
+  [a-z0-9]*) ;;
+  *) exit 2 ;;
+esac
+lists_stale() {
+  if [ ! -d /var/lib/apt/lists ]; then return 0; fi
+  if [ -z "$(find /var/lib/apt/lists -maxdepth 1 -type f ! -name lock -print 2>/dev/null | sed -n 1p)" ]; then return 0; fi
+  mtime=$(stat -c %Y /var/lib/apt/lists 2>/dev/null) || return 0
+  now=$(date +%s)
+  [ "$mtime" -lt "$((now - 3600))" ]
+}
+installed=0
+selection=""
+query() {
+  if selection=$(dpkg-query --show --showformat='${db:Status-Want}' "$pkg" 2>/dev/null); then
+    installed=1
+  else
+    rc=$?
+    if [ "$rc" -ne 1 ]; then exit 2; fi
+    installed=0
+    selection=""
+  fi
+}
+simulate() {
+  if [ "$installed" -eq 1 ] && [ "$selection" != hold ]; then
+    tmp=$(mktemp) || exit 2
+    trap 'rm -f "$tmp"' 0 HUP INT TERM
+    awk -v pkg="$pkg" '
+      /^Package: / { inpkg = ($0 == "Package: " pkg) }
+      inpkg && /^Status: / { sub(/^Status: [^ ]+ /, "Status: hold ") }
+      { print }
+    ' /var/lib/dpkg/status > "$tmp" || exit 2
+    out=$(apt-get -s -o Dir::State::status="$tmp" -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade 2>/dev/null) || exit 2
+    rm -f "$tmp"
+    trap - 0 HUP INT TERM
+  else
+    out=$(apt-get -s -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade 2>/dev/null) || exit 2
+  fi
+}
+check() {
+  query
+  any=0
+  if lists_stale; then printf '%s\n' 'refresh package lists'; any=1; fi
+  if [ "$installed" -eq 1 ] && [ "$selection" != install ]; then
+    printf 'release package hold: %s\n' "$pkg"
+    any=1
+  fi
+  simulate
+  changes=$(printf '%s\n' "$out" | awk -v limit=60 '
+    /^Inst / {
+      n++
+      if (n <= limit) {
+        if ($3 ~ /^\[/) {
+          old = substr($3, 2, length($3) - 2)
+          ver = $4
+          gsub(/[()]/, "", ver)
+          printf "upgrade %s %s -> %s\n", $2, old, ver
+        } else {
+          ver = $3
+          gsub(/[()]/, "", ver)
+          printf "install %s %s\n", $2, ver
+        }
+      }
+      next
+    }
+    /^Remv / {
+      n++
+      if (n <= limit) {
+        old = $3
+        gsub(/[\[\]]/, "", old)
+        printf "remove %s %s\n", $2, old
+      }
+    }
+    END { if (n > limit) printf "and %d more changes\n", n - limit }
+  ') || exit 2
+  if [ -n "$changes" ]; then printf '%s\n' "$changes"; any=1; fi
+  if [ "$any" -eq 1 ]; then exit 10; fi
+  exit 0
+}
+apply() {
+  query
+  held=0
+  cleanup() {
+    rc=$?
+    trap - 0 HUP INT TERM
+    if [ "$held" -eq 1 ]; then
+      if ! printf '%s install\n' "$pkg" | dpkg --set-selections; then
+        if [ "$rc" -eq 0 ]; then rc=1; fi
+      fi
+    fi
+    exit "$rc"
+  }
+  trap cleanup 0
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  if [ "$installed" -eq 1 ]; then
+    held=1
+    printf '%s hold\n' "$pkg" | dpkg --set-selections
+  fi
+  if lists_stale; then
+    DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none apt-get update
+  fi
+  DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade
+}
+case "$mode" in
+  check) check ;;
+  apply) apply ;;
+  *) exit 2 ;;
+esac
+"#
+}
+
 fn package_declaration(distribution: Distribution) -> RoleDeclaration {
+    let script = package_updates_script_path()
     RoleDeclaration {
         version: 2,
         steps: [
+            .file {
+                path: script.clone(),
+                text: package_updates_script(),
+                mode: "0755"
+            },
+            .program {
+                name: package_updates_program_name(),
+                run: [script, package_updates_held_package()]
+            },
             .file {
                 path: "/etc/apt/apt.conf.d/20auto-upgrades",
                 text: "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n",
@@ -61,10 +198,44 @@ pub fn package_updates.main() fails { std.sys.IoError, Failed } {
 }
 
 test "package updates role renders literal declarations for Debian and Ubuntu" {
-    assert std.json.encode(package_declaration(.Ubuntu)) ==
-        r#"{"version":2,"steps":[{"kind":"file","path":"/etc/apt/apt.conf.d/20auto-upgrades","text":"APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n","mode":"0644","replaces":["b81a3a01864d5ed7f8d023f3fa86d65087ad6b85706d399dc229a60b1c784807","77d2fc9523114ea10df5e96a4b0859ef390a01e510c8b1a5f0bd5b2de7b11966"]},{"kind":"file","path":"/etc/apt/apt.conf.d/52-routine-updates","text":"// Keep the distribution's security origins and add reviewed routine sources.\nUnattended-Upgrade::Origins-Pattern {\n    \"origin=Ubuntu,archive=${distro_codename}-updates\";\n    \"origin=Example Vendor,codename=${distro_codename},site=packages.example.com\";\n};\n\nUnattended-Upgrade::Automatic-Reboot \"false\";\n","mode":"0644"},{"kind":"unit","name":"unattended-upgrades.service","enabled":true,"active":true},{"kind":"unit","name":"apt-daily.timer","enabled":true,"active":true},{"kind":"unit","name":"apt-daily-upgrade.timer","enabled":true,"active":true}]}"#
-    assert std.json.encode(package_declaration(.Debian)) ==
-        r#"{"version":2,"steps":[{"kind":"file","path":"/etc/apt/apt.conf.d/20auto-upgrades","text":"APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n","mode":"0644","replaces":["b81a3a01864d5ed7f8d023f3fa86d65087ad6b85706d399dc229a60b1c784807","77d2fc9523114ea10df5e96a4b0859ef390a01e510c8b1a5f0bd5b2de7b11966"]},{"kind":"file","path":"/etc/apt/apt.conf.d/52-routine-updates","text":"// Keep the distribution's security origins and add reviewed routine sources.\nUnattended-Upgrade::Origins-Pattern {\n    \"origin=Debian,codename=${distro_codename}-updates,label=Debian\";\n    \"origin=Example Vendor,codename=${distro_codename},site=packages.example.com\";\n};\n\nUnattended-Upgrade::Automatic-Reboot \"false\";\n","mode":"0644"},{"kind":"unit","name":"unattended-upgrades.service","enabled":true,"active":true},{"kind":"unit","name":"apt-daily.timer","enabled":true,"active":true},{"kind":"unit","name":"apt-daily-upgrade.timer","enabled":true,"active":true}]}"#
+    let script = package_updates_script()
+    assert script.starts_with("#!/bin/sh\n# setright: check apply\n")
+    assert script.len() < 4096
+    assert script.contains("dpkg-query --show --showformat='$${db:Status-Want}'")
+    assert script.contains("dpkg --set-selections")
+    assert script.contains("apt-get update")
+    assert script.contains("dist-upgrade")
+    for distribution in [Distribution.Debian, Distribution.Ubuntu] {
+        let raw = std.json.encode(package_declaration(distribution))
+        let decoded: Option<RoleDeclaration> = try std.json.decode(raw)
+        let .Some(decl) = move decoded else { assert false; return }
+        assert decl.steps.len() == 7
+        match decl.steps[0] {
+            .file { path, text, mode, replaces } => {
+                assert path == package_updates_script_path() && text == script &&
+                    mode == "0755" && replaces is .None
+            },
+            _ => assert false
+        }
+        match decl.steps[1] {
+            .program { name, run, after } => {
+                assert name == "upgrades" &&
+                    run == [package_updates_script_path(), package_updates_held_package()] &&
+                    after.is_empty()
+            },
+            _ => assert false
+        }
+        match decl.steps[3] {
+            .file { path, text, .. } => {
+                assert path == "/etc/apt/apt.conf.d/52-routine-updates" && text == routine_updates(distribution)
+            },
+            _ => assert false
+        }
+    }
+    let raw = std.json.encode(package_declaration(.Ubuntu))
+    assert raw.contains("\"kind\":\"program\",\"name\":\"upgrades\",\"run\":[\"/usr/local/sbin/example-package-upgrades\",\"example-tunnel\"]")
+    assert raw.contains("origin=Ubuntu,archive=$${distro_codename}-updates")
+    assert raw.contains("{\"kind\":\"unit\",\"name\":\"unattended-upgrades.service\",\"enabled\":true,\"active\":true}")
 }
 
 test "package updates role accepts only Debian and Ubuntu" {
