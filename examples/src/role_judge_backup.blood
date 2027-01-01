@@ -1,0 +1,121 @@
+namespace example
+
+// Ansible's copy task with directory_mode only sets the mode when it creates
+// the directory, so drifted keeps the existing 0755 directory. Setright's
+// directory step corrects it to 0700. When the backup service is running,
+// Setright stops for review with idle and leaves the old configuration, while
+// Ansible waits for the oneshot service to finish and then applies the files.
+fn role_judge_backup_expect(tool: str, state: str) -> RoleJudgeExpect {
+    let dir_mode = if state == "drifted" && tool == "ansible" { 493u64 } else { 448u64 }
+    let old_config = state == "service-running" && tool == "setright"
+    let service_active = old_config
+    let config_text = if old_config { backup_old_config_text() } else { backup_config_text() }
+    let service = RoleUnit { name: "example-backup.service",
+        enabled: "static", active: if service_active { "active" } else { "inactive" } }
+    let timer = RoleUnit { name: "example-backup.timer", enabled: "enabled", active: "active" }
+    RoleJudgeExpect {
+        files: [backup_file(backup_config_path(), config_text, 384),
+            backup_file(backup_script_path(), backup_script_text(), 448),
+            backup_file(backup_service_path(), backup_service_text(), 420),
+            backup_file(backup_timer_path(), backup_timer_text(), 420)],
+        links: [],
+        packages: [RolePackage { name: "restic", version: "", architecture: "",
+                auto: false, installed: true },
+            RolePackage { name: "sqlite3", version: "", architecture: "",
+                auto: false, installed: true }],
+        dirs: [backup_dir_state(backup_dir(), dir_mode)],
+        listing: .None, values: [], units: [service, timer], cuts: 8,
+        extra_states: ["service-running"]
+    }
+}
+
+priv fn backup_judge_repo() -> Vec<RoleRepoPackage> {
+    [RoleRepoPackage { name: "restic", version: "0.14.0", architecture: "amd64" },
+     RoleRepoPackage { name: "sqlite3", version: "3.40.1", architecture: "amd64" }]
+}
+
+priv fn backup_judge_live(tool: str, state: str) -> RoleSnapshot {
+    let expected = role_judge_backup_expect(tool, state)
+    let files: Vec<RoleFile> = []
+    for file in expected.files.clone() { files.push(file.clone()) }
+    let active = state == "service-running" && tool == "setright"
+    RoleSnapshot {
+        boot: "01234567-89ab-4cde-8f01-23456789abcd",
+        files, links: [], listing: .None, values: [],
+        units: [RoleUnit { name: "example-backup.service", enabled: "static",
+                active: if active { "active" } else { "inactive" } },
+            RoleUnit { name: "example-backup.timer", enabled: "enabled", active: "active",
+                invocation: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }],
+        packages: [RolePackage { name: "restic", version: "0.14.0",
+                architecture: "amd64", auto: false, installed: true },
+            RolePackage { name: "sqlite3", version: "3.40.1",
+                architecture: "amd64", auto: false, installed: true }],
+        repo: backup_judge_repo(), dirs: expected.dirs.clone()
+    }
+}
+
+priv fn backup_judge_disk(tool: str, state: str) -> RoleDisk {
+    let expected = role_judge_backup_expect(tool, state)
+    RoleDisk { files: expected.files.clone(), dirs: expected.dirs.clone() }
+}
+
+priv fn backup_judge_reason(tool: str, state: str, live: RoleSnapshot, disk: RoleDisk) -> str {
+    try { role_judge_state("backup", tool, state, live, disk)?; "" } catch {
+        Failed { reason } => reason.clone()
+    }
+}
+
+test "backup judge includes service-running for both tools" {
+    assert role_judge_states_for("backup", "ansible").contains("service-running")
+    assert role_judge_states_for("backup", "setright").contains("service-running")
+}
+
+test "backup judge accepts tool differences for drifted and running service" {
+    for tool in ["ansible", "setright"] {
+        for state in ["fresh", "fresh-empty", "correct", "drifted", "interrupted",
+            "unexpected", "service-running"] {
+            assert role_judge_accepts("backup", tool, state,
+                backup_judge_live(tool, state), backup_judge_disk(tool, state))
+        }
+    }
+    assert !role_judge_accepts("backup", "ansible", "drifted",
+        backup_judge_live("setright", "drifted"), backup_judge_disk("setright", "drifted"))
+    assert !role_judge_accepts("backup", "setright", "service-running",
+        backup_judge_live("ansible", "service-running"),
+        backup_judge_disk("ansible", "service-running"))
+}
+
+test "backup judge rejects wrong package version, auto mark and directory mode" {
+    let version = backup_judge_live("setright", "fresh")
+    version.packages[1].version = "9.9"
+    assert backup_judge_reason("setright", "fresh", version,
+        backup_judge_disk("setright", "fresh")).contains("version 9.9")
+    let mark = backup_judge_live("setright", "fresh")
+    mark.packages[0].auto = true
+    assert backup_judge_reason("setright", "fresh", mark,
+        backup_judge_disk("setright", "fresh")).contains("auto=true")
+    let dir = backup_judge_live("setright", "fresh")
+    dir.dirs[0].mode = 493
+    assert backup_judge_reason("setright", "fresh", dir,
+        backup_judge_disk("setright", "fresh")).contains("mode 493")
+    let owner = backup_judge_disk("setright", "fresh")
+    owner.dirs[0].gid = 1
+    assert backup_judge_reason("setright", "fresh", backup_judge_live("setright", "fresh"),
+        owner).contains("owner 0:1")
+}
+
+test "backup judge rejects tool-specific wrong end states" {
+    let setright_applied = backup_judge_live("ansible", "service-running")
+    assert backup_judge_reason("setright", "service-running", setright_applied,
+        backup_judge_disk("ansible", "service-running")).contains("bytes differ")
+    let ansible_left_running = backup_judge_live("setright", "service-running")
+    assert backup_judge_reason("ansible", "service-running", ansible_left_running,
+        backup_judge_disk("setright", "service-running")).contains("bytes differ")
+    let ansible_corrected_dir = backup_judge_live("setright", "drifted")
+    assert backup_judge_reason("ansible", "drifted", ansible_corrected_dir,
+        backup_judge_disk("setright", "drifted")).contains("mode 448")
+    let stopped_timer = backup_judge_live("setright", "fresh")
+    stopped_timer.units[1].active = "inactive"
+    assert backup_judge_reason("setright", "fresh", stopped_timer,
+        backup_judge_disk("setright", "fresh")).contains("unit states differ")
+}

@@ -1,0 +1,360 @@
+namespace example
+
+priv fn receiver_port() -> u16 { 19531u16 }
+priv fn receiver_max_header() -> u64 { 16_384u64 }
+priv fn receiver_max_body() -> u64 { 16_777_216u64 }
+priv fn receiver_idle_ns() -> u64 { 5_000_000_000u64 }
+
+@derive(Copy)
+struct ReceiverHead {
+    end: u64,
+    chunked: bool,
+    expect_continue: bool,
+    length: Option<u64>
+}
+
+enum ReceiverHeadParse {
+    Complete { head: ReceiverHead },
+    Incomplete,
+    TooLarge,
+    Invalid
+}
+
+enum ReceiverBody {
+    Incomplete,
+    Complete,
+    TooLarge,
+    Invalid
+}
+
+priv fn receiver_find_header_end(buf: std.bytes.Bytes) -> Option<u64> {
+    let len = buf.len()
+    if len < 4u64 { return .None }
+    let i = 0u64
+    while i + 3u64 < len {
+        if buf.byte(i) == 13u8 && buf.byte(i + 1u64) == 10u8 &&
+            buf.byte(i + 2u64) == 13u8 && buf.byte(i + 3u64) == 10u8 {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn receiver_find_crlf(buf: std.bytes.Bytes, from: u64) -> Option<u64> {
+    let len = buf.len()
+    if from >= len { return .None }
+    let i = from
+    while i + 1u64 < len {
+        if buf.byte(i) == 13u8 && buf.byte(i + 1u64) == 10u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn receiver_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else if c < 128u8 { out.push_byte(c) } else { out.push_byte(63u8) }
+    }
+    move out
+}
+
+priv fn receiver_head_parse(buf: std.bytes.Bytes) -> ReceiverHeadParse {
+    let end = match receiver_find_header_end(buf) {
+        .Some(value) => value,
+        .None => {
+            if buf.len() > receiver_max_header() { return .TooLarge }
+            return .Incomplete
+        }
+    }
+    if end > receiver_max_header() { return .TooLarge }
+    let raw = buf.to_str_range(0u64, end) catch { std.Malformed { .. } => return .Invalid }
+    let lines = std.text.split(raw, "\r\n")
+    let chunked = false
+    let expect_continue = false
+    let length: Option<u64> = .None
+    let first = true
+    for line in lines {
+        if first { first = false; continue }
+        if line.len() == 0 { continue }
+        let colon = 0u64
+        let found = false
+        for i in 0u64..line.len() {
+            if line.byte(i) == 58u8 {
+                colon = i
+                found = true
+                break
+            }
+        }
+        if !found { return .Invalid }
+        let name = receiver_lower(std.text.trim(line[0u64..colon]))
+        let value = std.text.trim(line[colon + 1u64..line.len()])
+        if name == "transfer-encoding" {
+            if receiver_lower(value).contains("chunked") { chunked = true }
+        } else if name == "expect" {
+            if receiver_lower(value).contains("100-continue") { expect_continue = true }
+        } else if name == "content-length" {
+            let parsed: Option<u64> = try std.text.parse_u64(value)
+            let .Some(n) = parsed else { return .Invalid }
+            match length {
+                .Some(existing) => if existing != n { return .Invalid },
+                .None => length = .Some(n)
+            }
+        }
+    }
+    .Complete { head: ReceiverHead { end, chunked, expect_continue, length } }
+}
+
+priv fn receiver_hex_value(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let value = 0u64
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        let digit = if c >= 48u8 && c <= 57u8 { c - 48u8 }
+            else if c >= 65u8 && c <= 70u8 { c - 55u8 }
+            else if c >= 97u8 && c <= 102u8 { c - 87u8 }
+            else { return .None }
+        let d = digit.to_u64()
+        if value > (0xFFFF_FFFF_FFFF_FFFFu64 - d) / 16u64 { return .None }
+        value = value * 16u64 + d
+    }
+    .Some(value)
+}
+
+priv fn receiver_chunked(buf: std.bytes.Bytes, start: u64, max_body: u64) -> ReceiverBody {
+    let at = start
+    let total = 0u64
+    while true {
+        let line_end = match receiver_find_crlf(buf, at) {
+            .Some(value) => value,
+            .None => return .Incomplete
+        }
+        let line = buf.to_str_range(at, line_end) catch { std.Malformed { .. } => return .Invalid }
+        let size_end = line.len()
+        for i in 0u64..line.len() {
+            if line.byte(i) == 59u8 {
+                size_end = i
+                break
+            }
+        }
+        let size_text = std.text.trim(line[0u64..size_end])
+        let size = match receiver_hex_value(size_text) {
+            .Some(value) => value,
+            .None => return .Invalid
+        }
+        let data_start = line_end + 2u64
+        if size == 0u64 {
+            let p = data_start
+            while true {
+                let trailer_end = match receiver_find_crlf(buf, p) {
+                    .Some(value) => value,
+                    .None => return .Incomplete
+                }
+                if trailer_end == p { return .Complete }
+                p = trailer_end + 2u64
+            }
+        }
+        if size > max_body || total > max_body - size { return .TooLarge }
+        total += size
+        let data_end = data_start + size
+        if data_end > buf.len() || data_end + 2u64 > buf.len() { return .Incomplete }
+        if buf.byte(data_end) != 13u8 || buf.byte(data_end + 1u64) != 10u8 { return .Invalid }
+        at = data_end + 2u64
+    }
+    .Incomplete
+}
+
+priv fn receiver_body_state(buf: std.bytes.Bytes, head: ReceiverHead) -> ReceiverBody {
+    if head.chunked { return receiver_chunked(buf, head.end, receiver_max_body()) }
+    match head.length {
+        .Some(n) => {
+            if n > receiver_max_body() { return .TooLarge }
+            if buf.len() < head.end { return .Incomplete }
+            if buf.len() - head.end >= n { return .Complete }
+            .Incomplete
+        },
+        .None => .Complete
+    }
+}
+
+priv fn receiver_reply(fd: std.os.Fd, text: str)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = std.bytes.Bytes.with_capacity(text.len())
+    wire.push_str(text)
+    std.sys.Net.set_nonblocking(fd, false)?
+    std.sys.Net.send(fd, wire.view_of())?
+    std.sys.Net.set_nonblocking(fd, true)?
+}
+
+priv fn receiver_handle(fd: std.os.Fd)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Failed } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let head: Option<ReceiverHead> = .None
+    let sent_continue = false
+    let deadline = std.sys.Clock.now() + receiver_idle_ns()
+    while true {
+        let active = match head {
+            .Some(value) => value,
+            .None => match receiver_head_parse(buf) {
+                .Incomplete => {
+                    if std.sys.Clock.now() >= deadline {
+                        fail Failed { reason: "receiver request header deadline" }
+                    }
+                    let n = receiver_read(fd, mut buf, deadline)?
+                    if n == 0u64 { return }
+                    continue
+                },
+                .TooLarge => {
+                    receiver_reply(fd, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    return
+                },
+                .Invalid => {
+                    receiver_reply(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    return
+                },
+                .Complete { head: parsed } => {
+                    if parsed.expect_continue && !sent_continue {
+                        receiver_reply(fd, "HTTP/1.1 100 Continue\r\n\r\n")?
+                        sent_continue = true
+                    }
+                    head = .Some(parsed)
+                    parsed
+                }
+            }
+        }
+        match receiver_body_state(buf, active) {
+            .Complete => {
+                receiver_reply(fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                return
+            },
+            .TooLarge => {
+                receiver_reply(fd, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                return
+            },
+            .Invalid => {
+                receiver_reply(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                return
+            },
+            .Incomplete => {}
+        }
+        let max_request = receiver_max_header() + receiver_max_body()
+        if buf.len() >= max_request {
+            receiver_reply(fd, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+            return
+        }
+        let n = receiver_read(fd, mut buf, deadline)?
+        if n == 0u64 { return }
+    }
+}
+
+priv fn receiver_read(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Failed } {
+    let max_request = receiver_max_header() + receiver_max_body()
+    let left = max_request - buf.len()
+    let cap = if left > 65_536u64 { 65_536u64 } else { left }
+    while true {
+        let n = std.sys.Net.recv_upto(fd, mut buf, cap) catch {
+            e => {
+                if e.kind == .WouldBlock || e.is_interrupted() {
+                    if std.sys.Clock.now() >= deadline {
+                        fail Failed { reason: "receiver request body deadline" }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue
+                }
+                fail e
+            }
+        }
+        return n
+    }
+    0u64
+}
+
+priv fn receiver_serve()
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(receiver_port()),
+        std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+    defer std.sys.Net.close_quiet(move listener)
+    while true {
+        let client = std.sys.Net.accept(listener)?
+        let _ = try { receiver_handle(client)?; true } catch {
+            std.sys.IoError { .. } | Failed { .. } => false
+        }
+        std.sys.Net.close_quiet(move client)
+    }
+}
+
+priv fn receiver_check() needs { std.sys.Net } fails { std.sys.IoError } {
+    let timeout = std.os.Timespec { sec: 0i64, nsec: 100_000_000i64 }
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(receiver_port()), .Some(timeout))?
+    std.sys.Net.close_quiet(move socket)
+}
+
+pub fn role_receiver.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--check" {
+            receiver_check()?
+            return
+        }
+        expect(args.len() == 0, "usage: role-receiver [--check]")?
+        receiver_serve()?
+    }
+}
+
+priv fn receiver_test_bytes(text: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    bytes
+}
+
+test "receiver parses headers, chunked and continue case-insensitively" {
+    let bytes = receiver_test_bytes("POST /insert/journald HTTP/1.1\r\ntransfer-encoding: Chunked\r\nexpect: 100-Continue\r\n\r\n4\r\nabcd\r\n0\r\n\r\n")
+    let parsed = receiver_head_parse(bytes)
+    let .Complete { head } = parsed else { assert false; return }
+    assert head.chunked && head.expect_continue && head.length is .None
+    assert head.end == 84u64
+    assert receiver_body_state(bytes, head) is .Complete
+    let partial = receiver_test_bytes("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabc")
+    let .Complete { head: partial_head } = receiver_head_parse(partial) else {
+        assert false
+        return
+    }
+    assert receiver_body_state(partial, partial_head) is .Incomplete
+}
+
+test "receiver bounds request headers and bodies" {
+    let bytes = receiver_test_bytes("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello")
+    let .Complete { head } = receiver_head_parse(bytes) else { assert false; return }
+    assert head.length == .Some(5u64) && receiver_body_state(bytes, head) is .Complete
+    let too_large = receiver_test_bytes("POST / HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n")
+    let .Complete { head: large_head } = receiver_head_parse(too_large) else {
+        assert false
+        return
+    }
+    assert receiver_body_state(too_large, large_head) is .TooLarge
+    let chunked_large = receiver_test_bytes("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1000001\r\n")
+    let .Complete { head: chunk_head } = receiver_head_parse(chunked_large) else {
+        assert false
+        return
+    }
+    assert receiver_body_state(chunked_large, chunk_head) is .TooLarge
+    let malformed = receiver_test_bytes("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n")
+    let .Complete { head: bad_head } = receiver_head_parse(malformed) else {
+        assert false
+        return
+    }
+    assert receiver_body_state(malformed, bad_head) is .Invalid
+}
+
+test "receiver rejects incomplete headers and malformed header lines" {
+    let short = receiver_test_bytes("POST / HTTP/1.1\r\n")
+    assert receiver_head_parse(short) is .Incomplete
+    let bad = receiver_test_bytes("POST / HTTP/1.1\r\nno-colon\r\n\r\n")
+    assert receiver_head_parse(bad) is .Invalid
+    let bad_length = receiver_test_bytes("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n")
+    assert receiver_head_parse(bad_length) is .Invalid
+}
