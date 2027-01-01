@@ -27,7 +27,7 @@ as root on Linux; there is no daemon. The declaration is one JSON document:
 Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
 applied in the order written. `undo_after` is optional and sets the confirmation
 duration in seconds from 30 to 3600, counted from before the first change; it is
-part of the declaration and its fingerprint. Check `wait` values must total
+part of the declaration and its fingerprint. All `wait` values together must be
 less than `undo_after`. Unknown fields, unknown kinds,
 duplicate targets across kinds, duplicate paths including pending names,
 setting names or unit names, and relative or noncanonical paths are invalid.
@@ -672,9 +672,8 @@ program at that path while a change is waiting. The service retries failed undo
 attempts with no systemd start limit. If the timer fires while apply still
 holds the writer lock, undo cannot take the lock: it exits nonzero with
 `review` naming the busy lock, and the service retries every 2 seconds until
-apply releases the lock, so undo still happens then. A declaration whose check
-`wait` values total `undo_after` or more is `invalid_input`; a unit step's
-`wait` is not included in that sum. A timer without a record removes itself
+apply releases the lock, so undo still happens then. A declaration whose
+`wait` values total `undo_after` or more is `invalid_input`. A timer without a record removes itself
 and succeeds. If the apply loop ends `review`, `stale_plan` or `current`, apply
 removes the record and timer and returns no `undo_after`; only `applied` and
 `incomplete` keep them.

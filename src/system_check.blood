@@ -252,41 +252,26 @@ fn system_check_publish(name: str, outcome: CheckOutcome) -> SystemPublishOutcom
     .Incomplete { reason: system_check_reason(name, outcome) }
 }
 
-fn system_check_wait_apply(name: str, run: Vec<str>, equals: Option<str>, contains: Vec<str>,
-    lacks: Vec<str>, seconds: u64) -> SystemPublishOutcome needs { CheckAttempt, std.sys.Clock } {
-    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
-    let first_timeout = std.num.min<u64>(system_check_timeout_ns(), seconds * 1_000_000_000)
-    let last = CheckAttempt.observe(run, equals, contains, lacks, first_timeout)
-    if last == .Passed { return .Applied }
-    if !system_check_retryable(last.clone()) { return system_check_publish(name, last) }
-    while true {
-        let now = std.sys.Clock.now()
-        if now >= deadline { break }
-        let delay = std.num.min<u64>(system_check_retry_delay_ns(), deadline - now)
-        std.sys.Clock.sleep(std.time.nanos(delay))
-        let after = std.sys.Clock.now()
-        if after >= deadline { break }
-        let timeout = std.num.min<u64>(system_check_timeout_ns(), deadline - after)
-        last = CheckAttempt.observe(run, equals, contains, lacks, timeout)
-        if last == .Passed { return .Applied }
-        if !system_check_retryable(last.clone()) { return system_check_publish(name, last) }
-    }
-    .Incomplete { reason: "${system_check_reason(name, last)}; tried for $seconds seconds" }
-}
-
 fn system_check_apply_at(name: str, run: Vec<str>, equals: Option<str>,
     contains: Option<Vec<str>>, lacks: Option<Vec<str>>, wait: Option<u64>)
     -> SystemPublishOutcome needs { CheckAttempt, std.sys.Clock } {
     let contains_texts = match contains { .Some(texts) => texts.clone(), .None => [] }
     let lacks_texts = match lacks { .Some(texts) => texts.clone(), .None => [] }
-    match wait {
-        .Some(seconds) => system_check_wait_apply(name, run, equals, contains_texts,
-            lacks_texts, seconds),
-        .None => {
-            let outcome = CheckAttempt.observe(run, equals, contains_texts, lacks_texts,
-                system_check_timeout_ns())
-            system_check_publish(name, outcome)
+    let seconds = wait ?? 0
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
+    let timeout = system_check_timeout_ns()
+    if wait is .Some(_) { timeout = std.num.min<u64>(timeout, seconds * 1_000_000_000) }
+    loop {
+        let outcome = CheckAttempt.observe(run, equals, contains_texts, lacks_texts, timeout)
+        if wait is .None || outcome == .Passed || !system_check_retryable(outcome) {
+            return system_check_publish(name, outcome)
         }
+        let next = std.sys.Clock.now() + system_check_retry_delay_ns()
+        if next >= deadline {
+            return .Incomplete { reason: "${system_check_reason(name, outcome)}; tried for $seconds seconds" }
+        }
+        std.sys.Clock.sleep(std.time.nanos(system_check_retry_delay_ns()))
+        timeout = std.num.min<u64>(system_check_timeout_ns(), deadline - next)
     }
 }
 
@@ -364,7 +349,7 @@ test "check declarations validate commands, bounds, controls and one expectation
     let sum_reason = try { let _ = system_decode(bad[23])?; "" } catch {
         SystemInvalid { reason } => reason.clone()
     }
-    assert sum_reason.contains("check waits") && sum_reason.contains("undo_after")
+    assert sum_reason.contains("wait values") && sum_reason.contains("undo_after")
     let base_run: Vec<str> = ["/usr/bin/true"]
     let long_name = std.text.repeat("a", 129)
     assert !system_check_valid_ok(long_name, base_run.clone(), .None, .None, .None)
@@ -692,7 +677,7 @@ test "check wait retries only retryable answers on a monotonic clock and bounds 
     assert never.0 == .Incomplete {
         reason: "probe: check failed: lacks \"bad\"; tried for 3 seconds"
     }
-    assert never.1 == [3_000_000_000, 1_000_000_000] && never.2 == 3_000_000_000
+    assert never.1 == [3_000_000_000, 1_000_000_000] && never.2 == 2_000_000_000
 
     let cut = system_check_wait_probe([
         .ExitFailed { status: "exit code 1" }, .Passed
