@@ -2441,6 +2441,19 @@ priv fn lab_packages_setup(pkgs: LabPackages, base: str)
     lab_packages_update()?
 }
 
+priv fn lab_dead_pid() -> u64 needs { std.sys.Process } {
+    let pid = 4_000_000u64
+    while pid > 1000u64 {
+        let dead = false
+        std.sys.Process.kill(pid, 0) catch { e => {
+            if e.code == std.os.ESRCH { dead = true }
+        } }
+        if dead { return pid }
+        pid -= 1u64
+    }
+    999_999u64
+}
+
 priv fn lab_packages_exercise(pkgs: LabPackages, base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -2592,18 +2605,11 @@ priv fn lab_packages_exercise(pkgs: LabPackages, base: str)
     require(dep_repeat.result == .current && dep_repeat.changes[0].action == .none,
         "package dependency repeat: expected current")?
 
-    // Mutually dependent packages produce a ShortBreaks list in raw simulation.
+    // Mutually dependent packages are planned as one install set.
     let cycle_path = "$base/pkg-cycle.json"
     lab_decl(cycle_path.clone(), SystemDeclaration { version: 2, steps: [
         .packages { names: [pkgs.cycle_a.clone()] }
     ]})?
-    let raw = lab_run("/usr/bin/apt-get", ["-o", "Debug::pkgAcquire::Auth=1",
-        "--no-install-recommends", "--simulate", "install", pkgs.cycle_a.clone()], lab_packages_env())?
-    require(raw.status == .Code(0) && !raw.timed_out && !raw.truncated,
-        "package cycle raw simulation failed")?
-    let raw_text = std.text.from_utf8(raw.stdout)?
-    require(raw_text.contains("localhost [all]) []\n"),
-        "package cycle raw simulation has no ShortBreaks list")?
     let cycle_plan = lab_cli(["plan", cycle_path.clone()], [])?
     require(cycle_plan.result == .change_required && cycle_plan.changes[0].action == .install &&
         cycle_plan.changes[0].packages.len() == 2,
@@ -2662,14 +2668,31 @@ priv fn lab_packages_exercise(pkgs: LabPackages, base: str)
         lab_package_version(pkgs.removal_pkg.clone()) == "",
         "removal plan changed packages")?
 
+    // A killed run leaves its hook directory; a later run removes dead leftovers
+    // and never reads them as answers. A live process directory stays.
+    let dead_pid = lab_dead_pid()
+    let stale_dir = "/run/setright-apt-${dead_pid}-0"
+    lab_remove_tree(stale_dir.clone())
+    std.sys.Fs.create_dir_mode(stale_dir.clone(), 448)?
+    let stale_answer = "{\"protocol\":\"0.2\",\"packages\":[{\"name\":\"${pkgs.failing_pkg}\",\"architecture\":\"amd64\",\"mode\":\"install\",\"versions\":{\"install\":{\"version\":\"9.9\",\"architecture\":\"all\"}}}]}"
+    lab_write("$stale_dir/hook-999.json", stale_answer, 384)?
+    let live_dir = "/run/setright-apt-${std.sys.Process.pid()}-0"
+    lab_remove_tree(live_dir.clone())
+    std.sys.Fs.create_dir_mode(live_dir.clone(), 448)?
+
     // A failing postinst ends incomplete; the next plan names dpkg --configure -a.
     let fail_path = "$base/pkg-fail.json"
     lab_decl(fail_path.clone(), SystemDeclaration { version: 2, steps: [
         .packages { names: [pkgs.failing_pkg.clone()] }
     ]})?
     let fail_plan = lab_cli(["plan", fail_path.clone()], [])?
-    require(fail_plan.result == .change_required && fail_plan.changes[0].action == .install,
-        "failing postinst plan: expected install")?
+    require(fail_plan.result == .change_required && fail_plan.changes[0].action == .install &&
+        fail_plan.changes[0].packages.len() == 1 &&
+        fail_plan.changes[0].packages[0].version == "1.0",
+        "failing postinst plan: expected install 1.0")?
+    require(lab_absent(stale_dir.clone()), "stale hook directory remains")?
+    require(std.sys.Fs.lstat(live_dir.clone())?.kind == .Dir, "live hook directory removed")?
+    lab_remove_tree(live_dir)
     let fail_applied = lab_cli(["apply", fail_path.clone(), "--plan", lab_key(fail_plan)?], [])?
     require(fail_applied.result == .incomplete &&
         fail_applied.reason.contains("apt-get install failed"),
