@@ -1,0 +1,171 @@
+namespace example
+
+priv fn undo_marks(serial: str) -> Vec<str> fails { Failed } {
+    let marks: Vec<str> = []
+    for line in serial.replace("\r\n", "\n").split("\n") {
+        if line.starts_with("undo: ") {
+            expect(!line.contains("\r") && !marks.contains(line), "duplicate undo mark")?
+            marks.push(line.clone())
+        }
+    }
+    move marks
+}
+
+priv fn undo_ready(serial: str) -> str fails { Failed } {
+    let marks = undo_marks(serial)?
+    expect(marks.len() == 1, "wrong first boot marks")?
+    let fields = marks[0].split(" ")
+    expect(fields.len() == 3 && fields[0] == "undo:" && fields[1] == "ready" && boot_uuid(fields[2]),
+        "invalid ready mark")?
+    fields[2].clone()
+}
+
+priv fn undo_pair(serial: str, verb: str) -> str fails { Failed } {
+    let marks = undo_marks(serial)?
+    expect(marks.len() == 2, "wrong boot marks")?
+    let start = marks[0].split(" ")
+    let done = marks[1].split(" ")
+    expect(start.len() == 4 && start[0] == "undo:" && start[1] == "start" && boot_uuid(start[2]) &&
+        start[3] == "new" && done.len() == 3 && done[0] == "undo:" && done[1] == verb &&
+        done[2] == start[2], "wrong boot order or boot ID")?
+    start[2].clone()
+}
+
+priv fn undo_distinct(arm: str, restored: str, control: str) -> bool {
+    arm != restored && arm != control && restored != control
+}
+
+priv fn undo_spawn(disk: str, serial: str, mode: str) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/qemu-system-x86_64")
+    cmd.args = ["-accel", "kvm", "-rtc", "base=utc,clock=host", "-cpu", "host", "-m", "1536", "-smp", "2",
+        "-nic", "none", "-display", "none", "-serial", "file:$serial", "-monitor", "none", "-no-reboot",
+        "-kernel", "/vm/kernel", "-initrd", "/vm/initrd", "-drive", "file=$disk,format=raw,if=virtio",
+        "-append", "root=/dev/vda rw console=ttyS0 quiet systemd.show_status=no systemd.mask=serial-getty@ttyS0.service systemd.wants=setright-undo-trial@$mode.service"]
+    cmd.env = .Some(["HOME=/tmp", "PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = 120_000_000_000
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true
+    })?
+}
+
+priv fn undo_cut(disk: str, serial: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let guest = undo_spawn(disk, serial, "arm")?
+    defer guest.abort()
+    let pid = guest.pid().to_u64()
+    power_wait(mut guest, serial, "ready")?
+    let .Some(status) = guest.wait_within(5_000_000_000)? else {
+        fail Failed { reason: "first cut guest not reaped" }
+    }
+    expect(status == .Signal(9) && link_missing("/proc/$pid")?, "unexpected first cut exit")?
+}
+
+priv fn undo_disk_checks(disk: str) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let _ = power_tool("/usr/sbin/e2fsck", ["-fn", disk.clone()])?
+    expect(power_ext4(disk, "cat /etc/setright-undo-demo.conf")? == "VALUE=new\n",
+        "new config missing from first disk")?
+    expect(power_ext4(disk, "cat /var/lib/setright/undo.json")?.contains("VALUE=old"),
+        "undo record missing old value")?
+    expect(power_ext4(disk, "cat /etc/systemd/system/setright-undo.timer")?
+        .contains("OnActiveSec=30s") &&
+        power_ext4(disk, "cat /etc/systemd/system/setright-undo.timer")?
+        .contains("WantedBy=timers.target"), "timer unit missing")?
+    expect(power_ext4(disk, "cat /etc/systemd/system/setright-undo.service")?
+        .contains("ExecStart=/usr/local/bin/setright-system undo") &&
+        power_ext4(disk, "stat /usr/local/bin/setright-system")?.contains("Type: regular"),
+        "undo service or program path missing")?
+    let wants = power_listing(power_ext4(disk, "ls -p /etc/systemd/system/timers.target.wants")?)?
+    expect(wants.contains("setright-undo.timer"), "timer wants link missing")?
+}
+
+priv fn undo_remove_wants(disk: str) needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    let cmd = std.sys.command("/usr/sbin/debugfs")
+    cmd.args = ["-w", "-R", "rm /etc/systemd/system/timers.target.wants/setright-undo.timer", disk.clone()]
+    cmd.env = .Some(["LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"])
+    cmd.timeout_ns = 15_000_000_000
+    let out = std.sys.run_bytes(cmd, 65536)?
+    expect(!out.timed_out && !out.truncated && out.status == .Code(0), "debugfs rm failed")?
+}
+
+priv fn undo_run(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    expect(args == ["run"] && std.os.linux() && std.os.current_euid() != .Some(0u32) &&
+        std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
+        std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted"),
+        "expected unprivileged hosted KVM controller")?
+    let proof = "/tmp/undo-proof"
+    expect(link_missing(proof)?, "undo proof exists")?
+    std.sys.Fs.create_dir_mode(proof, 448)?
+    power_copy("/vm/root.img", "$proof/first.img")?
+    undo_cut("$proof/first.img", "$proof/first.serial")?
+    let arm = undo_ready(power_read("$proof/first.serial")?)?
+    power_copy("$proof/first.img", "$proof/inspect.img")?
+    let _ = power_tool("/usr/sbin/e2fsck", ["-p", "-E", "journal_only", "$proof/inspect.img"], true)?
+    undo_disk_checks("$proof/inspect.img")?
+    power_copy("$proof/first.img", "$proof/second.img")?
+    undo_remove_wants("$proof/inspect.img")?
+    let _ = power_tool("/usr/sbin/e2fsck", ["-fn", "$proof/inspect.img"])?
+    expect(!power_listing(power_ext4("$proof/inspect.img",
+        "ls -p /etc/systemd/system/timers.target.wants")?)?.contains("setright-undo.timer"),
+        "control wants link still present")?
+    let restore = undo_spawn("$proof/second.img", "$proof/restore.serial", "restore")?
+    defer restore.abort()
+    let control = undo_spawn("$proof/inspect.img", "$proof/control.serial", "control")?
+    defer control.abort()
+    let restore_pid = restore.pid().to_u64()
+    let control_pid = control.pid().to_u64()
+    let .Some(restore_exit) = restore.wait_within(90_000_000_000)? else {
+        fail Failed { reason: "restore boot timeout" }
+    }
+    let .Some(control_exit) = control.wait_within(90_000_000_000)? else {
+        fail Failed { reason: "control boot timeout" }
+    }
+    expect(restore_exit == .Code(0) && link_missing("/proc/$restore_pid")? &&
+        control_exit == .Code(0) && link_missing("/proc/$control_pid")?, "unexpected second boot exit")?
+    let restore_id = undo_pair(power_read("$proof/restore.serial")?, "restored")?
+    let control_id = undo_pair(power_read("$proof/control.serial")?, "control")?
+    expect(undo_distinct(arm.clone(), restore_id.clone(), control_id.clone()), "reused kernel boot ID")?
+    std.sys.Stdio.write_out("undo trial: arm $arm restore $restore_id control $control_id\n")?
+}
+
+pub fn undo_vm.main() fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    provide { std.sys.Host, std.os.Libc } {
+        undo_run(std.os.args()) catch {
+            Failed { reason } => { std.sys.Stdio.eprintln("undo: controller failed $reason"); fail Failed { reason } }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("undo: controller failed $path: $kind")
+                fail std.sys.IoError { kind, path }
+            }
+            _ => ?
+        }
+    }
+}
+
+test "undo serial policy requires ordered marks and rejects failures" {
+    let arm = "12345678-1234-4abc-8def-123456789abc"
+    let restore = "22345678-1234-4abc-8def-123456789abc"
+    let control = "32345678-1234-4abc-8def-123456789abc"
+    let noise = "kernel: boot\n"
+    assert undo_ready("${noise}undo: ready $arm\n")? == arm
+    assert undo_pair("${noise}undo: start $restore new\nundo: restored $restore\n", "restored")? == restore
+    assert undo_pair("undo: start $control new\nundo: control $control\n", "control")? == control
+    assert undo_distinct(arm, restore, control)
+    assert !undo_distinct(arm, arm, control)
+    assert !undo_distinct(arm, restore, restore)
+    for serial in ["", "undo: ready $arm\nundo: ready $arm\n", "undo: failed x\nundo: ready $arm\n",
+        "undo: ready bad\n", "undo: ready $arm\r\nundo: failed x\n"] {
+        let rejected: Option<str> = try undo_ready(serial)
+        assert rejected is .None
+    }
+    for serial in ["undo: start $restore new\n", "undo: start $restore old\nundo: restored $restore\n",
+        "undo: start $restore new\nundo: failed x\n",
+        "undo: restored $restore\nundo: start $restore new\n",
+        "undo: start $restore new\nundo: restored $restore\nundo: failed x\n",
+        "undo: start $restore new\nundo: control $restore\n"] {
+        let rejected: Option<str> = try undo_pair(serial, "restored")
+        assert rejected is .None
+    }
+}

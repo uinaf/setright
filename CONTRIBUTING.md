@@ -165,6 +165,9 @@ Pull requests run the package tests and the local file labs. Start the
 and guest lab: `gh workflow run labs.yml --ref BRANCH`.
 Nothing else runs them. Before merging a change to SSH, boot, service, container, process or
 timing behavior, start it once on the final commit and wait for it to pass.
+A change to `src/system_undo*.blood` or the boot files needs at least
+[boot.yml](.github/workflows/boot.yml), which Labs includes:
+`gh workflow run boot.yml --ref BRANCH`. Link the run in the PR.
 
 Run `blood --db .lab/store run -- descendants` to check process cleanup. Timeout, abort and
 output overflow must stop the whole fixture group. After a successful exit, the lab contrasts
