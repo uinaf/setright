@@ -155,7 +155,9 @@ before anything else runs; if it cannot restore the previous rights it prints a
 plain line to stderr and exits 101, and if effective capabilities remain after
 dropping it prints a plain line and exits 102. Work below that
 parent uses verified directory handles, so an owner swapping files for links,
-hard links or pipes only reaches what the owner could reach alone.
+hard links or pipes only reaches what the owner could reach alone. A folder
+mounted by the owner with FUSE can still make Setright wait, because the owner
+answers its reads.
 
 A `line` step has a `path` that follows the file path rules and is unique across
 steps. `key` is a literal prefix and `line` must start with it; both are single
