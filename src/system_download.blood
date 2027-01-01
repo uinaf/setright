@@ -2,8 +2,12 @@ namespace lab
 
 // Downloads one file from an https URL (optionally one archive member) or from
 // a trusted file next to the declaration. Plan observes by streaming sha256 and
-// never downloads. Apply stages on the target filesystem and publishes through
-// the same hidden pending sibling and rename as the file kind.
+// never downloads. Apply stages in one private folder under /var/lib/setright and
+// publishes through the same hidden pending sibling and publication code as files.
+
+priv extern service SystemDownloadFd {
+    fn fchown(fd: i32, owner: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown"
+}
 
 @derive(Copy, Eq, std.Json)
 enum DownloadArchive { plain, tar_gz, tar_xz, zip }
@@ -11,70 +15,28 @@ enum DownloadArchive { plain, tar_gz, tar_xz, zip }
 @derive(Eq, std.Json)
 struct DownloadSourceObservation {
     state: str = "url",
-    path: str = "",
     digest: str = "",
-    reason: str = "",
-    entry: SystemEntry = SystemEntry {}
-}
-
-@derive(Eq, std.Json)
-struct DownloadStagingObservation {
-    state: str = "missing",
-    path: str = "",
     reason: str = ""
 }
 
 @derive(Eq, std.Json)
 struct DownloadObservation {
     source: DownloadSourceObservation = DownloadSourceObservation {},
-    tools: str = "",
-    staging: DownloadStagingObservation = DownloadStagingObservation {}
-}
-
-@derive(Eq, std.Json)
-struct DownloadMarker {
-    version: u64 = 1,
-    path: str,
-    sha256: str,
-    mode: str,
-    url: str = "",
-    member: str = "",
-    file_sha256: str = "",
-    from: str = ""
-}
-
-@derive(Eq)
-struct DownloadCached {
-    url: str,
-    sha256: str,
-    path: str
-}
-
-@derive(Eq)
-struct DownloadKept {
-    path: str,
-    marker: str
-}
-
-struct DownloadRun {
-    cached: Vec<DownloadCached> = [],
-    kept: Vec<DownloadKept> = []
+    tools: str = ""
 }
 
 enum DownloadMember {
-    Ok { entry: SystemEntry },
+    Ok { path: str },
     Refused { reason: str }
 }
 
-enum DownloadCopy {
-    Ok,
-    Refused { reason: str }
+priv struct DownloadReview {
+    reason: str = ""
 }
 
-enum DownloadPending {
-    Ok { fd: std.os.Fd },
-    Review { reason: str },
-    Incomplete { reason: str }
+priv struct DownloadStageFailure {
+    reason: str = "",
+    incomplete: bool = false
 }
 
 fn system_download_max_bytes() -> u64 { 536_870_912 }
@@ -90,15 +52,6 @@ fn system_download_url_limit() -> u64 { 2048 }
 fn system_download_member_limit() -> u64 { 1024 }
 
 fn system_download_name_limit() -> u64 { 255 }
-
-fn system_download_chunk() -> u64 { 65536 }
-
-fn system_download_opt(value: Option<str>) -> str {
-    match value {
-        .Some(text) => text.clone(),
-        .None => ""
-    }
-}
 
 fn system_download_sha(sha256: str, member: Option<str>, file_sha256: Option<str>) -> str {
     if member is .Some(_) {
@@ -171,9 +124,7 @@ fn system_download_from_valid(from: str) -> bool {
 
 fn system_download_valid(path: str, url: Option<str>, sha256: str, member: Option<str>,
     file_sha256: Option<str>, from: Option<str>, mode: str, replaces: Vec<str>) fails { SystemInvalid } {
-    if !system_canonical_path(path) {
-        fail SystemInvalid { reason: "invalid download path: $path" }
-    }
+    if !system_canonical_path(path) { fail SystemInvalid { reason: "invalid download path: $path" } }
     if system_mode_bits(mode) is .None {
         fail SystemInvalid { reason: "invalid download mode for $path: $mode" }
     }
@@ -188,11 +139,8 @@ fn system_download_valid(path: str, url: Option<str>, sha256: str, member: Optio
         fail SystemInvalid { reason: "download takes url or from, not both: $path" }
     }
     if from is .Some(name) {
-        if !system_download_from_valid(name) {
+        if !system_download_from_valid(name) || member is .Some(_) || file_sha256 is .Some(_) {
             fail SystemInvalid { reason: "invalid download from for $path" }
-        }
-        if member is .Some(_) || file_sha256 is .Some(_) {
-            fail SystemInvalid { reason: "download from takes no member or file_sha256: $path" }
         }
     }
     if url is .Some(link) {
@@ -215,344 +163,77 @@ fn system_download_valid(path: str, url: Option<str>, sha256: str, member: Optio
             fail SystemInvalid { reason: "download file_sha256 requires member: $path" }
         }
     }
-    if file_sha256 is .Some(h) {
-        if !hex64(h) { fail SystemInvalid { reason: "invalid download file_sha256 for $path" } }
+    if file_sha256 is .Some(h) && !hex64(h) {
+        fail SystemInvalid { reason: "invalid download file_sha256 for $path" }
     }
-}
-
-fn system_download_marker(path: str, url: Option<str>, sha256: str, member: Option<str>,
-    file_sha256: Option<str>, from: Option<str>, mode: str) -> str {
-    let marker = DownloadMarker {
-        path: path.clone(), sha256: sha256.clone(), mode: mode.clone(),
-        url: system_download_opt(url.clone()), member: system_download_opt(member.clone()),
-        file_sha256: system_download_opt(file_sha256.clone()), from: system_download_opt(from.clone())
-    }
-    std.json.encode(marker)
-}
-
-fn system_download_staging_name(path: str) -> str {
-    ".${system_basename(path)}.setright-download"
-}
-
-fn system_download_staging_path(path: str) -> str {
-    system_join(system_dirname(path), system_download_staging_name(path))
-}
-
-fn system_download_link_window(file_sha: str, mode: str, observed: SystemObservation) -> bool {
-    let target = observed.entry
-    let pending = observed.pending
-    if target.kind != .regular || pending.kind != .regular { return false }
-    if target.nlink != 2 || pending.nlink != 2 { return false }
-    if target.dev != pending.dev || target.inode != pending.inode ||
-        target.inode_hi != pending.inode_hi { return false }
-    if target.uid != 0 || target.gid != 0 || pending.uid != 0 || pending.gid != 0 { return false }
-    let wanted = system_mode_bits(mode) ?? 0u64
-    if (target.mode & 4095u64) != wanted || (pending.mode & 4095u64) != wanted { return false }
-    target.digest == file_sha && pending.digest == file_sha
 }
 
 fn system_download_decide(path: str, url: Option<str>, sha256: str, member: Option<str>,
     file_sha256: Option<str>, from: Option<str>, mode: str, replaces: Vec<str>,
     observed: SystemObservation, prior: Vec<SystemChange> = []) -> SystemChange {
-    let target = path.clone()
-    let new_mode = mode.clone()
-    let new_owner = "root:root"
     let file_sha = system_download_sha(sha256.clone(), member.clone(), file_sha256.clone())
-    let change = SystemChange { kind: "download", target: target.clone(), sha256: file_sha.clone() }
-    let parent_reason = system_path_parent_review(target.clone(), observed.parents, prior)
+    let change = SystemChange { kind: "download", target: path.clone(), sha256: file_sha.clone() }
+    let parent_reason = system_path_parent_review(path.clone(), observed.parents, prior)
     if parent_reason is .Some(reason) { return system_review(change, reason) }
     let .Some(download) = observed.download else {
-        return system_review(change, "$target: download state was not observed")
+        return system_review(change, "$path: download state was not observed")
     }
-    if download.tools.len() > 0 {
-        return system_review(change, "$target: ${download.tools}")
-    }
+    if download.tools.len() > 0 { return system_review(change, "$path: ${download.tools}") }
     if download.source.state != "url" && download.source.state != "ok" {
         let detail = if download.source.reason.len() > 0 {
             download.source.reason.clone()
         } else { "is not usable" }
-        if from is .Some(name) {
-            return system_review(change, "$target: from file $name $detail")
-        }
-        return system_review(change, "$target: download source $detail")
-    }
-    if download.staging.state == "foreign" {
-        let detail = if download.staging.reason.len() > 0 {
-            download.staging.reason.clone()
-        } else { "has unexpected contents" }
-        return system_review(change, "$target: leftover download folder $detail")
+        let subject = if from is .Some(name) { "from file $name" } else { "download source" }
+        return system_review(change, "$path: $subject $detail")
     }
     let entry = observed.entry.clone()
     if entry.kind != .missing {
         change.old_mode = system_octal4(entry.mode)
         change.old_owner = system_owner(entry.uid, entry.gid)
     }
-    let link_window = system_download_link_window(file_sha.clone(), mode.clone(), observed)
+    let link_window = system_link_window_same(observed.entry.clone(), observed.pending.clone(), mode) &&
+        observed.entry.digest == file_sha && observed.pending.digest == file_sha
     match entry.kind {
-        .missing => {
-            change.action = .create
-            change.new_mode = new_mode.clone()
-            change.new_owner = new_owner.clone()
-        },
+        .missing => { change.action = .create },
         .regular => {
             if entry.nlink != 1 && !link_window {
-                return system_review(change, "$target: has multiple hard links")
+                return system_review(change, "$path: has multiple hard links")
             }
             if entry.len > system_download_max_bytes() {
                 return system_review(change,
-                    "$target: existing file exceeds ${system_download_max_bytes()} bytes")
+                    "$path: existing file exceeds ${system_download_max_bytes()} bytes")
+            }
+            if entry.digest != file_sha && !replaces.contains(entry.digest) {
+                return system_review(change,
+                    "$path: unexpected content sha256=${entry.digest}; add it to replaces to approve")
             }
             let wanted_mode = system_mode_bits(mode) ?? 0u64
             let mode_ok = (entry.mode & 4095u64) == wanted_mode
             let owner_ok = entry.uid == 0 && entry.gid == 0
-            if entry.digest == file_sha {
-                change.action = if mode_ok && owner_ok { .none } else { .correct }
-                change.old_mode = system_octal4(entry.mode)
-                change.new_mode = new_mode.clone()
-                change.old_owner = system_owner(entry.uid, entry.gid)
-                change.new_owner = new_owner.clone()
-            } else if replaces.contains(entry.digest) {
-                change.action = .replace
-                change.old_mode = system_octal4(entry.mode)
-                change.new_mode = new_mode.clone()
-                change.old_owner = system_owner(entry.uid, entry.gid)
-                change.new_owner = new_owner.clone()
-            } else {
-                return system_review(change,
-                    "$target: unexpected content sha256=${entry.digest}; add it to replaces to approve")
-            }
+            change.action = if entry.digest != file_sha { .replace }
+                else if mode_ok && owner_ok { .none } else { .correct }
         },
-        .symlink => return system_review(change, "$target: symlink"),
-        .directory => return system_review(change, "$target: directory, not a regular file"),
-        .other => return system_review(change, "$target: unsupported file type")
+        .symlink => return system_review(change, "$path: symlink"),
+        .directory => return system_review(change, "$path: directory, not a regular file"),
+        .other => return system_review(change, "$path: unsupported file type")
+    }
+    change.new_mode = mode.clone()
+    change.new_owner = "root:root"
+    if link_window {
+        change.pending_path = system_pending_path(path.clone())
+        change.pending_removal = .Some(true)
+        return change
     }
     let pending = observed.pending.clone()
     if pending.kind != .missing {
-        let pending_path = system_pending_path(target.clone())
-        if link_window {
-            change.pending_path = pending_path
-            change.pending_removal = .Some(true)
-            return change
-        }
-        if pending.kind == .symlink {
-            return system_review(change, "$target: pending file $pending_path is a symlink")
-        }
-        if pending.kind != .regular {
-            return system_review(change, "$target: pending file $pending_path is not a regular file")
-        }
-        if pending.uid != 0 || pending.gid != 0 {
-            return system_review(change,
-                "$target: pending file $pending_path is not owned by root:root")
-        }
-        if pending.nlink != 1 {
-            return system_review(change,
-                "$target: pending file $pending_path has multiple hard links")
-        }
-        if pending.len > system_download_max_bytes() {
-            return system_review(change,
-                "$target: pending file $pending_path exceeds ${system_download_max_bytes()} bytes")
-        }
-        let wanted_mode = system_mode_bits(mode) ?? 0u64
-        let pending_mode = pending.mode & 4095u64
-        if pending_mode != 384u64 && pending_mode != wanted_mode {
-            return system_review(change,
-                "$target: pending file $pending_path has mode ${system_octal4(pending_mode)}, expected 0600 or $mode")
-        }
-        if pending_mode == 384u64 {
-            if download.staging.state != "ours" {
-                return system_review(change,
-                    "$target: pending file $pending_path cannot be identified as ours")
-            }
-        } else if pending.digest != file_sha {
-            return system_review(change,
-                "$target: pending file $pending_path does not hold the exact declared copy")
-        }
+        let pending_path = system_pending_path(path.clone())
+        let review = system_pending_entry_review(path, pending_path.clone(), pending, mode,
+            system_download_max_bytes(), "${system_download_max_bytes()} bytes")
+        if review is .Some(reason) { return system_review(change, reason) }
         change.pending_path = pending_path
-        change.pending_removal = .Some(true)
-    } else if download.staging.state == "ours" {
-        change.pending_path = download.staging.path.clone()
         change.pending_removal = .Some(true)
     }
     move change
-}
-
-fn system_download_hash_fd(fd: std.os.Fd, len: u64) -> Option<str> needs { std.sys.Fs } {
-    let hash = std.crypto.Sha256.new()
-    let chunk = std.bytes.Bytes.with_capacity(system_download_chunk())
-    let at = 0u64
-    while at < len {
-        let remaining = len - at
-        let size = if remaining < system_download_chunk() { remaining } else { system_download_chunk() }
-        std.bytes.Bytes.clear(mut chunk)
-        let n = std.sys.Fs.read_at(fd, at, size, mut chunk) catch { std.sys.IoError { .. } => return .None }
-        if n == 0 || n != chunk.len() || n > size { return .None }
-        hash.update(chunk.view_of())
-        at += n
-    }
-    .Some(std.enc.hex_str(hash.finish()))
-}
-
-fn system_download_same_meta(a: SystemEntry, b: SystemEntry) -> bool {
-    a.kind == b.kind && a.mode == b.mode && a.uid == b.uid && a.gid == b.gid &&
-        a.nlink == b.nlink && a.dev == b.dev && a.inode == b.inode &&
-        a.inode_hi == b.inode_hi && a.len == b.len
-}
-
-fn system_download_observe_entry(dir: std.os.DirFd, name: str) -> SystemObserved
-    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
-    let raw = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
-        std.os.Errno { code } => {
-            if code == std.os.ENOENT { return SystemObserved { entry: SystemEntry {} } }
-            fail std.os.Errno { code: code }
-        }
-    }
-    let meta = std.sys.stat_meta(raw)
-    let entry = system_entry_from_stat(raw)
-    let observed = SystemObserved { entry: move entry, text: .None }
-    if observed.entry.kind == .regular && observed.entry.nlink <= 2 &&
-        observed.entry.len <= system_download_max_bytes() {
-        let fd = dir.open_at_bytes(name,
-            std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
-        defer std.sys.close_quiet(move fd)
-        require(std.sys.stat_meta(fd.fstat()?) == meta, "file changed")?
-        let .Some(digest) = system_download_hash_fd(fd, observed.entry.len) else {
-            fail Rejected { reason: "file changed" }
-        }
-        observed.entry.digest = digest
-        require(std.sys.stat_meta(fd.fstat()?) == meta &&
-            std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) == meta,
-            "file changed")?
-    }
-    move observed
-}
-
-fn system_download_tree_ok(dir: std.os.DirFd, depth: u64) -> bool needs { std.os.Libc } {
-    if depth > 16u64 { return false }
-    let entries = dir.list_dir() catch { std.os.Errno { .. } => return false }
-    let count = 0u64
-    for item in entries {
-        if item.name == "." || item.name == ".." { continue }
-        count += 1u64
-        if count > 64u64 { return false }
-        let raw = dir.fstatat(item.name, std.os.AT_SYMLINK_NOFOLLOW) catch { std.os.Errno { .. } => return false }
-        let meta = std.sys.stat_meta(raw)
-        let uid = std.sys.stat_uid(raw)
-        let gid = std.sys.stat_gid(raw)
-        if uid != 0 || gid != 0 || (meta.mode & 18u16) != 0 { return false }
-        if meta.kind == .File {
-            if meta.nlink != 1 { return false }
-        } else if meta.kind == .Dir {
-            let child = dir.open_dir_at_nofollow(item.name) catch { std.os.Errno { .. } => return false }
-            let ok = system_download_tree_ok(child, depth + 1u64)
-            std.os.DirFd.close_quiet(move child)
-            if !ok { return false }
-        } else {
-            return false
-        }
-    }
-    true
-}
-
-fn system_download_staging_bad(sdir: std.os.DirFd, marker: str) -> Option<str>
-    needs { std.sys.Fs, std.os.Libc } {
-    let entries = sdir.list_dir() catch { std.os.Errno { .. } => return .Some("cannot be listed") }
-    let marker_seen = false
-    for item in entries {
-        if item.name == "." || item.name == ".." { continue }
-        let raw = sdir.fstatat(item.name, std.os.AT_SYMLINK_NOFOLLOW) catch {
-            std.os.Errno { .. } => return .Some("cannot be inspected")
-        }
-        let entry = system_entry_from_stat(raw)
-        if item.name == "marker" {
-            marker_seen = true
-            if entry.kind != .regular || entry.uid != 0 || entry.gid != 0 ||
-                entry.nlink != 1 || entry.mode != 384u64 {
-                return .Some("has an unexpected marker")
-            }
-            if entry.len != marker.len() {
-                return .Some("marker does not match this declaration")
-            }
-            let fd = sdir.open_at_bytes("marker",
-                std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow(), 0) catch {
-                std.os.Errno { .. } => return .Some("marker cannot be read")
-            }
-            defer std.sys.close_quiet(move fd)
-            let bytes = std.bytes.Bytes.with_capacity(marker.len())
-            let n = std.sys.Fs.read_at(fd, 0, marker.len(), mut bytes) catch {
-                std.sys.IoError { .. } => return .Some("marker cannot be read")
-            }
-            if n != marker.len() { return .Some("marker cannot be read") }
-            let text = std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
-                std.Malformed { .. } => return .Some("marker is not UTF-8")
-            }
-            if text != marker { return .Some("marker does not match this declaration") }
-        } else if item.name == "archive" {
-            if entry.kind != .regular || entry.uid != 0 || entry.gid != 0 ||
-                entry.nlink != 1 || entry.mode != 384u64 {
-                return .Some("has an unexpected archive")
-            }
-        } else if item.name == "extract" {
-            if entry.kind != .directory || entry.uid != 0 || entry.gid != 0 ||
-                entry.mode != 448u64 {
-                return .Some("has an unexpected extract folder")
-            }
-            let child = sdir.open_dir_at_nofollow("extract") catch {
-                std.os.Errno { .. } => return .Some("extract folder cannot be opened")
-            }
-            let ok = system_download_tree_ok(child, 0)
-            std.os.DirFd.close_quiet(move child)
-            if !ok { return .Some("extract folder has unexpected contents") }
-        } else {
-            return .Some("has unexpected entries")
-        }
-    }
-    if !marker_seen { return .Some("has no marker") }
-    .None
-}
-
-fn system_download_staging_observe(parent: std.os.DirFd, path: str, marker: str)
-    -> DownloadStagingObservation needs { std.sys.Fs, std.os.Libc } {
-    let staging_name = system_download_staging_name(path.clone())
-    let staging_path = system_download_staging_path(path.clone())
-    let raw = parent.fstatat(staging_name, std.os.AT_SYMLINK_NOFOLLOW) catch {
-        std.os.Errno { code } => {
-            if code == std.os.ENOENT {
-                return DownloadStagingObservation { state: "missing", path: staging_path, reason: "" }
-            }
-            return DownloadStagingObservation {
-                state: "foreign", path: staging_path, reason: "cannot be inspected"
-            }
-        }
-    }
-    let meta = std.sys.stat_meta(raw)
-    let entry = system_entry_from_stat(raw)
-    if entry.kind != .directory || entry.uid != 0 || entry.gid != 0 || entry.mode != 448u64 {
-        return DownloadStagingObservation {
-            state: "foreign", path: staging_path, reason: "is not a root-owned mode 0700 folder"
-        }
-    }
-    let sdir = parent.open_dir_at_nofollow(staging_name) catch {
-        std.os.Errno { .. } => return DownloadStagingObservation {
-            state: "foreign", path: staging_path, reason: "cannot be opened"
-        }
-    }
-    defer std.os.DirFd.close_quiet(move sdir)
-    let now = sdir.borrow().fstat() catch {
-        std.os.Errno { .. } => return DownloadStagingObservation {
-            state: "foreign", path: staging_path, reason: "cannot be inspected"
-        }
-    }
-    if std.sys.stat_meta(now) != meta {
-        return DownloadStagingObservation {
-            state: "foreign", path: staging_path, reason: "changed while reading"
-        }
-    }
-    match system_download_staging_bad(sdir, marker) {
-        .Some(reason) => DownloadStagingObservation {
-            state: "foreign", path: staging_path, reason: reason
-        },
-        .None => DownloadStagingObservation { state: "ours", path: staging_path, reason: "" }
-    }
 }
 
 fn system_download_tool_reason(tool: str) -> str needs { std.sys.Fs, std.os.Libc } {
@@ -565,183 +246,127 @@ fn system_download_tool_reason(tool: str) -> str needs { std.sys.Fs, std.os.Libc
 
 fn system_download_tools_reason(url: Option<str>, member: Option<str>) -> str
     needs { std.sys.Fs, std.os.Libc } {
-    let reason = system_download_tool_reason("/usr/bin/df")
-    if reason.len() > 0 { return reason }
-    if url is .Some(link) {
-        let curl_reason = system_download_tool_reason("/usr/bin/curl")
-        if curl_reason.len() > 0 { return curl_reason }
-        if member is .Some(name) {
-            let archive = system_download_archive(link.clone(), .Some(name.clone()))
-            match archive {
-                .Some(.zip) => return system_download_tool_reason("/usr/bin/unzip"),
-                .Some(_) => return system_download_tool_reason("/usr/bin/tar"),
-                .None => return "download archive type is invalid"
-            }
-        }
+    let .Some(link) = url else { return "" }
+    let curl_reason = system_download_tool_reason("/usr/bin/curl")
+    if curl_reason.len() > 0 { return curl_reason }
+    let .Some(name) = member else { return "" }
+    let tool = match system_download_archive(link.clone(), .Some(name.clone())) {
+        .Some(.zip) => "/usr/bin/unzip",
+        .Some(_) => "/usr/bin/tar",
+        .None => return "download archive type is invalid"
     }
-    ""
+    system_download_tool_reason(tool)
+}
+
+fn system_download_source_untrusted(reason: str) -> DownloadSourceObservation {
+    DownloadSourceObservation { state: "untrusted", reason: reason.clone() }
 }
 
 fn system_download_source_observe(base: str, from: str, sha256: str)
     -> DownloadSourceObservation needs { std.sys.Fs, std.os.Libc } {
-    let path = if base.len() == 0 { from.clone() } else { system_join(base.clone(), from.clone()) }
-    let raw = std.os.lstat_bytes(path.clone()) catch {
-        std.os.Errno { code } => {
-            if code == std.os.ENOENT {
-                return DownloadSourceObservation { state: "missing", path: path, reason: "is missing" }
-            }
-            return DownloadSourceObservation {
-                state: "untrusted", path: path, reason: "cannot be inspected"
-            }
-        }
+    let path = system_join(base.clone(), from.clone())
+    let observed = system_observe_path(path.clone(), system_download_max_bytes()) catch {
+        std.sys.IoError { kind, .. } =>
+            return system_download_source_untrusted("cannot be read: ${system_io_message(kind)}"),
+        std.os.Errno { .. } => return system_download_source_untrusted("cannot be inspected"),
+        Rejected { .. } => return system_download_source_untrusted("changed while reading")
     }
-    let meta = std.sys.stat_meta(raw)
-    let entry = system_entry_from_stat(raw)
-    if entry.kind != .regular {
+    for parent in observed.parents {
+        if !parent.safe { return system_download_source_untrusted("is under an untrusted parent") }
+    }
+    let entry = observed.entry
+    if entry.kind == .missing {
+        return DownloadSourceObservation { state: "missing", reason: "is missing" }
+    }
+    let reason = if entry.kind != .regular { "is not a regular file" }
+        else if entry.uid != 0 || entry.gid != 0 { "is not owned by root" }
+        else if (entry.mode & 18u64) != 0 { "is writable by group or others" }
+        else if entry.len > system_download_max_bytes() {
+            "exceeds ${system_download_max_bytes()} bytes"
+        } else { "" }
+    if reason.len() > 0 { return system_download_source_untrusted(reason) }
+    if entry.digest != sha256 {
         return DownloadSourceObservation {
-            state: "untrusted", path: path, reason: "is not a regular file"
+            state: "mismatch", digest: entry.digest, reason: "sha256 mismatch"
         }
     }
-    if entry.uid != 0 || entry.gid != 0 {
-        return DownloadSourceObservation {
-            state: "untrusted", path: path, reason: "is not owned by root"
-        }
-    }
-    if (entry.mode & 18u64) != 0 {
-        return DownloadSourceObservation {
-            state: "untrusted", path: path, reason: "is writable by group or others"
-        }
-    }
-    if entry.len > system_download_max_bytes() {
-        return DownloadSourceObservation {
-            state: "untrusted", path: path,
-            reason: "exceeds ${system_download_max_bytes()} bytes"
-        }
-    }
-    match system_program_trust(path.clone()) {
-        ProgramTrust.Missing => return DownloadSourceObservation {
-            state: "missing", path: path, reason: "is missing"
-        },
-        ProgramTrust.Untrusted { .. } => return DownloadSourceObservation {
-            state: "untrusted", path: path, reason: "is under an untrusted parent"
-        },
-        ProgramTrust.Trusted { .. } => {}
-    }
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()),
-        .ReadNonBlockNoFollow, 0) catch {
-        std.sys.IoError { kind, .. } => return DownloadSourceObservation {
-            state: "untrusted", path: path, reason: "cannot be read: ${system_io_message(kind)}"
-        }
-    }
-    defer std.sys.close_quiet(move fd)
-    let before = fd.fstat() catch {
-        std.os.Errno { .. } => return DownloadSourceObservation {
-            state: "untrusted", path: path, reason: "changed while reading"
-        }
-    }
-    if std.sys.stat_meta(before) != meta {
-        return DownloadSourceObservation {
-            state: "untrusted", path: path, reason: "changed while reading"
-        }
-    }
-    let maybe = system_download_hash_fd(fd, entry.len)
-    let after = fd.fstat() catch {
-        std.os.Errno { .. } => return DownloadSourceObservation {
-            state: "untrusted", path: path, reason: "changed while reading"
-        }
-    }
-    let now = std.os.lstat_bytes(path.clone()) catch {
-        std.os.Errno { .. } => return DownloadSourceObservation {
-            state: "untrusted", path: path, reason: "changed while reading"
-        }
-    }
-    if maybe is .None || std.sys.stat_meta(after) != meta ||
-        std.sys.stat_meta(now) != meta {
-        return DownloadSourceObservation {
-            state: "untrusted", path: path, reason: "changed while reading"
-        }
-    }
-    let digest = maybe ?? ""
-    let observed_entry = entry.clone()
-    observed_entry.digest = digest.clone()
-    if digest != sha256 {
-        return DownloadSourceObservation {
-            state: "mismatch", path: path, digest: digest, reason: "sha256 mismatch",
-            entry: observed_entry
-        }
-    }
-    DownloadSourceObservation {
-        state: "ok", path: path, digest: digest, reason: "", entry: observed_entry
-    }
+    DownloadSourceObservation { state: "ok", digest: entry.digest, reason: "" }
 }
 
 fn system_download_observe(path: str, base: str, url: Option<str>, sha256: str,
-    member: Option<str>, file_sha256: Option<str>, from: Option<str>, mode: str)
-    -> SystemObserveStep needs { std.sys.Fs, std.os.Libc } {
-    let parents = system_observe_parents(path) catch {
-        std.os.Errno { .. } => return .Failed { reason: "cannot observe parents" }
+    member: Option<str>, file_sha256: Option<str>, from: Option<str>) -> SystemObserveStep
+    needs { std.sys.Fs, std.os.Libc } {
+    let observation = match system_observe_path_step(path.clone(), system_download_max_bytes()) {
+        .Observed { observation } => observation,
+        .Failed { reason } => return .Failed { reason: reason }
     }
     let source = if from is .Some(name) {
-        system_download_source_observe(base, name, sha256.clone())
+        system_download_source_observe(base, name, sha256)
     } else {
         DownloadSourceObservation { state: "url" }
     }
-    let tools = if url is .Some(link) {
-        system_download_tools_reason(.Some(link.clone()), member.clone())
-    } else {
-        system_download_tools_reason(.None, .None)
+    observation.download = .Some(DownloadObservation {
+        source: move source, tools: system_download_tools_reason(url, member)
+    })
+    .Observed { observation: move observation }
+}
+
+fn system_download_stage_dir_path() -> str { "/var/lib/setright/download" }
+
+fn system_download_stage_archive_path(sha256: str) -> str {
+    "${system_download_stage_dir_path()}/$sha256"
+}
+
+fn system_download_stage_extract_path() -> str {
+    "${system_download_stage_dir_path()}/extract"
+}
+
+fn system_download_needs_staging(step: SystemStep, change: SystemChange) -> bool {
+    match step {
+        .download { url, .. } => url is .Some(_) &&
+            (change.action == .create || change.action == .replace),
+        _ => false
     }
-    let safe = true
-    for parent in parents {
-        if !parent.safe { safe = false }
+}
+
+fn system_download_stage_prepare()
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let stage = system_download_stage_dir_path()
+    let parents = system_observe_parents(stage.clone())?
+    require(!parents.is_empty(), "$stage: invalid staging path")?
+    for i in 0u64..parents.len() - 1u64 {
+        let parent = parents[i]
+        require(parent.safe, "$stage: parent ${parent.path} ${parent.reason}")?
     }
-    if !safe {
-        return .Observed { observation: SystemObservation {
-            target: path.clone(), parents: move parents,
-            download: .Some(DownloadObservation {
-                source: move source, tools: move tools,
-                staging: DownloadStagingObservation { state: "missing",
-                    path: system_download_staging_path(path.clone()), reason: "" }
-            })
-        } }
-    }
-    let parent = system_dirname(path).clone()
-    let dir = std.os.DirFd.open_dir_nofollow(parent) catch {
-        std.os.Errno { .. } => return .Failed { reason: "cannot open parent" }
-    }
-    defer std.os.DirFd.close_quiet(move dir)
     let last = parents[parents.len() - 1u64]
-    let dir_meta = dir.borrow().fstat() catch {
-        std.os.Errno { .. } => return .Failed { reason: "cannot inspect parent" }
+    if last.kind == .missing {
+        std.sys.Fs.create_dir_mode("/var/lib/setright", 448)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/var/lib"))?
     }
-    let dm = std.sys.stat_meta(dir_meta)
-    if dm.dev != last.dev || dm.inode != last.inode || dm.inode_hi != last.inode_hi {
-        return .Failed { reason: "parent changed" }
+    let now = system_observe_parent("/var/lib/setright")?
+    require(now.safe && now.kind == .directory && now.mode == 448 && now.uid == 0 &&
+        now.gid == 0, "/var/lib/setright: is not a root-owned mode 0700 directory")?
+    std.sys.Fs.remove_tree(stage.clone()) catch {
+        std.sys.IoError { kind, .. } => if kind != .NotFound {
+            fail std.sys.IoError { kind: kind, path: stage.clone() }
+        }
     }
-    let target_obs = system_download_observe_entry(dir, system_basename(path)) catch {
-        std.sys.IoError { kind, .. } => return .Failed {
-            reason: "cannot observe target: ${system_io_message(kind)}"
-        },
-        std.os.Errno { .. } => return .Failed { reason: "cannot observe target metadata" },
-        Rejected { reason } => return .Failed { reason: reason.clone() }
+    std.sys.Fs.create_dir_mode(stage.clone(), 448)?
+    let dir = std.os.DirFd.open_dir_nofollow(stage.clone())?
+    defer std.os.DirFd.close_quiet(move dir)
+    std.os.fchmod(dir.borrow_dir().raw_fd(), 448u32)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/var/lib/setright"))?
+    let entry = system_entry_from_stat(std.os.lstat_bytes(stage.clone())?)
+    require(entry.kind == .directory && entry.uid == 0 && entry.gid == 0 && entry.mode == 448,
+        "$stage: is not a root-owned mode 0700 directory")?
+}
+
+fn system_download_staging_remove() needs { std.sys.Fs, std.os.Libc } {
+    let stage = system_download_stage_dir_path()
+    let _ = std.sys.Fs.remove_tree(stage) catch { std.sys.IoError { .. } => return }
+    let _ = std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/var/lib/setright")) catch {
+        std.sys.IoError { .. } => return
     }
-    let pending_obs = system_download_observe_entry(dir, system_pending_name(path)) catch {
-        std.sys.IoError { kind, .. } => return .Failed {
-            reason: "cannot observe pending file: ${system_io_message(kind)}"
-        },
-        std.os.Errno { .. } => return .Failed { reason: "cannot observe pending metadata" },
-        Rejected { reason } => return .Failed { reason: reason.clone() }
-    }
-    let marker = system_download_marker(path.clone(), url.clone(), sha256.clone(),
-        member.clone(), file_sha256.clone(), from.clone(), mode.clone())
-    let staging = system_download_staging_observe(dir, path.clone(), marker)
-    .Observed { observation: SystemObservation {
-        target: path.clone(), parents: move parents,
-        entry: move target_obs.entry, pending: move pending_obs.entry,
-        download: .Some(DownloadObservation {
-            source: move source, tools: move tools, staging: move staging
-        })
-    } }
 }
 
 fn system_download_result_reason(result: SystemCommandResult) -> str {
@@ -755,36 +380,17 @@ fn system_download_result_reason(result: SystemCommandResult) -> str {
     }
 }
 
-fn system_download_free_bytes(parent: str) -> Option<u64> needs { std.sys.Process } {
-    let args: Vec<str> = ["-k", "--output=avail", "--", parent.clone()]
-    match system_command_run("/usr/bin/df", move args, move system_program_env(),
-        10_000_000_000, 8192) {
-        SystemCommandResult.Finished { status, stdout, .. } => {
-            if status != .Code(0) { return .None }
-            for line in std.text.split(stdout, "\n") {
-                let text = std.text.trim(line)
-                if text.len() == 0 { continue }
-                let parsed: Option<u64> = try std.num.parse_u64(text.clone())
-                if parsed is .Some(value) { return .Some(value * 1024u64) }
-            }
-            .None
-        },
-        _ => .None
-    }
-}
-
 fn system_download_fetch(url: str, archive_path: str) -> Option<str>
     needs { std.sys.Fs, std.sys.Process } {
     let created = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(archive_path.clone()),
         .ReadWriteCreateTrunc, 384u32) catch {
-        std.sys.IoError { kind, .. } => return .Some(
-            "cannot create download file: ${system_io_message(kind)}")
+        std.sys.IoError { kind, .. } =>
+            return .Some("cannot create download file: ${system_io_message(kind)}")
     }
     std.sys.set_file_mode(created, 384u32) catch {
         std.sys.IoError { kind, .. } => {
             std.sys.close_quiet(move created)
-            return .Some("cannot set download file mode: ${system_io_message(kind)}")
-        }
+            return .Some("cannot set download file mode: ${system_io_message(kind)}") }
     }
     std.sys.close_quiet(move created)
     let max = system_download_max_bytes()
@@ -800,6 +406,22 @@ fn system_download_fetch(url: str, archive_path: str) -> Option<str>
     if reason.len() > 0 { .Some("download failed: $reason") } else { .None }
 }
 
+fn system_download_listing(stdout: str, member: str, tar_style: bool) -> Option<str> {
+    let count = 0u64
+    for line in std.text.split(stdout, "\n") {
+        if tar_style {
+            if line.len() == 0 { continue }
+            if line.byte(0) != 45u8 { return .Some("member is not a regular file") }
+            count += 1u64
+        } else if line == member {
+            count += 1u64
+        }
+    }
+    if count == 0u64 { return .Some("member is missing from archive") }
+    if count > 1u64 { return .Some("member appears more than once in archive") }
+    .None
+}
+
 fn system_download_tar_list(archive_path: str, member: str) -> Option<str> needs { std.sys.Process } {
     let args: Vec<str> = ["-tvf", archive_path.clone(), "--quoting-style=literal",
         "--no-wildcards", "--", member.clone()]
@@ -810,15 +432,7 @@ fn system_download_tar_list(archive_path: str, member: str) -> Option<str> needs
                 if stdout.len() == 0 { return .Some("member is missing from archive") }
                 return .Some("archive listing failed: ${system_program_exit_detail(status)}")
             }
-            let count = 0u64
-            for line in std.text.split(stdout, "\n") {
-                if line.len() == 0 { continue }
-                if line.byte(0) != 45u8 { return .Some("member is not a regular file") }
-                count += 1u64
-            }
-            if count == 0u64 { return .Some("member is missing from archive") }
-            if count > 1u64 { return .Some("member appears more than once in archive") }
-            .None
+            system_download_listing(stdout, member.clone(), true)
         },
         result => .Some("archive listing failed: ${system_download_result_reason(result)}")
     }
@@ -845,12 +459,10 @@ fn system_download_extract(archive_path: str, extract_path: str, member: str,
                     if status != .Code(0) {
                         return .Some("archive listing failed: ${system_program_exit_detail(status)}")
                     }
-                    let count = 0u64
-                    for line in std.text.split(stdout, "\n") {
-                        if line == member { count += 1u64 }
+                    match system_download_listing(stdout, member.clone(), false) {
+                        .Some(reason) => return .Some(reason)
+                        .None => {}
                     }
-                    if count == 0u64 { return .Some("member is missing from archive") }
-                    if count > 1u64 { return .Some("member appears more than once in archive") }
                 },
                 result => return .Some("archive listing failed: ${system_download_result_reason(result)}")
             }
@@ -864,173 +476,104 @@ fn system_download_extract(archive_path: str, extract_path: str, member: str,
     }
 }
 
-fn system_download_member_check(extract_path: str, member: str, file_sha: str)
-    -> DownloadMember needs { std.sys.Fs, std.os.Libc } {
-    let prefix = extract_path.clone()
-    let parts = std.text.split(member, "/")
-    for i in 0u64..parts.len() - 1u64 {
-        prefix = "$prefix/${parts[i]}"
-        let raw = std.os.lstat_bytes(prefix.clone()) catch {
-            std.os.Errno { .. } => return .Refused { reason: "member is missing" }
-        }
-        let entry = system_entry_from_stat(raw)
-        if entry.kind != .directory || entry.uid != 0 || entry.gid != 0 ||
-            (entry.mode & 18u64) != 0 {
-            return .Refused { reason: "member path is not a safe directory" }
-        }
-    }
-    let final_path = "$prefix/${parts[parts.len() - 1u64]}"
-    let raw = std.os.lstat_bytes(final_path.clone()) catch {
-        std.os.Errno { .. } => return .Refused { reason: "member is missing" }
-    }
-    let meta = std.sys.stat_meta(raw)
-    let entry = system_entry_from_stat(raw)
-    if entry.kind != .regular { return .Refused { reason: "member is not a regular file" } }
-    if entry.uid != 0 || entry.gid != 0 {
-        return .Refused { reason: "member is not owned by root:root" }
-    }
-    if entry.nlink != 1 { return .Refused { reason: "member has multiple hard links" } }
-    if entry.len > system_download_max_bytes() {
-        return .Refused { reason: "member exceeds ${system_download_max_bytes()} bytes" }
-    }
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(final_path.clone()),
-        .ReadNonBlockNoFollow, 0) catch {
-        std.sys.IoError { kind, .. } => return .Refused {
-            reason: "member cannot be read: ${system_io_message(kind)}"
-        }
-    }
-    defer std.sys.close_quiet(move fd)
-    let before = fd.fstat() catch { std.os.Errno { .. } => return .Refused { reason: "member changed while reading" } }
-    if std.sys.stat_meta(before) != meta {
-        return .Refused { reason: "member changed while reading" }
-    }
-    let maybe = system_download_hash_fd(fd, entry.len)
-    let after = fd.fstat() catch { std.os.Errno { .. } => return .Refused { reason: "member changed while reading" } }
-    let now = std.os.lstat_bytes(final_path.clone()) catch {
-        std.os.Errno { .. } => return .Refused { reason: "member changed while reading" }
-    }
-    if maybe is .None || std.sys.stat_meta(after) != meta || std.sys.stat_meta(now) != meta {
-        return .Refused { reason: "member changed while reading" }
-    }
-    let digest = maybe ?? ""
-    if digest != file_sha { return .Refused { reason: "member sha256 mismatch" } }
-    let checked = entry.clone()
-    checked.digest = digest
-    .Ok { entry: checked }
-}
-
-fn system_download_copy_fd(src: std.os.Fd, src_len: u64, dst: std.os.Fd, expected: str)
-    -> DownloadCopy needs { std.sys.Fs } {
-    let hash = std.crypto.Sha256.new()
-    let chunk = std.bytes.Bytes.with_capacity(system_download_chunk())
-    let at = 0u64
-    while at < src_len {
-        let remaining = src_len - at
-        let size = if remaining < system_download_chunk() { remaining } else { system_download_chunk() }
-        std.bytes.Bytes.clear(mut chunk)
-        let n = std.sys.Fs.read_at(src, at, size, mut chunk) catch {
-            std.sys.IoError { kind, .. } => return .Refused {
-                reason: "source read failed: ${system_io_message(kind)}"
+fn system_download_url_source(url: str, archive_sha: str, member: Option<str>,
+    file_sha: str) -> DownloadMember
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, SystemChangeHook } {
+    let stage = system_download_stage_dir_path()
+    let archive_path = system_download_stage_archive_path(archive_sha.clone())
+    let result: DownloadMember = try {
+        let sdir = std.os.DirFd.open_dir_nofollow(stage.clone())?
+        defer std.os.DirFd.close_quiet(move sdir)
+        let entry = (system_observe_entry(sdir, archive_sha.clone(), false,
+            system_download_max_bytes())?).entry
+        let hit = entry.kind == .regular && entry.uid == 0 && entry.gid == 0 &&
+            entry.nlink == 1 && entry.mode == 384u64 &&
+            entry.len <= system_download_max_bytes() && entry.digest == archive_sha
+        if !hit {
+            if entry.kind != .missing {
+                if entry.kind != .regular {
+                    fail DownloadReview { reason: "unexpected entry in download folder" }
+                }
+                sdir.unlink_at_bytes(archive_sha.clone(), 0)?
             }
-        }
-        if n == 0 || n != chunk.len() || n > size {
-            return .Refused { reason: "source ended early" }
-        }
-        hash.update(chunk.view_of())
-        std.sys.Fs.write_all(dst, chunk.view_of()) catch {
-            std.sys.IoError { kind, .. } => return .Refused {
-                reason: "write failed: ${system_io_message(kind)}"
+            match system_download_fetch(url.clone(), archive_path.clone()) {
+                .Some(reason) => fail DownloadReview { reason: reason },
+                .None => {}
             }
-        }
-        at += n
-    }
-    if std.enc.hex_str(hash.finish()) != expected {
-        return .Refused { reason: "sha256 mismatch" }
-    }
-    .Ok
-}
-
-fn system_download_stage_create(dir: std.os.DirFd, staging_name: str, parent: str,
-    marker: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    dir.mkdir_at_bytes(staging_name.clone(), 448u32) catch {
-        std.os.Errno { code } => {
-            if code == std.os.EEXIST { return .Some("download folder already exists") }
-            return .Some("cannot create download folder")
-        }
-    }
-    let sdir = dir.open_dir_at_nofollow(staging_name) catch {
-        std.os.Errno { .. } => return .Some("cannot open download folder")
-    }
-    defer std.os.DirFd.close_quiet(move sdir)
-    std.os.fchmod(sdir.borrow_dir().raw_fd(), 448u32) catch {
-        std.os.Errno { .. } => return .Some("cannot set download folder mode")
-    }
-    let marker_fd = sdir.open_at_bytes("marker",
-        std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow(), 384u32) catch {
-        std.os.Errno { .. } => return .Some("cannot create download marker")
-    }
-    defer std.sys.close_quiet(move marker_fd)
-    std.sys.set_file_mode(marker_fd, 384u32) catch {
-        std.sys.IoError { .. } => return .Some("cannot set download marker mode")
-    }
-    let payload = std.bytes.of_str(marker)
-    std.sys.Fs.write_all(marker_fd, payload.view_of()) catch {
-        std.sys.IoError { kind, .. } => return .Some(
-            "cannot write download marker: ${system_io_message(kind)}")
-    }
-    std.sys.Fs.sync(marker_fd, .Stable) catch {
-        std.sys.IoError { .. } => return .Some("cannot sync download marker")
-    }
-    let meta = marker_fd.fstat() catch { std.os.Errno { .. } => return .Some("cannot inspect download marker") }
-    let m = std.sys.stat_meta(meta)
-    if m.kind != .File || m.nlink != 1 || m.len != marker.len() ||
-        (m.mode & 4095u16) != 384u16 || std.sys.stat_uid(meta) != 0 ||
-        std.sys.stat_gid(meta) != 0 {
-        return .Some("unexpected download marker metadata")
-    }
-    sdir.borrow_dir().sync() catch { std.os.Errno { .. } => return .Some("cannot sync download folder") }
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone())) catch {
-        std.sys.IoError { .. } => return .Some("cannot sync download folder parent")
-    }
-    .None
-}
-
-fn system_download_pending_open(dir: std.os.DirFd, pending_name: str) -> DownloadPending
-    needs { std.sys.Fs, std.os.Libc } {
-    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL |
-        std.os.O_CLOEXEC | std.os.o_nofollow()
-    let fd = dir.open_at_bytes(pending_name, flags, 384u32) catch {
-        std.os.Errno { code } => {
-            if code == std.os.EEXIST {
-                return .Review { reason: "pending file already exists" }
+            let fetched = system_observe_entry(sdir, archive_sha.clone(), false,
+                system_download_max_bytes())?
+            let got = fetched.entry
+            if got.kind != .regular || got.uid != 0 || got.gid != 0 || got.nlink != 1 ||
+                got.mode != 384u64 {
+                fail DownloadReview { reason: "downloaded archive is not a root-owned regular file" }
             }
-            return .Incomplete { reason: "cannot create pending file" }
+            if got.len > system_download_max_bytes() {
+                fail DownloadReview {
+                    reason: "downloaded archive exceeds ${system_download_max_bytes()} bytes" }
+            }
+            if got.digest != archive_sha { fail DownloadReview { reason: "archive sha256 mismatch" } }
         }
-    }
-    std.sys.set_file_mode(fd, 384u32) catch {
-        std.sys.IoError { kind, .. } => {
-            std.sys.close_quiet(move fd)
-            return .Incomplete { reason: "cannot set pending mode: ${system_io_message(kind)}" }
+        SystemChangeHook.completed()
+        if member is .Some(name) {
+            let extract_path = system_download_stage_extract_path()
+            std.sys.Fs.remove_tree(extract_path.clone()) catch {
+                std.sys.IoError { kind, .. } => if kind != .NotFound {
+                    fail std.sys.IoError { kind: kind, path: extract_path.clone() }
+                }
+            }
+            std.sys.Fs.create_dir_mode(extract_path.clone(), 448)?
+            let edir = std.os.DirFd.open_dir_nofollow(extract_path.clone())?
+            defer std.os.DirFd.close_quiet(move edir)
+            std.os.fchmod(edir.borrow_dir().raw_fd(), 448u32)?
+            let archive_kind = system_download_archive(url.clone(), .Some(name.clone())) ?? .plain
+            match system_download_extract(archive_path, extract_path.clone(), name.clone(),
+                archive_kind) {
+                .Some(reason) => fail DownloadReview { reason: reason },
+                .None => {}
+            }
+            let member_path = "$extract_path/$name"
+            let observed = system_observe_path(member_path.clone(), system_download_max_bytes()) catch {
+                std.sys.IoError { kind, .. } => fail DownloadReview {
+                    reason: "member cannot be read: ${system_io_message(kind)}" },
+                std.os.Errno { .. } => fail DownloadReview { reason: "member metadata is unreadable" },
+                Rejected { .. } => fail DownloadReview { reason: "member changed while reading" }
+            }
+            for parent in observed.parents {
+                if !parent.safe {
+                    fail DownloadReview { reason: "member path is not a safe directory" }
+                }
+            }
+            let member_entry = observed.entry
+            if member_entry.kind != .regular {
+                fail DownloadReview { reason: "member is not a regular file" }
+            }
+            if member_entry.uid != 0 || member_entry.gid != 0 || member_entry.nlink != 1 ||
+                member_entry.len > system_download_max_bytes() {
+                fail DownloadReview {
+                    reason: "member is not a trusted root-owned regular file"
+                }
+            }
+            if member_entry.digest != file_sha {
+                fail DownloadReview { reason: "member sha256 mismatch" }
+            }
+            SystemChangeHook.completed()
+            .Ok { path: member_path }
+        } else {
+            .Ok { path: archive_path.clone() }
         }
+    } catch {
+        DownloadReview { reason } | Rejected { reason } => .Refused { reason: reason.clone() },
+        std.sys.IoError { kind, .. } =>
+            .Refused { reason: "cannot read download archive: ${system_io_message(kind)}" },
+        std.os.Errno { .. } => .Refused { reason: "cannot read download archive metadata" }
     }
-    let meta = fd.fstat() catch {
-        std.os.Errno { .. } => {
-            std.sys.close_quiet(move fd)
-            return .Incomplete { reason: "cannot inspect pending file" }
-        }
-    }
-    let m = std.sys.stat_meta(meta)
-    if m.kind != .File || m.nlink != 1 || m.len != 0 || (m.mode & 4095u16) != 384u16 ||
-        std.sys.stat_uid(meta) != 0 || std.sys.stat_gid(meta) != 0 {
-        std.sys.close_quiet(move fd)
-        return .Incomplete { reason: "unexpected pending metadata" }
-    }
-    .Ok { fd: move fd }
+    result
 }
 
-fn system_download_unlink_inode(dir: std.os.DirFd, name: str, dev: u64, inode: u64,
+fn system_download_discard_inode(dir: std.os.DirFd, name: str, dev: u64, inode: u64,
     inode_hi: u64) -> bool needs { std.os.Libc } {
-    let raw = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch { std.os.Errno { .. } => return false }
+    let raw = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { .. } => return false }
     let meta = std.sys.stat_meta(raw)
     if meta.dev == dev && meta.inode == inode && meta.inode_hi == inode_hi {
         dir.unlink_at_bytes(name, 0) catch { std.os.Errno { .. } => return false }
@@ -1039,591 +582,222 @@ fn system_download_unlink_inode(dir: std.os.DirFd, name: str, dev: u64, inode: u
     false
 }
 
-fn system_download_remove_pending(dir: std.os.DirFd, pending_name: str, expected: SystemEntry)
-    -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    let now = system_download_observe_entry(dir, pending_name.clone()) catch {
-        std.sys.IoError { .. } | std.os.Errno { .. } | Rejected { .. } => return .Some("cannot inspect pending file")
-    }
-    if now.entry != expected { return .Some("pending file changed before removal") }
-    dir.unlink_at_bytes(pending_name, 0) catch {
-        std.os.Errno { .. } => return .Some("cannot remove pending file")
-    }
-    .None
+fn system_download_discard_staged(dir: std.os.DirFd, pending_name: str, staged: SystemEntry)
+    -> bool needs { std.sys.Fs, std.os.Libc } {
+    try { system_unlink_verified(dir, pending_name, staged, system_download_max_bytes())?; true }
+    catch { std.sys.IoError { .. } | std.os.Errno { .. } | Rejected { .. } => false }
 }
 
-fn system_download_remove_staging(parent_path: str, staging_name: str, staging_path: str,
-    marker: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    let parent = std.os.DirFd.open_dir_nofollow(parent_path.clone()) catch {
-        std.os.Errno { .. } => return .Some("cannot open download folder parent")
-    }
-    defer std.os.DirFd.close_quiet(move parent)
-    let raw = parent.fstatat(staging_name.clone(), std.os.AT_SYMLINK_NOFOLLOW) catch {
-        std.os.Errno { code } => {
-            if code == std.os.ENOENT { return .None }
-            return .Some("cannot inspect leftover download folder")
-        }
-    }
-    let meta = std.sys.stat_meta(raw)
-    let entry = system_entry_from_stat(raw)
-    if entry.kind != .directory || entry.uid != 0 || entry.gid != 0 || entry.mode != 448u64 {
-        return .Some("leftover download folder is not a root-owned mode 0700 folder")
-    }
-    let sdir = parent.open_dir_at_nofollow(staging_name) catch {
-        std.os.Errno { .. } => return .Some("cannot open leftover download folder")
-    }
-    defer std.os.DirFd.close_quiet(move sdir)
-    let now = sdir.borrow().fstat() catch {
-        std.os.Errno { .. } => return .Some("cannot inspect leftover download folder")
-    }
-    if std.sys.stat_meta(now) != meta {
-        return .Some("leftover download folder changed")
-    }
-    match system_download_staging_bad(sdir, marker) {
-        .Some(reason) => return .Some("leftover download folder $reason"),
-        .None => {}
-    }
-    std.sys.Fs.remove_tree(staging_path.clone()) catch {
-        std.sys.IoError { kind, .. } => return .Some(
-            "cannot remove leftover download folder: ${system_io_message(kind)}")
-    }
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_path.clone())) catch {
-        std.sys.IoError { .. } => return .Some("cannot sync download folder parent")
-    }
-    .None
-}
-
-enum DownloadStaged {
-    Ok { entry: SystemEntry },
-    Review { reason: str },
-    Incomplete { reason: str }
-}
-
-fn system_download_stage_copy(dir: std.os.DirFd, pending_name: str, source_path: str,
-    expected: SystemEntry, expected_digest: str, mode: str) -> DownloadStaged
-    needs { std.sys.Fs, std.os.Libc } {
+priv fn system_download_stage_write(dir: std.os.DirFd, pending_name: str,
+    source_path: str, expected_digest: str, mode: str) -> SystemEntry
+    needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, DownloadStageFailure } {
     let raw = std.os.lstat_bytes(source_path.clone()) catch {
-        std.os.Errno { .. } => return .Review { reason: "source is missing" }
+        std.os.Errno { .. } => fail DownloadStageFailure { reason: "source is missing" }
     }
     let meta = std.sys.stat_meta(raw)
     let entry = system_entry_from_stat(raw)
-    if entry.kind != .regular || !system_download_same_meta(entry, expected) {
-        return .Review { reason: "source changed before copy" }
+    if entry.kind != .regular || entry.uid != 0 || entry.gid != 0 || entry.nlink != 1 ||
+        (entry.mode & 18u64) != 0 {
+        fail DownloadStageFailure { reason: "source is not a trusted root-owned regular file" }
     }
     if entry.len > system_download_max_bytes() {
-        return .Review { reason: "source exceeds ${system_download_max_bytes()} bytes" }
+        fail DownloadStageFailure { reason: "source exceeds ${system_download_max_bytes()} bytes" }
     }
     let src = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(source_path.clone()),
         .ReadNonBlockNoFollow, 0) catch {
-        std.sys.IoError { kind, .. } => return .Review {
-            reason: "source cannot be read: ${system_io_message(kind)}"
-        }
-    }
+        std.sys.IoError { kind, .. } => fail DownloadStageFailure {
+            reason: "source cannot be read: ${system_io_message(kind)}" } }
     defer std.sys.close_quiet(move src)
-    let before = src.fstat() catch { std.os.Errno { .. } => return .Review { reason: "source changed before copy" } }
+    let before = src.fstat() catch {
+        std.os.Errno { .. } => fail DownloadStageFailure { reason: "source changed before copy" } }
     if std.sys.stat_meta(before) != meta {
-        return .Review { reason: "source changed before copy" }
+        fail DownloadStageFailure { reason: "source changed before copy" }
     }
-    let pending = match system_download_pending_open(dir, pending_name.clone()) {
-        .Ok { fd } => fd,
-        .Review { reason } => return .Review { reason: reason },
-        .Incomplete { reason } => return .Incomplete { reason: reason }
+    let pending = match system_pending_open(dir, pending_name.clone()) {
+        .Ready { fd, dev, inode, inode_hi } => (move fd, dev, inode, inode_hi),
+        .Exists => fail DownloadStageFailure { reason: "pending file already exists" },
+        .Failed { reason } => fail DownloadStageFailure { reason: reason.clone() }
     }
-    defer std.sys.close_quiet(move pending)
-    let staged_meta = pending.fstat() catch {
-        std.os.Errno { .. } => return .Incomplete { reason: "cannot inspect pending file" }
+    let pending_fd = pending.0
+    errdefer { let _ = system_download_discard_inode(dir, pending_name.clone(),
+        pending.1, pending.2, pending.3) }
+    defer std.sys.close_quiet(move pending_fd)
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let at = 0u64
+    while at < entry.len {
+        let remaining = entry.len - at
+        let size = if remaining < 65536 { remaining } else { 65536 }
+        std.bytes.Bytes.clear(mut chunk)
+        let n = std.sys.Fs.read_at(src, at, size, mut chunk) catch {
+            std.sys.IoError { kind, .. } => fail DownloadStageFailure {
+                reason: "source read failed: ${system_io_message(kind)}" } }
+        if n == 0 || n != chunk.len() || n > size {
+            fail DownloadStageFailure { reason: "source ended early" }
+        }
+        hash.update(chunk.view_of())
+        std.sys.Fs.write_all(pending_fd, chunk.view_of()) catch {
+            std.sys.IoError { kind, .. } => fail DownloadStageFailure {
+                reason: "write failed: ${system_io_message(kind)}" } }
+        at += n
     }
-    let sm = std.sys.stat_meta(staged_meta)
-    let copied = system_download_copy_fd(src, entry.len, pending, expected_digest)
-    if copied is .Refused { reason } {
-        let _ = system_download_unlink_inode(dir, pending_name, sm.dev, sm.inode, sm.inode_hi)
-        return .Review { reason: reason }
+    if std.enc.hex_str(hash.finish()) != expected_digest {
+        fail DownloadStageFailure { reason: "sha256 mismatch" }
     }
     let after = src.fstat() catch {
-        std.os.Errno { .. } => {
-            let _ = system_download_unlink_inode(dir, pending_name, sm.dev, sm.inode, sm.inode_hi)
-            return .Review { reason: "source changed while copying" }
-        }
-    }
+        std.os.Errno { .. } => fail DownloadStageFailure { reason: "source changed while copying" } }
     let now = std.os.lstat_bytes(source_path.clone()) catch {
-        std.os.Errno { .. } => {
-            let _ = system_download_unlink_inode(dir, pending_name, sm.dev, sm.inode, sm.inode_hi)
-            return .Review { reason: "source changed while copying" }
-        }
-    }
+        std.os.Errno { .. } => fail DownloadStageFailure { reason: "source changed while copying" } }
     if std.sys.stat_meta(after) != meta || std.sys.stat_meta(now) != meta {
-        let _ = system_download_unlink_inode(dir, pending_name, sm.dev, sm.inode, sm.inode_hi)
-        return .Review { reason: "source changed while copying" }
-    }
-    std.sys.Fs.sync(pending, .Stable) catch {
-        std.sys.IoError { kind, .. } => {
-            let _ = system_download_unlink_inode(dir, pending_name, sm.dev, sm.inode, sm.inode_hi)
-            return .Incomplete { reason: "cannot sync pending file: ${system_io_message(kind)}" }
-        }
+        fail DownloadStageFailure { reason: "source changed while copying" }
     }
     let bits = system_mode_bits(mode) ?? 0u64
-    std.sys.set_file_mode(pending, bits.to_u32()) catch {
-        std.sys.IoError { kind, .. } => {
-            let _ = system_download_unlink_inode(dir, pending_name, sm.dev, sm.inode, sm.inode_hi)
-            return .Incomplete { reason: "cannot set pending mode: ${system_io_message(kind)}" }
-        }
+    match system_pending_finish(dir, pending_name.clone(), pending_fd, entry.len,
+        expected_digest.clone(), bits, system_download_max_bytes()) {
+        .Ok { entry: staged } => move staged,
+        .Review { reason } => fail DownloadStageFailure { reason: reason.clone() },
+        .Incomplete { reason } => fail DownloadStageFailure {
+            reason: reason.clone(), incomplete: true }
     }
-    std.sys.Fs.sync(pending, .Stable) catch {
-        std.sys.IoError { kind, .. } => {
-            let _ = system_download_unlink_inode(dir, pending_name, sm.dev, sm.inode, sm.inode_hi)
-            return .Incomplete { reason: "cannot sync pending file: ${system_io_message(kind)}" }
-        }
-    }
-    let final_meta = pending.fstat() catch {
-        std.os.Errno { .. } => {
-            let _ = system_download_unlink_inode(dir, pending_name, sm.dev, sm.inode, sm.inode_hi)
-            return .Incomplete { reason: "cannot inspect pending file" }
-        }
-    }
-    let fm = std.sys.stat_meta(final_meta)
-    if fm.kind != .File || fm.nlink != 1 || fm.len != entry.len ||
-        (fm.mode & 4095u16).to_u64() != bits || std.sys.stat_uid(final_meta) != 0 ||
-        std.sys.stat_gid(final_meta) != 0 {
-        let _ = system_download_unlink_inode(dir, pending_name, sm.dev, sm.inode, sm.inode_hi)
-        return .Incomplete { reason: "unexpected pending metadata" }
-    }
-    let staged = SystemEntry {
-        kind: .regular, mode: bits, uid: 0, gid: 0, nlink: 1,
-        dev: fm.dev, inode: fm.inode, inode_hi: fm.inode_hi,
-        len: entry.len, digest: expected_digest.clone()
-    }
-    let now_pending = system_download_observe_entry(dir, pending_name.clone()) catch {
-        std.sys.IoError { .. } | std.os.Errno { .. } | Rejected { .. } => return .Incomplete { reason: "cannot verify pending file" }
-    }
-    if !system_download_same_meta(now_pending.entry, staged) ||
-        now_pending.entry.digest != expected_digest {
-        let _ = system_download_unlink_inode(dir, pending_name, staged.dev, staged.inode, staged.inode_hi)
-        return .Incomplete { reason: "pending file changed before publication" }
-    }
-    .Ok { entry: staged }
 }
 
-fn system_download_remove_extract(staging_path: str) -> Option<str>
-    needs { std.sys.Fs, std.os.Libc } {
-    let extract = "$staging_path/extract"
-    let raw = std.os.lstat_bytes(extract.clone()) catch {
-        std.os.Errno { code } => {
-            if code == std.os.ENOENT { return .None }
-            return .Some("cannot inspect extract folder")
-        }
+fn system_download_correct(target: str, target_name: str, dir: std.os.DirFd, mode: str,
+    file_sha: str, fresh: SystemObservation) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.os.Libc, SystemDownloadFd, SystemChangeHook } {
+    let fd = dir.open_at_bytes(target_name.clone(),
+        std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow(), 0) catch {
+        std.os.Errno { .. } => return .Stale { reason: "$target: cannot open target for correction" }
     }
+    defer std.sys.close_quiet(move fd)
+    let raw = fd.fstat() catch {
+        std.os.Errno { .. } =>
+            return .Stale { reason: "$target: cannot inspect target for correction" } }
     let entry = system_entry_from_stat(raw)
-    if entry.kind != .directory || entry.uid != 0 || entry.gid != 0 || entry.mode != 448u64 {
-        return .Some("extract folder has unexpected metadata")
-    }
-    let dir = std.os.DirFd.open_dir_nofollow(extract.clone()) catch {
-        std.os.Errno { .. } => return .Some("cannot open extract folder")
-    }
-    let ok = system_download_tree_ok(dir, 0)
-    std.os.DirFd.close_quiet(move dir)
-    if !ok { return .Some("extract folder has unexpected contents") }
-    std.sys.Fs.remove_tree(extract) catch {
-        std.sys.IoError { kind, .. } => return .Some(
-            "cannot remove extract folder: ${system_io_message(kind)}")
-    }
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(staging_path.clone())) catch {
-        std.sys.IoError { .. } => return .Some("cannot sync download folder")
-    }
-    .None
-}
-
-fn system_download_verify_ok(step: SystemStep, change: SystemChange,
-    observed: SystemObservation, after: SystemChange) -> bool {
-    if change.kind != "download" { return false }
-    if after.action != .none || after.reason.len() > 0 { return false }
-    if observed.entry.kind != .regular || observed.entry.digest != change.sha256 ||
-        observed.entry.nlink != 1 || observed.entry.uid != 0 || observed.entry.gid != 0 {
-        return false
-    }
-    if observed.pending.kind != .missing { return false }
-    let mode = match step {
-        .download { mode, .. } => mode.clone(),
-        _ => return false
+    let expected = SystemEntry { digest: "", ..fresh.entry.clone() }
+    if entry != expected || system_hash_fd(fd, entry.len) != .Some(file_sha.clone()) {
+        return .Stale { reason: "$target: target changed before correction" }
     }
     let bits = system_mode_bits(mode) ?? 0u64
-    if (observed.entry.mode & 4095u64) != bits { return false }
-    match observed.download {
-        .Some(download) => download.staging.state == "ours",
-        .None => false
+    SystemDownloadFd.fchown(fd.borrow().raw_fd(), 0u32, 0u32) catch {
+        std.os.Errno { .. } => return .Review { reason: "$target: cannot change owner" }
     }
-}
-
-fn system_download_run_cleanup(run: DownloadRun) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    for kept in run.kept {
-        let path = kept.path.clone()
-        let parent = system_dirname(path.clone()).clone()
-        let name = system_basename(path.clone()).clone()
-        match system_download_remove_staging(parent, name, path, kept.marker.clone()) {
-            .Some(reason) => return .Some(reason),
-            .None => {}
-        }
+    std.os.fchmod(fd.borrow().raw_fd(), bits.to_u32()) catch {
+        std.os.Errno { .. } => return .Incomplete { reason: "$target: cannot change mode" }
     }
-    .None
-}
-
-fn system_download_run_cleanup_quiet(run: DownloadRun) needs { std.sys.Fs, std.os.Libc } {
-    let _ = system_download_run_cleanup(run)
-}
-
-fn system_download_finish(reply: SystemReply, run: DownloadRun)
-    -> SystemReply needs { std.sys.Fs, std.os.Libc } {
-    let cleanup = system_download_run_cleanup(run)
-    match cleanup {
-        .Some(reason) => {
-            if reply.result == .applied {
-                return SystemReply {
-                    version: reply.version, result: .incomplete, changes: reply.changes.clone(),
-                    reason: "$reason", undo_after: reply.undo_after
-                }
-            }
-            reply.clone()
-        },
-        .None => reply.clone()
+    std.sys.Fs.sync(fd, .Stable) catch {
+        std.sys.IoError { kind, .. } => return .Incomplete {
+            reason: "$target: cannot sync corrected file: ${system_io_message(kind)}" }
     }
-}
-
-fn system_download_apply(path: str, url: Option<str>, sha256: str, member: Option<str>,
-    file_sha256: Option<str>, from: Option<str>, mode: str, change: SystemChange,
-    fresh: SystemObservation, mut downloads: DownloadRun) -> SystemPublishOutcome
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, SystemChangeHook } {
-    let target = path.clone()
-    let parent = system_dirname(target).clone()
-    let target_name = system_basename(target).clone()
-    let pending_name = system_pending_name(target).clone()
-    let pending_path = system_pending_path(target).clone()
-    let staging_name = system_download_staging_name(target).clone()
-    let staging_path = system_download_staging_path(target).clone()
-    let file_sha = system_download_sha(sha256.clone(), member.clone(), file_sha256.clone())
-    let marker_text = system_download_marker(target.clone(), url.clone(), sha256.clone(),
-        member.clone(), file_sha256.clone(), from.clone(), mode.clone())
-    let dir = std.os.DirFd.open_dir_nofollow(parent.clone()) catch {
-        std.os.Errno { .. } => return .Incomplete { reason: "$target: cannot open parent" }
+    let back = system_observe_entry(dir, target_name.clone(), false,
+        system_download_max_bytes()) catch {
+        std.sys.IoError { .. } | std.os.Errno { .. } | Rejected { .. } =>
+            return .Incomplete { reason: "$target: cannot read back corrected file" }
     }
-    defer std.os.DirFd.close_quiet(move dir)
-    let last = fresh.parents[fresh.parents.len() - 1u64]
-    let dir_meta = dir.borrow().fstat() catch {
-        std.os.Errno { .. } => return .Incomplete { reason: "$target: cannot inspect parent" }
-    }
-    let dm = std.sys.stat_meta(dir_meta)
-    if dm.dev != last.dev || dm.inode != last.inode || dm.inode_hi != last.inode_hi {
-        return .Stale { reason: "$target: parent changed before publication" }
-    }
-    let .Some(download) = fresh.download else {
-        return .Incomplete { reason: "$target: download state was not observed" }
-    }
-    if fresh.pending.kind != .missing {
-        match system_download_remove_pending(dir, pending_name.clone(), fresh.pending.clone()) {
-            .Some(reason) => return .Stale { reason: "$target: $reason" },
-            .None => {}
-        }
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone())) catch {
-            std.sys.IoError { .. } => return .Incomplete { reason: "$target: cannot sync parent" }
-        }
-    }
-    if download.staging.state == "ours" {
-        match system_download_remove_staging(parent.clone(), staging_name.clone(),
-            staging_path.clone(), marker_text.clone()) {
-            .Some(reason) => return .Incomplete { reason: "$target: $reason" },
-            .None => {}
-        }
-    }
-    if change.action == .none {
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone())) catch {
-            std.sys.IoError { .. } => return .Incomplete { reason: "$target: cannot sync parent" }
-        }
-        return .Applied
-    }
-    let needed = if change.action == .correct {
-        fresh.entry.len
-    } else if url is .Some(_) {
-        system_download_max_bytes()
-    } else if from is .Some(_) {
-        download.source.entry.len
-    } else {
-        system_download_max_bytes()
-    }
-    let free = system_download_free_bytes(parent.clone())
-    let .Some(available) = free else {
-        return .Review { reason: "$target: cannot check free space in $parent" }
-    }
-    if available < needed {
-        return .Review {
-            reason: "$target: not enough free space in $parent: $available bytes available, need $needed"
-        }
-    }
-    match system_download_stage_create(dir, staging_name.clone(), parent.clone(), marker_text.clone()) {
-        .Some(reason) => return .Review { reason: "$target: $reason" },
-        .None => {}
-    }
-    downloads.kept.push(DownloadKept { path: staging_path.clone(), marker: marker_text.clone() })
-    SystemChangeHook.completed()
-    let staged = match change.action {
-        .correct => {
-            let result = system_download_stage_copy(dir, pending_name.clone(), target.clone(),
-                fresh.entry.clone(), file_sha.clone(), mode.clone())
-            match result {
-                .Ok { entry } => entry,
-                .Review { reason } => return .Review { reason: "$target: $reason" },
-                .Incomplete { reason } => return .Incomplete { reason: "$target: $reason" }
-            }
-        },
-        _ => {
-            if url is .Some(link) {
-                let archive_path = "$staging_path/archive"
-                let cached = downloads.cached
-                let cached_path = ""
-                let use_cached = false
-                for item in cached {
-                    if item.url == link && item.sha256 == sha256 {
-                        cached_path = item.path.clone()
-                        use_cached = true
-                    }
-                }
-                let archive_used = if use_cached {
-                    cached_path.clone()
-                } else {
-                    let reason = system_download_fetch(link.clone(), archive_path.clone())
-                    if reason is .Some(detail) {
-                        return .Review { reason: "$target: $detail" }
-                    }
-                    archive_path.clone()
-                }
-                let raw = std.os.lstat_bytes(archive_used.clone()) catch {
-                    std.os.Errno { .. } => return .Review { reason: "$target: downloaded archive is missing" }
-                }
-                let meta = std.sys.stat_meta(raw)
-                let archive_entry = system_entry_from_stat(raw)
-                if archive_entry.kind != .regular || archive_entry.uid != 0 ||
-                    archive_entry.gid != 0 || archive_entry.nlink != 1 {
-                    return .Review { reason: "$target: downloaded archive is not a regular file" }
-                }
-                if archive_entry.len > system_download_max_bytes() {
-                    return .Review {
-                        reason: "$target: downloaded archive exceeds ${system_download_max_bytes()} bytes"
-                    }
-                }
-                let afd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(archive_used.clone()),
-                    .ReadNonBlockNoFollow, 0) catch {
-                    std.sys.IoError { kind, .. } => return .Review {
-                        reason: "$target: cannot read downloaded archive: ${system_io_message(kind)}"
-                    }
-                }
-                let before = afd.fstat() catch {
-                    std.os.Errno { .. } => {
-                        std.sys.close_quiet(move afd)
-                        return .Review { reason: "$target: cannot inspect downloaded archive" }
-                    }
-                }
-                if std.sys.stat_meta(before) != meta {
-                    std.sys.close_quiet(move afd)
-                    return .Review { reason: "$target: downloaded archive changed" }
-                }
-                let maybe = system_download_hash_fd(afd, archive_entry.len)
-                let after = afd.fstat() catch {
-                    std.os.Errno { .. } => {
-                        std.sys.close_quiet(move afd)
-                        return .Review { reason: "$target: cannot inspect downloaded archive" }
-                    }
-                }
-                std.sys.close_quiet(move afd)
-                let after_ok = std.sys.stat_meta(after) == meta
-                if maybe is .None || !after_ok {
-                    return .Review { reason: "$target: cannot verify downloaded archive" }
-                }
-                let archive_digest = maybe ?? ""
-                if archive_digest != sha256 {
-                    return .Review { reason: "$target: archive sha256 mismatch" }
-                }
-                let checked_archive = archive_entry.clone()
-                checked_archive.digest = archive_digest
-                if !use_cached {
-                    downloads.cached.push(DownloadCached {
-                        url: link.clone(), sha256: sha256.clone(), path: archive_used.clone()
-                    })
-                }
-                SystemChangeHook.completed()
-                if member is .Some(name) {
-                    let archive_kind = system_download_archive(link.clone(), .Some(name.clone())) ?? .plain
-                    let extract_path = "$staging_path/extract"
-                    std.sys.Fs.create_dir_mode(extract_path.clone(), 448u32) catch {
-                        std.sys.IoError { kind, .. } => return .Review {
-                            reason: "$target: cannot create extract folder: ${system_io_message(kind)}"
-                        }
-                    }
-                    let reason = system_download_extract(archive_used.clone(), extract_path.clone(),
-                        name.clone(), archive_kind)
-                    if reason is .Some(detail) {
-                        return .Review { reason: "$target: $detail" }
-                    }
-                    let member_path = "$extract_path/$name"
-                    match system_download_member_check(extract_path.clone(), name.clone(),
-                        file_sha.clone()) {
-                        .Refused { reason } => return .Review {
-                            reason: "$target: $reason"
-                        },
-                        .Ok { entry: member_entry } => {
-                            SystemChangeHook.completed()
-                            let result = system_download_stage_copy(dir, pending_name.clone(),
-                                member_path, member_entry, file_sha.clone(), mode.clone())
-                            match result {
-                                .Ok { entry } => entry,
-                                .Review { reason } => return .Review { reason: "$target: $reason" },
-                                .Incomplete { reason } => return .Incomplete { reason: "$target: $reason" }
-                            }
-                        }
-                    }
-                } else {
-                    let result = system_download_stage_copy(dir, pending_name.clone(),
-                        archive_used.clone(), checked_archive, file_sha.clone(), mode.clone())
-                    match result {
-                        .Ok { entry } => entry,
-                        .Review { reason } => return .Review { reason: "$target: $reason" },
-                        .Incomplete { reason } => return .Incomplete { reason: "$target: $reason" }
-                    }
-                }
-            } else if from is .Some(_) {
-                let result = system_download_stage_copy(dir, pending_name.clone(),
-                    download.source.path.clone(), download.source.entry.clone(),
-                    sha256.clone(), mode.clone())
-                match result {
-                    .Ok { entry } => entry,
-                    .Review { reason } => return .Review { reason: "$target: $reason" },
-                    .Incomplete { reason } => return .Incomplete { reason: "$target: $reason" }
-                }
-            } else {
-                return .Review { reason: "$target: download source is missing" }
-            }
-        }
-    }
-    SystemChangeHook.completed()
-    let late = system_download_observe_entry(dir, target_name.clone()) catch {
-        std.sys.IoError { .. } | std.os.Errno { .. } | Rejected { .. } => return .Incomplete { reason: "$target: cannot recheck target" }
-    }
-    if late.entry != fresh.entry {
-        match system_download_remove_pending(dir, pending_name.clone(), staged.clone()) {
-            .Some(_) => {}
-            .None => {}
-        }
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone())) catch {
-            std.sys.IoError { .. } => return .Incomplete { reason: "$target: cannot sync parent" }
-        }
-        return .Stale { reason: "$target: target changed before publication" }
-    }
-    if change.action == .create {
-        std.sys.Fs.link_os(std.path.OsPath.from_str(pending_path.clone()),
-            std.path.OsPath.from_str(target.clone())) catch {
-            std.sys.IoError { kind, .. } => {
-                if kind == .Exists {
-                    let _ = system_download_remove_pending(dir, pending_name.clone(), staged.clone())
-                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone())) catch {
-                        std.sys.IoError { .. } => return .Incomplete { reason: "$target: cannot sync parent" }
-                    }
-                    return .Review {
-                        reason: "$target: competing writer created the target; plan again"
-                    }
-                }
-                return .Incomplete { reason: "$target: cannot link target" }
-            }
-        }
-        let pending_raw = dir.fstatat(pending_name.clone(), std.os.AT_SYMLINK_NOFOLLOW) catch {
-            std.os.Errno { .. } => return .Incomplete { reason: "$target: cannot inspect pending link" }
-        }
-        let pm = std.sys.stat_meta(pending_raw)
-        if pm.kind != .File || pm.nlink != 2 || pm.dev != staged.dev ||
-            pm.inode != staged.inode || pm.inode_hi != staged.inode_hi ||
-            (pm.mode & 4095u16).to_u64() != staged.mode ||
-            std.sys.stat_uid(pending_raw) != 0 || std.sys.stat_gid(pending_raw) != 0 {
-            return .Incomplete { reason: "$target: unexpected pending link metadata" }
-        }
-        dir.unlink_at_bytes(pending_name.clone(), 0) catch {
-            std.os.Errno { .. } => return .Incomplete { reason: "$target: cannot remove pending link" }
-        }
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone())) catch {
-            std.sys.IoError { .. } => return .Incomplete { reason: "$target: cannot sync parent" }
-        }
-    } else {
-        std.sys.Fs.rename_os(std.path.OsPath.from_str(pending_path.clone()),
-            std.path.OsPath.from_str(target.clone())) catch {
-            std.sys.IoError { kind, .. } => return .Incomplete {
-                reason: "$target: rename failed: ${system_io_message(kind)}"
-            }
-        }
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone())) catch {
-            std.sys.IoError { .. } => return .Incomplete { reason: "$target: cannot sync parent" }
-        }
-    }
-    let back = system_download_observe_entry(dir, target_name.clone()) catch {
-        std.sys.IoError { .. } | std.os.Errno { .. } | Rejected { .. } => return .Incomplete { reason: "$target: cannot read back target" }
-    }
-    if !system_download_same_meta(back.entry, staged) || back.entry.nlink != 1 ||
-        back.entry.digest != file_sha {
-        return .Incomplete { reason: "$target: published file did not verify" }
-    }
-    SystemChangeHook.completed()
-    if url is .Some(_) && change.action != .correct {
-        let cached_now = downloads.cached
-        let archive_path = "$staging_path/archive"
-        let kept_archive = cached_now.contains(DownloadCached {
-            url: system_download_opt(url.clone()), sha256: sha256.clone(), path: archive_path.clone()
-        })
-        if kept_archive {
-            match system_download_remove_extract(staging_path.clone()) {
-                .Some(reason) => return .Incomplete { reason: "$target: $reason" },
-                .None => {}
-            }
-            SystemChangeHook.completed()
-            return .Applied
-        }
-    }
-    match system_download_remove_staging(parent.clone(), staging_name.clone(),
-        staging_path.clone(), marker_text.clone()) {
-        .Some(reason) => return .Incomplete { reason: "$target: $reason" },
-        .None => {}
+    let back_entry = back.entry
+    if back_entry.kind != .regular || back_entry.uid != 0 || back_entry.gid != 0 ||
+        (back_entry.mode & 4095u64) != bits || back_entry.nlink != 1 ||
+        back_entry.len != fresh.entry.len || back_entry.digest != file_sha {
+        return .Incomplete { reason: "$target: corrected file did not verify" }
     }
     SystemChangeHook.completed()
     .Applied
 }
 
-
-priv fn system_test_download(path: str, url: Option<str>, sha256: str,
-    member: Option<str>, file_sha256: Option<str>, from: Option<str>, mode: str,
-    replaces: Vec<str> = []) -> SystemStep {
-    .download { path: path.clone(), url: url.clone(), sha256: sha256.clone(),
-        member: member.clone(), file_sha256: file_sha256.clone(), from: from.clone(),
-        mode: mode.clone(), replaces: replaces.clone() }
-}
-
-priv fn system_test_download_obs(entry: SystemEntry, pending: SystemEntry,
-    source: DownloadSourceObservation, staging: DownloadStagingObservation,
-    tools: str = "") -> SystemObservation {
-    SystemObservation {
-        target: "/usr/local/bin/example",
-        parents: [ParentObservation {
-            path: "/usr/local/bin", kind: .directory, mode: 493, uid: 0, gid: 0,
-            dev: 1, inode: 2, inode_hi: 0, safe: true, reason: ""
-        }],
-        entry: entry.clone(), pending: pending.clone(),
-        download: .Some(DownloadObservation {
-            source: source.clone(), tools: tools.clone(), staging: staging.clone()
-        })
+fn system_download_apply(path: str, url: Option<str>, sha256: str, member: Option<str>,
+    file_sha256: Option<str>, from: Option<str>, mode: str, change: SystemChange,
+    fresh: SystemObservation, base: str) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, SystemChangeHook, SystemDownloadFd } {
+    let target = path.clone()
+    let parent = system_dirname(target.clone()).clone()
+    let target_name = system_basename(target.clone()).clone()
+    let pending_name = system_pending_name(target.clone()).clone()
+    let pending_path = system_pending_path(target.clone()).clone()
+    let file_sha = system_download_sha(sha256.clone(), member.clone(), file_sha256.clone())
+    let dir = std.os.DirFd.open_dir_nofollow(parent.clone()) catch {
+        std.os.Errno { .. } => return .Review { reason: "$target: cannot open parent" }
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let last = fresh.parents[fresh.parents.len() - 1u64]
+    let dm = std.sys.stat_meta(dir.borrow().fstat() catch {
+        std.os.Errno { .. } => return .Review { reason: "$target: cannot inspect parent" }
+    })
+    if dm.dev != last.dev || dm.inode != last.inode || dm.inode_hi != last.inode_hi {
+        return .Stale { reason: "$target: parent changed before publication" }
+    }
+    if fresh.pending.kind != .missing {
+        let detail = try {
+            system_unlink_verified(dir, pending_name.clone(), fresh.pending.clone(),
+                system_download_max_bytes())?
+            ""
+        } catch {
+            std.sys.IoError { kind, .. } => "cannot remove pending file: ${system_io_message(kind)}",
+            std.os.Errno { .. } => "cannot remove pending file",
+            Rejected { reason } => reason.clone()
+        }
+        if detail.len() > 0 { return .Stale { reason: "$target: $detail" } }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone())) catch {
+            std.sys.IoError { kind, .. } => return .Incomplete {
+                reason: "$target: cannot sync parent: ${system_io_message(kind)}" }
+        }
+    }
+    if change.action == .none { return .Applied }
+    if change.action == .correct {
+        return system_download_correct(target, target_name, dir, mode, file_sha, fresh)
+    }
+    let source_path = if url is .Some(link) {
+        match system_download_url_source(link.clone(), sha256.clone(), member.clone(),
+            file_sha.clone()) {
+            .Refused { reason } => return .Review { reason: "$target: $reason" },
+            .Ok { path } => path
+        }
+    } else if from is .Some(name) {
+        system_join(base.clone(), name.clone())
+    } else {
+        return .Review { reason: "$target: download source is missing" }
+    }
+    let staged = system_download_stage_write(dir, pending_name.clone(), source_path,
+        file_sha.clone(), mode) catch {
+        DownloadStageFailure { reason, incomplete } => return if incomplete {
+            .Incomplete { reason: "$target: $reason" } } else { .Review { reason: "$target: $reason" } },
+        std.sys.IoError { kind, .. } => return .Review {
+            reason: "$target: cannot stage pending file: ${system_io_message(kind)}" },
+        std.os.Errno { .. } => return .Review { reason: "$target: cannot stage pending metadata" }
+    }
+    SystemChangeHook.completed()
+    let late = system_observe_entry(dir, target_name.clone(), false,
+        system_download_max_bytes()) catch {
+        std.sys.IoError { .. } | std.os.Errno { .. } | Rejected { .. } => {
+            let _ = system_download_discard_staged(dir, pending_name.clone(), staged.clone())
+            return .Incomplete { reason: "$target: cannot recheck target" } }
+    }
+    if late.entry != fresh.entry {
+        let _ = system_download_discard_staged(dir, pending_name.clone(), staged.clone())
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone())) catch {
+            std.sys.IoError { .. } => return .Incomplete { reason: "$target: cannot sync parent" }
+        }
+        return .Stale { reason: "$target: target changed before publication" }
+    }
+    let published = system_publish_pending(dir, target_name, pending_name.clone(), pending_path,
+        target.clone(), parent.clone(), staged.clone(), change.action == .create) catch {
+        std.sys.IoError { kind, .. } => return .Incomplete {
+            reason: "$target: publication failed: ${system_io_message(kind)}" },
+        std.os.Errno { .. } => return .Incomplete { reason: "$target: publication failed" },
+        Rejected { reason } => return .Incomplete { reason: "$target: $reason" }
+    }
+    match published {
+        .Published => {
+            SystemChangeHook.completed()
+            .Applied
+        },
+        .Exists => {
+            let _ = system_download_discard_staged(dir, pending_name, staged)
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) catch {
+                std.sys.IoError { .. } => return .Incomplete { reason: "$target: cannot sync parent" } }
+            .Review { reason: "$target: competing writer created the target; plan again" }
+        }
     }
 }
-
-priv fn system_test_download_entry(kind: EntryKind, mode: u64, len: u64, digest: str) -> SystemEntry {
-    SystemEntry { kind: kind, mode: mode, uid: 0, gid: 0, nlink: 1, dev: 7, inode: 9,
-        inode_hi: 0, len: len, digest: digest.clone() }
-}
-
-priv fn system_test_download_url_obs(entry: SystemEntry, pending: SystemEntry = SystemEntry {},
-    staging: DownloadStagingObservation = DownloadStagingObservation {}) -> SystemObservation {
-    system_test_download_obs(entry, pending,
-        DownloadSourceObservation { state: "url" }, staging)
-}
-
 test "download declarations validate url member from checksums and paths" {
     let a = digest("archive")
     let b = digest("file")
@@ -1656,7 +830,8 @@ test "download declarations validate url member from checksums and paths" {
         "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"/usr/local/bin/x\",\"from\":\"ours\",\"sha256\":\"$b\",\"mode\":\"0755\",\"replaces\":[\"bad\"]}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"relative/x\",\"from\":\"ours\",\"sha256\":\"$b\",\"mode\":\"0755\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"/usr/local/bin/x\",\"from\":\"ours\",\"sha256\":\"$b\",\"mode\":\"0755\",\"extra\":1}]}",
-        "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"/run/setright-program.log\",\"from\":\"ours\",\"sha256\":\"$b\",\"mode\":\"0755\"}]}"
+        "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"/run/setright-program.log\",\"from\":\"ours\",\"sha256\":\"$b\",\"mode\":\"0755\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"/usr/local/bin/x\",\"from\":\"ours\",\"sha256\":\"$b\",\"mode\":\"0755\"}],\"base\":\"/etc\"}"
     ]
     for raw in bad {
         let accepted = try { let _ = system_decode(raw)?; true } catch {
@@ -1684,18 +859,18 @@ test "download decisions cover every file and pending row" {
         missing.sha256 == file_sha && missing.old_mode == ""
 
     let same = system_step_decide(step, system_test_download_url_obs(
-        system_test_download_entry(.regular, 493, 7, file_sha.clone())))
+        system_test_download_entry(.regular, 493, file_sha.clone())))
     assert same.action == .none && same.old_mode == "0755" && same.new_mode == "0755"
     let wrong_mode = system_step_decide(step, system_test_download_url_obs(
-        system_test_download_entry(.regular, 420, 7, file_sha.clone())))
+        system_test_download_entry(.regular, 420, file_sha.clone())))
     assert wrong_mode.action == .correct && wrong_mode.old_mode == "0644"
     let listed = system_test_download("/usr/local/bin/example", .Some("https://example.com/a.tar.gz"),
         a.clone(), .Some("a/example"), .Some(file_sha.clone()), .None, "0755", [old_sha.clone()])
     let replace = system_step_decide(listed, system_test_download_url_obs(
-        system_test_download_entry(.regular, 493, 7, old_sha.clone())))
+        system_test_download_entry(.regular, 493, old_sha.clone())))
     assert replace.action == .replace && replace.old_owner == "root:root"
     let unexpected = system_step_decide(step, system_test_download_url_obs(
-        system_test_download_entry(.regular, 493, 7, old_sha.clone())))
+        system_test_download_entry(.regular, 493, old_sha.clone())))
     assert unexpected.action == .review && unexpected.reason.contains(old_sha)
     let link = system_step_decide(step, system_test_download_url_obs(
         SystemEntry { kind: .symlink, mode: 511, uid: 0, gid: 0, nlink: 1 }))
@@ -1715,68 +890,47 @@ test "download decisions cover every file and pending row" {
         .None, .None, .Some("ours"), "0755")
     let missing_source = system_step_decide(from_step, system_test_download_obs(
         SystemEntry {}, SystemEntry {},
-        DownloadSourceObservation { state: "missing", path: "/decl/ours", reason: "is missing" },
-        DownloadStagingObservation {}))
+        DownloadSourceObservation { state: "missing", reason: "is missing" }))
     assert missing_source.action == .review && missing_source.reason.contains("from file ours")
     let writable = system_step_decide(from_step, system_test_download_obs(
         SystemEntry {}, SystemEntry {},
-        DownloadSourceObservation { state: "untrusted", path: "/decl/ours",
-            reason: "is writable by group or others" },
-        DownloadStagingObservation {}))
+        DownloadSourceObservation { state: "untrusted", reason: "is writable by group or others" }))
     assert writable.action == .review && writable.reason.contains("writable by group or others")
     let mismatch = system_step_decide(from_step, system_test_download_obs(
         SystemEntry {}, SystemEntry {},
-        DownloadSourceObservation { state: "mismatch", path: "/decl/ours",
-            digest: old_sha.clone(), reason: "sha256 mismatch" },
-        DownloadStagingObservation {}))
+        DownloadSourceObservation { state: "mismatch", digest: old_sha.clone(),
+            reason: "sha256 mismatch" }))
     assert mismatch.action == .review && mismatch.reason.contains("sha256 mismatch")
-    let untrusted_tool = system_step_decide(step, system_test_download_obs(
-        SystemEntry {}, SystemEntry {}, DownloadSourceObservation { state: "url" },
-        DownloadStagingObservation {}, "required program /usr/bin/curl is missing"))
+    let untrusted_tool = system_step_decide(step, system_test_download_url_obs(
+        SystemEntry {}, SystemEntry {}, "required program /usr/bin/curl is missing"))
     assert untrusted_tool.action == .review && untrusted_tool.reason.contains("/usr/bin/curl")
-    let foreign = system_step_decide(step, system_test_download_url_obs(
-        SystemEntry {}, SystemEntry {},
-        DownloadStagingObservation { state: "foreign", path: "/usr/local/bin/.x.setright-download",
-            reason: "has no marker" }))
-    assert foreign.action == .review && foreign.reason.contains("leftover download folder")
 
     let pending_link_target = SystemEntry { kind: .regular, mode: 493, uid: 0, gid: 0,
         nlink: 2, dev: 7, inode: 9, inode_hi: 0, len: 7, digest: file_sha.clone() }
-    let pending_link = pending_link_target.clone()
     let window = system_step_decide(step, system_test_download_url_obs(
-        pending_link_target, pending_link))
+        pending_link_target.clone(), pending_link_target.clone()))
     assert window.action == .none && window.pending_removal == .Some(true) &&
         window.pending_path == "/usr/local/bin/.example.setright-pending"
 
-    let private_pending = SystemEntry { kind: .regular, mode: 384, uid: 0, gid: 0,
-        nlink: 1, dev: 7, inode: 11, inode_hi: 0, len: 3, digest: old_sha.clone() }
-    let ours = system_step_decide(step, system_test_download_url_obs(
-        SystemEntry {}, private_pending.clone(),
-        DownloadStagingObservation { state: "ours",
-            path: "/usr/local/bin/.example.setright-download", reason: "" }))
+    let private_pending = system_test_download_entry(.regular, 384, old_sha.clone(), 1, 3)
+    let ours = system_step_decide(step, system_test_download_url_obs(SystemEntry {}, private_pending.clone()))
     assert ours.action == .create && ours.pending_removal == .Some(true)
-    let unidentified = system_step_decide(step, system_test_download_url_obs(
-        SystemEntry {}, private_pending.clone(), DownloadStagingObservation {}))
-    assert unidentified.action == .review && unidentified.reason.contains("cannot be identified")
-    let exact_pending = SystemEntry { kind: .regular, mode: 493, uid: 0, gid: 0,
-        nlink: 1, dev: 7, inode: 12, inode_hi: 0, len: 7, digest: file_sha.clone() }
-    let exact = system_step_decide(step, system_test_download_url_obs(
-        SystemEntry {}, exact_pending.clone()))
+    let exact_pending = system_test_download_entry(.regular, 493, old_sha.clone(), 1, 3)
+    let exact = system_step_decide(step, system_test_download_url_obs(SystemEntry {}, exact_pending.clone()))
     assert exact.action == .create && exact.pending_removal == .Some(true)
-    let wrong_pending = exact_pending.clone()
-    wrong_pending.digest = old_sha.clone()
-    let wrong = system_step_decide(step, system_test_download_url_obs(
-        SystemEntry {}, wrong_pending))
-    assert wrong.action == .review && wrong.reason.contains("exact declared copy")
+    let wrong_pending_mode = system_test_download_entry(.regular, 420, old_sha.clone(), 1, 3)
+    let wrong = system_step_decide(step, system_test_download_url_obs(SystemEntry {}, wrong_pending_mode))
+    assert wrong.action == .review && wrong.reason.contains("expected 0600")
     let pending_symlink = system_step_decide(step, system_test_download_url_obs(
         SystemEntry {}, SystemEntry { kind: .symlink, mode: 511, uid: 0, gid: 0, nlink: 1 }))
     assert pending_symlink.action == .review && pending_symlink.reason.contains("symlink")
-    let leftover_only = system_step_decide(step, system_test_download_url_obs(
-        system_test_download_entry(.regular, 493, 7, file_sha.clone()), SystemEntry {},
-        DownloadStagingObservation { state: "ours",
-            path: "/usr/local/bin/.example.setright-download", reason: "" }))
-    assert leftover_only.action == .none && leftover_only.pending_removal == .Some(true) &&
-        leftover_only.pending_path == "/usr/local/bin/.example.setright-download"
+    let pending_owner = system_test_download_entry(.regular, 384, old_sha.clone(), 1, 3)
+    pending_owner.uid = 1000
+    assert system_step_decide(step, system_test_download_url_obs(SystemEntry {}, pending_owner))
+        .reason.contains("not owned by root:root")
+    let pending_hard = system_test_download_entry(.regular, 384, old_sha.clone(), 2, 3)
+    assert system_step_decide(step, system_test_download_url_obs(SystemEntry {}, pending_hard))
+        .reason.contains("hard links")
 
     let missing_parent = system_test_download_url_obs(SystemEntry {})
     missing_parent.parents = [ParentObservation { path: "/usr/local/bin", kind: .missing,
@@ -1792,7 +946,8 @@ test "download preview replies fingerprints and limits are exact" {
     let a = digest("archive")
     let step = system_test_download("/usr/local/bin/example", .Some("https://example.com/a.tar.gz"),
         a.clone(), .Some("a/example"), .Some(file_sha.clone()), .None, "0755")
-    let obs = system_test_download_url_obs(system_test_download_entry(.regular, 493, 7, file_sha.clone()))
+    let obs = system_test_download_url_obs(
+        system_test_download_entry(.regular, 493, file_sha.clone()))
     let change = system_step_decide(step.clone(), obs.clone())
     let preview = system_preview_text(SystemReply { result: .change_required, changes: [change.clone()] })
     assert preview == "/usr/local/bin/example: none\n  mode: 0755\n  owner: root:root\n  sha256: $file_sha\n"
@@ -1808,45 +963,66 @@ test "download preview replies fingerprints and limits are exact" {
     assert encoded.contains("\"kind\":\"download\"") && encoded.contains("\"sha256\":\"$file_sha\"") &&
         !encoded.contains("added_lines") && !encoded.contains("text")
     let review = system_step_decide(step.clone(), system_test_download_url_obs(
-        system_test_download_entry(.regular, 493, 7, digest("other"))))
+        system_test_download_entry(.regular, 493, digest("other"))))
     let review_preview = system_preview_text(SystemReply { result: .review, changes: [review.clone()] })
     assert review_preview.contains("/usr/local/bin/example: review") &&
         review_preview.contains("reason:") && review_preview.contains("add it to replaces")
 
     let raw = std.json.encode(SystemDeclaration { version: 2, steps: [step.clone()] })
-    let other = SystemObservation {
-        target: obs.target.clone(), parents: obs.parents.clone(), entry: obs.entry.clone(),
-        pending: obs.pending.clone(),
-        download: .Some(DownloadObservation {
-            source: DownloadSourceObservation { state: "url" }, tools: "required program x is missing",
-            staging: DownloadStagingObservation {}
-        })
-    }
+    let other_source = obs.clone()
+    other_source.download = .Some(DownloadObservation {
+        source: DownloadSourceObservation { state: "ok", digest: file_sha.clone() },
+        tools: ""
+    })
+    let same_source = other_source.clone()
+    let different_digest = obs.clone()
+    different_digest.download = .Some(DownloadObservation {
+        source: DownloadSourceObservation { state: "ok", digest: a.clone() }, tools: ""
+    })
     let first = system_plan(SystemDeclaration { version: 2, steps: [step.clone()] }, raw.clone(),
-        "boot", [obs.clone()])
+        "boot", [other_source])
     let second = system_plan(SystemDeclaration { version: 2, steps: [step.clone()] }, raw.clone(),
-        "boot", [other])
-    assert first.result == .current && second.result == .review &&
-        first.fingerprint != second.fingerprint
+        "boot", [same_source])
+    let third = system_plan(SystemDeclaration { version: 2, steps: [step] }, raw,
+        "boot", [different_digest])
+    assert first.result == .current && second.fingerprint == first.fingerprint &&
+        third.fingerprint != first.fingerprint
     assert system_download_max_bytes() == 536_870_912
     assert system_download_timeout_ns() == 300_000_000_000
     assert system_download_command_timeout_ns() == 310_000_000_000
     assert system_download_extract_timeout_ns() == 120_000_000_000
-    let marker = system_download_marker("/usr/local/bin/example",
-        .Some("https://example.com/a.tar.gz"), a.clone(), .Some("a/example"),
-        .Some(file_sha.clone()), .None, "0755")
-    assert marker.contains("\"path\":\"/usr/local/bin/example\"") &&
-        marker.contains("\"sha256\":\"$a\"") && marker.contains("\"file_sha256\":\"$file_sha\"") &&
-        marker.contains("\"member\":\"a/example\"")
-    assert system_download_staging_path("/usr/local/bin/example") ==
-        "/usr/local/bin/.example.setright-download"
-    let kept_obs = obs.clone()
-    kept_obs.download = .Some(DownloadObservation {
-        source: DownloadSourceObservation { state: "url" }, tools: "",
-        staging: DownloadStagingObservation { state: "ours",
-            path: "/usr/local/bin/.example.setright-download", reason: "" }
-    })
-    assert system_download_verify_ok(step, created, kept_obs,
-        SystemChange { kind: "download", target: "/usr/local/bin/example", action: .none,
-            pending_removal: .Some(true), sha256: file_sha })
+    assert system_download_stage_dir_path() == "/var/lib/setright/download"
+    assert system_download_stage_archive_path(a) == "/var/lib/setright/download/$a"
+}
+
+priv fn system_test_download(path: str, url: Option<str>, sha256: str,
+    member: Option<str>, file_sha256: Option<str>, from: Option<str>, mode: str,
+    replaces: Vec<str> = []) -> SystemStep {
+    .download { path: path.clone(), url: url.clone(), sha256: sha256.clone(),
+        member: member.clone(), file_sha256: file_sha256.clone(), from: from.clone(),
+        mode: mode.clone(), replaces: replaces.clone() }
+}
+
+priv fn system_test_download_entry(kind: EntryKind, mode: u64, digest: str,
+    nlink: u64 = 1, len: u64 = 7) -> SystemEntry {
+    SystemEntry { kind: kind, mode: mode, uid: 0, gid: 0, nlink: nlink, dev: 7,
+        inode: 9, inode_hi: 0, len: len, digest: digest.clone() }
+}
+
+priv fn system_test_download_obs(entry: SystemEntry, pending: SystemEntry,
+    source: DownloadSourceObservation, tools: str = "") -> SystemObservation {
+    SystemObservation {
+        target: "/usr/local/bin/example",
+        parents: [ParentObservation {
+            path: "/usr/local/bin", kind: .directory, mode: 493, uid: 0, gid: 0,
+            dev: 1, inode: 2, inode_hi: 0, safe: true, reason: ""
+        }],
+        entry: entry.clone(), pending: pending.clone(),
+        download: .Some(DownloadObservation { source: source.clone(), tools: tools.clone() })
+    }
+}
+
+priv fn system_test_download_url_obs(entry: SystemEntry, pending: SystemEntry = SystemEntry {},
+    tools: str = "") -> SystemObservation {
+    system_test_download_obs(entry, pending, DownloadSourceObservation { state: "url" }, tools)
 }

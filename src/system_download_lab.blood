@@ -1,7 +1,8 @@
 namespace lab
 
-// Native root-only lab for guarded download steps. It runs a local HTTPS
-// server with its own CA and writes only beneath a fresh /root directory.
+// Root-only lab for guarded download steps: local HTTPS with a temporary CA,
+// archives, checksums, trusted from sources, pending recovery, full disk and
+// kills at every completion point. Writes beneath the given base directory.
 
 priv fn download_lab_run(program: str, args: Vec<str>, env: Vec<str>, cwd: str)
     -> std.sys.BytesOutput needs { std.sys.Process }
@@ -70,16 +71,13 @@ priv fn download_lab_reset(base: str, name: str, text: str, mode: u32)
     let target = "$base/bin/$name"
     download_lab_remove(target.clone())
     download_lab_remove(system_pending_path(target))
-    download_lab_remove_tree(system_download_staging_path(target))
     system_lab_install(target, text, mode)?
 }
 
-priv fn download_lab_clean(base: str, name: str)
-    needs { std.sys.Fs } {
+priv fn download_lab_clean(base: str, name: str) needs { std.sys.Fs } {
     let target = "$base/bin/$name"
     download_lab_remove(target.clone())
     download_lab_remove(system_pending_path(target))
-    download_lab_remove_tree(system_download_staging_path(target))
 }
 
 priv fn download_lab_url(path: str, url: str, sha256: str, member: Option<str> = .None,
@@ -108,6 +106,10 @@ priv fn download_lab_undo_decl(base: str, name: str, seconds: u64, steps: Vec<Sy
     let path = "$base/decl/$name.json"
     system_lab_install(path.clone(), raw, 384)?
     move path
+}
+
+priv fn download_lab_stage_gone(label: str) needs { std.sys.Fs } fails { Rejected } {
+    require(!download_lab_exists(system_download_stage_dir_path()), "$label: staging folder remains")?
 }
 
 priv fn download_lab_apply_review(decl: str, target: str, term: str, label: str)
@@ -159,6 +161,10 @@ priv fn download_lab_serve_file(serve: str, name: str, path: str)
     download_lab_serve_bytes(serve, name, bytes.view_of())?
 }
 
+priv fn download_lab_ca_path() -> str needs { std.sys.Process } {
+    "/usr/local/share/ca-certificates/setright-download-lab-${std.sys.Process.pid()}.crt"
+}
+
 priv fn download_lab_tls(base: str) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Rejected } {
     let tls = "$base/tls"
@@ -176,17 +182,24 @@ priv fn download_lab_tls(base: str) -> str
     let _ = download_lab_run_ok("/usr/bin/openssl", ["x509", "-req", "-in", "$tls/srv.csr",
         "-CA", "$tls/ca.crt", "-CAkey", "$tls/ca.key", "-CAcreateserial",
         "-out", "$tls/srv.crt", "-days", "1", "-extfile", "$tls/ext.cnf"], env.clone(), "/")?
-    let ca_name = "setright-download-lab-${std.sys.Process.pid()}.crt"
-    let installed = "/usr/local/share/ca-certificates/$ca_name"
-    let _ = std.sys.Fs.copy_file("$tls/ca.crt", installed.clone())?
-    system_lab_chmod(installed, 420)?
-    let _ = download_lab_run_ok("/usr/sbin/update-ca-certificates", [], env, "/")?
+    let ca_path = download_lab_ca_path()
+    let _ = std.sys.Fs.copy_file("$tls/ca.crt", ca_path.clone())?
+    system_lab_chmod(ca_path.clone(), 420)?
+    let out = download_lab_run("/usr/sbin/update-ca-certificates", [], env, "/") catch {
+        std.sys.IoError { .. } => {
+            download_lab_remove(ca_path.clone())
+            fail Rejected { reason: "update-ca-certificates failed to start" }
+        }
+    }
+    if out.spawn is .Some(_) || out.timed_out || out.truncated || out.status != .Code(0) {
+        download_lab_remove(ca_path)
+        fail Rejected { reason: "update-ca-certificates failed" }
+    }
     move tls
 }
 
 priv fn download_lab_remove_ca() needs { std.sys.Fs, std.sys.Process } {
-    let installed = "/usr/local/share/ca-certificates/setright-download-lab-${std.sys.Process.pid()}.crt"
-    download_lab_remove(installed)
+    download_lab_remove(download_lab_ca_path())
     let env: Vec<str> = ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LC_ALL=C"]
     let _ = download_lab_run("/usr/sbin/update-ca-certificates", [], env, "/") catch {
         std.sys.IoError { .. } => return
@@ -220,7 +233,7 @@ priv fn download_lab_server_start(tls: str, serve: str, port: u64) -> std.sys.Io
     move child
 }
 
-priv fn download_lab_http_serve(port: u64, file_path: str)
+fn download_lab_http_serve(port: u64, file_path: str)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
     fails { std.sys.IoError, Rejected } {
     let bytes = std.sys.Fs.read(file_path)?
@@ -265,7 +278,7 @@ priv fn download_lab_http_serve(port: u64, file_path: str)
 priv fn download_lab_http_start(program: str, port: u64, file_path: str) -> std.sys.IoChild
     needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Rejected } {
     let cmd = std.sys.command(program)
-    cmd.args = ["http", "$port", file_path.clone()]
+    cmd.args = ["download-http", "$port", file_path.clone()]
     cmd.env = .Some([])
     cmd.cwd = "/"
     cmd.timeout_ns = 3_600_000_000_000
@@ -336,7 +349,6 @@ priv fn download_lab_url_cases(base: str, port: u64, mut server: std.sys.IoChild
     let zlink_sha = download_lab_digest_file("$base/assets/zlink.zip")?
     let plain_sha = download_lab_digest_file("$base/assets/plain.bin")?
 
-    // Plan never downloads; apply downloads once; repeat is current.
     let target = "$base/bin/url-create"
     download_lab_clean(base, "url-create")
     let decl = download_lab_decl(base, "url-create", [download_lab_url(target.clone(),
@@ -356,13 +368,12 @@ priv fn download_lab_url_cases(base: str, port: u64, mut server: std.sys.IoChild
     require(applied.result == .applied, "url create applied")?
     require(download_lab_requests(mut server)? == 1, "url create requests")?
     system_lab_expect_file(target.clone(), new_text, 493)?
-    require(!download_lab_exists(system_pending_path(target)) &&
-        !download_lab_exists(system_download_staging_path(target)), "url create leftover")?
+    require(!download_lab_exists(system_pending_path(target)), "url create pending")?
+    download_lab_stage_gone("url create")?
     let repeat = system_lab_plan(decl)?
     require(repeat.result == .current && repeat.changes[0].action == .none, "url repeat current")?
     require(download_lab_requests(mut server)? == 0, "repeat downloaded a file")?
 
-    // tar.xz and zip members.
     let xz_target = "$base/bin/url-xz"
     download_lab_clean(base, "url-xz")
     let xz_decl = download_lab_decl(base, "url-xz", [download_lab_url(xz_target.clone(),
@@ -370,6 +381,7 @@ priv fn download_lab_url_cases(base: str, port: u64, mut server: std.sys.IoChild
         xz_sha.clone(), .Some("app-1.2/tool"), .Some(new_sha.clone()))])?
     let _ = download_lab_apply_ok(xz_decl, "url xz")?
     system_lab_expect_file(xz_target, new_text, 493)?
+    download_lab_stage_gone("url xz")?
     let zip_target = "$base/bin/url-zip"
     download_lab_clean(base, "url-zip")
     let zip_decl = download_lab_decl(base, "url-zip", [download_lab_url(zip_target.clone(),
@@ -377,16 +389,17 @@ priv fn download_lab_url_cases(base: str, port: u64, mut server: std.sys.IoChild
         .Some("app-1.2/tool"), .Some(new_sha.clone()))])?
     let _ = download_lab_apply_ok(zip_decl, "url zip")?
     system_lab_expect_file(zip_target, new_text, 493)?
+    download_lab_stage_gone("url zip")?
 
-    // Direct file larger than one streaming chunk.
     let plain_target = "$base/bin/url-plain"
     download_lab_clean(base, "url-plain")
     let plain_decl = download_lab_decl(base, "url-plain", [download_lab_url(plain_target.clone(),
         "https://127.0.0.1:$port/plain.bin", plain_sha.clone(), .None, .None, "0644")])?
-    let _ = download_lab_apply_ok(plain_decl, "url plain")?
-    download_lab_expect_binary(plain_target, plain_sha.clone(), 420)?
+    let _ = download_lab_apply_ok(plain_decl.clone(), "url plain")?
+    download_lab_expect_binary(plain_target.clone(), plain_sha.clone(), 420)?
+    require(system_lab_plan(plain_decl)?.result == .current, "plain repeat")?
+    download_lab_stage_gone("url plain")?
 
-    // Wrong checksums keep the old program in place.
     let wrong_target = "$base/bin/url-wrong-archive"
     download_lab_reset(base, "url-wrong-archive", old_text, 493)?
     let wrong_decl = download_lab_decl(base, "url-wrong-archive", [download_lab_url(
@@ -394,7 +407,7 @@ priv fn download_lab_url_cases(base: str, port: u64, mut server: std.sys.IoChild
         .Some("app-1.2/tool"), .Some(new_sha.clone()), "0755", [old_sha.clone()])])?
     download_lab_apply_review(wrong_decl, wrong_target.clone(), "archive sha256 mismatch", "wrong archive")?
     system_lab_expect_file(wrong_target.clone(), old_text, 493)?
-    require(!download_lab_exists(system_download_staging_path(wrong_target)), "wrong archive leftover")?
+    download_lab_stage_gone("wrong archive")?
     let wrong_member = "$base/bin/url-wrong-member"
     download_lab_reset(base, "url-wrong-member", old_text, 493)?
     let wrong_member_decl = download_lab_decl(base, "url-wrong-member", [download_lab_url(
@@ -402,9 +415,8 @@ priv fn download_lab_url_cases(base: str, port: u64, mut server: std.sys.IoChild
         .Some("app-1.2/tool"), .Some(digest("wrong")), "0755", [old_sha.clone()])])?
     download_lab_apply_review(wrong_member_decl, wrong_member.clone(), "member sha256 mismatch", "wrong member")?
     system_lab_expect_file(wrong_member.clone(), old_text, 493)?
-    require(!download_lab_exists(system_download_staging_path(wrong_member)), "wrong member leftover")?
+    download_lab_stage_gone("wrong member")?
 
-    // Redirects to http are refused; https redirects work.
     let redir_http = "$base/bin/url-redirect-http"
     download_lab_reset(base, "url-redirect-http", old_text, 493)?
     let redir_http_decl = download_lab_decl(base, "url-redirect-http", [download_lab_url(
@@ -412,6 +424,7 @@ priv fn download_lab_url_cases(base: str, port: u64, mut server: std.sys.IoChild
         .None, .None, "0755", [old_sha.clone()])])?
     download_lab_apply_review(redir_http_decl, redir_http.clone(), "download failed", "http redirect")?
     system_lab_expect_file(redir_http.clone(), old_text, 493)?
+    download_lab_stage_gone("http redirect")?
     let redir_https = "$base/bin/url-redirect-https"
     download_lab_clean(base, "url-redirect-https")
     let redir_https_decl = download_lab_decl(base, "url-redirect-https", [download_lab_url(
@@ -419,8 +432,8 @@ priv fn download_lab_url_cases(base: str, port: u64, mut server: std.sys.IoChild
         .None, .None, "0644")])?
     let _ = download_lab_apply_ok(redir_https_decl, "https redirect")?
     require(download_lab_digest_file(redir_https)? == plain_sha, "https redirect digest")?
+    download_lab_stage_gone("https redirect")?
 
-    // Exactly one regular member; duplicate and link entries are refused.
     let dup_target = "$base/bin/url-dup"
     download_lab_reset(base, "url-dup", old_text, 493)?
     let dup_decl = download_lab_decl(base, "url-dup", [download_lab_url(dup_target.clone(),
@@ -452,8 +465,8 @@ priv fn download_lab_url_cases(base: str, port: u64, mut server: std.sys.IoChild
         "https://127.0.0.1:$port/app.tar.gz", archive_sha.clone(),
         .Some("app-1.2/missing"), .Some(new_sha.clone()), "0755", [old_sha.clone()])])?
     download_lab_apply_review(missing_decl, missing_target.clone(), "member is missing", "missing member")?
+    download_lab_stage_gone("missing member")?
 
-    // Same url and sha256 download once per run.
     let cache_a = "$base/bin/cache-a"
     let cache_b = "$base/bin/cache-b"
     download_lab_clean(base, "cache-a")
@@ -470,8 +483,8 @@ priv fn download_lab_url_cases(base: str, port: u64, mut server: std.sys.IoChild
     system_lab_expect_file(cache_a, new_text, 493)?
     system_lab_expect_file(cache_b, new_text, 493)?
     require(system_lab_plan(cache_decl)?.result == .current, "cache repeat")?
+    download_lab_stage_gone("cache")?
 
-    // Hand edits stop the run and survive.
     let hand = "$base/bin/url-hand"
     download_lab_reset(base, "url-hand", old_text, 493)?
     let hand_decl = download_lab_decl(base, "url-hand", [download_lab_url(hand.clone(),
@@ -507,9 +520,9 @@ priv fn download_lab_from_cases(base: str)
         plan.changes[0].sha256 == new_sha, "from plan")?
     let _ = download_lab_apply_ok(decl.clone(), "from create")?
     system_lab_expect_file(target.clone(), new_text, 493)?
+    require(!download_lab_exists(system_pending_path(target)), "from create pending")?
     require(system_lab_plan(decl)?.result == .current, "from repeat")?
 
-    // A declaration in another folder resolves from beside itself.
     let sub = "$base/decl/sub"
     std.sys.Fs.create_dir_mode(sub.clone(), 448)?
     system_lab_install("$sub/ours", new_text, 384)?
@@ -523,7 +536,28 @@ priv fn download_lab_from_cases(base: str)
     let _ = download_lab_apply_ok(sub_decl, "from sub")?
     system_lab_expect_file(sub_target, new_text, 493)?
 
-    // A directory step can create the parent for a later download.
+    // Plan in folder A and apply the same fingerprint with identical files in folder B.
+    let dir_a = "$base/decl/folder-a"
+    let dir_b = "$base/decl/folder-b"
+    std.sys.Fs.create_dir_mode(dir_a.clone(), 448)?
+    std.sys.Fs.create_dir_mode(dir_b.clone(), 448)?
+    system_lab_install("$dir_a/ours", new_text, 384)?
+    system_lab_install("$dir_b/ours", new_text, 384)?
+    let folder_target = "$base/bin/from-folder"
+    download_lab_clean(base, "from-folder")
+    let folder_raw = std.json.encode(SystemDeclaration { version: 2, steps: [
+        download_lab_from(folder_target.clone(), "ours", new_sha.clone())
+    ] })
+    let decl_a = "$dir_a/decl.json"
+    let decl_b = "$dir_b/decl.json"
+    system_lab_install(decl_a.clone(), folder_raw.clone(), 384)?
+    system_lab_install(decl_b.clone(), folder_raw, 384)?
+    let plan_a = system_lab_plan(decl_a)?
+    require(plan_a.result == .change_required, "folder A plan")?
+    let apply_b = system_lab_apply(decl_b, system_lab_key(plan_a)?)?
+    require(apply_b.result == .applied, "folder B apply failed: ${apply_b.reason}")?
+    system_lab_expect_file(folder_target, new_text, 493)?
+
     let newdir = "$base/bin/newdir"
     download_lab_remove_tree(newdir.clone())
     let nested_target = "$newdir/x"
@@ -538,20 +572,31 @@ priv fn download_lab_from_cases(base: str)
     let _ = download_lab_apply_ok(nested_decl, "nested download")?
     system_lab_expect_file(nested_target, new_text, 493)?
 
-    // Mode correction copies the installed bytes locally.
+    // Correct changes owner and mode in place without copying the file.
     let correct = "$base/bin/from-correct"
     download_lab_reset(base, "from-correct", new_text, 420)?
-    let correct_decl = download_lab_decl(base, "from-correct", [download_lab_from(correct.clone(),
-        "ours", new_sha.clone())])?
+    system_lab_chown(correct.clone(), "1000:1000")?
+    let before_raw = std.os.lstat_bytes(correct.clone())?
+    let before_meta = std.sys.stat_meta(before_raw)
+    let correct_decl = download_lab_decl(base, "from-correct", [download_lab_from(
+        correct.clone(), "ours", new_sha.clone(), "4755")])?
     let correct_plan = system_lab_plan(correct_decl.clone())?
     require(correct_plan.result == .change_required &&
         correct_plan.changes[0].action == .correct &&
         correct_plan.changes[0].old_mode == "0644" &&
-        correct_plan.changes[0].new_mode == "0755", "from correct plan")?
+        correct_plan.changes[0].new_mode == "4755" &&
+        correct_plan.changes[0].old_owner == "1000:1000" &&
+        correct_plan.changes[0].new_owner == "root:root", "from correct plan")?
     let _ = download_lab_apply_ok(correct_decl, "from correct")?
-    system_lab_expect_file(correct, new_text, 493)?
+    let after_raw = std.os.lstat_bytes(correct.clone())?
+    let after_meta = std.sys.stat_meta(after_raw)
+    require(after_meta.dev == before_meta.dev && after_meta.inode == before_meta.inode,
+        "correct replaced the file instead of changing it in place")?
+    system_lab_expect_file(correct, new_text, 2541)?
+    require(!download_lab_exists(system_pending_path("$base/bin/from-correct")),
+        "correct pending")?
+    download_lab_stage_gone("from correct")?
 
-    // Listed replaces works; unlisted content stops.
     let replace = "$base/bin/from-replace"
     download_lab_reset(base, "from-replace", old_text, 493)?
     let unlisted = download_lab_decl(base, "from-replace", [download_lab_from(replace.clone(),
@@ -562,7 +607,6 @@ priv fn download_lab_from_cases(base: str)
     let _ = download_lab_apply_ok(listed, "from replace")?
     system_lab_expect_file(replace, new_text, 493)?
 
-    // from trust rules and checksum mismatch.
     let group = "$base/bin/from-group"
     download_lab_clean(base, "from-group")
     let group_decl = download_lab_decl(base, "from-group", [download_lab_from(group.clone(),
@@ -589,7 +633,6 @@ priv fn download_lab_from_cases(base: str)
         "ours", digest("wrong"))])?
     download_lab_plan_review(mismatch_decl, mismatch.clone(), "sha256 mismatch", "from mismatch")?
 
-    // Hand editing the source after planning stops apply.
     let changed = "$base/bin/from-changed"
     download_lab_clean(base, "from-changed")
     let changed_decl = download_lab_decl(base, "from-changed", [download_lab_from(changed.clone(),
@@ -602,7 +645,6 @@ priv fn download_lab_from_cases(base: str)
     require(!download_lab_exists(changed.clone()), "changed source target")?
     system_lab_install("$base/decl/ours", new_text, 384)?
 
-    // undo_after stops for review before any change.
     let undo = "$base/bin/from-undo"
     download_lab_clean(base, "from-undo")
     let undo_decl = download_lab_undo_decl(base, "from-undo", 60u64, [download_lab_from(undo.clone(),
@@ -612,8 +654,8 @@ priv fn download_lab_from_cases(base: str)
     let undo_reply = system_lab_apply(undo_decl, system_lab_key(undo_plan)?)?
     require(undo_reply.result == .review && undo_reply.reason.contains("download cannot be undone"),
         "undo review")?
-    require(!download_lab_exists(undo.clone()) &&
-        !download_lab_exists(system_download_staging_path(undo)), "undo changed target")?
+    require(!download_lab_exists(undo.clone()), "undo changed target")?
+    download_lab_stage_gone("undo")?
 }
 
 priv fn download_lab_publication_cases(base: str, port: u64)
@@ -623,6 +665,24 @@ priv fn download_lab_publication_cases(base: str, port: u64)
     let new_text = "#!/bin/sh\necho new\n"
     let old_sha = digest(old_text)
     let new_sha = digest(new_text)
+
+    // Leftover staging folder is ours by location: plan ignores it and apply empties it.
+    let leftover = "$base/bin/staging-leftover"
+    download_lab_clean(base, "staging-leftover")
+    if !download_lab_exists("/var/lib/setright") {
+        std.sys.Fs.create_dir_mode("/var/lib/setright", 448)?
+    }
+    download_lab_remove_tree(system_download_stage_dir_path())
+    std.sys.Fs.create_dir_mode(system_download_stage_dir_path(), 448)?
+    system_lab_install("${system_download_stage_dir_path()}/junk", "junk", 384)?
+    let leftover_decl = download_lab_decl(base, "staging-leftover", [download_lab_from(
+        leftover.clone(), "ours", new_sha.clone())])?
+    let leftover_plan = system_lab_plan(leftover_decl.clone())?
+    require(leftover_plan.result == .change_required &&
+        leftover_plan.changes[0].action == .create, "leftover staging plan")?
+    let _ = download_lab_apply_ok(leftover_decl, "leftover staging")?
+    system_lab_expect_file(leftover, new_text, 493)?
+    download_lab_stage_gone("leftover staging")?
 
     // A busy executable refuses writes but accepts rename replacement.
     let busy = "$base/bin/busy"
@@ -654,75 +714,55 @@ priv fn download_lab_publication_cases(base: str, port: u64)
     require(busy_reply.result == .applied, "busy executable rename")?
     require(download_lab_digest_file(busy.clone())? == true_sha, "busy executable bytes")?
     system_lab_chmod(busy.clone(), 493)?
+    download_lab_stage_gone("busy")?
 
-    // Partial pending copy with our marker is removed and retried.
+    // Pending files in the target folder are ours by metadata and mode, whatever their content.
     let partial = "$base/bin/pending-partial"
     download_lab_reset(base, "pending-partial", old_text, 493)?
-    let staging = system_download_staging_path(partial.clone())
-    std.sys.Fs.create_dir_mode(staging.clone(), 448)?
-    let marker = system_download_marker(partial.clone(), .None, new_sha.clone(), .None, .None,
-        .Some("ours"), "0755")
-    system_lab_install("$staging/marker", marker, 384)?
-    system_lab_install(system_pending_path(partial.clone()), "partial", 384)?
+    system_lab_install(system_pending_path(partial.clone()), "partial junk", 384)?
     let partial_decl = download_lab_decl(base, "pending-partial", [download_lab_from(partial.clone(),
         "ours", new_sha.clone(), "0755", [old_sha.clone()])])?
     let partial_plan = system_lab_plan(partial_decl.clone())?
     require(partial_plan.result == .change_required && partial_plan.changes[0].action == .replace &&
         partial_plan.changes[0].pending_removal == .Some(true), "partial pending plan")?
     let _ = download_lab_apply_ok(partial_decl, "partial pending")?
-    system_lab_expect_file(partial, new_text, 493)?
-    require(!download_lab_exists(system_download_staging_path(partial)), "partial staging leftover")?
+    system_lab_expect_file(partial.clone(), new_text, 493)?
+    require(!download_lab_exists(system_pending_path(partial)), "partial pending leftover")?
+    let declared_pending = "$base/bin/pending-declared"
+    download_lab_reset(base, "pending-declared", old_text, 493)?
+    system_lab_install(system_pending_path(declared_pending.clone()), "other bytes", 493)?
+    let declared_decl = download_lab_decl(base, "pending-declared", [download_lab_from(
+        declared_pending.clone(), "ours", new_sha.clone(), "0755", [old_sha.clone()])])?
+    let declared_plan = system_lab_plan(declared_decl.clone())?
+    require(declared_plan.result == .change_required &&
+        declared_plan.changes[0].pending_removal == .Some(true), "declared pending plan")?
+    let _ = download_lab_apply_ok(declared_decl, "declared pending")?
+    system_lab_expect_file(declared_pending, new_text, 493)?
 
-    // A partial pending file without our marker stops.
-    let alone = "$base/bin/pending-alone"
-    download_lab_reset(base, "pending-alone", old_text, 493)?
-    system_lab_install(system_pending_path(alone.clone()), "partial", 384)?
-    let alone_decl = download_lab_decl(base, "pending-alone", [download_lab_from(alone.clone(),
-        "ours", new_sha.clone(), "0755", [old_sha.clone()])])?
-    download_lab_plan_review(alone_decl, alone.clone(), "cannot be identified as ours", "pending alone")?
-    system_lab_expect_file(alone.clone(), old_text, 493)?
-    download_lab_clean(base, "pending-alone")
+    let wrong_mode = "$base/bin/pending-wrong-mode"
+    download_lab_reset(base, "pending-wrong-mode", old_text, 493)?
+    system_lab_install(system_pending_path(wrong_mode.clone()), "junk", 420)?
+    let wrong_mode_decl = download_lab_decl(base, "pending-wrong-mode", [download_lab_from(
+        wrong_mode.clone(), "ours", new_sha.clone(), "0755", [old_sha.clone()])])?
+    download_lab_plan_review(wrong_mode_decl, wrong_mode.clone(), "expected 0600 or 0755",
+        "pending wrong mode")?
+    let wrong_owner = "$base/bin/pending-wrong-owner"
+    download_lab_reset(base, "pending-wrong-owner", old_text, 493)?
+    system_lab_install(system_pending_path(wrong_owner.clone()), "junk", 384)?
+    system_lab_chown(system_pending_path(wrong_owner.clone()), "1000:1000")?
+    let wrong_owner_decl = download_lab_decl(base, "pending-wrong-owner", [download_lab_from(
+        wrong_owner.clone(), "ours", new_sha.clone(), "0755", [old_sha.clone()])])?
+    download_lab_plan_review(wrong_owner_decl, wrong_owner.clone(), "not owned by root:root",
+        "pending wrong owner")?
+    download_lab_clean(base, "pending-wrong-owner")
 
-    // Leftover folders are removed only when the marker matches.
-    let foreign = "$base/bin/foreign"
-    download_lab_reset(base, "foreign", old_text, 493)?
-    std.sys.Fs.create_dir_mode(system_download_staging_path(foreign.clone()), 448)?
-    let foreign_decl = download_lab_decl(base, "foreign", [download_lab_from(foreign.clone(),
-        "ours", new_sha.clone(), "0755", [old_sha.clone()])])?
-    download_lab_plan_review(foreign_decl, foreign.clone(), "leftover download folder has no marker",
-        "foreign folder")?
-    system_lab_expect_file(foreign.clone(), old_text, 493)?
-    require(download_lab_exists(system_download_staging_path(foreign.clone())), "foreign removed")?
-    download_lab_clean(base, "foreign")
-    let wrong_marker = "$base/bin/wrong-marker"
-    download_lab_reset(base, "wrong-marker", old_text, 493)?
-    std.sys.Fs.create_dir_mode(system_download_staging_path(wrong_marker.clone()), 448)?
-    system_lab_install("${system_download_staging_path(wrong_marker.clone())}/marker", "{}", 384)?
-    let wrong_marker_decl = download_lab_decl(base, "wrong-marker", [download_lab_from(
-        wrong_marker.clone(), "ours", new_sha.clone(), "0755", [old_sha.clone()])])?
-    download_lab_plan_review(wrong_marker_decl, wrong_marker.clone(),
-        "marker does not match this declaration", "wrong marker")?
-    download_lab_clean(base, "wrong-marker")
-    let foreign_archive = "$base/bin/foreign-archive"
-    download_lab_reset(base, "foreign-archive", old_text, 493)?
-    let archive_staging = system_download_staging_path(foreign_archive.clone())
-    std.sys.Fs.create_dir_mode(archive_staging.clone(), 448)?
-    let archive_marker = system_download_marker(foreign_archive.clone(), .None, new_sha.clone(),
-        .None, .None, .Some("ours"), "0755")
-    system_lab_install("$archive_staging/marker", archive_marker, 384)?
-    system_lab_install("$archive_staging/archive", "partial", 420)?
-    let foreign_archive_decl = download_lab_decl(base, "foreign-archive", [download_lab_from(
-        foreign_archive.clone(), "ours", new_sha.clone(), "0755", [old_sha.clone()])])?
-    download_lab_plan_review(foreign_archive_decl, foreign_archive.clone(),
-        "has an unexpected archive", "foreign archive")?
-    download_lab_clean(base, "foreign-archive")
-
-    // Full disk leaves the old program in place.
+    // Full disk fails the write, leaves the old file and names the failure.
     let full = "$base/full"
     std.sys.Fs.create_dir_mode(full.clone(), 448)?
     let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C"]
-    let _ = download_lab_run_ok("/usr/bin/mount", ["-t", "tmpfs", "-o", "size=4m,mode=0755",
-        "tmpfs", full.clone()], env, "/")?
+    let _ = download_lab_run_ok("/usr/bin/mount", ["-t", "tmpfs", "-o", "size=128k,mode=0755",
+        "tmpfs", full.clone()], env.clone(), "/")?
+    defer download_lab_umount(full.clone(), env)
     let full_bin = "$full/bin"
     std.sys.Fs.create_dir_mode(full_bin.clone(), 493)?
     let full_target = "$full_bin/full"
@@ -735,9 +775,10 @@ priv fn download_lab_publication_cases(base: str, port: u64)
     let full_key = system_lab_key(full_plan)?
     let full_reply = system_lab_apply(full_decl, full_key)?
     require(full_reply.result == .review && full_reply.reason.contains(full_target.clone()) &&
-        full_reply.reason.contains("not enough free space"), "full disk review")?
-    system_lab_expect_file(full_target, old_text, 493)?
-    download_lab_umount(full.clone(), env)
+        full_reply.reason.contains("no space left on device"), "full disk review")?
+    system_lab_expect_file(full_target.clone(), old_text, 493)?
+    require(!download_lab_exists(system_pending_path(full_target)), "full disk pending")?
+    download_lab_stage_gone("full disk")?
 }
 
 priv fn download_lab_cut_cases(base: str, port: u64)
@@ -750,17 +791,15 @@ priv fn download_lab_cut_cases(base: str, port: u64)
     let archive_sha = download_lab_digest_file("$base/assets/app.tar.gz")?
     let plain_sha = download_lab_digest_file("$base/assets/plain.bin")?
 
-    // URL archive with member: seven completion points.
     let target = "$base/bin/cut-url"
-    let decl = download_lab_decl(base, "cut-url", [download_lab_url(target.clone(),
+    let decl = download_lab_decl(base, "cut-url", [download_lab_url(target,
         "https://127.0.0.1:$port/app.tar.gz", archive_sha.clone(),
         .Some("app-1.2/tool"), .Some(new_sha.clone()), "0755", [old_sha.clone()])])?
-    for n in 1u64..8u64 {
+    for n in 1u64..=5u64 {
         download_lab_reset(base, "cut-url", old_text, 493)?
-        let plan = system_lab_plan(decl)?
-        let key = system_lab_key(plan)?
+        let key = system_lab_key(system_lab_plan(decl)?)?
         download_lab_cut_killed(["$n", decl.clone(), "--plan", key])?
-        if n < 5u64 {
+        if n < 4u64 {
             system_lab_expect_file(target, old_text, 493)?
         } else {
             system_lab_expect_file(target, new_text, 493)?
@@ -770,24 +809,24 @@ priv fn download_lab_cut_cases(base: str, port: u64)
             let _ = download_lab_apply_ok(decl, "cut url resume")?
         } else {
             require(remaining.result == .current, "cut url remaining")?
+            let again = system_lab_apply(decl, system_lab_fingerprint(remaining)?)?
+            require(again.result == .current, "cut url cleanup")?
         }
         system_lab_expect_file(target, new_text, 493)?
-        require(!download_lab_exists(system_pending_path(target)) &&
-            !download_lab_exists(system_download_staging_path(target)),
-            "cut url leftover")?
+        require(!download_lab_exists(system_pending_path(target)), "cut url pending")?
+        download_lab_stage_gone("cut url")?
         require(system_lab_plan(decl)?.result == .current, "cut url current")?
     }
 
-    // Direct URL: six completion points.
     let plain = "$base/bin/cut-plain"
-    let plain_decl = download_lab_decl(base, "cut-plain", [download_lab_url(plain.clone(),
+    let plain_decl = download_lab_decl(base, "cut-plain", [download_lab_url(plain,
         "https://127.0.0.1:$port/plain.bin", plain_sha.clone(), .None, .None, "0755",
         [old_sha.clone()])])?
-    for n in 1u64..7u64 {
+    for n in 1u64..=4u64 {
         download_lab_reset(base, "cut-plain", old_text, 493)?
         let key = system_lab_key(system_lab_plan(plain_decl)?)?
         download_lab_cut_killed(["$n", plain_decl.clone(), "--plan", key])?
-        if n < 4u64 {
+        if n < 3u64 {
             system_lab_expect_file(plain, old_text, 493)?
         } else {
             require(download_lab_digest_file(plain)? == plain_sha, "cut plain new")?
@@ -797,20 +836,22 @@ priv fn download_lab_cut_cases(base: str, port: u64)
             let _ = download_lab_apply_ok(plain_decl, "cut plain resume")?
         } else {
             require(remaining.result == .current, "cut plain remaining")?
+            let again = system_lab_apply(plain_decl, system_lab_fingerprint(remaining)?)?
+            require(again.result == .current, "cut plain cleanup")?
         }
         require(download_lab_digest_file(plain)? == plain_sha, "cut plain final")?
-        require(!download_lab_exists(system_download_staging_path(plain)), "cut plain leftover")?
+        require(!download_lab_exists(system_pending_path(plain)), "cut plain pending")?
+        download_lab_stage_gone("cut plain")?
     }
 
-    // Local from: four completion points.
     let local = "$base/bin/cut-from"
-    let from_decl = download_lab_decl(base, "cut-from", [download_lab_from(local.clone(),
+    let from_decl = download_lab_decl(base, "cut-from", [download_lab_from(local,
         "ours", new_sha.clone(), "0755", [old_sha.clone()])])?
-    for n in 1u64..5u64 {
+    for n in 1u64..=3u64 {
         download_lab_reset(base, "cut-from", old_text, 493)?
         let key = system_lab_key(system_lab_plan(from_decl)?)?
         download_lab_cut_killed(["$n", from_decl.clone(), "--plan", key])?
-        if n < 3u64 {
+        if n < 2u64 {
             system_lab_expect_file(local, old_text, 493)?
         } else {
             system_lab_expect_file(local, new_text, 493)?
@@ -820,79 +861,120 @@ priv fn download_lab_cut_cases(base: str, port: u64)
             let _ = download_lab_apply_ok(from_decl, "cut from resume")?
         } else {
             require(remaining.result == .current, "cut from remaining")?
+            let again = system_lab_apply(from_decl, system_lab_fingerprint(remaining)?)?
+            require(again.result == .current, "cut from cleanup")?
         }
         system_lab_expect_file(local, new_text, 493)?
-        require(!download_lab_exists(system_pending_path(local)) &&
-            !download_lab_exists(system_download_staging_path(local)), "cut from leftover")?
+        require(!download_lab_exists(system_pending_path(local)), "cut from pending")?
+        download_lab_stage_gone("cut from")?
     }
 
-    // Mode correction: four completion points.
     let correct = "$base/bin/cut-correct"
-    let correct_decl = download_lab_decl(base, "cut-correct", [download_lab_from(correct.clone(),
+    let correct_decl = download_lab_decl(base, "cut-correct", [download_lab_from(correct,
         "ours", new_sha.clone())])?
-    for n in 1u64..5u64 {
+    for n in 1u64..=2u64 {
         download_lab_reset(base, "cut-correct", new_text, 420)?
         let key = system_lab_key(system_lab_plan(correct_decl)?)?
         download_lab_cut_killed(["$n", correct_decl.clone(), "--plan", key])?
-        if n < 3u64 {
-            system_lab_expect_file(correct, new_text, 420)?
-        } else {
-            system_lab_expect_file(correct, new_text, 493)?
-        }
-        let remaining = system_lab_plan(correct_decl)?
-        if remaining.result == .change_required {
-            let _ = download_lab_apply_ok(correct_decl, "cut correct resume")?
-        } else {
-            require(remaining.result == .current, "cut correct remaining")?
-        }
         system_lab_expect_file(correct, new_text, 493)?
-        require(!download_lab_exists(system_pending_path(correct)) &&
-            !download_lab_exists(system_download_staging_path(correct)), "cut correct leftover")?
+        let remaining = system_lab_plan(correct_decl)?
+        require(remaining.result == .current, "cut correct remaining")?
+        let again = system_lab_apply(correct_decl, system_lab_fingerprint(remaining)?)?
+        require(again.result == .current, "cut correct cleanup")?
+        system_lab_expect_file(correct, new_text, 493)?
+        require(!download_lab_exists(system_pending_path(correct)), "cut correct pending")?
+        download_lab_stage_gone("cut correct")?
     }
 }
 
-priv fn download_lab_timing(base: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+fn lab_download_exercise(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Net }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
-    let dir = "$base/timing"
-    std.sys.Fs.create_dir_mode(dir.clone(), 493)?
-    let size = 16_777_216u64
-    let bytes = std.bytes.Bytes.with_capacity(size)
-    std.bytes.Bytes.resize(mut bytes, size, 65u8)
-    let sha = digest(bytes.view_of())
-    let steps: Vec<SystemStep> = []
-    for i in 0u64..32u64 {
-        let path = "$dir/$i"
-        download_lab_bytes(path.clone(), bytes.view_of(), 420u32)?
-        steps.push(download_lab_url(path, "https://example.com/file-$i", sha,
-            .None, .None, "0644"))
+    require(std.os.linux() && std.os.current_euid() == .Some(0),
+        "system download lab requires root on Linux")?
+    let serve = "$base/serve"
+    let assets = "$base/assets"
+    let build = "$base/build"
+    std.sys.Fs.create_dir_mode("$base/decl", 448)?
+    std.sys.Fs.create_dir_mode("$base/bin", 493)?
+    std.sys.Fs.create_dir_mode(serve.clone(), 448)?
+    std.sys.Fs.create_dir_mode(assets.clone(), 448)?
+    std.sys.Fs.create_dir_mode(build.clone(), 448)?
+    let new_text = "#!/bin/sh\necho new\n"
+    system_lab_install("$base/decl/ours", new_text, 384)?
+    system_lab_install("$base/decl/ours-group", new_text, 432)?
+    let _ = std.sys.Fs.copy_file("$base/decl/ours", "$base/decl/ours-owner")?
+    system_lab_chown("$base/decl/ours-owner", "1000:1000")?
+    let _ = std.sys.Fs.symlink("ours", "$base/decl/ours-link")?
+    let _ = std.sys.Fs.copy_file("/bin/true", "$base/decl/truebin")?
+    system_lab_chmod("$base/decl/truebin", 384)?
+    std.sys.Fs.create_dir_mode("$build/app-1.2", 493)?
+    system_lab_install("$build/app-1.2/tool", new_text, 493)?
+    system_lab_install("$build/app-1.2/tool2", "#!/bin/sh\necho other\n", 493)?
+    let _ = std.sys.Fs.symlink("/etc/passwd", "$build/app-1.2/link")?
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C"]
+    let _ = download_lab_run_ok("/usr/bin/ln", ["$build/app-1.2/tool", "$build/app-1.2/hard"],
+        env.clone(), "/")?
+    let _ = download_lab_run_ok("/usr/bin/tar", ["-czf", "$assets/app.tar.gz",
+        "app-1.2/tool"], env.clone(), build.clone())?
+    let _ = download_lab_run_ok("/usr/bin/tar", ["-cJf", "$assets/app.tar.xz",
+        "app-1.2/tool"], env.clone(), build.clone())?
+    let _ = download_lab_run_ok("/usr/bin/zip", ["-q", "-r", "$assets/app.zip",
+        "app-1.2/tool"], env.clone(), build.clone())?
+    let _ = download_lab_run_ok("/usr/bin/tar", ["-czf", "$assets/dup.tar.gz",
+        "--transform=s,tool2,tool,", "app-1.2/tool", "app-1.2/tool2"], env.clone(), build.clone())?
+    let _ = download_lab_run_ok("/usr/bin/tar", ["-czf", "$assets/link.tar.gz",
+        "app-1.2/link"], env.clone(), build.clone())?
+    let _ = download_lab_run_ok("/usr/bin/tar", ["-czf", "$assets/hard.tar.gz",
+        "app-1.2/hard", "app-1.2/tool"], env.clone(), build.clone())?
+    let _ = download_lab_run_ok("/usr/bin/zip", ["-q", "-y", "-r", "$assets/zlink.zip",
+        "app-1.2/link"], env.clone(), build.clone())?
+    let plain = std.bytes.Bytes.with_capacity(200_000)
+    std.bytes.Bytes.resize(mut plain, 200_000, 65u8)
+    download_lab_bytes("$assets/plain.bin", plain.view_of(), 420u32)?
+    for name in ["app.tar.gz", "app.tar.xz", "app.zip", "dup.tar.gz", "link.tar.gz",
+        "hard.tar.gz", "zlink.zip", "plain.bin"] {
+        download_lab_serve_file(serve, name, "$assets/$name")?
     }
-    let decl = download_lab_decl(base, "timing", steps)?
-    let start = std.sys.Clock.now()
-    let raw = system_lab_cli(["plan", decl.clone()])?
-    let elapsed = std.sys.Clock.now() - start
-    let decoded = system_lab_decode(raw)?
-    require(decoded.result == .current && decoded.changes.len() == 32, "timing plan")?
-    let ms = elapsed / 1_000_000u64
-    std.sys.Stdio.write_out("download lab: plan 32 files of 16 MiB in $ms ms\n")?
-    download_lab_remove_tree(dir)
-}
-
-priv fn download_lab_cases(base: str, port: u64, mut server: std.sys.IoChild)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
-    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
-    download_lab_url_cases(base, port, mut server)?
-    download_lab_from_cases(base)?
-    download_lab_publication_cases(base, port)?
-    download_lab_cut_cases(base, port)?
-    download_lab_timing(base)?
+    download_lab_remove_tree(system_download_stage_dir_path())
+    let port = 44000u64 + (std.sys.Process.pid().to_u64() % 2000u64)
+    let http_port = port + 1u64
+    download_lab_serve_raw(serve.clone(), "to-http",
+        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$http_port/plain.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+    download_lab_serve_raw(serve.clone(), "to-https",
+        "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:$port/plain.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+    defer download_lab_remove_ca()
+    let tls = download_lab_tls(base.clone())?
+    let server = download_lab_server_start(tls, serve, port)?
+    defer server.abort()
+    let http_server = download_lab_http_start(system_lab_self()?, http_port,
+        "$assets/plain.bin")?
+    defer http_server.abort()
+    download_lab_url_cases(base.clone(), port, mut server) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+        _ => ?
+    }
+    download_lab_from_cases(base.clone()) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+        _ => ?
+    }
+    download_lab_publication_cases(base.clone(), port) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+        _ => ?
+    }
+    download_lab_cut_cases(base.clone(), port) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+        _ => ?
+    }
+    download_lab_remove_tree(system_download_stage_dir_path())
+    std.sys.Stdio.write_out("download lab: https, archives, checksums, from folders, pending, full disk, cuts and cleanup verified\n")?
 }
 
 pub fn system_download_lab.main()
     fails { std.sys.IoError, std.NotFound, std.os.Errno, Rejected, std.Malformed } {
     provide { std.sys.Host, std.os.Libc, SystemQuietChanges, UnitSystemLive } {
         let args = std.os.args()
-        if args.len() == 3 && args[0] == "http" {
+        if args.len() == 3 && args[0] == "download-http" {
             let parsed: Option<u64> = try std.num.parse_u64(args[1])
             let .Some(http_port) = parsed else {
                 fail Rejected { reason: "invalid download lab HTTP port" }
@@ -902,73 +984,10 @@ pub fn system_download_lab.main()
         }
         require(std.os.linux() && std.os.current_euid() == .Some(0),
             "system download lab requires root on Linux")?
-        require(std.sys.Fs.lstat("/root")?.kind == .Dir, "missing /root")?
         let base = "/root/setright-download-lab-${std.sys.Process.pid()}"
-        require(!download_lab_exists(base.clone()), "lab base exists")?
+        require(!download_lab_exists(base.clone()), "download lab base exists")?
         std.sys.Fs.create_dir_mode(base.clone(), 448)?
-        std.sys.Stdio.eprintln("system download lab evidence on failure: $base")
-        let serve = "$base/serve"
-        let assets = "$base/assets"
-        let build = "$base/build"
-        std.sys.Fs.create_dir_mode("$base/decl", 448)?
-        std.sys.Fs.create_dir_mode("$base/bin", 493)?
-        std.sys.Fs.create_dir_mode(serve.clone(), 448)?
-        std.sys.Fs.create_dir_mode(assets.clone(), 448)?
-        std.sys.Fs.create_dir_mode(build.clone(), 448)?
-        let new_text = "#!/bin/sh\necho new\n"
-        system_lab_install("$base/decl/ours", new_text, 384)?
-        system_lab_install("$base/decl/ours-group", new_text, 432)?
-        let _ = std.sys.Fs.copy_file("$base/decl/ours", "$base/decl/ours-owner")?
-        system_lab_chown("$base/decl/ours-owner", "1000:1000")?
-        let _ = std.sys.Fs.symlink("ours", "$base/decl/ours-link")?
-        let _ = std.sys.Fs.copy_file("/bin/true", "$base/decl/truebin")?
-        system_lab_chmod("$base/decl/truebin", 384)?
-        std.sys.Fs.create_dir_mode("$build/app-1.2", 493)?
-        system_lab_install("$build/app-1.2/tool", new_text, 493)?
-        system_lab_install("$build/app-1.2/tool2", "#!/bin/sh\necho other\n", 493)?
-        let _ = std.sys.Fs.symlink("/etc/passwd", "$build/app-1.2/link")?
-        let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C"]
-        let _ = download_lab_run_ok("/usr/bin/ln", ["$build/app-1.2/tool", "$build/app-1.2/hard"],
-            env.clone(), "/")?
-        let _ = download_lab_run_ok("/usr/bin/tar", ["-czf", "$assets/app.tar.gz",
-            "app-1.2/tool"], env.clone(), build.clone())?
-        let _ = download_lab_run_ok("/usr/bin/tar", ["-cJf", "$assets/app.tar.xz",
-            "app-1.2/tool"], env.clone(), build.clone())?
-        let _ = download_lab_run_ok("/usr/bin/zip", ["-q", "-r", "$assets/app.zip",
-            "app-1.2/tool"], env.clone(), build.clone())?
-        let _ = download_lab_run_ok("/usr/bin/tar", ["-czf", "$assets/dup.tar.gz",
-            "--transform=s,tool2,tool,", "app-1.2/tool", "app-1.2/tool2"], env.clone(), build.clone())?
-        let _ = download_lab_run_ok("/usr/bin/tar", ["-czf", "$assets/link.tar.gz",
-            "app-1.2/link"], env.clone(), build.clone())?
-        let _ = download_lab_run_ok("/usr/bin/tar", ["-czf", "$assets/hard.tar.gz",
-            "app-1.2/hard", "app-1.2/tool"], env.clone(), build.clone())?
-        let _ = download_lab_run_ok("/usr/bin/zip", ["-q", "-y", "-r", "$assets/zlink.zip",
-            "app-1.2/link"], env.clone(), build.clone())?
-        let plain = std.bytes.Bytes.with_capacity(200_000)
-        std.bytes.Bytes.resize(mut plain, 200_000, 65u8)
-        download_lab_bytes("$assets/plain.bin", plain.view_of(), 420u32)?
-        for name in ["app.tar.gz", "app.tar.xz", "app.zip", "dup.tar.gz", "link.tar.gz",
-            "hard.tar.gz", "zlink.zip", "plain.bin"] {
-            download_lab_serve_file(serve, name, "$assets/$name")?
-        }
-        let port = 44000u64 + (std.sys.Process.pid().to_u64() % 2000u64)
-        let http_port = port + 1u64
-        download_lab_serve_raw(serve.clone(), "to-http",
-            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$http_port/plain.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
-        download_lab_serve_raw(serve.clone(), "to-https",
-            "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:$port/plain.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
-        let tls = download_lab_tls(base.clone())?
-        defer download_lab_remove_ca()
-        let server = download_lab_server_start(tls, serve, port)?
-        defer server.abort()
-        let http_server = download_lab_http_start(system_lab_self()?, http_port,
-            "$assets/plain.bin")?
-        defer http_server.abort()
-        download_lab_cases(base.clone(), port, mut server) catch {
-            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
-            _ => ?
-        }
-        download_lab_remove_tree(base)
-        std.sys.Stdio.write_out("system download lab: https, archives, checksums, limits, cuts, leftovers and timing verified\n")?
+        defer download_lab_remove_tree(base.clone())
+        lab_download_exercise(base)?
     }
 }

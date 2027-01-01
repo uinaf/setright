@@ -1,0 +1,1630 @@
+namespace lab
+
+// Local accounts and groups. Policy is pure; observation reads the local
+// account files and asks getent only about names and IDs missing there.
+
+@derive(Copy, Eq, std.Json)
+enum PasswordState { missing, locked, set }
+
+@derive(Eq, std.Json)
+struct AccountGroupRef {
+    name: str = "",
+    exists: bool = false,
+    gid: u64 = 0,
+    remote: bool = false,
+    member: bool = false
+}
+
+@derive(Eq, std.Json)
+struct GroupObservation {
+    name: str = "",
+    exists: bool = false,
+    gid: u64 = 0,
+    remote: bool = false,
+    gid_owner: str = "",
+    gid_owner_remote: bool = false
+}
+
+@derive(Eq, std.Json)
+struct HomeObservation {
+    path: str = "",
+    kind: EntryKind = .missing,
+    uid: u64 = 0,
+    gid: u64 = 0,
+    pending: SystemEntry = SystemEntry {},
+    reason: str = ""
+}
+
+@derive(Eq, std.Json)
+struct UserObservation {
+    name: str = "",
+    exists: bool = false,
+    remote: bool = false,
+    uid: u64 = 0,
+    gid: u64 = 0,
+    home: str = "",
+    shell: str = "",
+    comment: str = "",
+    primary_group: str = "",
+    primary_remote: bool = false,
+    password: PasswordState = .missing,
+    uid_owner: str = "",
+    uid_owner_remote: bool = false,
+    member_groups: Vec<str> = [],
+    home_mode: u64 = 493u64,
+    primary: AccountGroupRef = AccountGroupRef {},
+    groups: Vec<AccountGroupRef> = [],
+    home_state: HomeObservation = HomeObservation {}
+}
+
+@derive(Eq)
+priv struct AccountPasswdEntry {
+    name: str, uid: u64, gid: u64, comment: str, home: str, shell: str
+}
+
+@derive(Eq)
+priv struct AccountGroupEntry {
+    name: str, gid: u64, members: Vec<str>
+}
+
+@derive(Eq)
+priv struct AccountShadowEntry {
+    name: str, state: PasswordState
+}
+
+@derive(Eq)
+priv struct AccountLocal {
+    passwd: Vec<AccountPasswdEntry>,
+    groups: Vec<AccountGroupEntry>,
+    shadow: Vec<AccountShadowEntry>
+}
+
+@derive(Eq)
+priv enum AccountLookup {
+    Found { name: str },
+    NotFound,
+    Failed { reason: str }
+}
+
+fn system_account_name_valid(name: str) -> bool {
+    if name.len() == 0 || name.len() > 32 { return false }
+    let first = name.byte(0)
+    if !((first >= 97 && first <= 122) || first == 95) { return false }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45
+        if !ok { return false }
+    }
+    true
+}
+
+fn system_account_id_valid(id: u64) -> bool {
+    id > 0 && id <= 4_294_967_294
+}
+
+fn system_account_shell_valid(shell: str) -> bool {
+    system_canonical_path(shell, false)
+}
+
+fn system_account_comment_valid(comment: str) -> bool {
+    if comment.len() == 0 || comment.len() > 128 { return false }
+    for i in 0u64..comment.len() {
+        let c = comment.byte(i)
+        if c < 32 || c > 126 || c == 58 { return false }
+    }
+    true
+}
+
+fn system_group_valid(name: str, gid: Option<u64>) fails { SystemInvalid } {
+    if !system_account_name_valid(name) { fail SystemInvalid { reason: "invalid group name: ${system_escape(name)}" } }
+    if gid is .Some(id) && !system_account_id_valid(id) {
+        fail SystemInvalid { reason: "invalid gid for $name: $id" }
+    }
+}
+
+fn system_user_valid(name: str, uid: Option<u64>, group: str, groups: Vec<str>,
+    home: str, shell: str, comment: Option<str>) fails { SystemInvalid } {
+    if !system_account_name_valid(name) { fail SystemInvalid { reason: "invalid user name: ${system_escape(name)}" } }
+    if uid is .Some(id) && !system_account_id_valid(id) {
+        fail SystemInvalid { reason: "invalid uid for $name: $id" }
+    }
+    if !system_account_name_valid(group) { fail SystemInvalid { reason: "invalid main group for $name: ${system_escape(group)}" } }
+    if groups.len() > 32 { fail SystemInvalid { reason: "user $name groups has too many entries" } }
+    let seen: Vec<str> = []
+    for item in groups {
+        if !system_account_name_valid(item) {
+            fail SystemInvalid { reason: "invalid group for $name: ${system_escape(item)}" }
+        }
+        if item == group { fail SystemInvalid { reason: "user $name groups must not include the main group: $item" } }
+        if seen.contains(item) { fail SystemInvalid { reason: "duplicate group for $name: $item" } }
+        seen.push(item.clone())
+    }
+    if !system_canonical_path(home, false) { fail SystemInvalid { reason: "invalid home for $name: ${system_escape(home)}" } }
+    if !system_account_shell_valid(shell) { fail SystemInvalid { reason: "invalid shell for $name: ${system_escape(shell)}" } }
+    if comment is .Some(text) && !system_account_comment_valid(text) {
+        fail SystemInvalid { reason: "invalid comment for $name" }
+    }
+}
+
+fn system_accounts_env() -> Vec<str> {
+    let env = system_command_env()
+    env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin")
+    env.push("HOME=/root")
+    move env
+}
+
+fn system_accounts_run(program: str, move args: Vec<str>, timeout_ns: u64) -> SystemCommandResult
+    needs { std.sys.Process } {
+    system_command_run(program, move args, move system_accounts_env(), timeout_ns, 65536)
+}
+
+fn system_accounts_detail(text: str) -> str {
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.len() > 0 {
+            return if trimmed.len() > 160 { trimmed[0..160].clone() } else { trimmed.clone() }
+        }
+    }
+    ""
+}
+
+fn system_accounts_outcome(target: str, verb: str, result: SystemCommandResult)
+    -> Option<SystemPublishOutcome> {
+    match result {
+        .Finished { status, stderr, .. } => {
+            if status == .Code(0) { return .None }
+            let detail = system_accounts_detail(stderr)
+            if detail == "" { return .Some(.Incomplete { reason: "$target: $verb failed" }) }
+            .Some(.Incomplete { reason: "$target: $verb failed: $detail" })
+        },
+        .CouldNotStart => .Some(.Incomplete { reason: "$target: $verb failed to start" }),
+        .TimedOut => .Some(.Incomplete { reason: "$target: $verb timed out" }),
+        .TooMuchOutput => .Some(.Incomplete { reason: "$target: $verb output exceeded 64 KiB" }),
+        .NotUtf8 { .. } => .Some(.Incomplete { reason: "$target: $verb output is not UTF-8" })
+    }
+}
+
+fn system_accounts_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4_194_304) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let text: Option<str> = try std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes))
+    text
+}
+
+fn system_accounts_read_shadow() -> Option<Vec<AccountShadowEntry>> needs { std.sys.Fs } {
+    let path = "/etc/shadow"
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !exists { return .Some([]) }
+    let text = match system_accounts_read(path) {
+        .Some(text) => text,
+        .None => return .None
+    }
+    let entries: Vec<AccountShadowEntry> = []
+    for line in text.split("\n") {
+        if line.len() == 0 { continue }
+        let parts = line.split(":")
+        if parts.len() < 2 || parts[0].len() == 0 { return .None }
+        let field = parts[1]
+        let state = if field.len() == 0 {
+            PasswordState.missing
+        } else if field.starts_with("!") || field.starts_with("*") {
+            PasswordState.locked
+        } else {
+            PasswordState.set
+        }
+        entries.push(AccountShadowEntry { name: parts[0].clone(), state: state })
+    }
+    .Some(move entries)
+}
+
+fn system_accounts_octal(value: str) -> Option<u64> {
+    if value.len() == 0 || value.len() > 4 { return .None }
+    let bits = 0u64
+    for i in 0u64..value.len() {
+        let c = value.byte(i)
+        if c < 48u8 || c > 55u8 { return .None }
+        bits = bits * 8u64 + (c - 48u8).to_u64()
+    }
+    .Some(bits)
+}
+
+fn system_accounts_def_value(text: str, key: str) -> Option<str> {
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") { continue }
+        let end = 0u64
+        while end < trimmed.len() {
+            let c = trimmed.byte(end)
+            if c == 32u8 || c == 9u8 { break }
+            end += 1u64
+        }
+        if end == 0 || end >= trimmed.len() { continue }
+        if trimmed[0..end] != key { continue }
+        let rest = trimmed[end..trimmed.len()].trim()
+        if rest.len() == 0 { continue }
+        let stop = 0u64
+        while stop < rest.len() {
+            let c = rest.byte(stop)
+            if c == 32u8 || c == 9u8 || c == 35u8 { break }
+            stop += 1u64
+        }
+        if stop == 0 { continue }
+        return .Some(rest[0..stop].clone())
+    }
+    .None
+}
+
+fn system_accounts_home_mode_text(text: str) -> u64 {
+    if system_accounts_def_value(text, "HOME_MODE") is .Some(value) {
+        if system_accounts_octal(value) is .Some(mode) { return mode & 511u64 }
+    }
+    if system_accounts_def_value(text, "UMASK") is .Some(value) {
+        if system_accounts_octal(value) is .Some(umask) {
+            return 511u64 - (umask & 511u64)
+        }
+    }
+    493u64
+}
+
+fn system_accounts_home_mode() -> Option<u64> needs { std.sys.Fs } {
+    let path = "/etc/login.defs"
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !exists { return .Some(493u64) }
+    let text = match system_accounts_read(path) {
+        .Some(text) => text,
+        .None => return .None
+    }
+    .Some(system_accounts_home_mode_text(text))
+}
+
+fn system_accounts_read_passwd() -> Option<Vec<AccountPasswdEntry>> needs { std.sys.Fs } {
+    let passwd_text = match system_accounts_read("/etc/passwd") {
+        .Some(text) => text,
+        .None => return .None
+    }
+    let passwd: Vec<AccountPasswdEntry> = []
+    for line in passwd_text.split("\n") {
+        if line.len() == 0 { continue }
+        let parts = line.split(":")
+        if parts.len() != 7 || parts[0].len() == 0 || parts[0].len() > 64 ||
+            parts[4].len() > 1024 || parts[5].len() > 1024 || parts[6].len() > 1024 { return .None }
+        let uid = std.num.parse_u64(parts[2]) catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None
+        }
+        let gid = std.num.parse_u64(parts[3]) catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None
+        }
+        passwd.push(AccountPasswdEntry { name: parts[0].clone(), uid: uid, gid: gid,
+            comment: parts[4].clone(), home: parts[5].clone(), shell: parts[6].clone() })
+    }
+    .Some(move passwd)
+}
+
+fn system_accounts_read_local() -> Option<AccountLocal> needs { std.sys.Fs } {
+    let passwd = match system_accounts_read_passwd() {
+        .Some(entries) => entries,
+        .None => return .None
+    }
+    let group_text = match system_accounts_read("/etc/group") {
+        .Some(text) => text,
+        .None => return .None
+    }
+    let shadow = match system_accounts_read_shadow() {
+        .Some(entries) => entries,
+        .None => return .None
+    }
+    let groups: Vec<AccountGroupEntry> = []
+    for line in group_text.split("\n") {
+        if line.len() == 0 { continue }
+        let parts = line.split(":")
+        if parts.len() != 4 || parts[0].len() == 0 || parts[0].len() > 64 { return .None }
+        let gid = std.num.parse_u64(parts[2]) catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None
+        }
+        let members: Vec<str> = []
+        if parts[3].len() > 0 {
+            for member in parts[3].split(",") {
+                if member.len() == 0 { return .None }
+                members.push(member.clone())
+            }
+        }
+        groups.push(AccountGroupEntry { name: parts[0].clone(), gid: gid, members: move members })
+    }
+    .Some(AccountLocal { passwd: move passwd, groups: move groups, shadow: move shadow })
+}
+
+fn system_accounts_getent(database: str, key: str) -> AccountLookup needs { std.sys.Process } {
+    let args: Vec<str> = [database.clone(), key.clone()]
+    let result = system_accounts_run("/usr/bin/getent", move args, 5_000_000_000)
+    match result {
+        .Finished { status, stdout, .. } => {
+            if status == .Code(2) { return .NotFound }
+            if status != .Code(0) { return .Failed { reason: "getent $database failed" } }
+            for line in stdout.split("\n") {
+                if line.len() == 0 { continue }
+                let parts = line.split(":")
+                if parts.len() < 2 || parts[0].len() == 0 || parts[0].len() > 64 {
+                    return .Failed { reason: "getent $database returned an invalid entry" }
+                }
+                return .Found { name: parts[0].clone() }
+            }
+            .NotFound
+        },
+        .CouldNotStart => .Failed { reason: "getent could not start" },
+        .TimedOut => .Failed { reason: "getent timed out" },
+        .TooMuchOutput => .Failed { reason: "getent output exceeded 64 KiB" },
+        .NotUtf8 { .. } => .Failed { reason: "getent output is not UTF-8" }
+    }
+}
+
+fn system_accounts_local_group(local: AccountLocal, name: str) -> Option<AccountGroupEntry> {
+    for group in local.groups {
+        if group.name == name { return .Some(group.clone()) }
+    }
+    .None
+}
+
+fn system_accounts_group_ref(local: AccountLocal, name: str, user_name: str,
+    user_exists: bool, user_gid: u64) -> Option<AccountGroupRef> needs { std.sys.Process } {
+    let reference = AccountGroupRef { name: name.clone() }
+    let found = system_accounts_local_group(local, name)
+    if found is .Some(entry) {
+        reference.exists = true
+        reference.gid = entry.gid
+        if user_exists {
+            if entry.gid == user_gid { reference.member = true }
+            else {
+                for member in entry.members {
+                    if member == user_name { reference.member = true }
+                }
+            }
+        }
+        return .Some(move reference)
+    }
+    match system_accounts_getent("group", name) {
+        .Found { .. } => reference.remote = true,
+        .NotFound => {}
+        .Failed { reason } => return .None
+    }
+    .Some(move reference)
+}
+
+fn system_group_observe(name: str, gid: Option<u64>) -> SystemObserveStep
+    needs { std.sys.Fs, std.sys.Process } {
+    let local = match system_accounts_read_local() {
+        .Some(local) => local,
+        .None => return .Failed { reason: "cannot read local accounts" }
+    }
+    let obs = GroupObservation { name: name.clone() }
+    let found = system_accounts_local_group(local, name)
+    if found is .Some(entry) {
+        obs.exists = true
+        obs.gid = entry.gid
+    } else {
+        match system_accounts_getent("group", name) {
+            .Found { .. } => obs.remote = true,
+            .NotFound => {}
+            .Failed { reason } => return .Failed { reason: move reason }
+        }
+    }
+    if gid is .Some(want) {
+        if !obs.exists || obs.gid != want {
+            let local_owner = false
+            for group in local.groups {
+                if group.gid == want && group.name != name {
+                    obs.gid_owner = group.name.clone()
+                    local_owner = true
+                    break
+                }
+            }
+            if !local_owner {
+                match system_accounts_getent("group", "$want") {
+                    .Found { name: owner } => {
+                        if owner != name {
+                            obs.gid_owner = owner
+                            obs.gid_owner_remote = true
+                        }
+                    },
+                    .NotFound => {}
+                    .Failed { reason } => return .Failed { reason: move reason }
+                }
+            }
+        }
+    }
+    .Observed { observation: SystemObservation {
+        target: name.clone(), group: .Some(move obs)
+    } }
+}
+
+fn system_user_observe(name: str, uid: Option<u64>, group: str, groups: Vec<str>,
+    home: str, create_home: bool) -> SystemObserveStep
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let local = match system_accounts_read_local() {
+        .Some(local) => local,
+        .None => return .Failed { reason: "cannot read local accounts" }
+    }
+    let obs = UserObservation { name: name.clone() }
+    let entry: Option<AccountPasswdEntry> = .None
+    for candidate in local.passwd {
+        if candidate.name == name { entry = .Some(candidate.clone()) }
+    }
+    if entry is .Some(user) {
+        obs.exists = true
+        obs.uid = user.uid
+        obs.gid = user.gid
+        obs.home = user.home.clone()
+        obs.shell = user.shell.clone()
+        obs.comment = user.comment.clone()
+        for shadow in local.shadow {
+            if shadow.name == name { obs.password = shadow.state }
+        }
+        let primary_found = false
+        for candidate in local.groups {
+            if candidate.gid == user.gid {
+                obs.primary_group = candidate.name.clone()
+                primary_found = true
+                break
+            }
+        }
+        if !primary_found {
+            match system_accounts_getent("group", "${user.gid}") {
+                .Found { .. } => obs.primary_remote = true,
+                .NotFound => {}
+                .Failed { reason } => return .Failed { reason: move reason }
+            }
+        }
+        for candidate in local.groups {
+            let is_member = false
+            for member in candidate.members {
+                if member == name { is_member = true }
+            }
+            if is_member { obs.member_groups.push(candidate.name.clone()) }
+        }
+        obs.member_groups.sort()
+    } else {
+        match system_accounts_getent("passwd", name) {
+            .Found { .. } => obs.remote = true,
+            .NotFound => {}
+            .Failed { reason } => return .Failed { reason: move reason }
+        }
+        if uid is .Some(want) {
+            let local_owner = false
+            for candidate in local.passwd {
+                if candidate.uid == want && candidate.name != name {
+                    obs.uid_owner = candidate.name.clone()
+                    local_owner = true
+                    break
+                }
+            }
+            if !local_owner {
+                match system_accounts_getent("passwd", "$want") {
+                    .Found { name: owner } => {
+                        if owner != name {
+                            obs.uid_owner = owner
+                            obs.uid_owner_remote = true
+                        }
+                    },
+                    .NotFound => {}
+                    .Failed { reason } => return .Failed { reason: move reason }
+                }
+            }
+        }
+    }
+    let primary = match system_accounts_group_ref(local, group, name,
+        obs.exists, obs.gid) {
+        .Some(reference) => reference,
+        .None => return .Failed { reason: "cannot inspect group $group" }
+    }
+    obs.primary = move primary
+    for extra in groups {
+        let reference = match system_accounts_group_ref(local, extra, name,
+            obs.exists, obs.gid) {
+            .Some(reference) => reference,
+            .None => return .Failed { reason: "cannot inspect group $extra" }
+        }
+        obs.groups.push(move reference)
+    }
+    let home_parents: Vec<ParentObservation> = []
+    if create_home {
+        let mode = match system_accounts_home_mode() {
+            .Some(mode) => mode,
+            .None => return .Failed { reason: "cannot read /etc/login.defs" }
+        }
+        obs.home_mode = mode
+        let state = HomeObservation { path: home.clone() }
+        let parents = system_observe_parents(home.clone()) catch {
+            std.os.Errno { .. } => return .Failed { reason: "cannot inspect home parents for $home" }
+        }
+        home_parents = parents.clone()
+        for parent in parents {
+            if parent.kind == .missing {
+                state.reason = "parent ${parent.path} is missing"
+                break
+            }
+            if !parent.safe {
+                state.reason = "parent ${parent.path} ${parent.reason}"
+                break
+            }
+        }
+        if state.reason == "" {
+            let parent_path = system_dirname(home)
+            let opened = std.os.DirFd.open_dir_nofollow(parent_path.clone()) catch {
+                std.os.Errno { .. } => return .Failed { reason: "cannot inspect home parent for $home" }
+            }
+            defer std.os.DirFd.close_quiet(move opened)
+            let last = parents[parents.len() - 1u64]
+            let dir_raw = opened.borrow().fstat() catch {
+                std.os.Errno { .. } => return .Failed { reason: "cannot inspect home parent for $home" }
+            }
+            let dir_meta = std.sys.stat_meta(dir_raw)
+            if dir_meta.dev != last.dev || dir_meta.inode != last.inode ||
+                dir_meta.inode_hi != last.inode_hi {
+                return .Failed { reason: "home parent for $home changed" }
+            }
+            let home_obs = system_observe_entry(opened, system_basename(home)) catch {
+                std.sys.IoError { .. } => return .Failed { reason: "cannot inspect home $home" },
+                std.os.Errno { .. } => return .Failed { reason: "cannot inspect home $home" },
+                Rejected { reason } => return .Failed { reason: reason.clone() }
+            }
+            state.kind = home_obs.entry.kind
+            state.uid = home_obs.entry.uid
+            state.gid = home_obs.entry.gid
+            let pending_obs = system_observe_entry(opened, system_pending_name(home)) catch {
+                std.sys.IoError { .. } => return .Failed { reason: "cannot inspect home pending for $home" },
+                std.os.Errno { .. } => return .Failed { reason: "cannot inspect home pending for $home" },
+                Rejected { reason } => return .Failed { reason: reason.clone() }
+            }
+            state.pending = pending_obs.entry
+        }
+        obs.home_state = move state
+    } else {
+        obs.home_state = HomeObservation { path: home.clone() }
+    }
+    .Observed { observation: SystemObservation {
+        target: name.clone(), parents: move home_parents, user: .Some(move obs)
+    } }
+}
+
+fn system_account_prior_group_created(prior: Vec<SystemChange>, name: str) -> bool {
+    for change in prior {
+        if change.kind == "group" && change.target == name && change.action == .create { return true }
+    }
+    false
+}
+
+fn system_account_prior_group_gid(prior: Vec<SystemChange>, name: str) -> Option<u64> {
+    for change in prior {
+        if change.kind == "group" && change.target == name && change.action == .create {
+            return change.gid
+        }
+    }
+    .None
+}
+
+fn system_group_decide(name: str, gid: Option<u64>, observed: SystemObservation) -> SystemChange {
+    let change = SystemChange { kind: "group", target: name.clone(), gid: gid }
+    let .Some(obs) = observed.group else {
+        return system_review(change, "$name: group state was not observed")
+    }
+    if obs.remote {
+        return system_review(change, "$name: group comes from a directory service")
+    }
+    if obs.exists {
+        change.gid = .Some(obs.gid)
+        if gid is .Some(want) && obs.gid != want {
+            return system_review(change, "$name: gid is ${obs.gid}, not $want")
+        }
+        return change
+    }
+    if gid is .Some(want) && obs.gid_owner.len() > 0 {
+        let source = if obs.gid_owner_remote { " from a directory service" } else { "" }
+        return system_review(change,
+            "$name: gid $want already belongs to group ${obs.gid_owner}$source")
+    }
+    change.action = .create
+    move change
+}
+
+fn system_user_fields_reason(name: str, uid: Option<u64>, group: str, home: str, shell: str,
+    comment: Option<str>, obs: UserObservation) -> str {
+    if !obs.exists { return "$name: account does not exist" }
+    if uid is .Some(want) && obs.uid != want { return "$name: uid is ${obs.uid}, not $want" }
+    if obs.home != home { return "$name: home is ${obs.home}, not $home" }
+    if obs.shell != shell { return "$name: shell is ${obs.shell}, not $shell" }
+    if obs.primary_group == "" {
+        if obs.primary_remote { return "$name: main group comes from a directory service" }
+        return "$name: main group gid ${obs.gid} has no local group"
+    }
+    if obs.primary_group != group { return "$name: main group is ${obs.primary_group}, not $group" }
+    if comment is .Some(text) && obs.comment != text {
+        return "$name: comment is ${obs.comment}, not $text"
+    }
+    ""
+}
+
+fn system_account_provided(provided_group: bool, provided_packages: bool) -> str {
+    if provided_group && provided_packages { return "group and packages" }
+    if provided_packages { return "packages" }
+    if provided_group { return "group" }
+    ""
+}
+
+fn system_user_decide(name: str, uid: Option<u64>, group: str, groups: Vec<str>,
+    home: str, shell: str, comment: Option<str>, create_home: bool,
+    observed: SystemObservation, prior: Vec<SystemChange>) -> SystemChange {
+    let change = SystemChange {
+        kind: "user", target: name.clone(), uid: uid, group: group.clone(),
+        home: home.clone(), shell: shell.clone()
+    }
+    if comment is .Some(text) { change.comment = text.clone() }
+    let .Some(obs) = observed.user else {
+        return system_review(change, "$name: user state was not observed")
+    }
+    if obs.remote { return system_review(change, "$name: user comes from a directory service") }
+    let prior_packages = unit_prior_installs_packages(prior)
+    let provided_group = false
+    let provided_packages = false
+    if obs.exists {
+        let reason = system_user_fields_reason(name.clone(), uid, group.clone(), home.clone(),
+            shell.clone(), comment.clone(), obs.clone())
+        if reason != "" { return system_review(change, reason) }
+        change.uid = .Some(obs.uid)
+    } else {
+        if obs.uid_owner.len() > 0 {
+            let source = if obs.uid_owner_remote { " from a directory service" } else { "" }
+            let want_uid = uid ?? 0u64
+            return system_review(change,
+                "$name: uid $want_uid already belongs to user ${obs.uid_owner}$source")
+        }
+        if obs.primary.remote {
+            return system_review(change, "$name: group $group comes from a directory service")
+        }
+        if !obs.primary.exists {
+            if system_account_prior_group_created(prior, group) {
+                provided_group = true
+            } else if prior_packages {
+                provided_packages = true
+            } else {
+                return system_review(change, "$name: group $group does not exist")
+            }
+        }
+    }
+    let missing: Vec<str> = []
+    for reference in obs.groups {
+        if reference.remote {
+            return system_review(change,
+                "$name: group ${reference.name} comes from a directory service")
+        }
+        if !reference.exists {
+            if system_account_prior_group_created(prior, reference.name) {
+                provided_group = true
+            } else if prior_packages {
+                provided_packages = true
+            } else {
+                return system_review(change, "$name: group ${reference.name} does not exist")
+            }
+            missing.push(reference.name.clone())
+        } else if !reference.member {
+            missing.push(reference.name.clone())
+        }
+    }
+    change.add_groups = move missing
+    if create_home {
+        if obs.home_state.reason != "" {
+            return system_review(change, "$name: home $home: ${obs.home_state.reason}")
+        }
+        if obs.home_state.kind != .missing {
+            if obs.home_state.kind != .directory {
+                return system_review(change, "$name: home $home is ${system_account_kind(obs.home_state.kind)}")
+            }
+            let expected_uid = if obs.exists {
+                obs.uid
+            } else {
+                match uid {
+                    .Some(value) => value,
+                    .None => return system_review(change,
+                        "$name: home $home already exists and uid is chosen by the system")
+                }
+            }
+            let expected_gid = if obs.exists {
+                obs.gid
+            } else if obs.primary.exists {
+                obs.primary.gid
+            } else {
+                match system_account_prior_group_gid(prior, group) {
+                    .Some(value) => value,
+                    .None => return system_review(change,
+                        "$name: home $home already exists and main group id is chosen by the system")
+                }
+            }
+            if obs.home_state.uid != expected_uid || obs.home_state.gid != expected_gid {
+                return system_review(change,
+                    "$name: home $home has another owner ${obs.home_state.uid}:${obs.home_state.gid}, not ${expected_uid}:${expected_gid}")
+            }
+        } else {
+            change.create_home = .Some(true)
+        }
+        if obs.home_state.pending.kind != .missing {
+            let pending_path = system_pending_path(home)
+            if obs.home_state.pending.kind != .directory {
+                return system_review(change,
+                    "$name: home pending $pending_path is ${system_account_kind(obs.home_state.pending.kind)}")
+            }
+            change.pending_path = pending_path
+            change.pending_removal = .Some(true)
+        }
+    }
+    change.provided = system_account_provided(provided_group, provided_packages)
+    change.action = if obs.exists {
+        if !change.add_groups.is_empty() || change.create_home == .Some(true) { .correct } else { .none }
+    } else {
+        .create
+    }
+    move change
+}
+
+fn system_account_password_locked(state: PasswordState) -> bool {
+    state == .locked
+}
+
+fn system_account_kind(kind: EntryKind) -> str {
+    match kind {
+        .missing => "missing",
+        .regular => "a regular file",
+        .directory => "a directory",
+        .symlink => "a symlink",
+        .other => "an unsupported entry type"
+    }
+}
+
+fn system_account_preview(change: SystemChange) -> str {
+    let out = "${system_escape(change.target)}: ${system_action_name(change.action)}\n"
+    if change.action == .review {
+        out.push("  reason: ${system_escape(change.reason)}\n")
+        return out
+    }
+    if change.kind == "group" {
+        out.push("  gid: ")
+        match change.gid {
+            .Some(value) => out.push("$value"),
+            .None => out.push("(system picks)")
+        }
+        out.push("\n")
+        return out
+    }
+    out.push("  uid: ")
+    match change.uid {
+        .Some(value) => out.push("$value"),
+        .None => out.push("(system picks)")
+    }
+    out.push("\n")
+    if change.group.len() > 0 { out.push("  group: ${system_escape(change.group)}\n") }
+    if change.add_groups.len() > 0 {
+        out.push("  add groups: ")
+        for i in 0u64..change.add_groups.len() {
+            if i > 0 { out.push(", ") }
+            out.push(system_escape(change.add_groups[i]))
+        }
+        out.push("\n")
+        if change.provided.len() > 0 {
+            out.push("  groups provided by earlier ${system_escape(change.provided)} step\n")
+        }
+    }
+    if change.shell.len() > 0 { out.push("  shell: ${system_escape(change.shell)}\n") }
+    if change.home.len() > 0 { out.push("  home: ${system_escape(change.home)}\n") }
+    if change.create_home == .Some(true) { out.push("  create home: ${system_escape(change.home)}\n") }
+    if change.pending_removal == .Some(true) {
+        out.push("  remove pending: ${system_escape(change.pending_path)}\n")
+    }
+    if change.comment.len() > 0 { out.push("  comment: ${system_escape(change.comment)}\n") }
+    move out
+}
+
+fn system_group_apply(name: str, gid: Option<u64>, system: bool,
+    fresh: SystemObservation) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    // A package step in this run may have created the group.
+    let decided = system_group_decide(name.clone(), gid, fresh)
+    if decided.action == .none { return .Applied }
+    if decided.action != .create { return .Review { reason: decided.reason.clone() } }
+    let args: Vec<str> = []
+    if system { args.push("-r") }
+    if gid is .Some(value) {
+        args.push("-g")
+        args.push("$value")
+    }
+    args.push("--")
+    args.push(name.clone())
+    let result = system_accounts_run("/usr/sbin/groupadd", move args, 30_000_000_000)
+    match system_accounts_outcome(name.clone(), "groupadd", result) {
+        .Some(outcome) => return outcome,
+        .None => {}
+    }
+    let after = match system_group_observe(name.clone(), gid) {
+        .Observed { observation } => observation,
+        .Failed { reason } => return .Incomplete { reason: "$name: $reason" }
+    }
+    let .Some(now) = after.group else {
+        return .Incomplete { reason: "$name: group verification failed" }
+    }
+    if !now.exists || now.remote || now.gid == 0 {
+        return .Incomplete { reason: "$name: group verification failed" }
+    }
+    if gid is .Some(want) && now.gid != want {
+        return .Incomplete { reason: "$name: group gid is ${now.gid}, not $want" }
+    }
+    .Applied
+}
+
+@derive(Copy, Eq)
+priv enum AccountRenameOutcome { renamed, exists }
+
+// Only root can write to the verified parent, and a folder with content can't be
+// replaced by rename.
+priv fn system_account_rename_noreplace(dir: std.os.DirFd, from: str, to: str)
+    -> AccountRenameOutcome needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    if system_observe_entry(dir, to)?.entry.kind != .missing { return .exists }
+    dir.rename_at_bytes(from, dir, to)?
+    return .renamed
+}
+
+priv fn system_user_home_publish(name: str, home: str, uid: u64, gid: u64, mode: u64,
+    expected_pending: SystemEntry, remove_pending: bool, make_home: bool,
+    fresh: SystemObservation) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, SystemChangeHook }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let target_name = system_basename(home).clone()
+    let parent_path = system_dirname(home).clone()
+    let pending_name = system_pending_name(home)
+    let pending_path = system_join(parent_path.clone(), pending_name.clone())
+    let dir = std.os.DirFd.open_dir_nofollow(parent_path.clone())?
+    defer std.os.DirFd.close_quiet(move dir)
+    let last = fresh.parents[fresh.parents.len() - 1u64]
+    let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
+    if dir_meta.dev != last.dev || dir_meta.inode != last.inode ||
+        dir_meta.inode_hi != last.inode_hi {
+        return .Stale { reason: "$name: home parent changed before apply" }
+    }
+    if remove_pending {
+        let now = system_observe_entry(dir, pending_name)?
+        if now.entry != expected_pending {
+            return .Stale { reason: "$name: home pending $pending_path changed before apply" }
+        }
+        if now.entry.kind != .directory {
+            return .Review { reason: "$name: home pending $pending_path is ${system_account_kind(now.entry.kind)}" }
+        }
+        dir.remove_tree_at_bytes(pending_name)?
+        dir.borrow_dir().sync()?
+    }
+    if make_home {
+        dir.mkdir_at_bytes(pending_name, 448u32) catch {
+            std.os.Errno { code } => if code == std.os.EEXIST {
+                return .Review { reason: "$name: home pending $pending_path already exists" }
+            } else {
+                fail std.os.Errno { code: code }
+            }
+        }
+        let staged = dir.open_dir_at_nofollow(pending_name) catch {
+            std.os.Errno { code } => return .Incomplete {
+                reason: "$name: cannot open home pending $pending_path: $code"
+            }
+        }
+        defer std.os.DirFd.close_quiet(move staged)
+        std.os.fchmod(staged.borrow_dir().raw_fd(), 448u32)?
+        let staged_raw = staged.borrow().fstat()?
+        let staged_meta = std.sys.stat_meta(staged_raw)
+        require(staged_meta.kind == .Dir && std.sys.stat_uid(staged_raw) == 0 &&
+            std.sys.stat_gid(staged_raw) == 0, "unexpected home pending metadata")?
+        SystemChangeHook.completed()
+        let skel_exists = std.sys.Fs.exists("/etc/skel") catch {
+            std.sys.IoError { kind, .. } => return .Incomplete {
+                reason: "$name: cannot inspect skeleton /etc/skel: ${system_io_message(kind)}"
+            }
+        }
+        if skel_exists {
+            let skel = std.sys.Fs.lstat("/etc/skel") catch {
+                std.sys.IoError { kind, .. } => return .Incomplete {
+                    reason: "$name: cannot inspect skeleton /etc/skel: ${system_io_message(kind)}"
+                }
+            }
+            if skel.kind != .Dir {
+                return .Review { reason: "$name: skeleton /etc/skel is not a directory" }
+            }
+            let entries = std.os.list_dir("/etc/skel") catch {
+                std.os.Errno { code } => return .Incomplete {
+                    reason: "$name: cannot list skeleton /etc/skel: $code"
+                }
+            }
+            for entry in entries {
+                let source = system_join("/etc/skel", entry.name)
+                let copy_args: Vec<str> = ["-a", "--", source, pending_path.clone()]
+                let copy_result = system_accounts_run("/usr/bin/cp", move copy_args, 30_000_000_000)
+                match system_accounts_outcome(name, "home skeleton copy", copy_result) {
+                    .Some(outcome) => return outcome,
+                    .None => {}
+                }
+            }
+        }
+        SystemChangeHook.completed()
+        let chown_args: Vec<str> = ["-R", "--no-dereference", "--", "$uid:$gid", pending_path.clone()]
+        let chown_result = system_accounts_run("/usr/bin/chown", move chown_args, 30_000_000_000)
+        match system_accounts_outcome(name.clone(), "home chown", chown_result) {
+            .Some(outcome) => return outcome,
+            .None => {}
+        }
+        SystemChangeHook.completed()
+        std.os.fchmod(staged.borrow_dir().raw_fd(), mode.to_u32())?
+        let after_mode_raw = staged.borrow().fstat()?
+        let after_mode = std.sys.stat_meta(after_mode_raw)
+        if after_mode.kind != .Dir || std.sys.stat_uid(after_mode_raw).to_u64() != uid ||
+            std.sys.stat_gid(after_mode_raw).to_u64() != gid ||
+            (after_mode.mode & 4095u16).to_u64() != mode {
+            return .Incomplete { reason: "$name: home pending $pending_path verification failed" }
+        }
+        let sync_args: Vec<str> = ["-f", "--", pending_path.clone()]
+        let sync_result = system_accounts_run("/usr/bin/sync", move sync_args, 30_000_000_000)
+        match system_accounts_outcome(name.clone(), "home sync", sync_result) {
+            .Some(outcome) => return outcome,
+            .None => {}
+        }
+        staged.borrow_dir().sync()?
+        let staged_entry = system_observe_entry(dir, pending_name)?
+        if staged_entry.entry.kind != .directory || staged_entry.entry.uid != uid ||
+            staged_entry.entry.gid != gid || staged_entry.entry.mode != mode ||
+            staged_entry.entry.dev != staged_meta.dev ||
+            staged_entry.entry.inode != staged_meta.inode ||
+            staged_entry.entry.inode_hi != staged_meta.inode_hi {
+            return .Stale { reason: "$name: home pending $pending_path changed before publication" }
+        }
+        match system_account_rename_noreplace(dir, pending_name.clone(), target_name.clone())? {
+            .exists => {
+                let now = system_observe_entry(dir, pending_name)?
+                if now.entry == staged_entry.entry {
+                    dir.remove_tree_at_bytes(pending_name)?
+                    dir.borrow_dir().sync()?
+                }
+                return .Review { reason: "$name: competing writer created home $home; plan again" }
+            },
+            .renamed => {}
+        }
+        dir.borrow_dir().sync()?
+        let after = system_observe_entry(dir, target_name)?
+        if after.entry.kind != .directory || after.entry.uid != uid ||
+            after.entry.gid != gid || after.entry.mode != mode ||
+            after.entry.dev != staged_meta.dev || after.entry.inode != staged_meta.inode ||
+            after.entry.inode_hi != staged_meta.inode_hi {
+            return .Incomplete { reason: "$name: home $home verification failed" }
+        }
+        let pending_after = system_observe_entry(dir, pending_name)?
+        if pending_after.entry.kind != .missing {
+            return .Incomplete { reason: "$name: home pending $pending_path remains" }
+        }
+        SystemChangeHook.completed()
+    }
+    .Applied
+}
+
+fn system_user_home_apply(name: str, home: str, uid: u64, gid: u64, mode: u64,
+    expected_pending: SystemEntry, remove_pending: bool, make_home: bool,
+    fresh: SystemObservation) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, SystemChangeHook } {
+    let outcome = system_user_home_publish(name.clone(), home.clone(), uid, gid, mode,
+        expected_pending, remove_pending, make_home, fresh) catch {
+        std.sys.IoError { kind, .. } => return .Incomplete {
+            reason: "$name: home $home failed: ${system_io_message(kind)}"
+        },
+        std.os.Errno { code } => return .Incomplete {
+            reason: "$name: home $home metadata failed: $code"
+        },
+        Rejected { reason } => return .Incomplete { reason: "$name: $reason" }
+    }
+    move outcome
+}
+
+fn system_user_apply(name: str, uid: Option<u64>, group: str, groups: Vec<str>,
+    home: str, shell: str, comment: Option<str>, system: bool, create_home: Option<bool>,
+    fresh: SystemObservation) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, SystemChangeHook } {
+    let want_home = create_home != .Some(false)
+    let decision = system_user_decide(name.clone(), uid, group.clone(), groups.clone(),
+        home.clone(), shell.clone(), comment.clone(), want_home, fresh.clone(), [])
+    if decision.action == .review {
+        return .Review { reason: decision.reason }
+    }
+    let .Some(obs) = fresh.user else {
+        return .Incomplete { reason: "$name: user state is missing" }
+    }
+    let missing = decision.add_groups.clone()
+    let make_home = decision.create_home == .Some(true)
+    let remove_pending = decision.pending_removal == .Some(true)
+    let mode = obs.home_mode
+    let expected_pending = obs.home_state.pending.clone()
+    let changed = false
+    let owner_uid = obs.uid
+    let owner_gid = obs.gid
+    if !obs.exists {
+        let args: Vec<str> = ["-M", "-N", "-d", home.clone(), "-s", shell.clone(), "-g", group.clone()]
+        if uid is .Some(value) {
+            args.push("-u")
+            args.push("$value")
+        }
+        if system { args.push("-r") }
+        if comment is .Some(text) {
+            args.push("-c")
+            args.push(text.clone())
+        }
+        args.push("--")
+        args.push(name.clone())
+        let result = system_accounts_run("/usr/sbin/useradd", move args, 30_000_000_000)
+        match system_accounts_outcome(name.clone(), "useradd", result) {
+            .Some(outcome) => return outcome,
+            .None => {}
+        }
+        changed = true
+        SystemChangeHook.completed()
+        let after = match system_user_observe(name.clone(), uid, group.clone(), groups.clone(),
+            home.clone(), want_home) {
+            .Observed { observation } => observation,
+            .Failed { reason } => return .Incomplete { reason: "$name: $reason" }
+        }
+        let .Some(now) = after.user else {
+            return .Incomplete { reason: "$name: account verification failed" }
+        }
+        let reason = system_user_fields_reason(name.clone(), uid, group.clone(), home.clone(),
+            shell.clone(), comment.clone(), now.clone())
+        if reason != "" { return .Incomplete { reason: "$name: account verification failed: $reason" } }
+        if !system_account_password_locked(now.password) {
+            return .Incomplete { reason: "$name: new account password is not locked" }
+        }
+        owner_uid = now.uid
+        owner_gid = now.gid
+    }
+    if !missing.is_empty() {
+        let list = std.text.join(missing.clone(), ",")
+        let args: Vec<str> = ["-aG"]
+        args.push(move list)
+        args.push("--")
+        args.push(name.clone())
+        let result = system_accounts_run("/usr/sbin/usermod", move args, 30_000_000_000)
+        match system_accounts_outcome(name.clone(), "usermod", result) {
+            .Some(outcome) => return outcome,
+            .None => {}
+        }
+        changed = true
+        SystemChangeHook.completed()
+    }
+    if remove_pending || make_home {
+        let outcome = system_user_home_apply(name.clone(), home.clone(), owner_uid, owner_gid,
+            mode, expected_pending, remove_pending, make_home, fresh.clone())
+        match outcome {
+            .Applied => {
+                changed = true
+            },
+            .Review { reason } => {
+                if changed { return .Incomplete { reason: reason.clone() } }
+                return .Review { reason: reason.clone() }
+            },
+            .Stale { reason } => return .Incomplete { reason: reason.clone() },
+            .Incomplete { reason } => return .Incomplete { reason: reason.clone() }
+        }
+    }
+    let after = match system_user_observe(name.clone(), uid, group.clone(), groups.clone(),
+        home.clone(), want_home) {
+        .Observed { observation } => observation,
+        .Failed { reason } => return .Incomplete { reason: "$name: $reason" }
+    }
+    let .Some(now) = after.user else {
+        return .Incomplete { reason: "$name: verification failed" }
+    }
+    let reason = system_user_fields_reason(name.clone(), uid, group.clone(), home.clone(),
+        shell.clone(), comment.clone(), now.clone())
+    if reason != "" { return .Incomplete { reason: "$name: verification failed: $reason" } }
+    if !obs.exists && !system_account_password_locked(now.password) {
+        return .Incomplete { reason: "$name: new account password is not locked" }
+    }
+    for reference in now.groups {
+        if !reference.exists || !reference.member {
+            return .Incomplete { reason: "$name: group ${reference.name} was not added" }
+        }
+    }
+    if want_home {
+        if now.home_state.kind != .directory || now.home_state.uid != owner_uid ||
+            now.home_state.gid != owner_gid || now.home_state.pending.kind != .missing {
+            return .Incomplete { reason: "$name: home $home verification failed" }
+        }
+    }
+    .Applied
+}
+
+fn system_account_rechecked(step: SystemStep, approved: SystemObservation,
+    fresh: SystemObservation, prior: Vec<SystemChange>) -> bool {
+    match step {
+        .group { .. } => {
+            if approved == fresh { return true }
+            let .Some(planned) = approved.group else { return false }
+            let .Some(actual) = fresh.group else { return false }
+            !planned.exists && !planned.remote && actual.exists && !actual.remote &&
+                actual.gid != 0 && unit_prior_installs_packages(prior)
+        },
+        .user { .. } => {
+            if approved.parents != fresh.parents { return false }
+            let .Some(planned) = approved.user else { return false }
+            let .Some(actual) = fresh.user else { return false }
+            if planned.name != actual.name || planned.exists != actual.exists ||
+                planned.remote != actual.remote || planned.uid != actual.uid ||
+                planned.gid != actual.gid || planned.home != actual.home ||
+                planned.shell != actual.shell || planned.comment != actual.comment ||
+                planned.primary_group != actual.primary_group ||
+                planned.primary_remote != actual.primary_remote ||
+                planned.password != actual.password || planned.uid_owner != actual.uid_owner ||
+                planned.uid_owner_remote != actual.uid_owner_remote ||
+                planned.member_groups != actual.member_groups ||
+                planned.home_mode != actual.home_mode ||
+                planned.home_state != actual.home_state { return false }
+            let expected = approved.clone()
+            let expected_user = planned.clone()
+            let prior_packages = unit_prior_installs_packages(prior)
+            if planned.primary != actual.primary {
+                if planned.primary.exists || planned.primary.remote || !actual.primary.exists ||
+                    actual.primary.remote || actual.primary.member != planned.primary.member ||
+                    actual.primary.gid == 0 { return false }
+                if !system_account_prior_group_created(prior, planned.primary.name) &&
+                    !prior_packages { return false }
+                expected_user.primary = actual.primary.clone()
+            }
+            if planned.groups.len() != actual.groups.len() { return false }
+            for i in 0u64..planned.groups.len() {
+                let left = planned.groups[i]
+                let right = actual.groups[i]
+                if left == right { continue }
+                if left.name != right.name || left.exists || left.remote || !right.exists ||
+                    right.remote || right.member != left.member || right.gid == 0 { return false }
+                if !system_account_prior_group_created(prior, left.name) && !prior_packages {
+                    return false
+                }
+                expected_user.groups[i] = right.clone()
+            }
+            expected.user = .Some(move expected_user)
+            expected == fresh
+        },
+        _ => false
+    }
+}
+
+priv fn account_test_group(name: str, gid: Option<u64> = .None, system: bool = false) -> SystemStep {
+    .group { name: name.clone(), gid: gid, system: if system { .Some(true) } else { .None } }
+}
+
+priv fn account_test_user(name: str, group: str, home: str, shell: str,
+    uid: Option<u64> = .None, groups: Vec<str> = [], comment: Option<str> = .None,
+    system: bool = false, create_home: Option<bool> = .None) -> SystemStep {
+    .user { name: name.clone(), uid: uid, group: group.clone(), groups: groups.clone(),
+        home: home.clone(), shell: shell.clone(), comment: comment.clone(),
+        system: if system { .Some(true) } else { .None }, create_home: create_home }
+}
+
+priv fn account_test_group_obs(name: str, exists: bool, gid: u64 = 0, remote: bool = false,
+    gid_owner: str = "", gid_owner_remote: bool = false) -> SystemObservation {
+    SystemObservation { target: name.clone(), group: .Some(GroupObservation {
+        name: name.clone(), exists: exists, gid: gid, remote: remote,
+        gid_owner: gid_owner.clone(), gid_owner_remote: gid_owner_remote
+    }) }
+}
+
+priv struct AccountTestUserSpec {
+    uid: u64 = 0,
+    gid: u64 = 0,
+    home: str = "/home/deploy",
+    shell: str = "/bin/bash",
+    comment: str = "",
+    primary_group: str = "deploy",
+    primary_exists: bool = true,
+    primary_gid: u64 = 1500,
+    groups: Vec<AccountGroupRef> = [],
+    password: PasswordState = .locked,
+    remote: bool = false,
+    uid_owner: str = "",
+    member_groups: Vec<str> = [],
+    home_mode: u64 = 493u64,
+    home_state: HomeObservation = HomeObservation {}
+}
+
+priv fn account_test_ref(name: str, exists: bool, gid: u64 = 0, remote: bool = false,
+    member: bool = false) -> AccountGroupRef {
+    AccountGroupRef { name: name.clone(), exists: exists, gid: gid, remote: remote, member: member }
+}
+
+priv fn account_test_user_obs(name: str, exists: bool,
+    spec: AccountTestUserSpec = .{}) -> SystemObservation {
+    SystemObservation { target: name.clone(), user: .Some(UserObservation {
+        name: name.clone(), exists: exists, remote: spec.remote, uid: spec.uid, gid: spec.gid,
+        home: spec.home.clone(), shell: spec.shell.clone(), comment: spec.comment.clone(),
+        primary_group: if exists { spec.primary_group.clone() } else { "" },
+        password: spec.password, uid_owner: spec.uid_owner.clone(),
+        member_groups: spec.member_groups.clone(), home_mode: spec.home_mode,
+        primary: account_test_ref(spec.primary_group, spec.primary_exists, spec.primary_gid),
+        groups: spec.groups.clone(), home_state: spec.home_state.clone()
+    }) }
+}
+
+test "account declarations validate names, ids, groups, paths and shells" {
+    let raw = "{\"version\":2,\"steps\":[{\"kind\":\"group\",\"name\":\"deploy\",\"gid\":1500},{\"kind\":\"user\",\"name\":\"deploy\",\"uid\":1500,\"group\":\"deploy\",\"groups\":[\"docker\"],\"home\":\"/home/deploy\",\"shell\":\"/bin/bash\"}]}"
+    let decl = system_decode(raw)?
+    assert decl.steps.len() == 2
+    assert decl.steps[0] == account_test_group("deploy", .Some(1500))
+    assert decl.steps[1] == account_test_user("deploy", "deploy", "/home/deploy", "/bin/bash",
+        .Some(1500), ["docker"])
+    let minimal = "{\"version\":2,\"steps\":[{\"kind\":\"group\",\"name\":\"deploy\"},{\"kind\":\"user\",\"name\":\"worker\",\"group\":\"deploy\",\"home\":\"/nonexistent\",\"shell\":\"/usr/sbin/nologin\",\"system\":true,\"create_home\":false}]}"
+    let decoded = system_decode(minimal)?
+    assert decoded.steps[1] == account_test_user("worker", "deploy", "/nonexistent",
+        "/usr/sbin/nologin", .None, [], .None, true, .Some(false))
+    let bad: Vec<str> = [
+        r#"{"version":2,"steps":[{"kind":"group","name":"Bad"}]}"#,
+        r#"{"version":2,"steps":[{"kind":"group","name":"-bad"}]}"#,
+        r#"{"version":2,"steps":[{"kind":"group","name":""}]}"#,
+        r#"{"version":2,"steps":[{"kind":"group","name":"deploy","gid":0}]}"#,
+        r#"{"version":2,"steps":[{"kind":"group","name":"deploy","gid":4294967295}]}"#,
+        r#"{"version":2,"steps":[{"kind":"group","name":"deploy","extra":1}]}"#,
+        r#"{"version":2,"steps":[{"kind":"user","name":"deploy","group":"deploy","home":"/home/deploy","shell":"/bin/bash","uid":0}]}"#,
+        r#"{"version":2,"steps":[{"kind":"user","name":"deploy","group":"deploy","home":"/home/deploy","shell":"relative"}]}"#,
+        r#"{"version":2,"steps":[{"kind":"user","name":"deploy","group":"deploy","home":"/home/deploy/","shell":"/bin/bash"}]}"#,
+        r#"{"version":2,"steps":[{"kind":"user","name":"deploy","group":"deploy","home":"/home/deploy","shell":"/bin/bash","groups":["docker","docker"]}]}"#,
+        r#"{"version":2,"steps":[{"kind":"user","name":"deploy","group":"deploy","home":"/home/deploy","shell":"/bin/bash","groups":["deploy"]}]}"#,
+        r#"{"version":2,"steps":[{"kind":"user","name":"deploy","group":"deploy","home":"/home/deploy","shell":"/bin/bash","comment":"bad:comment"}]}"#,
+        r#"{"version":2,"steps":[{"kind":"user","name":"deploy","group":"deploy","home":"/home/deploy","shell":"/bin/bash","comment":""}]}"#,
+        r#"{"version":2,"steps":[{"kind":"group","name":"deploy"},{"kind":"group","name":"deploy"}]}"#,
+        r#"{"version":2,"steps":[{"kind":"user","name":"deploy","group":"deploy","home":"/home/deploy","shell":"/bin/bash"},{"kind":"user","name":"deploy","group":"deploy","home":"/home/deploy","shell":"/bin/bash"}]}"#
+    ]
+    for text in bad {
+        let accepted = try { let _ = system_decode(text)?; true } catch { SystemInvalid { .. } => false }
+        assert !accepted
+    }
+    let long_name = std.text.repeat("a", 33)
+    let too_long = std.json.encode(SystemDeclaration { version: 2,
+        steps: [account_test_group(long_name)] })
+    let rejected = try { let _ = system_decode(too_long)?; false } catch { SystemInvalid { .. } => true }
+    assert rejected
+    let many: Vec<str> = []
+    for i in 0u64..33 { many.push("g$i") }
+    let too_many = std.json.encode(SystemDeclaration { version: 2,
+        steps: [account_test_user("deploy", "deploy", "/home/deploy", "/bin/bash",
+            .None, many)] })
+    let many_rejected = try { let _ = system_decode(too_many)?; false } catch { SystemInvalid { .. } => true }
+    assert many_rejected
+    let long_comment = std.text.repeat("c", 129)
+    let comment_rejected = try {
+        let _ = system_decode(std.json.encode(SystemDeclaration { version: 2,
+            steps: [account_test_user("deploy", "deploy", "/home/deploy", "/bin/bash",
+                .None, [], .Some(long_comment))] }))?
+        false
+    } catch { SystemInvalid { .. } => true }
+    assert comment_rejected
+    let system_step = account_test_user("worker", "deploy", "/nonexistent",
+        "/usr/sbin/nologin", .None, [], .None, true, .Some(false))
+    let _ = system_step_valid(system_step)?
+}
+
+test "group decisions cover current, create, system picks and conflicts" {
+    let step = account_test_group("deploy", .Some(1500))
+    let missing = system_group_decide("deploy", .Some(1500), account_test_group_obs("deploy", false))
+    assert missing.kind == "group" && missing.action == .create && missing.gid == .Some(1500)
+    let auto = system_group_decide("deploy", .None, account_test_group_obs("deploy", false))
+    assert auto.action == .create && auto.gid is .None
+    let current = system_group_decide("deploy", .Some(1500),
+        account_test_group_obs("deploy", true, 1500))
+    assert current.action == .none && current.gid == .Some(1500)
+    let other_gid = system_group_decide("deploy", .Some(1500),
+        account_test_group_obs("deploy", true, 1600))
+    assert other_gid.action == .review && other_gid.reason.contains("deploy") &&
+        other_gid.reason.contains("1500")
+    let remote = system_group_decide("deploy", .Some(1500),
+        account_test_group_obs("deploy", false, 0, true))
+    assert remote.action == .review && remote.reason.contains("directory service")
+    let local_owner = system_group_decide("deploy", .Some(1500),
+        account_test_group_obs("deploy", false, 0, false, "other"))
+    assert local_owner.action == .review && local_owner.reason.contains("other")
+    let remote_owner = system_group_decide("deploy", .Some(1500),
+        account_test_group_obs("deploy", false, 0, false, "remote", true))
+    assert remote_owner.action == .review && remote_owner.reason.contains("directory service")
+    let _ = step
+}
+
+test "user decisions create, complete and review every mismatch" {
+    let refs: Vec<AccountGroupRef> = [account_test_ref("docker", true, 999, false, false)]
+    let missing = system_user_decide("deploy", .Some(1500), "deploy", ["docker"],
+        "/home/deploy", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", false, groups: refs.clone()), [])
+    assert missing.kind == "user" && missing.action == .create && missing.add_groups == ["docker"] &&
+        missing.create_home == .Some(true) && missing.uid == .Some(1500) &&
+        missing.group == "deploy" && missing.home == "/home/deploy" && missing.shell == "/bin/bash"
+
+    let auto = system_user_decide("deploy", .None, "deploy", [], "/home/deploy", "/bin/bash",
+        .None, false, account_test_user_obs("deploy", false), [])
+    assert auto.action == .create && auto.uid is .None && auto.create_home is .None
+
+    let home_ok = HomeObservation { path: "/home/deploy", kind: .directory, uid: 1500, gid: 1500 }
+    let current = system_user_decide("deploy", .Some(1500), "deploy", [],
+        "/home/deploy", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", true, uid: 1500, gid: 1500, groups: [], home_state: home_ok), [])
+    assert current.action == .none && current.uid == .Some(1500) && current.create_home is .None
+
+    let needs_groups = system_user_decide("deploy", .None, "deploy", ["docker"],
+        "/home/deploy", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", true, uid: 1500, gid: 1500, groups: refs.clone(),
+            home_state: HomeObservation { path: "/home/deploy", kind: .directory, uid: 1500, gid: 1500 }), [])
+    assert needs_groups.action == .correct && needs_groups.add_groups == ["docker"] &&
+        needs_groups.create_home is .None && needs_groups.uid == .Some(1500)
+
+    let needs_home = system_user_decide("deploy", .None, "deploy", [],
+        "/home/deploy", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", true, uid: 1500, gid: 1500,
+            home_state: HomeObservation { path: "/home/deploy", kind: .missing }), [])
+    assert needs_home.action == .correct && needs_home.create_home == .Some(true) && needs_home.add_groups.is_empty()
+
+    let uid_mismatch = system_user_decide("deploy", .Some(1501), "deploy", [],
+        "/home/deploy", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", true, uid: 1500, gid: 1500,
+            home_state: HomeObservation { path: "/home/deploy", kind: .directory, uid: 1500, gid: 1500 }), [])
+    assert uid_mismatch.action == .review && uid_mismatch.reason.contains("uid")
+    let home_mismatch = system_user_decide("deploy", .None, "deploy", [],
+        "/home/other", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", true, uid: 1500, gid: 1500,
+            home_state: HomeObservation { path: "/home/other", kind: .directory, uid: 1500, gid: 1500 }), [])
+    assert home_mismatch.action == .review && home_mismatch.reason.contains("home")
+    let shell_mismatch = system_user_decide("deploy", .None, "deploy", [],
+        "/home/deploy", "/bin/sh", .None, true,
+        account_test_user_obs("deploy", true, uid: 1500, gid: 1500,
+            home_state: HomeObservation { path: "/home/deploy", kind: .directory, uid: 1500, gid: 1500 }), [])
+    assert shell_mismatch.action == .review && shell_mismatch.reason.contains("shell")
+    let group_mismatch = system_user_decide("deploy", .None, "deploy", [],
+        "/home/deploy", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", true, uid: 1500, gid: 1500, primary_group: "other",
+            home_state: HomeObservation { path: "/home/deploy", kind: .directory, uid: 1500, gid: 1500 }), [])
+    assert group_mismatch.action == .review && group_mismatch.reason.contains("main group")
+    let comment_mismatch = system_user_decide("deploy", .None, "deploy", [],
+        "/home/deploy", "/bin/bash", .Some("new"), true,
+        account_test_user_obs("deploy", true, uid: 1500, gid: 1500, comment: "old",
+            home_state: HomeObservation { path: "/home/deploy", kind: .directory, uid: 1500, gid: 1500 }), [])
+    assert comment_mismatch.action == .review && comment_mismatch.reason.contains("comment")
+    let remote_user = system_user_decide("deploy", .None, "deploy", [],
+        "/home/deploy", "/bin/bash", .None, false,
+        account_test_user_obs("deploy", false, remote: true), [])
+    assert remote_user.action == .review && remote_user.reason.contains("directory service")
+    let taken = system_user_decide("deploy", .Some(1500), "deploy", [],
+        "/home/deploy", "/bin/bash", .None, false,
+        account_test_user_obs("deploy", false, uid_owner: "other"), [])
+    assert taken.action == .review && taken.reason.contains("already belongs")
+    let remote_taken = system_user_decide("deploy", .Some(1500), "deploy", [],
+        "/home/deploy", "/bin/bash", .None, false,
+        account_test_user_obs("deploy", false, uid_owner: "remote", primary_group: "deploy"), [])
+    assert remote_taken.action == .review && remote_taken.reason.contains("already belongs")
+    let missing_group = system_user_decide("deploy", .None, "deploy", ["docker"],
+        "/home/deploy", "/bin/bash", .None, false,
+        account_test_user_obs("deploy", false, groups: [account_test_ref("docker", false)].to_vec()), [])
+    assert missing_group.action == .review && missing_group.reason.contains("docker")
+    let remote_group = system_user_decide("deploy", .None, "deploy", ["docker"],
+        "/home/deploy", "/bin/bash", .None, false,
+        account_test_user_obs("deploy", false, groups: [account_test_ref("docker", false, 0, true)].to_vec()), [])
+    assert remote_group.action == .review && remote_group.reason.contains("directory service")
+    let home_other = system_user_decide("deploy", .Some(1500), "deploy", [],
+        "/home/deploy", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", false,
+            home_state: HomeObservation { path: "/home/deploy", kind: .directory, uid: 1000, gid: 1000 }), [])
+    assert home_other.action == .review && home_other.reason.contains("another owner")
+    let home_unknown = system_user_decide("deploy", .None, "deploy", [],
+        "/home/deploy", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", false,
+            home_state: HomeObservation { path: "/home/deploy", kind: .directory, uid: 1000, gid: 1000 }), [])
+    assert home_unknown.action == .review && home_unknown.reason.contains("uid is chosen by the system")
+    let home_file = system_user_decide("deploy", .None, "deploy", [],
+        "/home/deploy", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", false,
+            home_state: HomeObservation { path: "/home/deploy", kind: .regular }), [])
+    assert home_file.action == .review && home_file.reason.contains("regular file")
+    let home_parent = system_user_decide("deploy", .None, "deploy", [],
+        "/home/deploy", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", false,
+            home_state: HomeObservation { path: "/home/deploy", kind: .missing, reason: "parent /home is missing" }), [])
+    assert home_parent.action == .review && home_parent.reason.contains("parent /home is missing")
+    let no_home_check = system_user_decide("deploy", .None, "deploy", [],
+        "/home/deploy", "/bin/bash", .None, false,
+        account_test_user_obs("deploy", false,
+            home_state: HomeObservation { path: "/home/deploy", kind: .regular }), [])
+    assert no_home_check.action == .create && no_home_check.create_home is .None
+    let extra_group_left = system_user_decide("deploy", .None, "deploy", ["docker"],
+        "/home/deploy", "/bin/bash", .None, false,
+        account_test_user_obs("deploy", true, uid: 1500, gid: 1500,
+            groups: [account_test_ref("docker", true, 999, false, true)].to_vec(),
+            member_groups: ["docker", "undeclared"].to_vec()), [])
+    assert extra_group_left.action == .none
+    assert system_account_password_locked(.locked)
+    assert !system_account_password_locked(.set)
+    assert !system_account_password_locked(.missing)
+}
+
+test "user decisions plan ahead for groups from earlier steps and packages" {
+    let group_change = SystemChange { kind: "group", target: "deploy", action: .create,
+        gid: .Some(1500) }
+    let packages_change = SystemChange { kind: "packages", target: "packages", action: .install }
+    let docker_group = SystemChange { kind: "group", target: "docker", action: .create,
+        gid: .Some(999) }
+    let planned = system_user_decide("deploy", .Some(1500), "deploy", ["docker"],
+        "/home/deploy", "/bin/bash", .None, false,
+        account_test_user_obs("deploy", false, primary_group: "deploy", primary_exists: false,
+            primary_gid: 0, groups: [account_test_ref("docker", false)].to_vec()),
+        [group_change, docker_group.clone()])
+    assert planned.action == .create && planned.add_groups == ["docker"] &&
+        planned.provided == "group"
+    let provided_packages = system_user_decide("deploy", .Some(1500), "deploy", ["docker"],
+        "/home/deploy", "/bin/bash", .None, false,
+        account_test_user_obs("deploy", false, primary_group: "deploy", primary_exists: false,
+            primary_gid: 0, groups: [account_test_ref("docker", false)].to_vec()), [packages_change])
+    assert provided_packages.action == .create && provided_packages.add_groups == ["docker"] &&
+        provided_packages.provided == "packages"
+    let existing = system_user_decide("deploy", .None, "deploy", ["docker"],
+        "/home/deploy", "/bin/bash", .None, false,
+        account_test_user_obs("deploy", true, uid: 1500, gid: 1500,
+            groups: [account_test_ref("docker", false)].to_vec()), [docker_group])
+    assert existing.action == .correct && existing.add_groups == ["docker"]
+    let neither = system_user_decide("deploy", .Some(1500), "deploy", [],
+        "/home/deploy", "/bin/bash", .None, false,
+        account_test_user_obs("deploy", false, primary_group: "deploy", primary_exists: false,
+            primary_gid: 0), [])
+    assert neither.action == .review && neither.reason.contains("does not exist")
+}
+
+test "account recheck allows only earlier group and package provisions" {
+    let user_step = account_test_user("deploy", "deploy", "/home/deploy", "/bin/bash",
+        .Some(1500), ["docker"], .None, false, .Some(false))
+    let before = account_test_user_obs("deploy", false, primary_group: "deploy",
+        primary_exists: false, primary_gid: 0, groups: [account_test_ref("docker", false)].to_vec())
+    let after = account_test_user_obs("deploy", false, primary_group: "deploy",
+        primary_exists: true, primary_gid: 1500, groups: [account_test_ref("docker", true, 999)].to_vec())
+    assert !system_account_rechecked(user_step, before.clone(), after.clone(), [])
+    let group_change = SystemChange { kind: "group", target: "deploy", action: .create,
+        gid: .Some(1500) }
+    let docker_change = SystemChange { kind: "group", target: "docker", action: .create,
+        gid: .Some(999) }
+    assert system_account_rechecked(user_step, before.clone(), after.clone(),
+        [group_change, docker_change])
+    let packages_change = SystemChange { kind: "packages", target: "packages", action: .install }
+    assert system_account_rechecked(user_step, before.clone(), after.clone(), [packages_change])
+    let unexpected = account_test_user_obs("deploy", false, primary_group: "deploy",
+        primary_exists: true, primary_gid: 1500, groups: [account_test_ref("docker", true, 999, false, true)].to_vec())
+    assert !system_account_rechecked(user_step, before.clone(), unexpected,
+        [SystemChange { kind: "group", target: "deploy", action: .create, gid: .Some(1500) },
+         SystemChange { kind: "group", target: "docker", action: .create, gid: .Some(999) }])
+    let group_step = account_test_group("deploy", .Some(1500))
+    let missing_group = account_test_group_obs("deploy", false)
+    let present_group = account_test_group_obs("deploy", true, 1500)
+    assert !system_account_rechecked(group_step, missing_group.clone(), present_group.clone(), [])
+    assert system_account_rechecked(group_step, present_group.clone(), present_group, [])
+}
+
+test "account preview and public reply show fields without secrets" {
+    let group_change = SystemChange { kind: "group", target: "deploy", action: .create,
+        gid: .Some(1500) }
+    assert system_preview_text(SystemReply { result: .change_required,
+        changes: [group_change.clone()] }) == "deploy: create\n  gid: 1500\n"
+    let auto_group = SystemChange { kind: "group", target: "deploy", action: .create }
+    assert system_preview_text(SystemReply { result: .change_required,
+        changes: [auto_group] }) == "deploy: create\n  gid: (system picks)\n"
+    let user_change = SystemChange { kind: "user", target: "deploy", action: .create,
+        uid: .Some(1500), group: "deploy", add_groups: ["docker"], home: "/home/deploy",
+        shell: "/bin/bash", create_home: .Some(true) }
+    let preview = system_preview_text(SystemReply { result: .change_required,
+        changes: [user_change.clone()] })
+    assert preview == "deploy: create\n  uid: 1500\n  group: deploy\n  add groups: docker\n  shell: /bin/bash\n  home: /home/deploy\n  create home: /home/deploy\n"
+    let encoded = std.json.encode(system_public_reply(SystemReply {
+        result: .change_required, changes: [user_change.clone()] }))
+    assert encoded.contains("\"kind\":\"user\",\"target\":\"deploy\",\"action\":\"create\"") &&
+        encoded.contains("\"add_groups\":[\"docker\"]") &&
+        encoded.contains("\"create_home\":true")
+    let review = SystemChange { kind: "user", target: "deploy", action: .review,
+        reason: "deploy: uid is 1500, not 1501" }
+    assert system_preview_text(SystemReply { result: .review, changes: [review] }) ==
+        "deploy: review\n  reason: deploy: uid is 1500, not 1501\n"
+    assert group_change.kind == "group"
+}
+
+test "account undo refuses account changes" {
+    let group_step = account_test_group("deploy", .Some(1500))
+    let group_change = SystemChange { kind: "group", target: "deploy", action: .create,
+        gid: .Some(1500) }
+    let group_reason = try {
+        let _ = system_undo_build_step(group_step, group_change,
+            account_test_group_obs("deploy", false))?;
+        ""
+    } catch { Rejected { reason } => reason.clone() }
+    assert group_reason.contains("deploy") && group_reason.contains("cannot be undone")
+    let user_step = account_test_user("deploy", "deploy", "/home/deploy", "/bin/bash")
+    let user_change = SystemChange { kind: "user", target: "deploy", action: .create,
+        uid: .None, group: "deploy", home: "/home/deploy", shell: "/bin/bash" }
+    let user_reason = try {
+        let _ = system_undo_build_step(user_step, user_change,
+            account_test_user_obs("deploy", false))?;
+        ""
+    } catch { Rejected { reason } => reason.clone() }
+    assert user_reason.contains("deploy") && user_reason.contains("cannot be undone")
+    let pending_user = SystemChange { kind: "user", target: "deploy", action: .none,
+        pending_path: "/home/.deploy.setright-pending", pending_removal: .Some(true) }
+    let pending_reason = try {
+        let _ = system_undo_build_step(user_step, pending_user,
+            account_test_user_obs("deploy", true, uid: 1500, gid: 1500))?;
+        ""
+    } catch { Rejected { reason } => reason.clone() }
+    assert pending_reason.contains("deploy") && pending_reason.contains("cannot be undone")
+    let record = SystemUndoRecord {
+        plan: digest("plan"), declaration_digest: digest("decl"),
+        declaration: SystemDeclaration { version: 2, steps: [account_test_group("deploy")] },
+        units: [], created_dirs: []
+    }
+    let record_reason = try { system_undo_record_ok(record)?; "" } catch {
+        Rejected { reason } => reason.clone()
+    }
+    assert record_reason.contains("group")
+}
+
+test "login.defs home mode prefers HOME_MODE then UMASK then 0755" {
+    assert system_accounts_home_mode_text("UMASK\t022\n") == 493u64
+    assert system_accounts_home_mode_text("UMASK 077\n") == 448u64
+    assert system_accounts_home_mode_text("HOME_MODE 0750\nUMASK 022\n") == 488u64
+    assert system_accounts_home_mode_text("# HOME_MODE 0700\nUMASK 027\n") == 488u64
+    assert system_accounts_home_mode_text("HOME_MODE bad\nUMASK 022\n") == 493u64
+    assert system_accounts_home_mode_text("") == 493u64
+}
+
+test "user home pending is planned for removal and non-directory pending reviews" {
+    let pending_home = HomeObservation {
+        path: "/home/deploy", kind: .missing,
+        pending: SystemEntry { kind: .directory, mode: 448u64, uid: 0, gid: 0 }
+    }
+    let change = system_user_decide("deploy", .Some(1500), "deploy", [],
+        "/home/deploy", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", true, uid: 1500, gid: 1500,
+            home_state: pending_home), [])
+    assert change.action == .correct && change.create_home == .Some(true) &&
+        change.pending_removal == .Some(true) &&
+        change.pending_path == "/home/.deploy.setright-pending"
+    let preview = system_preview_text(SystemReply { result: .change_required,
+        changes: [change] })
+    assert preview.contains("  remove pending: /home/.deploy.setright-pending\n")
+    let symlink_pending = HomeObservation {
+        path: "/home/deploy", kind: .missing,
+        pending: SystemEntry { kind: .symlink, mode: 511u64, uid: 0, gid: 0 }
+    }
+    let review = system_user_decide("deploy", .Some(1500), "deploy", [],
+        "/home/deploy", "/bin/bash", .None, true,
+        account_test_user_obs("deploy", true, uid: 1500, gid: 1500,
+            home_state: symlink_pending), [])
+    assert review.action == .review && review.reason.contains("home pending") &&
+        review.reason.contains("symlink")
+    let collision = "{\"version\":2,\"steps\":[{\"kind\":\"user\",\"name\":\"deploy\",\"group\":\"deploy\",\"home\":\"/home/deploy\",\"shell\":\"/bin/bash\"},{\"kind\":\"directory\",\"path\":\"/home/.deploy.setright-pending\",\"mode\":\"0755\"}]}"
+    let rejected = try { let _ = system_decode(collision)?; false } catch {
+        SystemInvalid { .. } => true
+    }
+    assert rejected
+}
+
+test "a group may come from a package step in the same run" {
+    let step: SystemStep = .group { name: "docker" }
+    let missing = SystemObservation { target: "docker", group: .Some(GroupObservation { name: "docker" }) }
+    let made = SystemObservation { target: "docker",
+        group: .Some(GroupObservation { name: "docker", exists: true, gid: 998 }) }
+    let install: Vec<SystemChange> = [SystemChange { kind: "packages", target: "packages", action: .install }]
+    assert system_account_rechecked(step.clone(), missing.clone(), made.clone(), install.clone())
+    assert !system_account_rechecked(step.clone(), missing.clone(), made.clone(), [])
+    assert !system_account_rechecked(step, made, missing, install)
+    let other = SystemObservation { target: "docker",
+        group: .Some(GroupObservation { name: "docker", exists: true, gid: 998 }) }
+    assert system_group_decide("docker", .Some(998u64), other.clone()).action == .none
+    assert system_group_decide("docker", .Some(999u64), other).action == .review
+}
