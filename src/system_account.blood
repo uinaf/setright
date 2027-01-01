@@ -823,12 +823,10 @@ fn system_account_preview(change: SystemChange) -> str {
 fn system_group_apply(name: str, gid: Option<u64>, system: bool,
     fresh: SystemObservation) -> SystemPublishOutcome
     needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
-    let .Some(obs) = fresh.group else {
-        return .Incomplete { reason: "$name: group state is missing" }
-    }
-    if obs.exists || obs.remote || obs.gid_owner.len() > 0 {
-        return .Stale { reason: "$name: group state changed before apply" }
-    }
+    // A package step in this run may have created the group.
+    let decided = system_group_decide(name.clone(), gid, fresh)
+    if decided.action == .none { return .Applied }
+    if decided.action != .create { return .Review { reason: decided.reason.clone() } }
     let args: Vec<str> = []
     if system { args.push("-r") }
     if gid is .Some(value) {
@@ -1141,7 +1139,13 @@ fn system_user_apply(name: str, uid: Option<u64>, group: str, groups: Vec<str>,
 fn system_account_rechecked(step: SystemStep, approved: SystemObservation,
     fresh: SystemObservation, prior: Vec<SystemChange>) -> bool {
     match step {
-        .group { .. } => approved == fresh,
+        .group { .. } => {
+            if approved == fresh { return true }
+            let .Some(planned) = approved.group else { return false }
+            let .Some(actual) = fresh.group else { return false }
+            !planned.exists && !planned.remote && actual.exists && !actual.remote &&
+                actual.gid != 0 && unit_prior_installs_packages(prior)
+        },
         .user { .. } => {
             if approved.parents != fresh.parents { return false }
             let .Some(planned) = approved.user else { return false }
@@ -1600,4 +1604,19 @@ test "user home pending is planned for removal and non-directory pending reviews
         SystemInvalid { .. } => true
     }
     assert rejected
+}
+
+test "a group may come from a package step in the same run" {
+    let step: SystemStep = .group { name: "docker" }
+    let missing = SystemObservation { target: "docker", group: .Some(GroupObservation { name: "docker" }) }
+    let made = SystemObservation { target: "docker",
+        group: .Some(GroupObservation { name: "docker", exists: true, gid: 998 }) }
+    let install: Vec<SystemChange> = [SystemChange { kind: "packages", target: "packages", action: .install }]
+    assert system_account_rechecked(step.clone(), missing.clone(), made.clone(), install.clone())
+    assert !system_account_rechecked(step.clone(), missing.clone(), made.clone(), [])
+    assert !system_account_rechecked(step, made, missing, install)
+    let other = SystemObservation { target: "docker",
+        group: .Some(GroupObservation { name: "docker", exists: true, gid: 998 }) }
+    assert system_group_decide("docker", .Some(998u64), other.clone()).action == .none
+    assert system_group_decide("docker", .Some(999u64), other).action == .review
 }
