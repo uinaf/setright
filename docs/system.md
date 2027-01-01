@@ -181,7 +181,9 @@ any installed version is accepted, and this kind never upgrades, downgrades or
 removes a package. A `packages` step after a `package_lists` step that plans a
 refresh is `pending` when it needs to install packages; its reason names the
 missing packages. Apply simulates it again at its own place with the same
-limits, and its reply record lists the exact versions installed.
+limits, and its reply record lists the exact versions installed. When an earlier
+`packages` step already brought a part of what a later one planned, the later
+one installs the rest, and its reply record lists only that.
 
 A `package_lists` step has no fields and a declaration may have at most one.
 It has target `package_lists` and is `none` when no file under `/etc/apt` or
@@ -193,7 +195,9 @@ unknown to apt. Setright runs `apt-get update` with
 `APT::Update::Error-Mode=any` and writes `/var/lib/setright/apt-refresh` as a
 root-owned `0600` file holding the digest of the watched files after success.
 Setright does not use apt list timestamps to decide, because they keep old
-dates when a source fails and do not advance when nothing changes. A failed
+dates when a source fails and do not advance when nothing changes. When apt
+cannot fetch a package during an install, Setright removes the record, so the
+next plan refreshes the lists. A failed
 refresh ends `incomplete`, names the failing source and runs no later step.
 Write keys as `file` steps with ASCII armor (`.asc`) under a watched directory
 and refer to them with `signed-by`; binary keys are unsupported.
@@ -609,7 +613,8 @@ alone. The fingerprint covers the whole simulated set and the installed
 package state; a background apt refresh that leaves the simulated set the same
 does not make a plan stale, while one that changes it does. Just before
 installing, Setright simulates the missing names again; any difference stops
-the run. A pending packages step runs the same simulation at its own place
+the run. After an earlier `packages` step installed something, a later one may
+also find a part of its approved set already there, in the approved version. A pending packages step runs the same simulation at its own place
 during apply, with the same limits, and its reply record lists the exact
 versions installed. A busy dpkg lock before any change is `review`.
 
@@ -874,7 +879,8 @@ throughout; it does not re-read the declaration during or after publication.
 It observes every step, refuses a mismatched fingerprint as `stale_plan` before
 its first write, and re-observes each step immediately before acting. A fresh
 observation must equal the approved observation, except for the parent recheck
-allowances described in [Decisions](#decisions); a package_lists recheck binds
+allowances described in [Decisions](#decisions) and a `packages` step that an
+earlier one left less to install; a package_lists recheck binds
 the refresh record, the watched files except those changed by earlier steps,
 and unknown packages; checks and programs are instead read and checked again
 at their own place. A passing check is no

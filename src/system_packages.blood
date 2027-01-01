@@ -443,6 +443,8 @@ fn system_packages_install_outcome(spawn_failed: bool, timed_out: bool, ok: bool
     .Applied
 }
 
+fn system_packages_fetch_failed(err: str) -> bool { err.contains("E: Failed to fetch ") }
+
 fn system_packages_install_result(result: SystemCommandResult, err: str) -> SystemPublishOutcome {
     let spawn_failed = false
     let timed_out = false
@@ -465,7 +467,7 @@ fn system_packages_mark_automatic(names: Vec<str>) -> bool needs { std.sys.Proce
     status == .Code(0)
 }
 
-fn system_packages_remove_log(path: str) needs { std.sys.Fs } {
+fn system_packages_remove_file(path: str) needs { std.sys.Fs } {
     let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
 }
 
@@ -514,15 +516,19 @@ fn system_packages_apply(change: SystemChange, fresh: SystemObservation)
         args.push("${item.name}:${item.architecture}=${item.version}")
     }
     let log = "/run/setright-apt.log"
-    system_packages_remove_log(log)
+    system_packages_remove_file(log)
     let shell_args: Vec<str> = ["-c", "exec \"$@\" >/run/setright-apt.log 2>&1", "sh", "/usr/bin/apt-get"]
     for arg in args { shell_args.push(arg.clone()) }
     let result = system_command_run("/bin/sh", move shell_args, move system_packages_install_env(),
         system_packages_install_timeout_ns(), 1024)
     let err = system_packages_log_tail(log)
-    system_packages_remove_log(log)
+    system_packages_remove_file(log)
     let outcome = system_packages_install_result(result, err)
-    if outcome != .Applied { return outcome }
+    if outcome != .Applied {
+        // The mirror no longer has what the lists promise. Without the record, the next plan refreshes them.
+        if system_packages_fetch_failed(err) { system_packages_remove_file(system_package_lists_marker_path()) }
+        return outcome
+    }
     let automatic = system_package_automatic(change.packages, obs.names)
     if !system_packages_mark_automatic(automatic) {
         return .Incomplete { reason: "packages: cannot mark dependencies automatic" }
@@ -558,6 +564,31 @@ fn system_package_later_names(steps: Vec<SystemStep>, index: u64) -> Vec<str> {
         i += 1u64
     }
     move names
+}
+
+// An earlier packages step may already have installed part of what this one plans. The rest stays
+// approved as long as it is a part of the same set; anything else is a different plan.
+fn system_packages_narrowed(approved: SystemObservation, fresh: SystemObservation,
+    prior: Vec<SystemChange>) -> bool {
+    let .Some(planned) = approved.package else { return false }
+    let .Some(actual) = fresh.package else { return false }
+    if !unit_prior_installs_packages(prior) || planned.architecture != actual.architecture ||
+        planned.names.len() != actual.names.len() { return false }
+    for i in 0u64..planned.names.len() {
+        let before = planned.names[i]
+        let now = actual.names[i]
+        if before == now { continue }
+        if before.name != now.name || system_package_condition(before.status) != .missing ||
+            system_package_condition(now.status) != .installed { return false }
+        let promised = false
+        for item in planned.sim.items {
+            if item.name == now.name && item.version == now.version &&
+                item.architecture == now.architecture { promised = true }
+        }
+        if !promised { return false }
+    }
+    for item in actual.sim.items { if !planned.sim.items.contains(item) { return false } }
+    true
 }
 
 fn system_prior_package_lists_refresh(prior: Vec<SystemChange>) -> bool {
@@ -1664,6 +1695,8 @@ test "package install outcomes map lock, failure and timeout" {
         .Incomplete { reason: "packages: apt-get install failed" }
     let not_found = system_packages_install_outcome(false, false, false,
         "E: Failed to fetch http://example.invalid/pkg_1.0_all.deb  404  Not Found\nE: Unable to fetch some archives\n")
+    assert system_packages_fetch_failed("E: Failed to fetch http://example.invalid/pkg_1.0_all.deb  404  Not Found\n") &&
+        !system_packages_fetch_failed("E: Sub-process /usr/bin/dpkg returned an error code (1)\n")
     assert not_found == .Incomplete { reason: "packages: apt-get install failed: Failed to fetch http://example.invalid/pkg_1.0_all.deb  404  Not Found" }
 }
 
@@ -1824,6 +1857,29 @@ test "packages pending after a refresh names packages and keeps every review lim
     ], false, sim), [])
     assert ready.action == .install && ready.packages.len() == 1 &&
         ready.packages[0].version == "1.0"
+}
+
+test "a later packages step goes on only with what is left of its approved set" {
+    let item_a = package_test_pkg_origin("liba", "1.0", "amd64", "Debian", "12", "stable")
+    let item_b = package_test_pkg_origin("tool", "1.0", "amd64", "Debian", "12", "stable")
+    let other = package_test_pkg_origin("other", "1.0", "amd64", "Debian", "12", "stable")
+    let gone = [package_test_state("liba", ""), package_test_state("tool", "")].to_vec()
+    let approved = package_test_obs(gone.clone(), false, package_test_hook_sim([item_a.clone(), item_b.clone()]))
+    let half = [package_test_state("liba", "install ok installed", "1.0", "amd64"),
+        package_test_state("tool", "")].to_vec()
+    let rest = package_test_obs(half.clone(), false, package_test_hook_sim([item_b.clone()]))
+    let install: Vec<SystemChange> = [SystemChange { kind: "packages", target: "packages", action: .install }]
+    assert system_packages_narrowed(approved.clone(), rest.clone(), install.clone())
+    let done = package_test_obs([package_test_state("liba", "install ok installed", "1.0", "amd64"),
+        package_test_state("tool", "install ok installed", "1.0", "amd64")].to_vec(), false, PackageSim {})
+    assert system_packages_narrowed(approved.clone(), done, install.clone())
+    // Nobody installed anything in this run, so something else changed the machine.
+    assert !system_packages_narrowed(approved.clone(), rest, [])
+    let another = package_test_obs([package_test_state("liba", "install ok installed", "2.0", "amd64"),
+        package_test_state("tool", "")].to_vec(), false, package_test_hook_sim([item_b.clone()]))
+    assert !system_packages_narrowed(approved.clone(), another, install.clone())
+    let more = package_test_obs(half, false, package_test_hook_sim([item_b, other]))
+    assert !system_packages_narrowed(approved, more, install)
 }
 
 test "apt update failures name the source and treat error lines as failures" {
