@@ -7,16 +7,29 @@ struct RoleFile {
 }
 
 @derive(std.Json)
-struct RoleUnit { name: str, enabled: str, active: str, invocation: str = "" }
+struct RoleUnit {
+    name: str, enabled: str, active: str, invocation: str = "",
+    dropins: Vec<str> = [], main_start_us: i64 = 0
+}
+
+@derive(std.Json)
+struct RolePackage {
+    name: str, version: str, architecture: str, auto: bool, installed: bool
+}
+
+@derive(std.Json)
+struct RoleRepoPackage { name: str, version: str, architecture: str }
 
 @derive(std.Json)
 struct RoleSnapshot {
     boot: str, files: Vec<RoleFile>, links: Vec<RoleFile> = [],
-    listing: Option<Vec<str>>, values: Vec<str>, units: Vec<RoleUnit>
+    listing: Option<Vec<str>>, values: Vec<str>, units: Vec<RoleUnit>,
+    packages: Vec<RolePackage> = [], repo: Vec<RoleRepoPackage> = [],
+    dirs: Vec<RoleFile> = []
 }
 
 @derive(std.Json)
-struct RoleDisk { files: Vec<RoleFile>, links: Vec<RoleFile> = [] }
+struct RoleDisk { files: Vec<RoleFile>, links: Vec<RoleFile> = [], dirs: Vec<RoleFile> = [] }
 
 fn role_declaration_path() -> str { "/root/setright-role.json" }
 
@@ -65,6 +78,32 @@ priv fn role_guest_chmod(path: str, mode: u16)
     std.sys.set_file_mode(fd, mode.to_u32())?
 }
 
+priv fn role_guest_dir(path: str, mode: u16)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if !link_missing(path)? {
+        let stat = std.sys.Fs.lstat(path)?
+        if stat.kind == .Dir { std.sys.Fs.remove_tree(path)? }
+        else { std.sys.Fs.remove(path)? }
+    }
+    std.sys.Fs.create_dir_mode(path, 448)?
+    role_guest_chmod(path, mode)?
+}
+
+priv fn role_guest_apt_install(names: Vec<str>)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let args: Vec<str> = ["-y", "--no-install-recommends", "install"]
+    for name in names { args.push(name.clone()) }
+    let cmd = std.sys.command("/usr/bin/apt-get")
+    cmd.args = move args
+    cmd.env = .Some(["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C",
+        "DEBIAN_FRONTEND=noninteractive", "SYSTEMD_OFFLINE=1"])
+    cmd.cwd = "/"
+    cmd.timeout_ns = 120_000_000_000
+    let out = std.sys.run_bytes(cmd, 1_048_576)?
+    expect(out.spawn is .None && out.status == .Code(0) && !out.timed_out && !out.truncated,
+        "apt install failed: ${out.status}")?
+}
+
 priv fn role_guest_prepare(role: str, state: str)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, Failed } {
     let prep = role_prep(role, state)
@@ -74,12 +113,16 @@ priv fn role_guest_prepare(role: str, state: str)
     for op in ops {
         match op {
             .Remove(path) => role_guest_remove(path)?,
+            .Dir(path, mode) => role_guest_dir(path, mode)?,
             .Write(path, text, mode) => role_guest_write(path, text, mode)?,
             .Symlink(target, path) => {
                 role_guest_remove(path)?
                 std.sys.Fs.symlink(target, path)?
             },
             .Chmod(path, mode) => role_guest_chmod(path, mode)?,
+            .Install(names) => role_guest_apt_install(names)?,
+            .Reload => { let _ = role_guest_systemctl(["daemon-reload"])? },
+            .Start(unit) => { let _ = role_guest_systemctl(["start", unit.clone()])? },
             .EnableNow(unit) => {
                 let _ = role_guest_systemctl(["enable", "--now", unit.clone()])?
             },
@@ -183,15 +226,84 @@ priv fn role_guest_values(observation: RoleObservation) -> Vec<str>
     }
 }
 
+priv fn role_guest_repo() -> Vec<RoleRepoPackage>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "/srv/setright-role-repo/Packages"
+    let packages: Vec<RoleRepoPackage> = []
+    if link_missing(path)? { return packages }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576)?.to_str()?
+    for paragraph in std.text.split(raw, "\n\n") {
+        let name = ""
+        let version = ""
+        let architecture = ""
+        for line in std.text.split(paragraph, "\n") {
+            if line.starts_with("Package: ") { name = line["Package: ".len()..].clone() }
+            else if line.starts_with("Version: ") { version = line["Version: ".len()..].clone() }
+            else if line.starts_with("Architecture: ") { architecture = line["Architecture: ".len()..].clone() }
+        }
+        if name.len() > 0 && version.len() > 0 && architecture.len() > 0 {
+            packages.push(RoleRepoPackage { name: move name, version: move version,
+                architecture: move architecture })
+        }
+    }
+    move packages
+}
+
+priv fn role_guest_packages(names: Vec<str>) -> Vec<RolePackage>
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let packages: Vec<RolePackage> = []
+    for name in names {
+        let installed = false
+        let version = ""
+        let architecture = ""
+        let query = role_guest_run("/usr/bin/dpkg-query",
+            ["-W", "-f=$${Status}\t$${Version}\t$${Architecture}\n", name.clone()], 256)?
+        if query.spawn is .None && query.status == .Code(0) && !query.timed_out && !query.truncated {
+            let text = std.text.trim(std.text.from_utf8(query.stdout)?)
+            let parts = std.text.split(text, "\t")
+            if parts.len() == 3 && parts[0] == "install ok installed" {
+                installed = true
+                version = parts[1].clone()
+                architecture = parts[2].clone()
+            }
+        }
+        let auto = false
+        if installed {
+            let mark = role_guest_run("/usr/bin/apt-mark", ["showauto", name.clone()], 256)?
+            if mark.spawn is .None && mark.status == .Code(0) && !mark.timed_out && !mark.truncated {
+                if std.text.trim(std.text.from_utf8(mark.stdout)?) == name { auto = true }
+            }
+        }
+        packages.push(RolePackage { name: name.clone(), version: move version,
+            architecture: move architecture, auto, installed })
+    }
+    move packages
+}
+
+priv fn role_guest_timestamp_us(text: str) -> i64 {
+    if text.len() != 34 || text.byte(3) != 32 || text.byte(14) != 32 ||
+        text.byte(23) != 46 || text.byte(30) != 32 || text[31..34] != "UTC" { return 0 }
+    let parsed = std.time.parse_rfc3339("${text[4..14]}T${text[15..23]}.${text[24..30]}Z") catch {
+        std.Malformed { .. } => return 0
+    }
+    if parsed.ns < 0 { return 0 }
+    parsed.ns / 1000i64
+}
+
 priv fn role_guest_units(names: Vec<str>) -> Vec<RoleUnit>
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let units: Vec<RoleUnit> = []
     for name in names {
-        let raw = role_guest_systemctl(["show", "--property=UnitFileState", "--property=ActiveState",
-            "--property=InvocationID", name.clone()])?
+        let args: Vec<str> = ["show", "--timestamp=us+utc", "--property=UnitFileState",
+            "--property=ActiveState", "--property=InvocationID", "--property=DropInPaths"]
+        if name.ends_with(".service") { args.push("--property=ExecMainStartTimestamp") }
+        args.push(name.clone())
+        let raw = role_guest_systemctl(args)?
         let enabled = ""
         let active = ""
         let invocation = ""
+        let dropins: Vec<str> = []
+        let main_start_us = 0i64
         for line in raw.lines() {
             if line.starts_with("UnitFileState=") {
                 enabled = line.replace("UnitFileState=", "")
@@ -199,10 +311,19 @@ priv fn role_guest_units(names: Vec<str>) -> Vec<RoleUnit>
                 active = line.replace("ActiveState=", "")
             } else if line.starts_with("InvocationID=") {
                 invocation = line.replace("InvocationID=", "")
+            } else if line.starts_with("DropInPaths=") {
+                let value = line.replace("DropInPaths=", "")
+                if value.len() > 0 {
+                    for part in std.text.split(value, " ") {
+                        if part.len() > 0 { dropins.push(part.clone()) }
+                    }
+                }
+            } else if line.starts_with("ExecMainStartTimestamp=") {
+                main_start_us = role_guest_timestamp_us(line.replace("ExecMainStartTimestamp=", ""))
             }
         }
         units.push(RoleUnit { name: name.clone(), enabled: move enabled, active: move active,
-            invocation: move invocation })
+            invocation: move invocation, dropins: move dropins, main_start_us })
     }
     move units
 }
@@ -212,16 +333,22 @@ priv fn role_guest_observe(role: str) -> RoleSnapshot
     let spec = role_require_spec(role)?
     let files: Vec<RoleFile> = []
     let links: Vec<RoleFile> = []
+    let dirs: Vec<RoleFile> = []
     let unit_names: Vec<str> = []
     for item in spec.targets {
         if item.kind == "file" { files.push(role_guest_file(item.target)?) }
         else if item.kind == "link" { links.push(role_guest_file(item.target)?) }
+        else if item.kind == "directory" { dirs.push(role_guest_file(item.target)?) }
         else if item.kind == "unit" { unit_names.push(item.target.clone()) }
     }
+    let repo: Vec<RoleRepoPackage> = []
+    if spec.observe_packages.len() > 0 { repo = role_guest_repo()? }
     RoleSnapshot { boot: kernel_boot_id()?, files, links,
         listing: role_guest_listing(spec.listing_dir)?,
         values: role_guest_values(spec.observation)?,
-        units: role_guest_units(unit_names)? }
+        units: role_guest_units(unit_names)?,
+        packages: role_guest_packages(spec.observe_packages)?,
+        repo, dirs }
 }
 
 priv fn role_guest_timers(role: str) -> str

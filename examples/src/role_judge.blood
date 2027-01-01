@@ -1,15 +1,24 @@
 namespace example
 
+struct RoleStartedAfter {
+    unit: str,
+    paths: Vec<str>
+}
+
 struct RoleJudgeExpect {
     files: Vec<RoleFile>,
     links: Vec<RoleFile> = [],
+    packages: Vec<RolePackage> = [],
+    dirs: Vec<RoleFile> = [],
     listing: Option<Vec<str>>,
     values: Vec<str>,
     units: Vec<RoleUnit>,
     cuts: u64,
     skip: Vec<str> = [],
     reboot: bool = false,
-    setright_extra: Vec<str> = []
+    setright_extra: Vec<str> = [],
+    extra_states: Vec<str> = [],
+    started_after: Vec<RoleStartedAfter> = []
 }
 
 priv fn role_judge_expected(role: str, tool: str, state: str) -> Option<RoleJudgeExpect> {
@@ -17,6 +26,8 @@ priv fn role_judge_expected(role: str, tool: str, state: str) -> Option<RoleJudg
         "updates" => .Some(role_judge_updates_expect()),
         "timezone" => .Some(role_judge_timezone_expect(state)),
         "congestion" => .Some(role_judge_congestion_expect(tool, state)),
+        "uploader" => .Some(role_judge_uploader_expect(tool, state)),
+        "backup" => .Some(role_judge_backup_expect(tool, state)),
         _ => .None
     }
 }
@@ -48,9 +59,71 @@ priv fn role_judge_units_match(actual: Vec<RoleUnit>, expected: Vec<RoleUnit>) -
     if actual.len() != expected.len() { return false }
     for i in 0u64..expected.len() {
         if actual[i].name != expected[i].name || actual[i].enabled != expected[i].enabled ||
-            actual[i].active != expected[i].active { return false }
+            actual[i].active != expected[i].active ||
+            actual[i].dropins != expected[i].dropins { return false }
     }
     true
+}
+
+priv fn role_judge_check_packages(label: str, actual: Vec<RolePackage>,
+    expected: Vec<RolePackage>, repo: Vec<RoleRepoPackage>) fails { Failed } {
+    expect(actual.len() == expected.len(), "$label: expected ${expected.len()} packages")?
+    for i in 0u64..expected.len() {
+        let want = expected[i].clone()
+        let got = actual[i].clone()
+        expect(got.name == want.name, "$label: unexpected package order")?
+        expect(got.installed == want.installed,
+            "$label: ${want.name} installed=${got.installed}")?
+        if want.installed {
+            let version = want.version.clone()
+            let architecture = want.architecture.clone()
+            if version == "" {
+                let found = false
+                for item in repo {
+                    if item.name == want.name {
+                        version = item.version.clone()
+                        architecture = item.architecture.clone()
+                        found = true
+                    }
+                }
+                expect(found, "$label: ${want.name} missing from local repository")?
+            }
+            expect(got.version == version,
+                "$label: ${want.name} version ${got.version} expected $version")?
+            expect(got.architecture == architecture,
+                "$label: ${want.name} architecture ${got.architecture}")?
+        } else {
+            expect(got.version == "" && got.architecture == "",
+                "$label: ${want.name} is missing but has metadata")?
+        }
+        expect(got.auto == want.auto,
+            "$label: ${want.name} auto=${got.auto} expected ${want.auto}")?
+    }
+}
+
+priv fn role_judge_started_after(label: str, live: RoleSnapshot,
+    rules: Vec<RoleStartedAfter>) fails { Failed } {
+    for rule in rules {
+        let unit_start = 0i64
+        let found = false
+        for unit in live.units {
+            if unit.name == rule.unit {
+                unit_start = unit.main_start_us
+                found = true
+            }
+        }
+        expect(found && unit_start > 0, "$label: ${rule.unit} has no main process start")?
+        for path in rule.paths {
+            let changed = 0i64
+            let present = false
+            for file in live.files {
+                if file.path == path { changed = file.changed_ns; present = true }
+            }
+            expect(present && changed > 0, "$label: watched file missing: $path")?
+            expect(unit_start * 1000i64 + 10_000_000i64 >= changed,
+                "$label: ${rule.unit} started before $path was in place")?
+        }
+    }
 }
 
 priv fn role_judge_state(role: str, tool: str, state: str, live: RoleSnapshot, disk: RoleDisk,
@@ -65,11 +138,15 @@ priv fn role_judge_state(role: str, tool: str, state: str, live: RoleSnapshot, d
     role_judge_check_files("$label disk", disk.files, expected.files)?
     role_judge_check_files("$label links live", live.links, expected.links)?
     role_judge_check_files("$label links disk", disk.links, expected.links)?
+    role_judge_check_files("$label dirs live", live.dirs, expected.dirs)?
+    role_judge_check_files("$label dirs disk", disk.dirs, expected.dirs)?
+    role_judge_check_packages("$label packages", live.packages, expected.packages, live.repo)?
     expect(role_judge_listing_matches(live.listing, expected.listing),
         "$label: directory listing differs")?
     expect(role_judge_values_match(live.values, expected.values),
         "$label: effective values differ")?
     expect(role_judge_units_match(live.units, expected.units), "$label: unit states differ")?
+    role_judge_started_after(label, live, expected.started_after)?
 }
 
 priv fn role_judge_accepts(role: str, tool: str, state: str, live: RoleSnapshot, disk: RoleDisk) -> bool {
@@ -116,16 +193,19 @@ priv fn role_judge_states_for(role: str, tool: str) -> Vec<str> {
     for state in role_judge_states() {
         if !skip.contains(state) { states.push(state.clone()) }
     }
-    if tool == "setright" {
-        let expected = role_judge_expected(role, tool, "fresh")
-        match expected {
-            .Some(value) => {
+    let fresh_expected = role_judge_expected(role, tool, "fresh")
+    match fresh_expected {
+        .Some(value) => {
+            for state in value.extra_states {
+                if !states.contains(state) { states.push(state.clone()) }
+            }
+            if tool == "setright" {
                 for state in value.setright_extra {
                     if !states.contains(state) { states.push(state.clone()) }
                 }
-            },
-            .None => {}
-        }
+            }
+        },
+        .None => {}
     }
     move states
 }

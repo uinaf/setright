@@ -1,0 +1,120 @@
+namespace example
+
+priv fn uploader_judge_repo() -> Vec<RoleRepoPackage> {
+    [RoleRepoPackage { name: "systemd-journal-remote", version: "1.0", architecture: "amd64" },
+     RoleRepoPackage { name: "libmicrohttpd12", version: "0.9", architecture: "amd64" }]
+}
+
+fn uploader_judge_packages() -> Vec<RolePackage> {
+    [RolePackage { name: "systemd-journal-remote", version: "", architecture: "",
+        auto: false, installed: true },
+     RolePackage { name: "libmicrohttpd12", version: "", architecture: "",
+        auto: true, installed: true }]
+}
+
+fn uploader_judge_expected(state: str) -> RoleJudgeExpect {
+    let active = if state == "receiver-down" { "activating" } else { "active" }
+    let unit = RoleUnit { name: uploader_unit(), enabled: "enabled", active,
+        dropins: [uploader_dropin_path()] }
+    RoleJudgeExpect {
+        files: [uploader_file(uploader_config_path(), uploader_config_text(), 420),
+            uploader_file(uploader_dropin_path(), uploader_dropin_text(), 420)],
+        links: [], packages: uploader_judge_packages(),
+        dirs: [uploader_dir(uploader_dir_config(), 493),
+            uploader_dir(uploader_dir_dropin(), 493)],
+        listing: .None, values: [], units: [unit], cuts: 6,
+        extra_states: ["receiver-down"],
+        started_after: [RoleStartedAfter { unit: uploader_unit(),
+            paths: [uploader_config_path(), uploader_dropin_path()] }]
+    }
+}
+
+fn role_judge_uploader_expect(_tool: str, state: str) -> RoleJudgeExpect {
+    uploader_judge_expected(state)
+}
+
+priv fn uploader_judge_file(path: str, text: str, mode: u64) -> RoleFile {
+    RoleFile { path: path.clone(), kind: "file", text: text.clone(), uid: 0, gid: 0,
+        mode, nlink: 1, changed_ns: 1_000_000_000i64 }
+}
+
+priv fn uploader_judge_live(state: str) -> RoleSnapshot {
+    let active = if state == "receiver-down" { "activating" } else { "active" }
+    RoleSnapshot {
+        boot: "01234567-89ab-4cde-8f01-23456789abcd",
+        files: [uploader_judge_file(uploader_config_path(), uploader_config_text(), 420),
+            uploader_judge_file(uploader_dropin_path(), uploader_dropin_text(), 420)],
+        links: [], listing: .None, values: [],
+        units: [RoleUnit { name: uploader_unit(), enabled: "enabled", active,
+            invocation: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            dropins: [uploader_dropin_path()], main_start_us: 2_000_000i64 }],
+        packages: [RolePackage { name: "systemd-journal-remote", version: "1.0",
+                architecture: "amd64", auto: false, installed: true },
+            RolePackage { name: "libmicrohttpd12", version: "0.9",
+                architecture: "amd64", auto: true, installed: true }],
+        repo: uploader_judge_repo(),
+        dirs: [uploader_dir(uploader_dir_config(), 493), uploader_dir(uploader_dir_dropin(), 493)]
+    }
+}
+
+priv fn uploader_judge_disk() -> RoleDisk {
+    RoleDisk { files: [uploader_file(uploader_config_path(), uploader_config_text(), 420),
+            uploader_file(uploader_dropin_path(), uploader_dropin_text(), 420)],
+        dirs: [uploader_dir(uploader_dir_config(), 493),
+            uploader_dir(uploader_dir_dropin(), 493)] }
+}
+
+priv fn uploader_judge_reason(state: str, live: RoleSnapshot, disk: RoleDisk) -> str {
+    try { role_judge_state("uploader", "setright", state, live, disk)?; "" } catch {
+        Failed { reason } => reason.clone()
+    }
+}
+
+test "uploader judge includes receiver-down for both tools" {
+    assert role_judge_states_for("uploader", "ansible").contains("receiver-down")
+    assert role_judge_states_for("uploader", "setright").contains("receiver-down")
+}
+
+test "uploader judge accepts desired and receiver-down states" {
+    for tool in ["ansible", "setright", "future_tool"] {
+        for state in ["fresh", "fresh-empty", "correct", "drifted", "interrupted",
+            "unexpected", "receiver-down"] {
+            assert role_judge_accepts("uploader", tool, state,
+                uploader_judge_live(state), uploader_judge_disk())
+        }
+    }
+}
+
+test "uploader judge rejects package version, auto mark and missing package" {
+    let version = uploader_judge_live("fresh")
+    version.packages[0].version = "9.9"
+    assert uploader_judge_reason("fresh", version, uploader_judge_disk()).contains("version 9.9")
+    let mark = uploader_judge_live("fresh")
+    mark.packages[1].auto = false
+    assert uploader_judge_reason("fresh", mark, uploader_judge_disk()).contains("auto=false")
+    let missing = uploader_judge_live("fresh")
+    missing.packages[0] = RolePackage { name: "systemd-journal-remote", version: "",
+        architecture: "", auto: false, installed: false }
+    assert uploader_judge_reason("fresh", missing, uploader_judge_disk()).contains("installed=false")
+}
+
+test "uploader judge rejects directory mode or owner drift" {
+    let mode = uploader_judge_live("fresh")
+    mode.dirs[0].mode = 448
+    assert uploader_judge_reason("fresh", mode, uploader_judge_disk()).contains("mode 448")
+    let owner = uploader_judge_disk()
+    owner.dirs[1].uid = 1
+    assert uploader_judge_reason("fresh", uploader_judge_live("fresh"), owner).contains("owner 1:0")
+}
+
+test "uploader judge rejects a missing loaded drop-in or early service start" {
+    let dropin = uploader_judge_live("fresh")
+    dropin.units[0].dropins = []
+    assert uploader_judge_reason("fresh", dropin, uploader_judge_disk()).contains("unit states differ")
+    let early = uploader_judge_live("fresh")
+    early.units[0].main_start_us = 100i64
+    assert uploader_judge_reason("fresh", early, uploader_judge_disk()).contains("started before")
+    let wrong = uploader_judge_live("receiver-down")
+    wrong.units[0].active = "active"
+    assert uploader_judge_reason("receiver-down", wrong, uploader_judge_disk()).contains("unit states differ")
+}

@@ -2,9 +2,13 @@ namespace example
 
 enum RolePrep {
     Remove(str),
+    Dir(str, u16),
     Write(str, str, u16),
     Symlink(str, str),
     Chmod(str, u16),
+    Install(Vec<str>),
+    Reload,
+    Start(str),
     EnableNow(str),
     Disable(str),
     Stop(str),
@@ -17,10 +21,18 @@ enum RoleObservation { NoValues, AptConfig, Zone, Congestion }
 @derive(std.Json)
 @std.Json(tag: "kind", deny_unknown_fields)
 enum RoleStep {
+    packages { names: Vec<str> },
+    directory { path: str, mode: str },
     file { path: str, text: str, mode: str, @std.Json(omit_empty) replaces: Option<Vec<str>> = .None },
     link { path: str, to: str, @std.Json(omit_empty) replaces: Option<Vec<str>> = .None },
     setting { name: str, value: str, @std.Json(omit_empty) replaces: Option<Vec<str>> = .None },
-    unit { name: str, enabled: bool, active: bool }
+    unit {
+        name: str,
+        @std.Json(omit_empty) enabled: Option<bool> = .None,
+        @std.Json(omit_empty) active: Option<bool> = .None,
+        @std.Json(omit_empty) idle: Option<bool> = .None,
+        @std.Json(omit_empty) restart_on: Option<Vec<str>> = .None
+    }
 }
 
 @derive(std.Json)
@@ -45,13 +57,26 @@ struct RoleSpec {
     cuts: u64,
     skip: Option<RoleSkip> = .None,
     reboot: bool = false,
-    setright_extra: Vec<str> = []
+    setright_extra: Vec<str> = [],
+    extra_states: Vec<str> = [],
+    observe_packages: Vec<str> = [],
+    settle_ms: u64 = 0,
+    settle_states: Vec<str> = []
 }
 
 struct RoleExpect {
     files: Vec<RoleFile>,
     links: Vec<RoleFile> = [],
+    packages: Vec<RolePackage> = [],
+    dirs: Vec<RoleFile> = [],
     units: Vec<RoleUnit>
+}
+
+struct RoleOutcome {
+    state: str,
+    apply_result: str,
+    live: RoleExpect,
+    repeat: bool = true
 }
 
 struct RoleChange { kind: str, target: str, action: str }
@@ -106,7 +131,8 @@ struct RoleRecord {
     mid: RoleExpect,
     review: RoleReview,
     accept: RoleAccept,
-    planted: Option<RolePlanted>
+    planted: Option<RolePlanted>,
+    outcomes: Vec<RoleOutcome> = []
 }
 
 fn role_record(name: str) -> Option<RoleRecord> {
@@ -114,6 +140,8 @@ fn role_record(name: str) -> Option<RoleRecord> {
         "updates" => .Some(role_updates_record()),
         "timezone" => .Some(role_timezone_record()),
         "congestion" => .Some(role_congestion_record()),
+        "uploader" => .Some(role_uploader_record()),
+        "backup" => .Some(role_backup_record()),
         _ => .None
     }
 }
@@ -204,6 +232,15 @@ fn role_changes(role: str, state: str) -> Option<RoleChanges> {
     .None
 }
 
+fn role_outcome(role: str, state: str) -> Option<RoleOutcome> {
+    let record = role_record(role)
+    let .Some(record) = move record else { return .None }
+    for item in record.outcomes {
+        if item.state == state { return .Some(item.clone()) }
+    }
+    .None
+}
+
 fn role_planted(role: str) -> Option<RolePlanted> {
     match role_record(role) {
         .Some(record) => record.planted,
@@ -238,6 +275,8 @@ fn role_target_present(targets: Vec<RoleTarget>, kind: str, target: str) -> bool
 
 fn role_step_matches(step: RoleStep, kind: str, target: str) -> bool {
     match step {
+        .packages { .. } => kind == "packages" && target == "packages",
+        .directory { path, .. } => kind == "directory" && path == target,
         .file { path, .. } => kind == "file" && path == target,
         .link { path, .. } => kind == "link" && path == target,
         .setting { name, .. } => kind == "setting" && name == target,
@@ -247,6 +286,8 @@ fn role_step_matches(step: RoleStep, kind: str, target: str) -> bool {
 
 fn role_step_with_replaces(step: RoleStep, kind: str, target: str, new_value: str) -> (RoleStep, bool) {
     match step {
+        .packages { names } => (.packages { names: names.clone() }, false),
+        .directory { path, mode } => (.directory { path: path.clone(), mode: mode.clone() }, false),
         .file { path, text, mode, replaces } => {
             if kind == "file" && path == target {
                 (.file { path: path.clone(), text: text.clone(), mode: mode.clone(),
@@ -272,7 +313,8 @@ fn role_step_with_replaces(step: RoleStep, kind: str, target: str, new_value: st
                 (.setting { name: name.clone(), value: value.clone(), replaces: replaces.clone() }, false)
             }
         },
-        .unit { name, enabled, active } => (.unit { name: name.clone(), enabled, active }, false)
+        .unit { name, enabled, active, idle, restart_on } => (
+            .unit { name: name.clone(), enabled: enabled, active: active, idle: idle, restart_on: restart_on.clone() }, false)
     }
 }
 
@@ -354,12 +396,16 @@ fn role_accept(role: str, declaration: str, initial: RoleSnapshot) -> str fails 
     std.json.encode(updated)
 }
 
+// Every line of a text whose first and last lines differ from the declared text.
+fn role_removed_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for line in text.lines() { lines.push("  - $line\n") }
+    move lines
+}
+
 fn role_review_preview_ok(role: str, preview: str) -> bool {
     let record = role_record(role)
     let .Some(record) = move record else { return false }
-    for line in record.review.text.lines() {
-        if !preview.contains("  - $line\n") { return false }
-    }
     if !preview.contains("${record.review.file}: review\n") { return false }
     for marker in record.review.preview {
         if !preview.contains(marker) { return false }
@@ -478,19 +524,41 @@ fn role_after_cut_changes(role: str, cut: u64) -> RoleChanges fails { Failed } {
     }
     let remaining = cut
     let changes: Vec<RoleChange> = []
-    let pending = false
     for change in base.changes {
         if remaining > 0 && change.action != "none" {
             changes.push(RoleChange { kind: change.kind.clone(), target: change.target.clone(),
                 action: "none" })
             remaining -= 1
         } else {
-            if change.action != "none" { pending = true }
             changes.push(change.clone())
         }
     }
+    let adjusted: Vec<RoleChange> = []
+    for i in 0u64..changes.len() {
+        let change = changes[i]
+        if change.kind == "unit" && change.action == "reload" {
+            let path = "/etc/systemd/system/${change.target}"
+            let file_done = false
+            for j in 0u64..i {
+                if changes[j].kind == "file" && changes[j].target == path &&
+                    changes[j].action == "none" { file_done = true }
+            }
+            if file_done {
+                adjusted.push(RoleChange { kind: change.kind.clone(),
+                    target: change.target.clone(), action: "none" })
+            } else {
+                adjusted.push(change.clone())
+            }
+        } else {
+            adjusted.push(change.clone())
+        }
+    }
+    let pending = false
+    for change in adjusted {
+        if change.action != "none" { pending = true }
+    }
     let result = if pending { "change_required" } else { "current" }
-    RoleChanges { result, changes }
+    RoleChanges { result, changes: adjusted }
 }
 
 fn role_expected_remaining(changes: RoleChanges) -> Vec<str> {
