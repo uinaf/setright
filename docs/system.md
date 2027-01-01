@@ -149,9 +149,11 @@ safe root-owned directories are in root's place: Setright works as root, sets th
 new entry's owner and group through its open file handle before publication, and
 never changes ownership by path. If the first parent owned by the declared owner
 is reached after safe root-owned parents, the path is in the owner's place:
-Setright changes its effective groups, gid and uid to the owner's for planning,
+Setright changes its effective groups, main gid and uid to the owner's for planning,
 apply observation, writing, pending cleanup and reading back, then restores root
-before anything else runs; if restore fails the process exits. Work below that
+before anything else runs; if it cannot restore the previous rights it prints a
+plain line to stderr and exits 101, and if effective capabilities remain after
+dropping it prints a plain line and exits 102. Work below that
 parent uses verified directory handles, so an owner swapping files for links,
 hard links or pipes only reaches what the owner could reach alone.
 
