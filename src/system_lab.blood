@@ -69,6 +69,95 @@ priv fn system_lab_die() needs { std.sys.Process } fails { std.sys.IoError } {
     }
 }
 
+priv fn system_cut_hook_die() needs { std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9) catch {
+        std.os.Errno { code } => std.sys.Stdio.eprintln("system cut kill failed: $code")
+    }
+}
+
+priv fn system_cut_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path.clone()) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn system_cut_counter_next(counter: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = std.sys.Fs.read_text(counter.clone()) catch {
+        std.sys.IoError { .. } => return 0u64,
+        std.Malformed { .. } => return 0u64
+    }
+    let count = std.num.parse_u64(std.text.trim(raw)) catch {
+        std.Malformed { .. } => return 0u64,
+        std.Overflow { .. } => return 0u64
+    }
+    let next = count + 1u64
+    std.sys.write_text(counter.clone(), "$next") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("system cut counter write failed")
+    }
+    next
+}
+
+priv fn system_cut_write(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone())) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("system cut write failed")
+    }
+}
+
+priv fn system_cut_hook_completed(mode: SystemCutMode, target: str, counter: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Stdio } {
+    if mode == .SecondUnexpected {
+        system_cut_write(target.clone(), "surprise\n")
+        return
+    }
+    if mode == .BeforeLink || mode == .Compete {
+        let pending = system_pending_path(target.clone())
+        if system_cut_exists(pending.clone()) && !system_cut_exists(target.clone()) {
+            let next = system_cut_counter_next(counter.clone())
+            if next == 5u64 {
+                if mode == .BeforeLink {
+                    system_cut_hook_die()
+                } else {
+                    system_cut_write(target.clone(), "competing\n")
+                }
+            }
+        }
+        return
+    }
+    if mode == .AfterLink {
+        let pending = system_pending_path(target.clone())
+        if system_cut_exists(target.clone()) && system_cut_exists(pending) {
+            system_cut_hook_die()
+        }
+        return
+    }
+    if mode == .AfterRename {
+        let pending = system_pending_path(target.clone())
+        if system_cut_exists(target.clone()) && !system_cut_exists(pending) {
+            system_cut_hook_die()
+        }
+        return
+    }
+    if mode == .Between {
+        if system_cut_exists(system_file_backup_path(target.clone())) &&
+            system_cut_exists(target.clone()) {
+            system_cut_hook_die()
+            return
+        }
+        if system_cut_exists(target.clone()) {
+            let raw = std.os.lstat_bytes(target.clone()) catch {
+                std.os.Errno { .. } => return
+            }
+            if std.sys.stat_meta(raw).kind == .Dir {
+                let next = system_cut_counter_next(counter.clone())
+                if next == 2u64 { system_cut_hook_die() }
+                return
+            }
+            let pending = system_pending_path(target.clone())
+            if !system_cut_exists(pending) {
+                system_cut_hook_die()
+            }
+        }
+    }
+}
+
 priv layer SystemCutFs(mode: SystemCutMode, target: str, alt_boot: str): std.sys.Fs
     needs { std.sys.Fs, std.sys.Process } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
@@ -134,6 +223,15 @@ priv layer SystemCutFs(mode: SystemCutMode, target: str, alt_boot: str): std.sys
         }
     }
     ..
+}
+
+priv layer SystemLabCutHook(mode: SystemCutMode, target: str, counter: str): SystemChangeHook
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Stdio } {
+    fn completed() {
+        provide { std.sys.SystemFs } {
+            system_cut_hook_completed(mode, target.clone(), counter.clone())
+        }
+    }
 }
 
 priv fn system_lab_self() -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -1837,7 +1935,7 @@ priv fn system_lab_directories(base: str)
         system_lab_file(cut_file.clone(), "cut\n", "0600")
     ])?
     let cut_key = system_lab_key(system_lab_plan(cut_decl.clone())?)?
-    system_lab_cut_killed(["between", cut_file.clone(), cut_decl.clone(), cut_key])?
+    system_lab_cut_killed(["between", cut_dir.clone(), cut_decl.clone(), cut_key])?
     system_lab_expect_dir(cut_dir.clone(), 488)?
     require(!std.sys.Fs.exists(cut_file.clone())?, "directory cut file exists")?
     let remaining = system_lab_plan(cut_decl.clone())?
@@ -3380,7 +3478,9 @@ priv fn system_lab_cut_main(args: Vec<str>)
     let decl = args[3].clone()
     let key = args[4].clone()
     let alt = if args.len() >= 6 { args[5].clone() } else { "" }
-    let reply = provide { SystemCutFs(mode, target, alt), SystemQuietChanges, UnitSystemLive, SystemUndoLive, CheckAttemptLive } {
+    let counter = "/tmp/setright-system-lab-cut-${std.sys.Process.pid()}"
+    std.sys.write_text(counter.clone(), "0")?
+    let reply = provide { SystemCutFs(mode, target.clone(), alt), SystemLabCutHook(mode, target, counter.clone()), UnitSystemLive, SystemUndoLive, CheckAttemptLive } {
         system_command(["apply", decl, "--plan", key])
     }
     let encoded = std.json.encode(reply)
