@@ -7,9 +7,13 @@ Before merging, wait for [CI](.github/workflows/verify.yml) and all other requir
 and for required reviewers to approve.
 Reserve council review for explicit requests, significant design decisions and agreed milestones.
 
-Run `blood --db .lab/store check`, `blood --db .lab/store lint` and `blood --db .lab/store test`.
-For `examples/`, run `blood --db ../.lab/example-store check` from that directory,
-then repeat with `lint` and `test`. For `worker/`, use `../.lab/fixture-store` instead.
+Run `blood --db STORE check`, then repeat with `lint` and `test` in each package:
+
+| Directory | STORE |
+| --- | --- |
+| Checkout root | `.lab/store` |
+| `examples/` | `../.lab/example-store` |
+| `worker/` | `../.lab/fixture-store` |
 
 To upgrade Blood, change `toolchain` in the three `package.blood` files and both digests
 and archive filenames in [`.github/blood.sha256`](.github/blood.sha256).
@@ -24,7 +28,8 @@ Then run `blood pkg lock`; until `package.lock` matches, every build stops and s
 | Service or remote behavior | [Worker lab](docs/worker.md) or [SSH lab](docs/ssh.md) |
 | Docs or artwork | Check Markdown links and verify the [icon](assets/icon.png) is 256 × 256 |
 
-Keep the revision, commands, failures and evidence paths together. Report skipped checks and cleanup.
+Report the revision, exact commands, failures (including planted ones), evidence paths,
+skipped checks, missing evidence and cleanup together.
 
 ## Agent commands
 
@@ -47,31 +52,31 @@ blood --db .lab/store run resource_plan_lab.main
 blood --db .lab/store run -- cli
 ```
 
-The link judge checks creation, switching, repeated apply and stale approval through
-both binaries. The mode judge checks private file permissions. The sibling judge
-checks [two files in one directory](docs/local.md#publish-files-into-one-directory).
-On failure, preserve the printed `.lab/link-cli-*`, `.lab/mode-*`,
-`.lab/sibling-*` or `.lab/revision-lab-*` directory. The revision judge
-updates the declaration before a separate batch apply.
-Use `tar -cf` without `-h` to keep the links themselves.
+On failure, preserve the printed directory. Use `tar -cf` without `-h` to keep links.
+
+| Directory | Check |
+| --- | --- |
+| `.lab/link-cli-*` | Create, switch, repeat and reject stale approval through both binaries |
+| `.lab/mode-*` | Private file permissions |
+| `.lab/sibling-*` | [Two files in one directory](docs/local.md#publish-files-into-one-directory) |
+| `.lab/revision-lab-*` | Update the declaration before a separate batch apply |
 
 ## Agent journeys
 
-For a live two-host task, follow the [print project exercise](docs/unaided.md).
-It records commands as the agent works through real plan and apply replies.
-To test project authoring from application requirements, follow the
-[independent deployment trial](docs/independent.md).
+Use the [print exercise](docs/unaided.md) to record live two-host commands
+or the [independent trial](docs/independent.md) to test authoring from requirements.
+[Labs](.github/workflows/labs.yml) replays the recordings below without model calls.
 
 ### Resource changes
 
 After building the CLI, run `blood --db .lab/store run resource_journeys.main -- replay`.
-CI scores the 15 [resource decisions](fixtures/resource-answers.json) separately from
-executable upgrades. The judge checks literal arguments against the [original replies](fixtures/resource-cards.json)
-before it runs a command. Each checkout has different filesystem identities. The judge
-substitutes only the corresponding fresh plan fingerprint after checking the original.
-It plants drift after planning, so stale approvals remain stale. It checks the resulting
-files and a separate untouched root. See `.lab/resource-run-*/score.json` for command
-counts, reply bytes, elapsed nanoseconds and both bindings.
+Labs scores the 15 [resource decisions](fixtures/resource-answers.json)
+separately from upgrades. The judge checks literal arguments against the
+[original replies](fixtures/resource-cards.json) before substituting only the
+corresponding fresh fingerprint and running the command. It plants drift after planning
+to keep stale approvals stale, then checks the files and an untouched root.
+See `.lab/resource-run-*/score.json` for command counts, reply bytes, elapsed
+nanoseconds and both bindings.
 
 To refresh the recording after a contract change, replace `replay` with `generate`.
 Give an isolated agent only `.lab/resource-cards.json` and this instruction:
@@ -94,11 +99,10 @@ review. After a clean score with zero interventions, copy the three JSON files t
 
 ### Queue recovery
 
-The [queue judge](examples/src/queue_decisions.blood) checks all ten decisions
-before executing any. It recreates each case with the local rollout binary,
-checks the observation and approval relationship, then verifies the queue
-and untouched gallery on disk. CI replays the [recorded answers](fixtures/queue-answers.json)
-without calling a model.
+The [queue judge](examples/src/queue_decisions.blood) checks all ten
+[answers](fixtures/queue-answers.json) before acting. For each local rollout
+it checks the observation against approval, then verifies the queue and
+untouched gallery on disk.
 
 ```sh
 blood --db .lab/store build rollout.main -o .lab/rollout
@@ -129,12 +133,11 @@ used explicit rules and summarized observations.
 ### Executable upgrades
 
 After building the CLI, run `blood --db .lab/store run -- replay-agent`.
-CI replays [one recorded set of answers](fixtures/answers.json) against
-[the help and 20 command responses](fixtures/cards.json). It makes no model calls.
-The judge compares each response with the transcript before acting. It checks the selected
-action against a separate case table, runs the follow-up and checks the journal, live link,
-release metadata and probe receipts. `score.json` records command count, bytes received and
-elapsed nanoseconds per case. The shared help call and fixture setup are excluded.
+Labs checks the [help and 20 responses](fixtures/cards.json) against the transcript and each
+[action](fixtures/answers.json) against a separate case table before acting.
+After each follow-up it checks the journal, live link, release metadata and probe
+receipts. `score.json` gives per-case command counts, bytes received and elapsed
+nanoseconds, excluding shared help and fixture setup.
 
 For a fresh evaluation, run `blood --db .lab/store run -- journeys`.
 Give an isolated agent only `.lab/cards.json` and this instruction:
@@ -160,35 +163,42 @@ The lab times one fixture against itself and against a planted slowdown, and mus
 This proves the timing policy, not the speed of a build. Append `-- work` to run process
 supervision and the deterministic controls without timing.
 
-Pull requests run the package tests and the local file labs. Start the
-[Labs](.github/workflows/labs.yml) workflow by hand for every macOS, timing, SSH, container
-and guest lab: `gh workflow run labs.yml --ref BRANCH`.
-Nothing else runs them. Before merging a change to SSH, boot, service, container, process or
-timing behavior, start it once on the final commit and wait for it to pass.
-A change to `src/system_undo*.blood` or the boot files needs at least
-[boot.yml](.github/workflows/boot.yml), which Labs includes:
-`gh workflow run boot.yml --ref BRANCH`. Link the run in the PR.
+Pull requests run [Verify](.github/workflows/verify.yml), including package tests,
+local file labs and Linux executable switching. Link manual runs in the PR.
+
+- For macOS, timing, SSH, container and guest labs, start [Labs](.github/workflows/labs.yml)
+  with `gh workflow run labs.yml --ref BRANCH`. For SSH, boot, service, container,
+  process or timing behavior changes, run it once on the final commit and wait
+  for it to pass before merging.
+- Changes to `src/system_undo*.blood` or boot files require at least
+  [boot.yml](.github/workflows/boot.yml), which Labs includes. If only that check
+  is required, run `gh workflow run boot.yml --ref BRANCH` on the final commit
+  and wait for it to pass before merging.
 
 Run `blood --db .lab/store run -- descendants` to check process cleanup. Timeout, abort and
 output overflow must stop the whole fixture group. After a successful exit, the lab contrasts
 Blood's `run_bytes` with explicit group cleanup. The CLI lab checks that grandchildren are
 gone before the next probe and at command return.
 
-| Change | Check | Expected failure replay |
-| --- | --- | --- |
-| Process ownership | `blood --db .lab/store run -- work` | Each killed parent leaves a probe that must answer before release |
-| Result | `blood --db .lab/store run -- work` | `blood --db .lab/store run -- false` |
-| Disk history | `blood --db .lab/store run -- work` | `blood --db .lab/store run -- disk` |
-| Same bytes, replaced file | `blood --db .lab/store run -- work` | `blood --db .lab/store run -- replace` |
-| Same bytes, same inode | `blood --db .lab/store run -- work` | `blood --db .lab/store run -- rewrite` |
-| Probe count | `blood --db .lab/store run -- work` | `blood --db .lab/store run -- extra` |
-| Timing | `blood --db .lab/store test` and the full run | `blood --db .lab/store run -- slow` |
+For process and work changes, run `blood --db .lab/store run -- work`.
+Each killed parent leaves a probe that must answer before release.
+For timing changes, run `blood --db .lab/store test` and the full lab.
+Replay the applicable failure with `blood --db .lab/store run -- NAME`:
+
+| Check | NAME |
+| --- | --- |
+| Result | `false` |
+| Disk history | `disk` |
+| Same bytes, replaced file | `replace` |
+| Same bytes, same inode | `rewrite` |
+| Probe count | `extra` |
+| Timing | `slow` |
 
 Each replay must exit nonzero at its named gate. A setup error or inconclusive timing proves nothing.
-The fixture appends two-byte versions to `live`. Each probe appends one byte to `probes`.
-The judge reads both histories, checks the directory, and compares file identities and metadata.
-It counts version records, probe markers and their payload bytes. These counts exclude judge setup,
-reporting and allocations. They cannot count arbitrary system calls. Crash cases exercise supervision at three fixture phases.
+The judge checks directory entries, identities, metadata and both histories:
+two bytes per version in `live`, one per probe in `probes`. Record and payload
+counts exclude setup, reporting and allocations. They cannot measure arbitrary
+system calls. Crash cases cover three fixture phases.
 For abrupt stops of the archive writer's guest, see the [guest power trial](#guest-power-trial).
 
 ## Release
@@ -201,25 +211,26 @@ rehearses the build and publishes nothing.
 
 ## Recovery lab
 
-The CLI lab records file and directory interruptions in `resources/crash/resource.json`
-under the reported evidence directory. A separate child calls the production resource command
-with a filesystem layer that kills the writer at selected operations. The public CLI checks the
-result. Work deltas count changed directory and file records between snapshots. They cannot
-count every system call or detect all transient changes. `residue_probes` sums the two
-reported attempt counts. `launch_trials` checks receipts from staged executables separately.
-Each planted launch must produce a receipt even when the command reported zero attempts.
-These receipts cannot detect other processes.
+**Files and directories.** Find `resources/crash/resource.json` in the CLI lab's
+evidence directory. Run its `replay` command from the checkout root.
+The seed selects fault points and the
+order of preview, declaration edit and early interruption. All six orders end
+with another interruption during publication. Remove `.lab/resource-seed`
+to restore seed 1.
 
-The CLI lab covers all six orders of preview, declaration edit and an early interruption.
-Each ends with another interruption during publication. The seed selects the order and
-fault points. To replay, use the `replay` command in the evidence file. Remove
-`.lab/resource-seed` to restore the default seed of 1. The lab covers Unix sockets as
-unsupported entries. It does not test device nodes or interruptions inside a system call.
+The public CLI checks disk after writer death. Coverage includes unsupported
+Unix sockets, excluding device nodes and interruptions inside system calls.
 
-Run `blood --db .lab/store run -- recovery` in a disposable checkout. It stages copies of the
-native lab binary in private directories. The writer takes a nonblocking directory lock,
-reads the journal and live symlink, then either repairs the interrupted switch or checks
-the candidate. Only the fixture runs these commands. Never use an installed executable.
+- Work deltas count changed file and directory records between snapshots.
+  They can miss transient changes and cannot count every system call.
+- `residue_probes` sums both reported attempt counts. `launch_trials` checks
+  staged executables independently. Each planted launch needs a receipt even
+  at zero reported attempts. Receipts cannot detect other processes.
+
+**Executables.** Run `blood --db .lab/store run -- recovery` in a disposable
+checkout. Use only the fixture's private copies, never installed executables.
+Under a nonblocking directory lock, the writer reads the journal and live
+link before recovery or candidate checks.
 
 The lab kills writers during probes and after journal writes, link creation, renames and
 removals. A probe with no confirmed outcome stops for review. At recoverable boundaries,
@@ -233,8 +244,8 @@ The four `*-cost.json` files compare 30 alternating pairs for current, upgrade, 
 and failed restoration. Failed restoration uses the synthetic rollback baseline.
 They measure different work: the filesystem run also hashes executables,
 locks the directory and publishes records. Treat these as cost measurements, not a regression gate.
-The standard Blood `fstat` binding needs the package FFI capability for owner checks.
-The package declares no external symbols.
+Keep the [root package's FFI capability](package.blood) for `fstat` owner checks.
+It needs no external symbols.
 
 ## Guest power trial
 
