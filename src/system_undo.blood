@@ -5,13 +5,14 @@ struct SystemUndoError { reason: str, result: SystemResult = .review }
 @derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
 struct SystemUndoRecord {
-    plan: str, declaration_digest: str, declaration: SystemDeclaration, units: Vec<str>
+    plan: str, declaration_digest: str, declaration: SystemDeclaration, units: Vec<str>,
+    created_dirs: Vec<str> = []
 }
 
 struct SystemUndoPlan { reply: SystemReply, digest: str }
 
 @derive(Eq)
-enum SystemUndoPiece { Step { step: SystemStep }, Unit { name: str }, Skip }
+enum SystemUndoPiece { Step { step: SystemStep }, Unit { name: str }, Directory { path: str }, Skip }
 
 service SystemUndo {
     fn timer_install(seconds: u64) fails { SystemUndoError }
@@ -24,6 +25,7 @@ service SystemUndo {
     fn apply_planned(declaration: SystemDeclaration, planned: SystemReply,
         observations: Vec<SystemObservation>, expected: str) -> SystemReply
     fn pending_cleanup(declaration: SystemDeclaration) fails { SystemUndoError }
+    fn remove_directories(directories: Vec<str>) fails { SystemUndoError }
     fn unit_action(verb: str, name: str) -> bool
     fn unit_restart(name: str) fails { SystemUndoError }
 }
@@ -53,9 +55,12 @@ fn system_undo_timer_declaration(program: str, seconds: u64) -> SystemDeclaratio
 fn system_undo_record_ok(record: SystemUndoRecord) fails { Rejected } {
     require(hex64(record.plan) && hex64(record.declaration_digest) && record.declaration.version == 2 &&
         record.declaration.undo_after is .None && record.declaration.steps.len() <= 32 &&
-        record.units.len() <= 32, "undo record is invalid or too large")?
+        record.units.len() <= 32 && record.created_dirs.len() <= 32,
+        "undo record is invalid or too large")?
+    let targets: Vec<str> = []
     for step in record.declaration.steps {
         require(system_step_kind(step) != "unit", "undo record declaration contains a unit step")?
+        targets.push(system_step_target(step))
     }
     if !record.declaration.steps.is_empty() {
         let _ = system_decode(std.json.encode(record.declaration)) catch {
@@ -66,6 +71,13 @@ fn system_undo_record_ok(record: SystemUndoRecord) fails { Rejected } {
     for name in record.units {
         require(unit_name_valid(name) && !seen.contains(name), "undo record unit is invalid: $name")?
         seen.push(name.clone())
+    }
+    let dirs_seen: Vec<str> = []
+    for path in record.created_dirs {
+        require(system_canonical_path(path) && !system_target_reserved(path) &&
+            !targets.contains(path) && !dirs_seen.contains(path),
+            "undo record created directory is invalid: $path")?
+        dirs_seen.push(path.clone())
     }
 }
 
@@ -97,6 +109,10 @@ fn system_undo_build_step(step: SystemStep, change: SystemChange, observed: Syst
             if action == .create { return .Step { step: .absent { path: path.clone(), replaces: [digest(text)] } } }
             require(action == .replace || action == .correct, "$path: file change cannot be undone")?
             return .Step { step: system_undo_old_file(path, observed, digest(text))? }
+        },
+        .directory { path, .. } => {
+            if action == .create { return .Directory { path: path.clone() } }
+            return .Step { step: system_directory_undo(path, action, observed)? }
         },
         .line { path, key, line, replaces } => {
             require(action == .replace || action == .correct, "$path: line change cannot be undone")?
@@ -142,16 +158,19 @@ fn system_undo_build(declaration: SystemDeclaration, declaration_digest: str,
     }
     let steps: Vec<SystemStep> = []
     let units: Vec<str> = []
+    let created_dirs: Vec<str> = []
     for k in 0u64..declaration.steps.len() {
         let i = declaration.steps.len() - 1u64 - k
         match system_undo_build_step(declaration.steps[i], planned.changes[i], observations[i])? {
             .Step { step } => steps.push(step),
             .Unit { name } => units.push(name),
+            .Directory { path } => created_dirs.push(path),
             .Skip => {}
         }
     }
     SystemUndoRecord { plan: key.clone(), declaration_digest: declaration_digest.clone(),
-        declaration: SystemDeclaration { version: 2, steps: move steps }, units: move units }
+        declaration: SystemDeclaration { version: 2, steps: move steps }, units: move units,
+        created_dirs: move created_dirs }
 }
 
 fn system_undo_program_ok(path: str, observed: SystemObservation) -> str {
@@ -304,6 +323,21 @@ fn system_undo_locked() -> SystemReply needs { SystemUndo } {
         }
         return system_undo_reply(.incomplete, failure)
     }
+    if !record.created_dirs.is_empty() {
+        SystemUndo.remove_directories(record.created_dirs.clone()) catch {
+            e => {
+                if !record.declaration.steps.is_empty() || !record.units.is_empty() {
+                    let remaining = record.clone()
+                    remaining.declaration = SystemDeclaration { version: 2, steps: [] }
+                    remaining.units = []
+                    SystemUndo.record_write(remaining) catch {
+                        write => return system_undo_reply(.incomplete, write.reason.clone())
+                    }
+                }
+                return system_undo_reply(.incomplete, e.reason.clone())
+            }
+        }
+    }
     if system_undo_settle() is .Some(reply) { return reply }
     SystemReply { result: .applied }
 }
@@ -337,7 +371,7 @@ priv struct UndoFakeConfig {
     read: UndoTestRead, plan: SystemReply, plan_digest: str, file_reply: SystemReply,
     apply_reply: SystemReply, pending_reply: SystemReply, unit_reply: SystemReply,
     timer_ok: bool, record_ok: bool, delete_ok: bool, remove_ok: bool, unit_ok: bool,
-    broken_units: Vec<str>, reload_ok: bool
+    broken_units: Vec<str>, reload_ok: bool, dirs_ok: bool
 }
 
 priv fn undo_test_add(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, line: str) {
@@ -398,6 +432,10 @@ priv layer UndoFake(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cfg: UndoFak
             fail SystemUndoError { result: cfg.pending_reply.result, reason: cfg.pending_reply.reason.clone() }
         }
     }
+    fn remove_directories(directories: Vec<str>) fails { SystemUndoError } {
+        undo_test_add(log, "remove_directories ${std.text.join(directories.clone(), " ")}")
+        if !cfg.dirs_ok { fail SystemUndoError { reason: "created directory cleanup failed", result: .incomplete } }
+    }
     fn unit_action(verb: str, name: str) -> bool {
         undo_test_add(log, "unit $verb $name")
         if verb == "daemon-reload" { cfg.reload_ok } else { cfg.unit_ok }
@@ -416,7 +454,7 @@ priv fn undo_test_config() -> UndoFakeConfig {
         file_reply: SystemReply { result: .applied }, apply_reply: SystemReply { result: .applied },
         pending_reply: SystemReply { result: .current }, unit_reply: SystemReply { result: .applied },
         timer_ok: true, record_ok: true, delete_ok: true, remove_ok: true, unit_ok: true,
-        broken_units: [], reload_ok: true
+        broken_units: [], reload_ok: true, dirs_ok: true
     }
 }
 
@@ -464,9 +502,10 @@ priv fn undo_test_key() -> str {
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }
 
-priv fn undo_test_record(declaration: SystemDeclaration, units: Vec<str>) -> SystemUndoRecord {
+priv fn undo_test_record(declaration: SystemDeclaration, units: Vec<str>,
+    created_dirs: Vec<str> = []) -> SystemUndoRecord {
     SystemUndoRecord { plan: undo_test_key(), declaration_digest: undo_test_digest(),
-        declaration: declaration.clone(), units: units.clone() }
+        declaration: declaration.clone(), units: units.clone(), created_dirs: created_dirs.clone() }
 }
 
 priv fn undo_test_step_reason(step: SystemStep, change: SystemChange,
@@ -719,6 +758,9 @@ test "undo record decoding rejects malformed and unsafe records" {
     assert system_undo_decode(raw)?.plan == undo_test_key()
     let empty = undo_test_record(SystemDeclaration { version: 2, steps: [] }, [])
     assert system_undo_decode(std.json.encode(empty))?.declaration.steps.is_empty()
+    let with_dirs = undo_test_record(SystemDeclaration { version: 2, steps: [] }, [],
+        ["/etc/example.d"])
+    assert system_undo_decode(std.json.encode(with_dirs))?.created_dirs == ["/etc/example.d"]
     let bad_digest = undo_test_record(SystemDeclaration { version: 2, steps: [] }, [])
     bad_digest.declaration_digest = "bad"
     let bad: Vec<str> = [
@@ -735,7 +777,14 @@ test "undo record decoding rejects malformed and unsafe records" {
         std.json.encode(undo_test_record(SystemDeclaration { version: 2, steps: [
             system_test_file("/etc/a", "one\n", "0644"),
             system_test_file("/etc/a", "two\n", "0644")] }, [])),
-        std.json.encode(bad_digest)
+        std.json.encode(bad_digest),
+        std.json.encode(undo_test_record(SystemDeclaration { version: 2, steps: [] }, [], ["relative"])),
+        std.json.encode(undo_test_record(SystemDeclaration { version: 2, steps: [] }, [],
+            ["/etc/a", "/etc/a"])),
+        std.json.encode(undo_test_record(SystemDeclaration { version: 2, steps: [] }, [],
+            ["/var/lib/setright"])),
+        std.json.encode(undo_test_record(SystemDeclaration { version: 2, steps: [
+            system_test_file("/etc/a", "x\n", "0644")] }, [], ["/etc/a"]))
     ]
     for item in bad {
         let rejected = try { let _ = system_undo_decode(item)?; false } catch { Rejected { .. } => true }
@@ -1076,6 +1125,46 @@ test "undo cleans pending files restores files reloads once restarts units and k
     let (delete_reply, log) = undo_test_locked(no_delete)
     assert delete_reply.result == .incomplete && delete_reply.reason.contains("cannot delete")
     assert log[log.len() - 1u64] == "record_delete"
+}
+
+test "undo removes created directories after unit recovery and keeps retry safe" {
+    let record = undo_test_record(SystemDeclaration { version: 2, steps: [
+        system_test_file("/etc/systemd/system/example.service", "old\n", "0644", [digest("new\n")])
+    ] }, ["example.service"], ["/etc/created/inner", "/etc/created"])
+    let config = undo_test_config()
+    config.read = .Found { record: record.clone() }
+    let (done, log) = undo_test_locked(config)
+    assert done.result == .applied
+    assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
+        "unit reset-failed example.service", "restart example.service",
+        "remove_directories /etc/created/inner /etc/created", "record_delete", "timer_remove"]
+
+    let broken = undo_test_config()
+    broken.read = .Found { record: record.clone() }
+    broken.broken_units = ["example.service"]
+    let (broken_reply, log) = undo_test_locked(broken)
+    assert broken_reply.result == .incomplete && broken_reply.reason == "example.service: restart failed"
+    assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
+        "unit reset-failed example.service", "restart example.service"]
+
+    let failed = undo_test_config()
+    failed.read = .Found { record: record.clone() }
+    failed.dirs_ok = false
+    let (failed_reply, log) = undo_test_locked(failed)
+    assert failed_reply.result == .incomplete && failed_reply.reason == "created directory cleanup failed"
+    assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
+        "unit reset-failed example.service", "restart example.service",
+        "remove_directories /etc/created/inner /etc/created",
+        "record_write ${undo_test_key()}"]
+
+    let only_dirs = undo_test_record(SystemDeclaration { version: 2, steps: [] }, [],
+        ["/etc/created/inner", "/etc/created"])
+    let retry = undo_test_config()
+    retry.read = .Found { record: only_dirs }
+    let (retry_reply, log) = undo_test_locked(retry)
+    assert retry_reply.result == .applied
+    assert log == ["record_read", "remove_directories /etc/created/inner /etc/created",
+        "record_delete", "timer_remove"]
 }
 
 test "program path and timer declaration enforce owner, parents, monotonic time and retries" {

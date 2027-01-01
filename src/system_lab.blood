@@ -47,6 +47,10 @@ priv fn system_lab_absent(path: str, replaces: Vec<str> = []) -> SystemStep {
     .absent { path: path.clone(), replaces: replaces.clone() }
 }
 
+priv fn system_lab_directory(path: str, mode: str) -> SystemStep {
+    .directory { path: path.clone(), mode: mode.clone() }
+}
+
 priv fn system_lab_die() needs { std.sys.Process } fails { std.sys.IoError } {
     std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9) catch {
         e => fail std.sys.io_of(e.code, "kill")
@@ -219,6 +223,19 @@ priv fn system_lab_write_decl(base: str, name: str, steps: Vec<SystemStep>) -> s
     move path
 }
 
+priv fn system_lab_undo(record: SystemUndoRecord) -> SystemReply
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let reply = provide { SystemQuietChanges, UnitSystemLive } {
+        system_undo_apply_declaration(record.declaration.clone())
+    }
+    if reply.result != .applied && reply.result != .current { return reply }
+    system_undo_remove_created_dirs(record.created_dirs.clone()) catch {
+        e => return SystemReply { result: e.result, reason: e.reason.clone() }
+    }
+    SystemReply { result: .applied }
+}
+
 priv fn system_lab_dir(base: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let root = "$base/$name"
     std.sys.Fs.create_dir_mode(root.clone(), 448)?
@@ -236,6 +253,27 @@ priv fn system_lab_expect_file(path: str, text: str, mode: u32)
     let raw = std.os.lstat_bytes(path)?
     require(std.sys.stat_uid(raw) == 0 && std.sys.stat_gid(raw) == 0, "file owner: $path")?
     require(std.sys.Fs.read_text(path)? == text, "file bytes: $path")?
+}
+
+priv fn system_lab_expect_dir(path: str, mode: u32)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.NotFound, std.os.Errno, Rejected } {
+    let stat = std.sys.Fs.lstat(path)?
+    require(stat.kind == .Dir && (stat.mode & 4095u16).to_u64() == mode.to_u64(),
+        "directory metadata: $path")?
+    let raw = std.os.lstat_bytes(path)?
+    require(std.sys.stat_uid(raw) == 0 && std.sys.stat_gid(raw) == 0, "directory owner: $path")?
+}
+
+priv fn system_lab_apply_umask(program: str, mask: str, decl: str, key: str) -> SystemReply
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "umask $mask; exec $program apply $decl --plan $key"]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 15_000_000_000
+    let out = std.sys.run_bytes(cmd, 2_097_152)?
+    require(!out.timed_out && !out.truncated && out.status == .Code(0) && out.stderr.len() == 0,
+        "umask apply failed")?
+    system_lab_decode(std.text.from_utf8(out.stdout)?)?
 }
 
 priv fn system_lab_kind_name(kind: std.sys.FileKind) -> str {
@@ -1586,6 +1624,315 @@ priv fn system_lab_absent_cases(base: str)
         "absent dir late recheck")?
 }
 
+priv fn system_lab_directories(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "directories")?
+    let outer = "$dir/10-outer"
+    let inner = "$outer/20-inner"
+    let top_file = "$outer/30-top"
+    let inner_file = "$inner/40-inner"
+    let decl = system_lab_write_decl(base, "directories", [
+        system_lab_directory(outer.clone(), "0750"),
+        system_lab_directory(inner.clone(), "0700"),
+        system_lab_file(top_file.clone(), "top\n", "0644"),
+        system_lab_file(inner_file.clone(), "inner\n", "0600")
+    ])?
+    let preview = system_lab_preview(decl.clone())?
+    require(preview.contains("$outer: create") && preview.contains("  mode: (missing) -> 0750") &&
+        preview.contains("$inner: create") && preview.contains("  mode: (missing) -> 0700") &&
+        preview.contains("$top_file: create") && preview.contains("$inner_file: create"),
+        "directory preview")?
+    let plan = system_lab_plan(decl.clone())?
+    require(plan.result == .change_required && plan.changes.len() == 4 &&
+        plan.changes[0].kind == "directory" && plan.changes[0].action == .create &&
+        plan.changes[0].new_mode == "0750" && plan.changes[0].new_owner == "root:root" &&
+        plan.changes[1].kind == "directory" && plan.changes[1].action == .create &&
+        plan.changes[2].action == .create && plan.changes[3].action == .create, "directory plan")?
+    let applied = system_lab_apply(decl.clone(), system_lab_key(plan)?)?
+    require(applied.result == .applied, "directory apply")?
+    system_lab_expect_dir(outer.clone(), 488)?
+    system_lab_expect_dir(inner.clone(), 448)?
+    system_lab_expect_file(top_file.clone(), "top\n", 420)?
+    system_lab_expect_file(inner_file.clone(), "inner\n", 384)?
+    let outer_entry = system_observe_path(outer.clone())?
+    require(outer_entry.entry.kind == .directory && outer_entry.entry.nlink == 0 &&
+        outer_entry.entry.len == 0, "directory entry length and links not zero")?
+    let current = system_lab_plan(decl.clone())?
+    require(current.result == .current && current.changes.len() == 4 &&
+        current.changes[0].action == .none && current.changes[1].action == .none &&
+        current.changes[2].action == .none && current.changes[3].action == .none, "directory current")?
+    let before = system_lab_snapshot(dir.clone())?
+    let before_outer = system_lab_snapshot(outer.clone())?
+    let repeat = system_lab_apply(decl, system_lab_fingerprint(current)?)?
+    require(repeat.result == .current && system_lab_snapshot(dir.clone())? == before &&
+        system_lab_snapshot(outer.clone())? == before_outer, "directory current wrote")?
+
+    let umask_dir = "$dir/50-umask"
+    let umask_decl = system_lab_write_decl(base, "directory-umask", [
+        system_lab_directory(umask_dir.clone(), "0755")
+    ])?
+    let umask_plan = system_lab_plan(umask_decl.clone())?
+    let umask_applied = system_lab_apply_umask(system_lab_sibling("system")?, "077",
+        umask_decl, system_lab_key(umask_plan)?)?
+    require(umask_applied.result == .applied, "directory umask apply")?
+    system_lab_expect_dir(umask_dir, 493)?
+
+    let cut_dir = "$dir/60-cut"
+    let cut_file = "$cut_dir/10-file"
+    let cut_decl = system_lab_write_decl(base, "directory-cut", [
+        system_lab_directory(cut_dir.clone(), "0750"),
+        system_lab_file(cut_file.clone(), "cut\n", "0600")
+    ])?
+    let cut_key = system_lab_key(system_lab_plan(cut_decl.clone())?)?
+    system_lab_cut_killed(["between", cut_file.clone(), cut_decl.clone(), cut_key])?
+    system_lab_expect_dir(cut_dir.clone(), 488)?
+    require(!std.sys.Fs.exists(cut_file.clone())?, "directory cut file exists")?
+    let remaining = system_lab_plan(cut_decl.clone())?
+    require(remaining.result == .change_required && remaining.changes[0].action == .none &&
+        remaining.changes[1].action == .create, "directory cut plan")?
+    let resumed = system_lab_apply(cut_decl, system_lab_key(remaining)?)?
+    require(resumed.result == .applied, "directory cut apply")?
+    system_lab_expect_dir(cut_dir, 488)?
+    system_lab_expect_file(cut_file, "cut\n", 384)?
+
+    let comp_dir = "$dir/70-compete"
+    std.sys.Fs.create_dir_mode(comp_dir.clone(), 493)?
+    let comp_target = "$comp_dir/10-new"
+    let comp_step = system_lab_directory(comp_target.clone(), "0755")
+    let comp_fresh = system_observe_path(comp_target.clone())?
+    let comp_change = system_step_decide(comp_step, comp_fresh.clone())
+    require(comp_change.action == .create, "directory compete plan")?
+    std.sys.Fs.create_dir_mode(comp_target.clone(), 448)?
+    let comp_outcome = system_step_apply(comp_step, comp_change, comp_fresh)
+    let comp_review = match comp_outcome {
+        .Review { reason } => reason.contains("competing writer") && reason.contains(comp_target),
+        _ => false
+    }
+    require(comp_review, "directory competing creator")?
+    system_lab_expect_dir(comp_target, 448)?
+
+    let mode_dir = "$dir/80-mode"
+    std.sys.Fs.create_dir_mode(mode_dir.clone(), 448)?
+    let mode_decl = system_lab_write_decl(base, "directory-mode", [
+        system_lab_directory(mode_dir.clone(), "0750")
+    ])?
+    let mode_plan = system_lab_plan(mode_decl.clone())?
+    require(mode_plan.result == .change_required && mode_plan.changes[0].action == .correct &&
+        mode_plan.changes[0].old_mode == "0700" && mode_plan.changes[0].new_mode == "0750",
+        "directory mode plan")?
+    let mode_preview = system_lab_preview(mode_decl.clone())?
+    require(mode_preview == "$mode_dir: correct\n  mode: 0700 -> 0750\n  owner: root:root -> root:root\n",
+        "directory mode preview")?
+    let mode_applied = system_lab_apply(mode_decl.clone(), system_lab_key(mode_plan)?)?
+    require(mode_applied.result == .applied, "directory mode apply")?
+    system_lab_expect_dir(mode_dir.clone(), 488)?
+    let mode_current = system_lab_plan(mode_decl)?
+    require(mode_current.result == .current && mode_current.changes[0].action == .none,
+        "directory mode current")?
+
+    let corrected_parent = "$dir/81-corrected-parent"
+    std.sys.Fs.create_dir_mode(corrected_parent.clone(), 448)?
+    let corrected_file = "$corrected_parent/10-file"
+    let corrected_decl = system_lab_write_decl(base, "directory-corrected-parent", [
+        system_lab_directory(corrected_parent.clone(), "0750"),
+        system_lab_file(corrected_file.clone(), "one\n", "0600")
+    ])?
+    let corrected_plan = system_lab_plan(corrected_decl.clone())?
+    require(corrected_plan.result == .change_required &&
+        corrected_plan.changes[0].action == .correct &&
+        corrected_plan.changes[1].action == .create, "directory corrected parent plan")?
+    let corrected_applied = system_lab_apply(corrected_decl, system_lab_key(corrected_plan)?)?
+    require(corrected_applied.result == .applied, "directory corrected parent apply")?
+    system_lab_expect_dir(corrected_parent, 488)?
+    system_lab_expect_file(corrected_file, "one\n", 384)?
+
+    let changed_dir = "$dir/82-changed-child"
+    std.sys.Fs.create_dir_mode(changed_dir.clone(), 448)?
+    let changed_sub = "$changed_dir/10-sub"
+    let changed_decl = system_lab_write_decl(base, "directory-changed-child", [
+        system_lab_directory(changed_sub.clone(), "0700"),
+        system_lab_directory(changed_dir.clone(), "0750")
+    ])?
+    let changed_plan = system_lab_plan(changed_decl.clone())?
+    require(changed_plan.result == .change_required &&
+        changed_plan.changes[0].action == .create &&
+        changed_plan.changes[1].action == .correct, "directory changed child plan")?
+    let changed_applied = system_lab_apply(changed_decl, system_lab_key(changed_plan)?)?
+    require(changed_applied.result == .applied, "directory changed child apply")?
+    system_lab_expect_dir(changed_sub, 448)?
+    system_lab_expect_dir(changed_dir, 488)?
+
+    let late_dir = "$dir/85-late"
+    std.sys.Fs.create_dir_mode(late_dir.clone(), 448)?
+    let late_step = system_lab_directory(late_dir.clone(), "0750")
+    let late_fresh = system_observe_path(late_dir.clone())?
+    let late_change = system_step_decide(late_step, late_fresh.clone())
+    require(late_change.action == .correct, "directory late plan")?
+    system_lab_chmod(late_dir.clone(), 493)?
+    let late_outcome = system_step_apply(late_step, late_change, late_fresh)
+    let late_stale = match late_outcome {
+        .Stale { reason } => reason.contains(late_dir),
+        _ => false
+    }
+    require(late_stale, "directory late recheck")?
+    system_lab_expect_dir(late_dir, 493)?
+
+    let foreign = "$dir/90-foreign"
+    std.sys.Fs.create_dir_mode(foreign.clone(), 493)?
+    system_lab_chown(foreign.clone(), "1000:1000")?
+    let foreign_decl = system_lab_write_decl(base, "directory-foreign", [
+        system_lab_directory(foreign.clone(), "0755")
+    ])?
+    let foreign_before = system_lab_snapshot(dir.clone())?
+    system_lab_expect_review(system_lab_plan(foreign_decl)?, foreign.clone(),
+        "not owned by root:root")?
+    require(system_lab_snapshot(dir.clone())? == foreign_before, "directory foreign wrote")?
+
+    let linked = "$dir/91-symlink"
+    std.sys.Fs.symlink("80-mode", linked.clone())?
+    let linked_decl = system_lab_write_decl(base, "directory-symlink", [
+        system_lab_directory(linked.clone(), "0755")
+    ])?
+    system_lab_expect_review(system_lab_plan(linked_decl)?, linked, "symlink")?
+
+    let file_at_dir = "$dir/92-file"
+    system_lab_install(file_at_dir.clone(), "x\n", 420)?
+    let file_decl = system_lab_write_decl(base, "directory-file", [
+        system_lab_directory(file_at_dir.clone(), "0755")
+    ])?
+    system_lab_expect_review(system_lab_plan(file_decl)?, file_at_dir, "regular file")?
+
+    let writable = "$base/directory-writable"
+    std.sys.Fs.create_dir_mode(writable.clone(), 511)?
+    system_lab_chmod(writable.clone(), 511)?
+    let writable_target = "$writable/10-new"
+    let writable_decl = system_lab_write_decl(base, "directory-writable", [
+        system_lab_directory(writable_target.clone(), "0755")
+    ])?
+    system_lab_expect_review(system_lab_plan(writable_decl)?, writable_target,
+        "writable by group or others")?
+
+    let missing_target = "$dir/missing/deep"
+    let missing_decl = system_lab_write_decl(base, "directory-missing", [
+        system_lab_directory(missing_target.clone(), "0755")
+    ])?
+    system_lab_expect_review(system_lab_plan(missing_decl)?, missing_target, "is missing")?
+
+    let foreign_root = "$dir/94-foreign-undo"
+    let foreign_our = "$foreign_root/10-ours"
+    let foreign_other = "$foreign_root/20-foreign"
+    let foreign_steps: Vec<SystemStep> = [
+        system_lab_directory(foreign_root.clone(), "0750"),
+        system_lab_file(foreign_our.clone(), "ours\n", "0600")
+    ]
+    let foreign_decl = SystemDeclaration { version: 2, steps: foreign_steps.clone() }
+    let foreign_raw = std.json.encode(foreign_decl)
+    let foreign_path = "$base/decl/directory-undo-foreign.json"
+    system_lab_install(foreign_path.clone(), foreign_raw.clone(), 384)?
+    let foreign_plan = system_lab_plan(foreign_path.clone())?
+    let foreign_observations: Vec<SystemObservation> = [
+        system_observe_path(foreign_root.clone())?,
+        system_observe_path(foreign_our.clone())?
+    ]
+    let foreign_key = system_lab_key(foreign_plan.clone())?
+    let foreign_applied = system_lab_apply(foreign_path, foreign_key.clone())?
+    require(foreign_applied.result == .applied, "foreign undo apply")?
+    system_lab_expect_file(foreign_our.clone(), "ours\n", 384)?
+    system_lab_install(foreign_other.clone(), "foreign\n", 420)?
+    let foreign_record = system_undo_build(SystemDeclaration { version: 2, steps: foreign_steps },
+        digest(foreign_raw), foreign_observations, foreign_plan, foreign_key)?
+    require(foreign_record.created_dirs == [foreign_root.clone()] &&
+        foreign_record.declaration.steps.len() == 1, "foreign undo record")?
+    let foreign_undone = system_lab_undo(foreign_record)?
+    require(foreign_undone.result == .applied, "foreign undo restore")?
+    require(!std.sys.Fs.exists(foreign_our.clone())?, "foreign undo left our file")?
+    system_lab_expect_dir(foreign_root.clone(), 488)?
+    system_lab_expect_file(foreign_other, "foreign\n", 420)?
+
+    let undo_root = "$dir/95-undo"
+    let undo_file = "$undo_root/10-file"
+    let undo_steps: Vec<SystemStep> = [
+        system_lab_directory(undo_root.clone(), "0750"),
+        system_lab_file(undo_file.clone(), "one\n", "0600")
+    ]
+    let undo_decl = SystemDeclaration { version: 2, steps: undo_steps.clone() }
+    let undo_raw = std.json.encode(undo_decl)
+    let undo_path = "$base/decl/directory-undo.json"
+    system_lab_install(undo_path.clone(), undo_raw.clone(), 384)?
+    let undo_plan = system_lab_plan(undo_path.clone())?
+    let undo_observations: Vec<SystemObservation> = [
+        system_observe_path(undo_root.clone())?,
+        system_observe_path(undo_file.clone())?
+    ]
+    let undo_key = system_lab_key(undo_plan.clone())?
+    let undo_applied = system_lab_apply(undo_path, undo_key.clone())?
+    require(undo_applied.result == .applied, "directory undo apply")?
+    system_lab_expect_dir(undo_root.clone(), 488)?
+    system_lab_expect_file(undo_file.clone(), "one\n", 384)?
+    let record = system_undo_build(SystemDeclaration { version: 2, steps: undo_steps },
+        digest(undo_raw), undo_observations, undo_plan, undo_key)?
+    require(record.declaration.steps.len() == 1 &&
+        record.created_dirs == [undo_root.clone()], "directory undo record")?
+    let undone = system_lab_undo(record)?
+    require(undone.result == .applied, "directory undo restore")?
+    require(!std.sys.Fs.exists(undo_file.clone())? && !std.sys.Fs.exists(undo_root.clone())?,
+        "directory undo left files")?
+
+    let nested_root = "$dir/97-nested-undo"
+    let nested_inner = "$nested_root/10-inner"
+    let nested_file = "$nested_inner/20-file"
+    let nested_steps: Vec<SystemStep> = [
+        system_lab_directory(nested_root.clone(), "0750"),
+        system_lab_directory(nested_inner.clone(), "0700"),
+        system_lab_file(nested_file.clone(), "nested\n", "0600")
+    ]
+    let nested_decl = SystemDeclaration { version: 2, steps: nested_steps.clone() }
+    let nested_raw = std.json.encode(nested_decl)
+    let nested_path = "$base/decl/directory-undo-nested.json"
+    system_lab_install(nested_path.clone(), nested_raw.clone(), 384)?
+    let nested_plan = system_lab_plan(nested_path.clone())?
+    let nested_observations: Vec<SystemObservation> = [
+        system_observe_path(nested_root.clone())?,
+        system_observe_path(nested_inner.clone())?,
+        system_observe_path(nested_file.clone())?
+    ]
+    let nested_key = system_lab_key(nested_plan.clone())?
+    let nested_applied = system_lab_apply(nested_path, nested_key.clone())?
+    require(nested_applied.result == .applied, "nested undo apply")?
+    let nested_record = system_undo_build(SystemDeclaration { version: 2, steps: nested_steps },
+        digest(nested_raw), nested_observations, nested_plan, nested_key)?
+    require(nested_record.created_dirs.len() == 2, "nested undo record")?
+    let nested_undone = system_lab_undo(nested_record)?
+    require(nested_undone.result == .applied, "nested undo restore")?
+    require(!std.sys.Fs.exists(nested_file.clone())? &&
+        !std.sys.Fs.exists(nested_inner.clone())? &&
+        !std.sys.Fs.exists(nested_root.clone())?, "nested undo left directories")?
+
+    let restore_root = "$dir/96-restore"
+    std.sys.Fs.create_dir_mode(restore_root.clone(), 448)?
+    let restore_decl = SystemDeclaration { version: 2, steps: [
+        system_lab_directory(restore_root.clone(), "0750")
+    ] }
+    let restore_raw = std.json.encode(restore_decl)
+    let restore_path = "$base/decl/directory-restore.json"
+    system_lab_install(restore_path.clone(), restore_raw.clone(), 384)?
+    let restore_plan = system_lab_plan(restore_path.clone())?
+    let restore_observations: Vec<SystemObservation> = [
+        system_observe_path(restore_root.clone())?
+    ]
+    let restore_key = system_lab_key(restore_plan.clone())?
+    let restore_applied = system_lab_apply(restore_path, restore_key.clone())?
+    require(restore_applied.result == .applied, "directory restore apply")?
+    system_lab_expect_dir(restore_root.clone(), 488)?
+    let restore_record = system_undo_build(restore_decl, digest(restore_raw),
+        restore_observations, restore_plan, restore_key)?
+    require(restore_record.created_dirs.is_empty(), "mode undo created directory")?
+    let restored = system_lab_undo(restore_record)?
+    require(restored.result == .applied, "directory mode undo")?
+    system_lab_expect_dir(restore_root, 448)?
+}
+
 priv fn system_lab_suite(base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -1610,6 +1957,7 @@ priv fn system_lab_suite(base: str)
     system_lab_line_edits(base)?
     system_lab_line_limit(base)?
     system_lab_absent_cases(base)?
+    system_lab_directories(base)?
     system_lab_settings(base)?
     system_lab_units(base)?
 }

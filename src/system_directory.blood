@@ -1,0 +1,578 @@
+namespace lab
+
+fn system_directory_valid(path: str, mode: str) fails { SystemInvalid } {
+    if !system_canonical_path(path) { fail SystemInvalid { reason: "invalid directory path: $path" } }
+    if system_mode_bits(mode) is .None { fail SystemInvalid { reason: "invalid directory mode for $path: $mode" } }
+}
+
+fn system_directory_decide(path: str, mode: str, observed: SystemObservation,
+    prior: Vec<SystemChange> = []) -> SystemChange {
+    let change = SystemChange { kind: "directory", target: path.clone() }
+    let parent_reason = system_path_parent_review(path, observed.parents, prior)
+    if parent_reason is .Some(reason) { return system_review(change, reason) }
+    let entry = observed.entry
+    if entry.kind != .missing {
+        change.old_mode = system_octal4(entry.mode)
+        change.old_owner = system_owner(entry.uid, entry.gid)
+    }
+    if entry.kind == .missing || entry.kind == .directory {
+        change.new_mode = mode.clone()
+        change.new_owner = "root:root"
+    }
+    match entry.kind {
+        .missing => { change.action = .create },
+        .directory => {
+            if entry.uid != 0 || entry.gid != 0 {
+                return system_review(change, "$path: directory is not owned by root:root")
+            }
+            let wanted = system_mode_bits(mode) ?? 0u64
+            change.action = if (entry.mode & 4095u64) == wanted { .none } else { .correct }
+        },
+        .symlink => return system_review(change, "$path: symlink"),
+        .regular => return system_review(change, "$path: regular file, not a directory"),
+        .other => return system_review(change, "$path: unsupported entry type")
+    }
+    move change
+}
+
+fn system_entry_from_stat(raw: std.sys.CStat) -> SystemEntry {
+    let meta = std.sys.stat_meta(raw)
+    let kind = system_entry_kind(meta.kind)
+    let directory = kind == .directory
+    SystemEntry {
+        kind: kind, mode: (meta.mode & 4095u16).to_u64(),
+        uid: std.sys.stat_uid(raw).to_u64(), gid: std.sys.stat_gid(raw).to_u64(),
+        nlink: if directory { 0u64 } else { meta.nlink },
+        dev: meta.dev, inode: meta.inode, inode_hi: meta.inode_hi,
+        len: if directory { 0u64 } else { meta.len }, digest: ""
+    }
+}
+
+fn system_directory_publish(path: str, mode: str, change: SystemChange, fresh: SystemObservation)
+    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let target_name = system_basename(path).clone()
+    let parent = system_dirname(path).clone()
+    let dir = std.os.DirFd.open_dir_nofollow(parent)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let last = fresh.parents[fresh.parents.len() - 1u64]
+    let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
+    require(dir_meta.dev == last.dev && dir_meta.inode == last.inode &&
+        dir_meta.inode_hi == last.inode_hi, "parent changed")?
+    let mode_bits = system_mode_bits(mode) ?? 0u64
+    let opened = if change.action == .create {
+        dir.mkdir_at_bytes(target_name, mode_bits.to_u32()) catch {
+            std.os.Errno { code } => if code == std.os.EEXIST {
+                return .Review { reason: "$path: competing writer created the target; plan again" }
+            } else { fail std.os.Errno { code: code } }
+        }
+        dir.open_dir_at_nofollow(target_name)?
+    } else {
+        let late = system_observe_entry(dir, target_name)?
+        if late.entry != fresh.entry {
+            return .Stale { reason: "$path: target changed before publication" }
+        }
+        dir.open_dir_at_nofollow(target_name) catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP {
+                    return .Stale { reason: "$path: target changed before publication" }
+                }
+                fail std.os.Errno { code: code }
+            }
+        }
+    }
+    defer std.os.DirFd.close_quiet(move opened)
+    let before = system_entry_from_stat(opened.borrow().fstat()?)
+    if change.action == .create {
+        require(before.kind == .directory && before.uid == 0 && before.gid == 0,
+            "unexpected directory metadata")?
+    } else if before != fresh.entry {
+        return .Stale { reason: "$path: target changed before publication" }
+    }
+    std.os.fchmod(opened.borrow_dir().raw_fd(), mode_bits.to_u32())?
+    opened.borrow_dir().sync()?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    let after = system_entry_from_stat(opened.borrow().fstat()?)
+    require(after.mode == mode_bits && after.uid == 0 && after.gid == 0 &&
+        after.kind == .directory, "published directory metadata")?
+    let seen = system_observe_entry(dir, target_name)?
+    require(seen.entry == after, "published directory changed")?
+    .Applied
+}
+
+fn system_directory_apply(path: str, mode: str, change: SystemChange, fresh: SystemObservation)
+    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc } {
+    system_directory_publish(path, mode, change, fresh) catch {
+        std.sys.IoError { kind, .. } => return .Incomplete {
+            reason: "$path: publication failed: ${system_io_message(kind)}"
+        },
+        std.os.Errno { .. } => return .Incomplete { reason: "$path: publication metadata failed" },
+        Rejected { reason } => return .Incomplete { reason: "$path: $reason" }
+    }
+}
+
+fn system_directory_undo(path: str, action: SystemAction, observed: SystemObservation)
+    -> SystemStep fails { Rejected } {
+    require(action == .correct, "$path: directory change cannot be undone")?
+    require(observed.entry.kind == .directory && observed.entry.uid == 0 &&
+        observed.entry.gid == 0, "$path: old directory is not root-owned")?
+    let old_mode = system_octal4(observed.entry.mode)
+    require(system_mode_bits(old_mode) is .Some(_),
+        "$path: old directory mode $old_mode is not allowed")?
+    return .directory { path: path.clone(), mode: move old_mode }
+}
+
+fn system_prior_directory_mode(prior: Vec<SystemChange>, path: str) -> Option<str> {
+    for change in prior {
+        if change.kind == "directory" && change.target == path && change.action == .create &&
+            system_mode_bits(change.new_mode) is .Some(_) {
+            return .Some(change.new_mode.clone())
+        }
+    }
+    .None
+}
+
+fn system_prior_directory_correct(prior: Vec<SystemChange>, path: str) -> Option<(str, str)> {
+    for change in prior {
+        if change.kind == "directory" && change.target == path && change.action == .correct &&
+            system_mode_bits(change.new_mode) is .Some(_) {
+            return .Some((change.old_mode.clone(), change.new_mode.clone()))
+        }
+    }
+    .None
+}
+
+fn system_path_parent_review(target: str, parents: Vec<ParentObservation>,
+    prior: Vec<SystemChange>) -> Option<str> {
+    for parent in parents {
+        if parent.kind == .missing {
+            if system_prior_directory_mode(prior, parent.path) is .None {
+                return .Some("$target: parent ${parent.path} is missing")
+            }
+        } else if !parent.safe {
+            return .Some("$target: parent ${parent.path} ${parent.reason}")
+        }
+    }
+    .None
+}
+
+fn system_parent_group_review(change: SystemChange, parents: Vec<ParentObservation>) -> Option<str> {
+    let publishes = change.action == .create || (change.kind != "directory" &&
+        (change.action == .replace || change.action == .correct))
+    if !publishes || parents.is_empty() { return .None }
+    let parent = parents[parents.len() - 1u64]
+    if (parent.mode & 1024u64) == 0u64 || parent.gid == 0 { return .None }
+    .Some("${change.target}: parent ${parent.path} gives new entries its own group (setgid)")
+}
+
+fn system_path_recheck(approved: SystemObservation, fresh: SystemObservation,
+    prior: Vec<SystemChange>) -> bool {
+    let expected = approved.clone()
+    if expected.parents.len() != fresh.parents.len() { return false }
+    for i in 0u64..expected.parents.len() {
+        let left = expected.parents[i]
+        let right = fresh.parents[i]
+        if left == right { continue }
+        if left.kind == .missing {
+            if left.path != right.path || approved.entry.kind != .missing { return false }
+            let .Some(mode) = system_prior_directory_mode(prior, left.path) else { return false }
+            let .Some(bits) = system_mode_bits(mode) else { return false }
+            if right.kind != .directory || right.mode != bits || right.uid != 0 ||
+                right.gid != 0 || !right.safe || right.reason != "" { return false }
+            expected.parents[i] = ParentObservation {
+                path: left.path.clone(), kind: .directory, mode: bits, uid: 0, gid: 0,
+                dev: right.dev, inode: right.inode, inode_hi: right.inode_hi,
+                safe: true, reason: ""
+            }
+            continue
+        }
+        if left.kind != .directory || left.path != right.path || !left.safe ||
+            left.uid != 0 || left.gid != 0 || left.reason != "" { return false }
+        let .Some((old_mode, new_mode)) = system_prior_directory_correct(prior, left.path) else { return false }
+        let .Some(new_bits) = system_mode_bits(new_mode) else { return false }
+        if system_octal4(left.mode) != old_mode || right.kind != .directory || right.mode != new_bits ||
+            right.uid != 0 || right.gid != 0 || !right.safe || right.reason != "" ||
+            left.dev != right.dev || left.inode != right.inode || left.inode_hi != right.inode_hi {
+            return false
+        }
+        expected.parents[i].mode = new_bits
+    }
+    expected == fresh
+}
+
+fn system_step_rechecked(step: SystemStep, approved: SystemObservation, fresh: SystemObservation,
+    prior: Vec<SystemChange>) -> bool {
+    match step {
+        .file { .. } | .link { .. } | .line { .. } | .absent { .. } | .directory { .. } =>
+            system_path_recheck(approved, fresh, prior),
+        _ => system_step_unchanged(step, approved, fresh, prior)
+    }
+}
+
+test "directory decisions cover create, none, correct, review and missing parent plan-ahead" {
+    let step = system_test_directory("/etc/example.d", "0755")
+    let missing = system_step_decide(step, system_obs_file(step, SystemEntry {}, .None))
+    assert missing.kind == "directory" && missing.action == .create &&
+        missing.new_mode == "0755" && missing.new_owner == "root:root" &&
+        missing.old_mode == "" && missing.old_owner == ""
+
+    let same = system_step_decide(step, system_obs_file(step,
+        system_obs_entry(.directory, 493, 0, 0, 2, "", 0), .None))
+    assert same.action == .none && same.old_mode == "0755" && same.new_mode == "0755" &&
+        same.old_owner == "root:root" && same.new_owner == "root:root"
+
+    let wrong = system_step_decide(step, system_obs_file(step,
+        system_obs_entry(.directory, 448, 0, 0, 2, "", 0), .None))
+    assert wrong.action == .correct && wrong.old_mode == "0700" && wrong.new_mode == "0755" &&
+        wrong.old_owner == "root:root" && wrong.new_owner == "root:root"
+
+    let foreign = system_step_decide(step, system_obs_file(step,
+        system_obs_entry(.directory, 493, 1000, 1000, 2, "", 0), .None))
+    assert foreign.action == .review && foreign.old_mode == "0755" &&
+        foreign.old_owner == "1000:1000" && foreign.reason.contains("not owned by root:root")
+
+    let symlink = system_step_decide(step, system_obs_file(step,
+        system_obs_entry(.symlink, 511, 0, 0, 1, "", 0), .None))
+    assert symlink.action == .review && symlink.reason.contains("symlink")
+    let file = system_step_decide(step, system_obs_file(step,
+        system_obs_entry(.regular, 420, 0, 0, 1, "", 0), .None))
+    assert file.action == .review && file.reason.contains("regular file")
+    let other = system_step_decide(step, system_obs_file(step,
+        system_obs_entry(.other, 493, 0, 0, 1, "", 0), .None))
+    assert other.action == .review && other.reason.contains("unsupported")
+
+    let bad_parent = ParentObservation {
+        path: "/etc", kind: .directory, mode: 511, uid: 0, gid: 0,
+        dev: 1, inode: 1, inode_hi: 0, safe: false, reason: "is writable by group or others"
+    }
+    let unsafe = system_step_decide(step, system_obs_file(step, SystemEntry {}, .None,
+        SystemEntry {}, .None, [bad_parent]))
+    assert unsafe.action == .review && unsafe.reason.contains("writable by group or others")
+
+    let nested = system_test_directory("/etc/new/example.d", "0750")
+    let missing_parent = ParentObservation {
+        path: "/etc/new", kind: .missing, mode: 0, uid: 0, gid: 0,
+        dev: 0, inode: 0, inode_hi: 0, safe: false, reason: "is missing"
+    }
+    let nested_obs = system_obs_file(nested, SystemEntry {}, .None, SystemEntry {}, .None, [missing_parent])
+    let refused = system_step_decide(nested, nested_obs.clone())
+    assert refused.action == .review && refused.reason.contains("parent /etc/new is missing")
+    let prior_dir = SystemChange {
+        kind: "directory", target: "/etc/new", action: .create, new_mode: "0755", new_owner: "root:root"
+    }
+    let allowed = system_step_decide(nested, nested_obs.clone(), [prior_dir])
+    assert allowed.action == .create && allowed.new_mode == "0750" && allowed.new_owner == "root:root"
+    let none_dir = SystemChange {
+        kind: "directory", target: "/etc/new", action: .none,
+        new_mode: "0755", new_owner: "root:root"
+    }
+    assert system_step_decide(nested, nested_obs.clone(), [none_dir]).action == .review
+    let file_prior = SystemChange { kind: "file", target: "/etc/new", action: .create, new_mode: "0644" }
+    assert system_step_decide(nested, nested_obs, [file_prior]).action == .review
+}
+
+test "file and link plan-ahead needs an earlier directory create while line still needs its file" {
+    let parent = ParentObservation {
+        path: "/etc/new", kind: .missing, mode: 0, uid: 0, gid: 0,
+        dev: 0, inode: 0, inode_hi: 0, safe: false, reason: "is missing"
+    }
+    let file = system_test_file("/etc/new/10-file", "one\n", "0644")
+    let file_obs = system_obs_file(file, SystemEntry {}, .None, SystemEntry {}, .None, [parent.clone()])
+    let file_refused = system_step_decide(file, file_obs.clone())
+    assert file_refused.action == .review && file_refused.reason.contains("is missing")
+    let prior = SystemChange {
+        kind: "directory", target: "/etc/new", action: .create, new_mode: "0755", new_owner: "root:root"
+    }
+    let file_allowed = system_step_decide(file, file_obs, [prior.clone()])
+    assert file_allowed.action == .create && file_allowed.new_mode == "0644" &&
+        file_allowed.new_owner == "root:root"
+
+    let link = system_test_link("/etc/new/link", "/usr/share/a")
+    let link_obs = system_obs_file(link, SystemEntry {}, .None, SystemEntry {}, .None, [parent.clone()])
+    assert system_step_decide(link, link_obs.clone()).action == .review
+    let link_allowed = system_step_decide(link, link_obs, [prior])
+    assert link_allowed.action == .create && link_allowed.new == "/usr/share/a"
+
+    let line = system_test_line("/etc/new/10-file", "KEY=", .Some("KEY=v"))
+    let line_obs = system_obs_file(line, SystemEntry {}, .None, SystemEntry {}, .None, [parent])
+    assert system_step_decide(line, line_obs).action == .review
+}
+
+test "path recheck allows declared missing and corrected parents only" {
+    let safe = ParentObservation {
+        path: "/etc", kind: .directory, mode: 493, uid: 0, gid: 0,
+        dev: 1, inode: 1, inode_hi: 0, safe: true, reason: ""
+    }
+    let missing = ParentObservation {
+        path: "/etc/new", kind: .missing, mode: 0, uid: 0, gid: 0,
+        dev: 0, inode: 0, inode_hi: 0, safe: false, reason: "is missing"
+    }
+    let created = ParentObservation {
+        path: "/etc/new", kind: .directory, mode: 493, uid: 0, gid: 0,
+        dev: 2, inode: 2, inode_hi: 0, safe: true, reason: ""
+    }
+    let approved = SystemObservation {
+        target: "/etc/new/10-file", parents: [safe.clone(), missing.clone()]
+    }
+    let fresh = SystemObservation {
+        target: "/etc/new/10-file", parents: [safe.clone(), created.clone()]
+    }
+    let prior: Vec<SystemChange> = [SystemChange {
+        kind: "directory", target: "/etc/new", action: .create, new_mode: "0755", new_owner: "root:root"
+    }]
+    let file_step = system_test_file("/etc/new/10-file", "one\n", "0644")
+    assert system_step_rechecked(file_step, approved.clone(), fresh.clone(), prior.clone())
+    assert !system_step_rechecked(file_step, approved.clone(), fresh.clone(), [])
+    assert system_step_rechecked(system_test_directory("/etc/new/sub", "0700"),
+        SystemObservation { target: "/etc/new/sub", parents: [safe.clone(), missing.clone()] },
+        SystemObservation { target: "/etc/new/sub", parents: [safe.clone(), created.clone()] },
+        prior.clone())
+    let wrong_mode = ParentObservation { mode: 448, ..created.clone() }
+    assert !system_step_rechecked(file_step, approved.clone(),
+        SystemObservation { target: "/etc/new/10-file", parents: [safe.clone(), wrong_mode] }, prior.clone())
+    let foreign = ParentObservation { uid: 1000, ..created.clone() }
+    assert !system_step_rechecked(file_step, approved.clone(),
+        SystemObservation { target: "/etc/new/10-file", parents: [safe.clone(), foreign] }, prior.clone())
+    let unsafe = ParentObservation { safe: false, reason: "is writable by group or others", ..created.clone() }
+    assert !system_step_rechecked(file_step, approved.clone(),
+        SystemObservation { target: "/etc/new/10-file", parents: [safe.clone(), unsafe] }, prior.clone())
+    let symlink = ParentObservation { kind: .symlink, ..created.clone() }
+    assert !system_step_rechecked(file_step, approved.clone(),
+        SystemObservation { target: "/etc/new/10-file", parents: [safe.clone(), symlink] }, prior.clone())
+    let wrong_target = SystemObservation {
+        target: "/etc/new/10-file", parents: [safe.clone(), created.clone()],
+        entry: system_obs_entry(.regular, 420, 0, 0, 1, digest("one\n"), 4), text: .Some("one\n")
+    }
+    assert !system_step_rechecked(file_step, approved.clone(), wrong_target, prior.clone())
+    let other_parent = ParentObservation { path: "/etc", mode: 448, ..safe.clone() }
+    assert !system_step_rechecked(file_step, approved.clone(),
+        SystemObservation { target: "/etc/new/10-file", parents: [other_parent, created.clone()] }, prior.clone())
+    assert !system_step_rechecked(file_step,
+        SystemObservation {
+            target: "/etc/new/10-file", parents: [safe.clone(), missing.clone()],
+            entry: system_obs_entry(.regular, 420, 0, 0, 1, digest("one\n"), 4)
+        },
+        fresh.clone(), prior.clone())
+    let present = system_obs_entry(.regular, 420, 0, 0, 1, digest("one\n"), 4)
+    assert !system_step_rechecked(file_step,
+        SystemObservation {
+            target: "/etc/new/10-file", parents: [safe.clone(), missing.clone()],
+            entry: present.clone(), text: .Some("one\n")
+        },
+        SystemObservation {
+            target: "/etc/new/10-file", parents: [safe.clone(), created.clone()],
+            entry: present, text: .Some("one\n")
+        }, prior)
+
+    let old_parent = ParentObservation {
+        path: "/etc/corrected", kind: .directory, mode: 448, uid: 0, gid: 0,
+        dev: 3, inode: 3, inode_hi: 0, safe: true, reason: ""
+    }
+    let new_parent = ParentObservation { mode: 488, ..old_parent.clone() }
+    let corrected: Vec<SystemChange> = [SystemChange {
+        kind: "directory", target: "/etc/corrected", action: .correct,
+        old_mode: "0700", new_mode: "0750"
+    }]
+    let entry = system_obs_entry(.regular, 420, 0, 0, 1, digest("one\n"), 4)
+    let left = SystemObservation {
+        target: "/etc/corrected/10-file", parents: [safe.clone(), old_parent.clone()],
+        entry: entry.clone(), text: .Some("one\n")
+    }
+    let right = SystemObservation {
+        target: "/etc/corrected/10-file", parents: [safe.clone(), new_parent.clone()],
+        entry: entry.clone(), text: .Some("one\n")
+    }
+    let steps: Vec<SystemStep> = [
+        file_step.clone(),
+        system_test_link("/etc/corrected/link", "/usr/share/a"),
+        system_test_line("/etc/corrected/10-file", "KEY=", .Some("KEY=v")),
+        system_test_absent("/etc/corrected/10-file"),
+        system_test_directory("/etc/corrected/10-file", "0755")
+    ]
+    for step in steps {
+        assert system_step_rechecked(step, left, right, corrected)
+    }
+    assert !system_step_rechecked(file_step, left.clone(), right.clone(), [])
+    let special_old = ParentObservation { mode: 1517, ..old_parent.clone() }
+    let special_prior: Vec<SystemChange> = [SystemChange {
+        kind: "directory", target: "/etc/corrected", action: .correct,
+        old_mode: "2755", new_mode: "0750"
+    }]
+    assert system_step_rechecked(file_step,
+        SystemObservation { parents: [safe.clone(), special_old], ..left.clone() },
+        right.clone(), special_prior)
+    let wrong_old: Vec<SystemChange> = [SystemChange {
+        kind: "directory", target: "/etc/corrected", action: .correct,
+        old_mode: "0755", new_mode: "0750"
+    }]
+    assert !system_step_rechecked(file_step, left.clone(), right.clone(), wrong_old)
+    let wrong_new: Vec<SystemChange> = [SystemChange {
+        kind: "directory", target: "/etc/corrected", action: .correct,
+        old_mode: "0700", new_mode: "0755"
+    }]
+    assert !system_step_rechecked(file_step, left.clone(), right.clone(), wrong_new)
+    let wrong_dev = ParentObservation { dev: 4, ..new_parent.clone() }
+    assert !system_step_rechecked(file_step, left.clone(),
+        SystemObservation { parents: [safe.clone(), wrong_dev], ..right.clone() }, corrected.clone())
+    let foreign_new = ParentObservation { uid: 1000, ..new_parent.clone() }
+    assert !system_step_rechecked(file_step, left.clone(),
+        SystemObservation { parents: [safe.clone(), foreign_new], ..right.clone() }, corrected.clone())
+    let unsafe_old = ParentObservation { safe: false, reason: "is writable by group or others", ..old_parent.clone() }
+    let unsafe_new = ParentObservation { safe: false, reason: "is writable by group or others", ..new_parent.clone() }
+    assert !system_step_rechecked(file_step,
+        SystemObservation { parents: [safe.clone(), unsafe_old], ..left.clone() },
+        SystemObservation { parents: [safe.clone(), unsafe_new], ..right.clone() }, corrected.clone())
+    let changed_entry = SystemObservation {
+        entry: system_obs_entry(.regular, 420, 0, 0, 1, digest("two\n"), 4),
+        text: .Some("two\n"), ..right.clone()
+    }
+    assert !system_step_rechecked(file_step, left, changed_entry, corrected)
+}
+
+test "directory preview and public JSON show mode, owner and action without pending fields" {
+    let step = system_test_directory("/etc/example.d", "0755")
+    let create = system_step_decide(step, system_obs_file(step, SystemEntry {}, .None))
+    let create_text = system_preview_text(SystemReply { result: .change_required, changes: [create.clone()] })
+    assert create_text == "/etc/example.d: create\n  mode: (missing) -> 0755\n  owner: (missing) -> root:root\n"
+    let public = system_public_reply(SystemReply { result: .change_required, changes: [create] })
+    let encoded = std.json.encode(public)
+    assert encoded.contains("\"kind\":\"directory\"") && encoded.contains("\"action\":\"create\"") &&
+        encoded.contains("\"new_mode\":\"0755\"") && encoded.contains("\"new_owner\":\"root:root\"") &&
+        !encoded.contains("pending_removal")
+
+    let correct = system_step_decide(step, system_obs_file(step,
+        system_obs_entry(.directory, 448, 0, 0, 2, "", 0), .None))
+    let correct_text = system_preview_text(SystemReply { result: .change_required, changes: [correct] })
+    assert correct_text == "/etc/example.d: correct\n  mode: 0700 -> 0755\n  owner: root:root -> root:root\n"
+    let same = system_step_decide(step, system_obs_file(step,
+        system_obs_entry(.directory, 493, 0, 0, 2, "", 0), .None))
+    let same_text = system_preview_text(SystemReply { result: .current, changes: [same] })
+    assert same_text == "/etc/example.d: none\n  mode: 0755\n  owner: root:root\n"
+    let review = system_step_decide(step, system_obs_file(step,
+        system_obs_entry(.symlink, 511, 0, 0, 1, "", 0), .None))
+    let review_text = system_preview_text(SystemReply {
+        result: .review, reason: review.reason.clone(), changes: [review]
+    })
+    assert review_text.contains("/etc/example.d: review\n  reason: /etc/example.d: symlink\n")
+}
+
+test "a setgid parent with another group refuses new entries but keeps existing ones" {
+    let setgid = ParentObservation {
+        path: "/srv/shared", kind: .directory, mode: 1517, uid: 0, gid: 50,
+        dev: 1, inode: 1, inode_hi: 0, safe: true, reason: ""
+    }
+    let file_entry = system_obs_entry(.regular, 420, 0, 0, 1, digest("one\n"), 4)
+    let steps: Vec<SystemStep> = [
+        system_test_directory("/srv/shared/new", "0755"),
+        system_test_file("/srv/shared/new", "one\n", "0644"),
+        system_test_link("/srv/shared/new", "/usr/share/a")
+    ]
+    for step in steps {
+        let fresh = SystemObservation { target: "/srv/shared/new", parents: [setgid.clone()] }
+        let refused = system_step_decide(step, fresh.clone())
+        assert refused.action == .review && refused.reason.contains("setgid")
+        let root_group = ParentObservation { gid: 0, ..setgid.clone() }
+        assert system_step_decide(step, SystemObservation { parents: [root_group], ..fresh.clone() }).action == .create
+        let plain = ParentObservation { mode: 493, ..setgid.clone() }
+        assert system_step_decide(step, SystemObservation { parents: [plain], ..fresh }).action == .create
+    }
+    let existing = SystemObservation {
+        target: "/srv/shared/new", parents: [setgid.clone()], entry: file_entry, text: .Some("one\n")
+    }
+    assert system_step_decide(steps[1], existing).action == .none
+    let directory = SystemObservation {
+        target: "/srv/shared/new", parents: [setgid],
+        entry: system_obs_entry(.directory, 448, 0, 0, 0, "", 0)
+    }
+    assert system_step_decide(steps[0], directory).action == .correct
+}
+
+test "directory steps decode with canonical paths and allowed modes only" {
+    let good = "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/etc/example.d\",\"mode\":\"0755\"}]}"
+    let decl = system_decode(good)?
+    assert decl.steps[0] == system_test_directory("/etc/example.d", "0755")
+    let bad: Vec<str> = [
+        "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/etc/example.d\",\"mode\":\"0755\",\"extra\":1}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"etc/example.d\",\"mode\":\"0755\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/etc/example.d/\",\"mode\":\"0755\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/etc/example.d\",\"mode\":\"0755\",\"mode\":\"0755\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/etc/example.d\",\"mode\":\"0775\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/etc/example.d\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/run/setright-system.lock\",\"mode\":\"0755\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"directory\",\"path\":\"/etc/.a.setright-pending\",\"mode\":\"0755\"}]}"
+    ]
+    for raw in bad {
+        let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
+        assert !accepted
+    }
+}
+
+test "directory undo keeps create out of restore steps and correct restores old mode" {
+    let missing = SystemObservation { target: "/etc/example.d" }
+    let create_change = SystemChange {
+        kind: "directory", target: "/etc/example.d", action: .create,
+        new_mode: "0755", new_owner: "root:root"
+    }
+    let piece = system_undo_build_step(system_test_directory("/etc/example.d", "0755"),
+        create_change, missing)?
+    match piece {
+        .Directory { path } => assert path == "/etc/example.d",
+        _ => assert false
+    }
+    let existing = SystemObservation {
+        target: "/etc/example.d",
+        entry: system_obs_entry(.directory, 448, 0, 0, 2, "", 0)
+    }
+    let restore = system_directory_undo("/etc/example.d", .correct, existing.clone())?
+    assert restore == system_test_directory("/etc/example.d", "0700")
+    let create_reason = try { let _ = system_directory_undo("/etc/example.d", .create, missing)?; "" }
+        catch { Rejected { reason } => reason.clone() }
+    assert create_reason.contains("directory change cannot be undone")
+    let invalid_mode = SystemObservation {
+        target: "/etc/example.d",
+        entry: system_obs_entry(.directory, 511, 0, 0, 2, "", 0)
+    }
+    let mode_reason = try { let _ = system_directory_undo("/etc/example.d", .correct, invalid_mode)?; "" }
+        catch { Rejected { reason } => reason.clone() }
+    assert mode_reason.contains("old directory mode 0777 is not allowed")
+    let foreign = SystemObservation {
+        target: "/etc/example.d",
+        entry: system_obs_entry(.directory, 448, 1000, 1000, 2, "", 0)
+    }
+    let foreign_reason = try { let _ = system_directory_undo("/etc/example.d", .correct, foreign)?; "" }
+        catch { Rejected { reason } => reason.clone() }
+    assert foreign_reason.contains("not root-owned")
+    let action_reason = try { let _ = system_directory_undo("/etc/example.d", .replace, existing)?; "" }
+        catch { Rejected { reason } => reason.clone() }
+    assert action_reason.contains("directory change cannot be undone")
+}
+
+test "undo keeps created directories out of steps so the file is removed first" {
+    let directory = "/etc/created"
+    let file = "/etc/created/10-file"
+    let declaration = SystemDeclaration { version: 2, steps: [
+        system_test_directory(directory.clone(), "0755"),
+        system_test_file(file.clone(), "one\n", "0644")
+    ] }
+    let observations: Vec<SystemObservation> = [
+        SystemObservation { target: directory.clone() },
+        SystemObservation { target: file.clone() }
+    ]
+    let planned = SystemReply { changes: [
+        SystemChange {
+            kind: "directory", target: directory.clone(), action: .create,
+            new_mode: "0755", new_owner: "root:root"
+        },
+        SystemChange {
+            kind: "file", target: file.clone(), action: .create,
+            new_mode: "0644", new_owner: "root:root"
+        }
+    ] }
+    let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let record = system_undo_build(declaration, key.clone(), observations, planned, key)?
+    assert record.declaration.steps.len() == 1 && record.created_dirs == [directory]
+    match record.declaration.steps[0] {
+        .absent { path, replaces } => assert path == file && replaces == [digest("one\n")],
+        _ => assert false
+    }
+}
