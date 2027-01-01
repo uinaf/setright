@@ -320,7 +320,10 @@ stopped unit as it is. `inactive` and `failed` both count as stopped there.
 
 A both-false unit asks to `disable_and_stop` when it is enabled and running,
 `stop` when it runs without being enabled, `disable` when it is enabled but not
-running, and `none` otherwise. A unit that does not exist is `none`; systemd can
+running, and `none` otherwise. A unit that does not exist is `none`, unless an
+earlier `packages` step will install something: a package can enable its
+service, so the plan says `disable`, and apply disables the unit if the package
+brought it. Without an install, systemd can
 still know a running unit whose file is gone, and Setright stops it too.
 `inactive` and `failed` both count as not running, and a masked unit that does
 not run is `none`. Static or generated units cannot be disabled: Setright stops
@@ -449,7 +452,10 @@ over from the check. Apply output goes to the fixed root-owned mode 0600 log
 the script. A failed apply names its exit code or signal and that log path. If
 Setright is killed, the script may go on alone; it keeps
 `/run/setright-program.lock` until it ends, and another program step ends
-`incomplete` meanwhile and leaves its log alone. Scripts run with umask 022.
+`incomplete` meanwhile and leaves its log alone. A background process that a
+script leaves behind keeps that lock too and blocks every later program step, so
+a script must not leave one running; start services through systemd. Scripts run
+with umask 022.
 Setright never shows apply output. With `undo_after`, a program that would run
 or is pending stops for `review` before any change, like packages.
 

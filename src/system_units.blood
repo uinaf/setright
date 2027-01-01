@@ -341,7 +341,13 @@ pub fn unit_decision(name: str, enabled: Option<bool>, active: Option<bool>, idl
     watched: Vec<UnitWatch>, prior: Vec<SystemChange>) -> SystemChange {
     let change = SystemChange { kind: "unit", target: name.clone() }
     if unit_disable_want(enabled, active) {
-        return unit_stop_disable_decision(name, state, change)
+        let stop = unit_stop_disable_decision(name, state, change)
+        // A package can enable a unit that nobody can see yet.
+        if state.load == "not-found" && stop.action == .none && unit_prior_installs_packages(prior) {
+            stop.action = .disable
+            stop.provided = "packages"
+        }
+        return stop
     }
     let load_only = enabled == .None
     let enable_only = unit_enable_only(enabled, active)
@@ -523,7 +529,7 @@ fn system_units_check(steps: Vec<SystemStep>) fails { SystemInvalid } {
 }
 
 fn system_unit_recheck(approved: SystemObservation, fresh: SystemObservation, name: str,
-    prior: Vec<SystemChange>) -> bool {
+    stopping: bool, prior: Vec<SystemChange>) -> bool {
     let expected = approved.clone()
     let .Some(planned) = approved.unit else { return false }
     let .Some(actual) = fresh.unit else { return false }
@@ -536,7 +542,8 @@ fn system_unit_recheck(approved: SystemObservation, fresh: SystemObservation, na
             let vendor = "/usr/lib/systemd/system/$name"
             let legacy = "/lib/systemd/system/$name"
             if actual.fragment == vendor || actual.fragment == legacy {
-                if actual.unit_file != "enabled" && actual.unit_file != "disabled" { return false }
+                if actual.unit_file != "enabled" && actual.unit_file != "disabled" &&
+                    !(stopping && actual.unit_file == "static") { return false }
                 state.load = actual.load.clone()
                 state.fragment = actual.fragment.clone()
                 state.unit_file = actual.unit_file.clone()
@@ -583,7 +590,8 @@ fn system_unit_recheck(approved: SystemObservation, fresh: SystemObservation, na
 fn system_step_unchanged(step: SystemStep, approved: SystemObservation, fresh: SystemObservation,
     prior: Vec<SystemChange>) -> bool {
     match step {
-        .unit { name, .. } => system_unit_recheck(approved, fresh, name, prior),
+        .unit { name, enabled, active, .. } => system_unit_recheck(approved, fresh, name,
+            unit_disable_want(enabled, active), prior),
         _ => approved == fresh
     }
 }
@@ -628,7 +636,7 @@ fn system_unit_apply(name: str, enabled: Option<bool>, active: Option<bool>,
     let action = change.action
     let reload = change.reload == .Some(true) || action == .reload
     let enable = action == .enable || action == .enable_and_start || action == .enable_and_restart
-    let disable = action == .disable || action == .disable_and_stop
+    let disable = (action == .disable || action == .disable_and_stop) && before.load != "not-found"
     let start = action == .start || action == .enable_and_start
     let restart = action == .restart || action == .enable_and_restart
     let stop = action == .stop || action == .disable_and_stop
@@ -1430,6 +1438,15 @@ test "unit apply disables before stopping and bounds only start, restart and sto
         assert still == .Incomplete { reason: "example.service: unit verification failed" }
         assert log == ["disable example.service 20000000000", "stop example.service 30000000000"]
 
+        // A package was expected to bring the unit, but there is nothing to disable.
+        let missing = SystemObservation { target: name.clone(), unit: .Some(UnitState {
+            load: "not-found", unit_file: "", active: "inactive", fragment: "", dropins: [],
+            need_reload: false, invocation: "" }) }
+        let (absent_outcome, log) = unit_record_apply(name.clone(), .Some(false), .Some(false),
+            missing.clone(), SystemChange { kind: "unit", target: name.clone(), action: .disable,
+                provided: "packages" }, missing, 20, .Done)
+        assert absent_outcome == .Applied && log.is_empty()
+
         let enable_change = SystemChange { kind: "unit", target: name.clone(), action: .enable }
         let disabled_running = active.clone()
         disabled_running.unit_file = "disabled"
@@ -1753,6 +1770,7 @@ test "units brought by packages are planned, previewed and rechecked only from n
         action: .install, packages: [] }]
     let package_none: Vec<SystemChange> = [SystemChange { kind: "packages", target: "packages",
         action: .none }]
+    let package_none_again = package_none.clone()
     let missing = UnitState { load: "not-found", unit_file: "", active: "inactive",
         fragment: "", dropins: [], need_reload: false, invocation: "" }
     let missing_obs = SystemObservation { target: "example.service", unit: .Some(missing.clone()) }
@@ -1782,6 +1800,17 @@ test "units brought by packages are planned, previewed and rechecked only from n
             let fresh_obs = SystemObservation { target: "example.service", unit: .Some(fresh) }
             assert system_step_unchanged(load, approved_missing, fresh_obs, package_install)
         }
+    }
+    let off = system_test_unit("example.service", false, false)
+    let off_change = system_step_decide(off.clone(), missing_obs.clone(), package_install.clone())
+    assert off_change.action == .disable && off_change.provided == "packages" && off_change.reason == ""
+    assert system_step_decide(off.clone(), missing_obs.clone(), package_none_again).action == .none
+    assert system_step_decide(off.clone(), missing_obs.clone(), []).action == .none
+    for unit_file in ["enabled", "disabled", "static"] {
+        let fresh = UnitState { load: "loaded", unit_file: unit_file.clone(), active: "inactive",
+            fragment: vendor.clone(), dropins: [], need_reload: false, invocation: "" }
+        assert system_step_unchanged(off, approved_missing,
+            SystemObservation { target: "example.service", unit: .Some(fresh) }, package_install)
     }
     let same_missing = SystemObservation { target: "example.service", unit: .Some(missing.clone()) }
     assert system_step_unchanged(load, approved_missing, same_missing, package_install)
