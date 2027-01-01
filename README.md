@@ -67,3 +67,5 @@ and `next` in the JSON reply. **On `review`, stop and preserve the directory.**
 - [Contributing](CONTRIBUTING.md): run the checks and reproduce failures.
 
 [MIT license](LICENSE)
+
+Docs-only change for timing skip proof.
