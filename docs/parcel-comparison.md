@@ -19,7 +19,7 @@ and automatically approves its fingerprint for each publication and each
 activation. It expects two `current` replies per host on repeat. Each
 request opens an SSH connection.
 
-The [Ansible Core 2.21.7 play](../reference/ansible/parcel.yml) runs once per
+The [Ansible play](../reference/ansible/parcel.yml) runs once per
 request with one fork. It uses `apt`, `copy` and `systemd_service`, then
 checks and reports a three-unit quote. It uses one SSH connection per
 selected guest per invocation. The trial waits for the connection sockets

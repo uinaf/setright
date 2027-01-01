@@ -24,14 +24,15 @@ task recap and [disk state](../examples/src/author_disk.blood).
 
 ## Replay
 
-From a disposable checkout with Blood and Python 3.12:
+From a disposable checkout with Blood and a Python 3 supported by the
+[pinned Ansible](../reference/ansible/requirements.txt):
 
 ```sh
 set -e
 blood --db .lab/store build rollout.main -o .lab/rollout
 (cd examples && blood --db ../.lab/example-store build kiosk_parity.main -o ../.lab/kiosk-parity)
-python3.12 -m venv .lab/tools
-.lab/tools/bin/pip install ansible-core==2.21.7
+python3 -m venv .lab/tools
+.lab/tools/bin/pip install -r reference/ansible/requirements.txt
 tools="$PWD/.lab/tools"
 mkdir -m 700 .lab/sr .lab/sr/.lab .lab/ref .lab/ref/.lab
 cp .lab/rollout .lab/sr/.lab/

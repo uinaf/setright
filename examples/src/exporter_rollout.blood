@@ -1,7 +1,12 @@
 namespace example
 
-priv fn rollout_release() -> ExporterRelease {
-    ExporterRelease { name: "v1131", source: ".lab/node_exporter", version: "1.13.1" }
+priv fn rollout_slot() -> str { "v2" }
+
+priv fn rollout_release() -> ExporterRelease needs { std.sys.Env } fails { Failed } {
+    let .Some(version) = std.sys.Env.var("EXPORTER") else {
+        fail Failed { reason: "set EXPORTER to the staged node_exporter version" }
+    }
+    ExporterRelease { name: rollout_slot(), source: ".lab/node_exporter", version }
 }
 
 priv fn selected_exporter(dir: str, release: ExporterRelease)
@@ -22,12 +27,12 @@ priv fn exporter_approval(root: str, unit: RuntimeUnit, text: str) -> str
         let _ = read_file("$root/$dir/desired.json", declaration)?
         expect(std.sys.Fs.list("$root/$dir")?.len() == 2, "unexpected $dir residue")?
     }
-    let release = rollout_release()
+    let slot = rollout_slot()
     let dir = "$root/releases"
-    expect(std.sys.Fs.read_link("$dir/live")? == release.name, "release link changed")?
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/${release.name}", 67108864)?
+    expect(std.sys.Fs.read_link("$dir/live")? == slot, "release link changed")?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/$slot", 67108864)?
     let fields: Vec<str> = ["exporter-start-v1", unit.fragment.clone(), unit.runtime.clone(),
-        text.clone(), move metric, release.name.clone(), std.enc.hex_str(std.crypto.sha256(bytes.view_of()))]
+        text.clone(), move metric, slot.clone(), std.enc.hex_str(std.crypto.sha256(bytes.view_of()))]
     std.enc.hex_str(std.crypto.sha256(std.json.encode(fields)))
 }
 
@@ -35,9 +40,9 @@ priv fn serve_rollout(root: str, unit: RuntimeUnit, text: str, approval: str) ->
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, Failed } {
     expect(exporter_approval(root, unit, text)? == approval, "stale exporter activation")?
-    let release = rollout_release()
+    let slot = rollout_slot()
     let dir = "$root/releases"
-    let executable = "${std.sys.Fs.resolve(".")?}/$dir/${release.name}"
+    let executable = "${std.sys.Fs.resolve(".")?}/$dir/$slot"
     let before = exporter_snapshot(dir)?
     let fragment = read_file(unit.fragment, text)?
     let metric = read_file("$root/metrics/jobs.prom", "setright_jobs 17\n")?
@@ -54,7 +59,7 @@ priv fn serve_rollout(root: str, unit: RuntimeUnit, text: str, approval: str) ->
     let port = exporter_unit_port(root)?
     let id = exporter_process(unit, executable)?
     textfile_scrape(port, .Some(17))?
-    exporter_command(dir, release.name, release.name, .Repeat)?
+    exporter_command(dir, slot, slot, .Repeat)?
     expect(publish_unit_file("$root/unit", unit.name, text, true)? == fragment &&
         read_file("$root/metrics/jobs.prom", "setright_jobs 17\n")? == metric &&
         exporter_snapshot(dir)? == before && exporter_process(unit, executable)? == id,
@@ -70,7 +75,7 @@ priv fn rollout_exporter(args: Vec<str>)
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc }
     fails { std.sys.IoError, std.Malformed, std.os.Errno, Failed } {
     let offline = args == ["offline"]
-    let select = args == ["select", "1.13.1"]
+    let select = args == ["select"]
     let publish = args.len() == 2 && args[0] == "publish"
     expect(offline || select || publish || (args.len() == 3 && args[0] == "activate"), "invalid rollout arguments")?
     let .Some(uid) = std.os.current_euid() else { fail Failed { reason: "unknown uid" } }
@@ -85,12 +90,12 @@ priv fn rollout_exporter(args: Vec<str>)
     let cwd = std.sys.Fs.resolve(".")?
     let text = exporter_unit_text(cwd, root, name, .Selected)?
     let dir = "$root/releases"
-    let release = rollout_release()
     std.sys.Stdio.eprintln("exporter rollout evidence on failure: $root")
     if select || offline { std.sys.Fs.create_dir_mode(root, 448)? }
     let identity = directory(root)?
     expect(std.sys.Fs.resolve(root)? == "$cwd/$root", "unexpected rollout root")?
     if select {
+        let release = rollout_release()?
         std.sys.Fs.create_dir_mode(dir, 448)?
         stage_exporter(dir, release)?
         exporter_command(dir, release.name, "", .Preview)?
@@ -99,7 +104,7 @@ priv fn rollout_exporter(args: Vec<str>)
         std.sys.Stdio.write_out("$name\n")?
         return
     }
-    if !offline { selected_exporter(dir, release)? }
+    if !offline { selected_exporter(dir, rollout_release()?)? }
     let runtime = "/run/user/$uid"
     let unit = RuntimeUnit { name: name.clone(), runtime: runtime.clone(),
         fragment: "$cwd/$root/unit/$name", link: "$runtime/systemd/user/$name" }
@@ -119,7 +124,7 @@ priv fn rollout_exporter(args: Vec<str>)
         let port = serve_rollout(root, unit, text, args[2])?
         expect(link_missing(unit.link)? && unloaded(unit)?, "exporter still loaded")?
         scrape_closed(port)?
-        std.sys.Stdio.write_out("exporter 1.13.1: selected process verified, 17 -> 31 -> 17 on one invocation, listener closed\n")?
+        std.sys.Stdio.write_out("exporter: selected process verified, 17 -> 31 -> 17 on one invocation, listener closed\n")?
     }
     expect(directory(root)?.file_id() == identity.file_id(), "rollout root changed")?
     std.sys.Fs.remove_tree(root)?

@@ -43,10 +43,11 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && getent passwd 1000 && install -d -m 0700 -o 1000 -g 1000 /vm
 
 FROM base AS controller
+COPY requirements.txt /opt/
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     python3-venv ca-certificates && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/tools \
-    && /opt/tools/bin/pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: ansible-core==2.21.7
+    && /opt/tools/bin/pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: -r /opt/requirements.txt
 COPY --from=disk --chown=1000:1000 --chmod=0600 /kernel /initrd /root.img /vm/
 COPY --chown=1000:1000 --chmod=0700 role-study package-updates timezone /vm/
 COPY --chown=1000:1000 --chmod=0600 updates.yml updates.ini updates.cfg updates-routine.j2 updates-stop.yml timezone.yml timezone.ini timezone.cfg timezone-stop.yml /vm/

@@ -2,7 +2,8 @@
 
 Use a clean checkout in a disposable Debian 12 x86_64 sandbox with `clang-16`, `lld-16`
 and `libc6-dev`. Use a local filesystem and one writer. Set `BLOOD_ARCHIVE` to the
-[Blood v0.0.27 Linux x86_64 release tarball](https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz).
+Linux x86_64 [release tarball](https://github.com/anomalyco/blood/releases) named in
+[`.github/blood.sha256`](../.github/blood.sha256).
 From the checkout root:
 
 ```sh
