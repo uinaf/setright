@@ -330,33 +330,52 @@ priv fn lab_expect_file(path: str, text: str, mode: u32)
     require(std.sys.Fs.read_text(path)? == text, "file bytes: $path")?
 }
 
+priv fn lab_expect_link(path: str, to: str)
+    needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let stat = std.sys.Fs.lstat(path)?
+    let raw = std.os.lstat_bytes(path)?
+    require(stat.kind == .Symlink && std.sys.stat_uid(raw) == 0 && std.sys.stat_gid(raw) == 0 &&
+        std.sys.Fs.read_link(path)? == to, "link state: $path")?
+}
+
 priv fn lab_cli_exercise(units: LabUnits, base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
     let fresh_target = "$base/10-fresh"
+    let fresh_link = "$base/10-fresh-link"
+    let fresh_link_to = "/usr/share/example/a"
     let fresh_path = "$base/fresh.json"
     let fresh_decl = SystemDeclaration {
         version: 1,
         files: [SystemFileDecl { path: fresh_target.clone(), text: "one\n", mode: "0644" }],
+        links: [SystemLinkDecl { path: fresh_link.clone(), to: fresh_link_to.clone() }],
         units: [lab_want(units.cli_service), lab_want(units.cli_timer)]
     }
     lab_decl(fresh_path.clone(), fresh_decl)?
     let plan = lab_cli(["plan", fresh_path.clone()], [])?
     require(plan.result == .change_required && plan.changes.len() == 1 &&
-        plan.changes[0].action == .create && plan.units.len() == 2 &&
+        plan.changes[0].action == .create && plan.links.len() == 1 &&
+        plan.links[0].action == .create && plan.links[0].new_to == fresh_link_to &&
+        plan.units.len() == 2 &&
         plan.units[0].name == units.cli_service && plan.units[0].action == .enable_and_start &&
         plan.units[0].reason == "" && plan.units[1].name == units.cli_timer &&
         plan.units[1].action == .enable_and_start && plan.units[1].reason == "",
         "cli fresh plan")?
     let preview = lab_cli_text(["preview", fresh_path.clone()], [])?
     require(preview.contains("$fresh_target: create") &&
+        preview.contains("$fresh_link: create\n") &&
+        preview.contains("  + $fresh_link_to\n") &&
         preview.contains("${units.cli_service}: enable_and_start\n") &&
         preview.contains("${units.cli_timer}: enable_and_start\n"), "cli fresh preview")?
     let applied = lab_cli(["apply", fresh_path.clone(), "--plan", lab_key(plan)?], [])?
     require(applied.result == .applied && applied.changes[0].action == .create &&
+        applied.links.len() == 1 && applied.links[0].action == .create &&
         applied.units.len() == 2 && applied.units[0].action == .enable_and_start,
         "cli fresh apply")?
     lab_expect_file(fresh_target.clone(), "one\n", 420)?
+    lab_expect_link(fresh_link.clone(), fresh_link_to.clone())?
+    let fresh_link_stat = std.sys.Fs.lstat(fresh_link.clone())?
     let service_state = observe_unit(units.cli_service)?
     let timer_state = observe_unit(units.cli_timer)?
     require(service_state.unit_file == "enabled" && service_state.active == "active" &&
@@ -368,10 +387,13 @@ priv fn lab_cli_exercise(units: LabUnits, base: str)
 
     let repeat_plan = lab_cli(["plan", fresh_path.clone()], [])?
     require(repeat_plan.result == .current && repeat_plan.changes[0].action == .none &&
+        repeat_plan.links.len() == 1 && repeat_plan.links[0].action == .none &&
         repeat_plan.units.len() == 2 && repeat_plan.units[0].action == .none &&
         repeat_plan.units[1].action == .none, "cli repeat plan")?
     let repeat = lab_cli(["apply", fresh_path.clone(), "--plan", lab_fingerprint(repeat_plan)?], [])?
     require(repeat.result == .current, "cli repeat apply")?
+    require(std.sys.Fs.lstat(fresh_link.clone())?.file_id() == fresh_link_stat.file_id(),
+        "cli repeat changed link identity")?
     require(observe_unit(units.cli_service)?.invocation == service_id &&
         observe_unit(units.cli_timer)?.invocation == timer_id, "cli repeat changed invocation")?
 
@@ -426,28 +448,37 @@ priv fn lab_cli_exercise(units: LabUnits, base: str)
         "cli review apply wrote")?
 
     let kill_target = "$base/30-kill"
+    let kill_link = "$base/30-kill-link"
+    let kill_link_to = "/usr/share/example/kill"
     let kill_path = "$base/kill.json"
     let kill_decl = SystemDeclaration {
         version: 1,
         files: [SystemFileDecl { path: kill_target.clone(), text: "kill\n", mode: "0644" }],
+        links: [SystemLinkDecl { path: kill_link.clone(), to: kill_link_to.clone() }],
         units: [lab_want(units.cli_kill_service), lab_want(units.cli_kill_timer)]
     }
     lab_decl(kill_path.clone(), kill_decl)?
     let kill_plan = lab_cli(["plan", kill_path.clone()], [])?
+    require(kill_plan.changes.len() == 1 && kill_plan.changes[0].action == .create &&
+        kill_plan.links.len() == 1 && kill_plan.links[0].action == .create &&
+        kill_plan.units.len() == 2, "cli kill plan")?
     let kill_key = lab_key(kill_plan)?
     let refused = lab_run(lab_sibling("system-cut")?,
-        ["1", kill_path.clone(), "--plan", kill_key.clone()], [])?
+        ["2", kill_path.clone(), "--plan", kill_key.clone()], [])?
     require(refused.status != .Code(0) && refused.stdout.is_empty() &&
         !std.sys.Fs.exists(kill_target)?, "system-cut guard")?
     let cut = lab_run(lab_sibling("system-cut")?,
-        ["1", kill_path.clone(), "--plan", kill_key.clone()], ["SETRIGHT_SYSTEM_LAB=1"])?
+        ["2", kill_path.clone(), "--plan", kill_key.clone()], ["SETRIGHT_SYSTEM_LAB=1"])?
     require(cut.status == .Signal(9) && cut.stdout.is_empty() && !cut.timed_out && !cut.truncated,
         "system-cut kill")?
     lab_expect_file(kill_target.clone(), "kill\n", 420)?
-    require(!std.sys.Fs.exists(system_pending_path(kill_target))?, "system-cut pending")?
+    lab_expect_link(kill_link.clone(), kill_link_to.clone())?
+    require(!std.sys.Fs.exists(system_pending_path(kill_target))? &&
+        !std.sys.Fs.exists(system_pending_path(kill_link.clone()))?, "system-cut pending")?
     let after_cut = lab_cli(["plan", kill_path.clone()], [])?
     require(after_cut.result == .change_required && after_cut.changes.len() == 1 &&
         after_cut.changes[0].action == .none && !after_cut.changes[0].pending_removal &&
+        after_cut.links.len() == 1 && after_cut.links[0].action == .none &&
         after_cut.units.len() == 2 && after_cut.units[0].action == .enable_and_start &&
         after_cut.units[1].action == .enable_and_start, "plan after kill")?
     let kill_service = observe_unit(units.cli_kill_service)?
@@ -510,6 +541,6 @@ pub fn system_units_lab.main()
             Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
             _ => ?
         }
-        std.sys.Stdio.write_out("system units lab: disabled+stopped, enabled+stopped, disabled+running, current, stale plan, masked, missing, failed, static and CLI file+unit order verified\n")?
+        std.sys.Stdio.write_out("system units lab: disabled+stopped, enabled+stopped, disabled+running, current, stale plan, masked, missing, failed, static and CLI file+link+unit order verified\n")?
     }
 }

@@ -1,25 +1,32 @@
-# Guarded system files and units
+# Guarded system files, links and units
 
-The `system` binary previews, plans and applies root-owned files in system
-directories and system-level systemd units. A trusted operator installs it and
-runs it as root on Linux; there is no daemon. The declaration is one JSON
-document:
+The `system` binary previews, plans and applies root-owned files, symlinks in
+system directories and system-level systemd units. A trusted operator installs
+it and runs it as root on Linux; there is no daemon. The declaration is one
+JSON document:
 
 ```json
 {"version":1,
  "files":[{"path":"/etc/example.d/10-example","text":"one\n","mode":"0644","replaces":["<sha256>"]}],
+ "links":[{"path":"/etc/example","to":"/usr/share/example/a","replaces":["/usr/share/example/old"]}],
  "units":[{"name":"example.timer","enabled":true,"active":true}]}
 ```
 
-Owner is always `root:root`; `version` is `1`; `files` has 1-8 entries and
-`units` has 0-8. Unknown fields, duplicate paths or unit names, and relative or
-noncanonical paths are invalid. `replaces` lists lowercase SHA-256 digests of
-older text that may be overwritten. Each file has UTF-8 `text` of at most
-64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid, sticky
-and group/other write bits are invalid. The basename is at most 230 bytes so
-its hidden pending sibling fits a Linux name. The declaration path is read
-without following symlinks, bounded to 4 MiB, and must stay an unchanged
+Owner is always `root:root`; `version` is `1`; `files` has 1-8 entries, `links`
+has 0-8 and `units` has 0-8. Unknown fields, duplicate paths or unit names, and
+relative or noncanonical paths are invalid. `replaces` lists lowercase SHA-256
+digests of older text that may be overwritten. Each file has UTF-8 `text` of at
+most 64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid,
+sticky and group/other write bits are invalid. The basename is at most 230
+bytes so its hidden pending sibling fits a Linux name. The declaration path is
+read without following symlinks, bounded to 4 MiB, and must stay an unchanged
 regular file; otherwise it is `invalid_input`.
+
+Each link has a `path` that follows the file path rules, is not
+`/run/setright-system.lock`, and is unique across files and links including
+their pending names. Its `to` and each `replaces` entry are absolute canonical
+paths of at most 1024 bytes, and `replaces` must not contain `to`. A dangling
+destination is allowed; Setright never checks that `to` exists.
 
 Each unit is a `UnitWant`: a bounded lowercase `.service` or `.timer` name
 without a path or template instance, with both `enabled` and `active` true.
@@ -40,14 +47,15 @@ and DEL as `\xHH`, and C1 controls U+0080-U+009F as `\xHH`. A line without a
 trailing newline adds a literal `\ No newline at end of file` marker. Review
 reasons name the target; unexpected content adds its SHA-256 digest for
 `replaces`. For unexpected UTF-8 content, `preview` shows removed/added lines;
-`plan` and `apply` JSON omit them. Preview prints one line per declared unit,
-for example `apt-daily.timer: enable_and_start`, with a plain-English reason
-for review.
+`plan` and `apply` JSON omit them. Preview prints one line per declared link,
+such as `/etc/example: replace` followed by `  - old` and `  + new` with the
+same escaping, and one line per declared unit, for example
+`apt-daily.timer: enable_and_start`, with a plain-English reason for review.
 
-`plan` prints one JSON line with every change, unit and a fingerprint:
+`plan` prints one JSON line with every change, link, unit and a fingerprint:
 
 ```json
-{"version":1,"result":"change_required","fingerprint":"<sha256>","changes":[{"target":"/etc/example.d/10-example","action":"create","new_mode":"0644","new_owner":"root:root","pending_removal":false,"added_lines":["one"]}],"units":[{"name":"example.timer","action":"enable_and_start"}]}
+{"version":1,"result":"change_required","fingerprint":"<sha256>","changes":[{"target":"/etc/example.d/10-example","action":"create","new_mode":"0644","new_owner":"root:root","pending_removal":false,"added_lines":["one"]}],"links":[{"target":"/etc/example","action":"replace","old_to":"/usr/share/example/old","new_to":"/usr/share/example/a"}],"units":[{"name":"example.timer","action":"enable_and_start"}]}
 ```
 
 Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
@@ -55,21 +63,24 @@ Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
 `create`, `replace`, `correct` or `review`), and relevant `old_mode`,
 `new_mode`, `old_owner`, `new_owner`, `removed_lines`, `added_lines`,
 `removed_no_newline`, `added_no_newline`, `pending_path`, `pending_removal`,
-`reason`. `units` has one entry per declared unit in order with `name`,
-`action` (`none`, `enable`, `start`, `enable_and_start` or `review`) and
-`reason` only for review; `units` is omitted when none are declared. `plan`
-has a fingerprint for `current` and `change_required`; `review` and
-`invalid_input` have none. `apply` prints the same shape without a fingerprint;
-`system --help` shows usage. Commands exit 0 on refusals: read `result`, stop
-on `review` and keep the target. `plan` and `preview` never write.
+`reason`. `links` has one entry per declared link in order with `target`,
+`action` (`none`, `create`, `replace` or `review`), and relevant `old_to`,
+`new_to`, `reason`; empty fields and `links` itself when none are declared are
+omitted. `units` has one entry per declared unit in order with `name`, `action`
+(`none`, `enable`, `start`, `enable_and_start` or `review`) and `reason` only
+for review; `units` is omitted when none are declared. `plan` has a fingerprint
+for `current` and `change_required`; `review` and `invalid_input` have none.
+`apply` prints the same shape without a fingerprint; `system --help` shows
+usage. Commands exit 0 on refusals: read `result`, stop on `review` and keep the
+target. `plan` and `preview` never write.
 
 ## Decisions
 
-Setright checks every parent directory of each target, including `/`: it must
-be a root-owned directory, not a symlink and not writable by group or others.
-Any unsafe parent stops for `review` naming the target and parent.
+Setright checks every parent directory of each file or link target, including
+`/`: it must be a root-owned directory, not a symlink and not writable by group
+or others. Any unsafe parent stops for `review` naming the target and parent.
 
-| Existing target | Decision |
+| Existing file target | Decision |
 | --- | --- |
 | Missing | `create` without replacing a competing file |
 | Same text, owner and mode | `none` |
@@ -79,10 +90,24 @@ Any unsafe parent stops for `review` naming the target and parent.
 | Symlink, hard link, directory, other type | `review` |
 
 Only regular files with one hard link and at most 64 KiB are read; invalid
-UTF-8 stops for review. One `review` anywhere, file or unit, stops the whole
-plan before any write. `apply` observes the whole declaration under the writer
-lock and returns `review` before its first write if any target or unit is
-unsafe, even when the approval is also stale.
+UTF-8 stops for review.
+
+| Existing link target | Decision |
+| --- | --- |
+| Missing | `create` without replacing an entry another writer creates first |
+| Root-owned link to `to` | `none` |
+| Root-owned link listed in `replaces` | `replace` atomically |
+| Other link, file, directory, foreign owner, unsafe parent | `review` |
+
+Link text is read without following it, bounded to 1024 bytes, and observed
+with `lstat`, `readlink`, then `lstat` again for consistency. Non-UTF-8 or too
+long link text stops for review. A regular file at a link path is always
+`review`: the operator moves it away.
+
+One `review` anywhere, file, link or unit, stops the whole plan before any
+write. `apply` observes the whole declaration under the writer lock and returns
+`review` before its first write if any target, link or unit is unsafe, even
+when the approval is also stale.
 
 A unit that is already enabled and active is `none`; otherwise Setright asks
 to `enable`, `start` or `enable_and_start`. Missing, masked, static, failed,
@@ -119,12 +144,22 @@ and exact declared text; plan lists only pending removal and apply finishes.
 Every other two-link state, pending file or ownership is `review`. Never delete
 pending files by pattern.
 
+A missing link is created with `symlinkat` directly at the target, which never
+replaces an existing entry; `EEXIST` means a competing writer and stops. A
+replacement creates the hidden pending sibling link, syncs the directory, then
+renames it over the target and syncs the directory again; the directory is
+synced after each link change. If a crash leaves a pending link, the next plan
+accepts a root-owned pending link whose text equals `to` and apply finishes by
+renaming it over the target. Every other pending entry is `review`. Never
+delete pending links by pattern.
+
 ## Approval, locking and order
 
 A plan fingerprint is SHA-256 over the exact declaration bytes, the Linux boot
 identity (`/proc/sys/kernel/random/boot_id`) and the complete observation: every
 parent's kind, owner, mode and identity; every target's kind, owner, mode, link
-count, identity, length and content digest; every pending entry; and each
+count, identity, length and content digest; every link's kind, owner, identity
+and exact link text (bound as a digest) including its pending entry; and each
 unit's complete `UnitState` (load state, unit-file state, active state,
 fragment, drop-ins, reload flag and invocation ID). Changing the declaration,
 boot identity or any observed field changes the fingerprint.
@@ -135,16 +170,16 @@ nonblocking exclusive lock on it and leaves the file in place. The lock path is
 reserved and cannot be a target. A busy lock returns `review` before any change.
 Under the lock `apply` loads the declaration once and uses those bytes
 throughout; it does not re-read the declaration during or after publication.
-It observes every target and unit, refuses a mismatched fingerprint as
-`stale_plan` before its first write, and re-observes each file immediately
+It observes every target, link and unit, refuses a mismatched fingerprint as
+`stale_plan` before its first write, re-observes each file or link immediately
 before its change and each unit through `apply_unit` immediately before acting.
 A fresh observation must equal the approved observation; otherwise apply stops.
-Files are applied in declaration order, then units in declaration order. If a
-file change alters a unit's state or `NeedDaemonReload`, the unit step stops as
-`incomplete` instead of guessing. An already correct system returns `current`,
-writes nothing and runs no `systemctl` command other than `show`. Before any
-change it reports `review` or `stale_plan`; once any file or unit has changed,
-any later stop reports `incomplete`. Plan again to see only the remaining work.
+Files are applied in declaration order, then links, then units. If a file change
+alters a unit's state or `NeedDaemonReload`, the unit step stops as `incomplete`
+instead of guessing. An already correct system returns `current`, writes
+nothing and runs no `systemctl` command other than `show`. Before any change it
+reports `review` or `stale_plan`; once any file, link or unit has changed, any
+later stop reports `incomplete`. Plan again to see only the remaining work.
 
 ## Lab
 
@@ -155,17 +190,22 @@ text (preview lines and stopped-before-write), escaping, late target edits,
 competing creators and partial publication, target and parent symlinks,
 writable and foreign parents, hard links, stale approval for declaration,
 observation and boot changes, termination between files, partial, declared-mode
-and two-link pending recovery, unsafe pending files, the writer lock and an
-invalid unit want. The [verify workflow](../.github/workflows/verify.yml) builds
-`system.main` and `system_lab.main` and runs the lab in a disposable root
+and two-link pending recovery, unsafe pending files, the writer lock, link
+create and repeat, listed replace, unlisted link, regular file and directory at
+a link target, foreign-owned link, unsafe parent, competing link creator, late
+link target change, pending link recovery, unsafe pending link, a bad link
+blocking a file write and an invalid unit want. The [verify workflow](../.github/workflows/verify.yml)
+builds `system.main` and `system_lab.main` and runs the lab in a disposable root
 container, never as root on the runner's `/etc`.
 
 The hosted unit lab in [units.yml](../.github/workflows/units.yml) runs the real
-`system` binary against disposable `setright-lab-*` systemd units and a file in
-a root-owned disposable directory: fresh apply, repeat current without changing
-an invocation ID, stopped and disabled timers, a review unit stopping the file
-write, a kill after the file change followed by a plan listing only units, and
-an incomplete stop after a partial change. The disposable trial helper
+`system` binary against disposable `setright-lab-*` systemd units, a file and a
+link in a root-owned disposable directory: fresh apply of a file, link and unit
+in one plan, repeat current without changing an invocation ID or link identity,
+stopped and disabled timers, a review unit stopping the file write, a kill after
+the link change followed by a plan listing only units, and an incomplete stop
+after a partial change. The disposable trial helper
 `system-cut N FILE --plan FINGERPRINT` runs the real apply path and SIGKILLs
-after the Nth completed file or unit change before printing a reply; it refuses
-unless `/proc/cmdline` marks the system disposable or it runs in the lab.
+after the Nth completed file, link or unit change before printing a reply; it
+refuses unless `/proc/cmdline` marks the system disposable or it runs in the
+lab.
