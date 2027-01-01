@@ -11,12 +11,12 @@ fn system_octal4(mode: u64) -> str {
 }
 
 fn system_mode_bits(mode: str) -> Option<u64> {
-    if mode.len() != 4 || mode.byte(0) != 48u8 { return .None }
+    if mode.len() != 4 { return .None }
     let group = mode.byte(2)
     let other = mode.byte(3)
     if (group & 2u8) != 0u8 || (other & 2u8) != 0u8 { return .None }
     let bits = 0u64
-    for i in 1u64..4u64 {
+    for i in 0u64..4u64 {
         let c = mode.byte(i)
         if c < 48u8 || c > 55u8 { return .None }
         bits = bits * 8u64 + (c - 48u8).to_u64()
@@ -63,7 +63,97 @@ fn system_diff(old: str, new: str) -> (Vec<str>, Vec<str>, bool, bool) {
     (move removed, move added, removed_no_newline, added_no_newline)
 }
 
-fn system_file_valid(path: str, text: str, mode: str, replaces: Vec<str>) fails { SystemInvalid } {
+fn system_file_test_preview(r#test: Vec<str>) -> str {
+    let out = ""
+    for i in 0u64..r#test.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(system_escape(r#test[i]))
+    }
+    move out
+}
+
+fn system_file_has_placeholder(r#test: Vec<str>) -> bool {
+    for i in 1u64..r#test.len() {
+        if r#test[i] == "{}" { return true }
+    }
+    false
+}
+
+fn system_file_needs_backup(r#test: Vec<str>) -> bool {
+    r#test.len() > 0 && !system_file_has_placeholder(r#test)
+}
+
+fn system_file_test_args(r#test: Vec<str>, path: str) -> Vec<str> {
+    let args: Vec<str> = []
+    for i in 1u64..r#test.len() {
+        if r#test[i] == "{}" { args.push(path.clone()) } else { args.push(r#test[i].clone()) }
+    }
+    move args
+}
+
+fn system_file_test_command(program: str, r#test: Vec<str>, path: str) -> CheckOutcome
+    needs { std.sys.Process, std.sys.Fs } {
+    let args = system_file_test_args(r#test, path)
+    let none_text: Vec<str> = []
+    system_check_command(program, args, .None, none_text.clone(), none_text)
+}
+
+fn system_file_test_run(r#test: Vec<str>, path: str) -> CheckOutcome
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if r#test.len() == 0 { return .Passed }
+    let program = r#test[0].clone()
+    match system_program_trust(program.clone()) {
+        ProgramTrust.Missing => .CouldNotStart { missing: true },
+        ProgramTrust.Untrusted { reason } => .Untrusted { reason: reason.clone() },
+        ProgramTrust.Trusted { .. } => system_file_test_command(program, r#test, path)
+    }
+}
+
+fn system_file_test_reason(path: str, outcome: CheckOutcome) -> str {
+    match outcome {
+        .Passed => "",
+        .ExitFailed { status } => "$path: test failed: $status",
+        .EqualsMismatch => "$path: test failed: equals",
+        .MissingContains { text } => "$path: test failed: contains \"${system_escape(text)}\"",
+        .PresentLacks { text } => "$path: test failed: lacks \"${system_escape(text)}\"",
+        .CouldNotStart { missing } => if missing {
+            "$path: test could not start: program not found"
+        } else { "$path: test could not start" },
+        .Untrusted { reason } => "$path: test program is untrusted: $reason",
+        .TimedOut => "$path: test timed out",
+        .TooMuchOutput => "$path: test output exceeded 64 KiB",
+        .NotUtf8 => "$path: test output is not UTF-8"
+    }
+}
+
+fn system_file_test_valid(path: str, r#test: Option<Vec<str>>) fails { SystemInvalid } {
+    let .Some(list) = r#test else { return }
+    if list.len() < 1 || list.len() > system_check_run_limit() {
+        fail SystemInvalid { reason: "file test for $path must contain 1 to 64 entries" }
+    }
+    if !system_canonical_path(list[0]) {
+        fail SystemInvalid { reason: "invalid file test program for $path: ${system_escape(list[0])}" }
+    }
+    let placeholders = 0u64
+    for i in 1u64..list.len() {
+        let arg = list[i]
+        if !system_check_text_valid(arg, system_check_text_limit()) {
+            fail SystemInvalid { reason: "invalid file test argument for $path" }
+        }
+        if arg.contains("{}") {
+            if arg != "{}" {
+                fail SystemInvalid { reason: "file test placeholder for $path must be a whole argument" }
+            }
+            placeholders += 1u64
+        }
+    }
+    if placeholders > 1u64 {
+        fail SystemInvalid { reason: "file test for $path has more than one {} argument" }
+    }
+}
+
+fn system_file_valid(path: str, text: str, mode: str, replaces: Vec<str>,
+    r#test: Option<Vec<str>>) fails { SystemInvalid } {
     if !system_canonical_path(path) {
         fail SystemInvalid { reason: "invalid file path: $path" }
     }
@@ -78,6 +168,75 @@ fn system_file_valid(path: str, text: str, mode: str, replaces: Vec<str>) fails 
             fail SystemInvalid { reason: "invalid replaces digest for $path" }
         }
     }
+    system_file_test_valid(path, r#test)?
+}
+
+fn system_file_backup_name(path: str) -> str {
+    ".${system_basename(path)}.setright-backup"
+}
+
+fn system_file_backup_path(path: str) -> str {
+    system_join(system_dirname(path), system_file_backup_name(path))
+}
+
+fn system_file_observation_backup(observed: SystemObservation) -> SystemEntry {
+    match observed.backup {
+        .Some(entry) => entry.clone(),
+        .None => SystemEntry {}
+    }
+}
+
+fn system_file_backup_same(observed: SystemObservation, entry: SystemEntry) -> bool {
+    match observed.backup {
+        .Some(backup) => backup.kind == .regular && entry.kind == .regular &&
+            backup.dev == entry.dev && backup.inode == entry.inode &&
+            backup.inode_hi == entry.inode_hi && backup.nlink == 2 && entry.nlink == 2,
+        .None => false
+    }
+}
+
+fn system_file_backup_valid(observed: SystemObservation) -> bool {
+    match observed.backup {
+        .Some(backup) => backup.kind == .regular && backup.nlink == 1 &&
+            backup.len <= 65536 && observed.backup_text is .Some(_),
+        .None => true
+    }
+}
+
+fn system_file_observed_correct(text: str, mode: str, once: bool, observed: SystemObservation) -> bool {
+    let entry = observed.entry.clone()
+    if entry.kind != .regular { return false }
+    let link_window = system_file_link_window(text, mode, observed.clone())
+    let backup_same = system_file_backup_same(observed.clone(), entry.clone())
+    if entry.nlink != 1 && !link_window && !backup_same { return false }
+    if once { return true }
+    if entry.uid != 0 || entry.gid != 0 || entry.len > 65536 { return false }
+    let .Some(old_text) = observed.text else { return false }
+    if old_text != text { return false }
+    let wanted = system_mode_bits(mode) ?? 0u64
+    (entry.mode & 4095u64) == wanted
+}
+
+fn system_file_observe(path: str, text: str, mode: str, r#test: Option<Vec<str>>, once: bool)
+    -> SystemObserveStep needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let base = match system_observe_path_step(path.clone()) {
+        .Observed { observation } => observation,
+        .Failed { reason } => return .Failed { reason: move reason }
+    }
+    let .Some(test_list) = r#test else { return .Observed { observation: move base } }
+    if test_list.is_empty() { return .Observed { observation: move base } }
+    let program = test_list[0].clone()
+    match system_program_trust(program.clone()) {
+        ProgramTrust.Missing => base.check = .Some(.CouldNotStart { missing: true }),
+        ProgramTrust.Untrusted { reason } =>
+            base.check = .Some(.Untrusted { reason: reason.clone() }),
+        ProgramTrust.Trusted { .. } => {
+            if system_file_observed_correct(text, mode, once, base.clone()) {
+                base.check = .Some(system_file_test_command(program, test_list, path.clone()))
+            }
+        }
+    }
+    .Observed { observation: move base }
 }
 
 fn system_file_change(target: str) -> SystemChange {
@@ -112,17 +271,24 @@ fn system_file_link_window(text: str, mode: str, observed: SystemObservation) ->
 }
 
 fn system_file_decide(path: str, text: str, mode: str, replaces: Vec<str>,
-    observed: SystemObservation, prior: Vec<SystemChange> = []) -> SystemChange {
+    observed: SystemObservation, prior: Vec<SystemChange> = [],
+    r#test: Option<Vec<str>> = .None, once: bool = false) -> SystemChange {
     let target = path.clone()
     let new_mode = mode.clone()
     let new_owner = "root:root"
+    let test_list = match r#test { .Some(list) => list.clone(), .None => [] }
+    let has_test = test_list.len() > 0
+    let needs_backup = system_file_needs_backup(test_list.clone())
     let parent_reason = system_path_parent_review(target, observed.parents, prior)
     if parent_reason is .Some(reason) {
         return system_file_review(target, observed.entry, reason)
     }
     let link_window = system_file_link_window(text, mode, observed)
+    let backup_same = system_file_backup_same(observed.clone(), observed.entry)
     let entry = observed.entry.clone()
     let change = system_file_change(target)
+    if has_test { change.r#test = test_list.clone() }
+    if once { change.once = .Some(true) }
     match entry.kind {
         .missing => {
             change.action = .create
@@ -132,46 +298,54 @@ fn system_file_decide(path: str, text: str, mode: str, replaces: Vec<str>,
             change.added_no_newline = .Some(system_no_newline(text))
         },
         .regular => {
-            if entry.nlink != 1 && !link_window {
+            if entry.nlink != 1 && !link_window && !backup_same {
                 return system_file_review(target, entry, "$target: has multiple hard links")
             }
-            if entry.len > 65536 {
-                return system_file_review(target, entry, "$target: existing file exceeds 64 KiB")
-            }
-            let .Some(old_text) = observed.text else {
-                return system_file_review(target, entry, "$target: existing file is not valid UTF-8")
-            }
-            let old_mode = system_octal4(entry.mode)
-            let old_owner = system_owner(entry.uid, entry.gid)
-            let wanted_mode = system_mode_bits(mode) ?? 0u64
-            let mode_ok = (entry.mode & 4095u64) == wanted_mode
-            let owner_ok = entry.uid == 0 && entry.gid == 0
-            if old_text == text {
-                change.action = if mode_ok && owner_ok { .none } else { .correct }
-                change.old_mode = old_mode
-                change.new_mode = new_mode.clone()
-                change.old_owner = old_owner
-                change.new_owner = new_owner.clone()
-            } else if replaces.contains(entry.digest) {
-                change.action = .replace
-                change.old_mode = old_mode
-                change.new_mode = new_mode.clone()
-                change.old_owner = old_owner
-                change.new_owner = new_owner.clone()
-                let (removed, added, removed_no_newline, added_no_newline) = system_diff(old_text, text)
-                change.removed_lines = move removed
-                change.added_lines = move added
-                change.removed_no_newline = .Some(removed_no_newline)
-                change.added_no_newline = .Some(added_no_newline)
+            if once {
+                change.action = .none
+                change.old_mode = system_octal4(entry.mode)
+                change.new_mode = system_octal4(entry.mode)
+                change.old_owner = system_owner(entry.uid, entry.gid)
+                change.new_owner = system_owner(entry.uid, entry.gid)
             } else {
-                let (removed, added, removed_no_newline, added_no_newline) = system_diff(old_text, text)
-                let review = system_file_review(target, entry,
-                    "$target: unexpected content sha256=${entry.digest}; add it to replaces to approve")
-                review.removed_lines = move removed
-                review.added_lines = move added
-                review.removed_no_newline = .Some(removed_no_newline)
-                review.added_no_newline = .Some(added_no_newline)
-                return review
+                if entry.len > 65536 {
+                    return system_file_review(target, entry, "$target: existing file exceeds 64 KiB")
+                }
+                let .Some(old_text) = observed.text else {
+                    return system_file_review(target, entry, "$target: existing file is not valid UTF-8")
+                }
+                let old_mode = system_octal4(entry.mode)
+                let old_owner = system_owner(entry.uid, entry.gid)
+                let wanted_mode = system_mode_bits(mode) ?? 0u64
+                let mode_ok = (entry.mode & 4095u64) == wanted_mode
+                let owner_ok = entry.uid == 0 && entry.gid == 0
+                if old_text == text {
+                    change.action = if mode_ok && owner_ok { .none } else { .correct }
+                    change.old_mode = old_mode
+                    change.new_mode = new_mode.clone()
+                    change.old_owner = old_owner
+                    change.new_owner = new_owner.clone()
+                } else if replaces.contains(entry.digest) {
+                    change.action = .replace
+                    change.old_mode = old_mode
+                    change.new_mode = new_mode.clone()
+                    change.old_owner = old_owner
+                    change.new_owner = new_owner.clone()
+                    let (removed, added, removed_no_newline, added_no_newline) = system_diff(old_text, text)
+                    change.removed_lines = move removed
+                    change.added_lines = move added
+                    change.removed_no_newline = .Some(removed_no_newline)
+                    change.added_no_newline = .Some(added_no_newline)
+                } else {
+                    let (removed, added, removed_no_newline, added_no_newline) = system_diff(old_text, text)
+                    let review = system_file_review(target, entry,
+                        "$target: unexpected content sha256=${entry.digest}; add it to replaces to approve")
+                    review.removed_lines = move removed
+                    review.added_lines = move added
+                    review.removed_no_newline = .Some(removed_no_newline)
+                    review.added_no_newline = .Some(added_no_newline)
+                    return review
+                }
             }
         },
         .symlink => return system_file_review(target, entry, "$target: symlink"),
@@ -184,64 +358,122 @@ fn system_file_decide(path: str, text: str, mode: str, replaces: Vec<str>,
         if link_window {
             change.pending_path = pending_path
             change.pending_removal = .Some(true)
-            return change
+        } else {
+            if pending_entry.kind == .symlink {
+                return system_review(change, "$target: pending file $pending_path is a symlink")
+            }
+            if pending_entry.kind != .regular {
+                return system_review(change, "$target: pending file $pending_path is not a regular file")
+            }
+            if pending_entry.uid != 0 || pending_entry.gid != 0 {
+                return system_review(change, "$target: pending file $pending_path is not owned by root:root")
+            }
+            if pending_entry.nlink != 1 {
+                return system_review(change, "$target: pending file $pending_path has multiple hard links")
+            }
+            let wanted_mode = system_mode_bits(mode) ?? 0u64
+            let pending_mode = pending_entry.mode & 4095u64
+            if pending_mode != 384u64 && pending_mode != wanted_mode {
+                return system_review(change,
+                    "$target: pending file $pending_path has mode ${system_octal4(pending_mode)}, expected 0600 or $mode")
+            }
+            if pending_entry.len > 65536 {
+                return system_review(change, "$target: pending file $pending_path exceeds 64 KiB")
+            }
+            let .Some(pending_text) = observed.pending_text else {
+                return system_review(change, "$target: pending file $pending_path is not valid UTF-8")
+            }
+            let private_prefix = pending_mode == 384u64 && text.starts_with(pending_text)
+            let declared_copy = pending_mode == wanted_mode && pending_text == text
+            if !private_prefix && !declared_copy {
+                return system_review(change,
+                    "$target: pending file $pending_path does not hold a private prefix or the exact declared copy")
+            }
+            change.pending_path = pending_path
+            change.pending_removal = .Some(true)
         }
-        if pending_entry.kind == .symlink {
-            return system_review(change, "$target: pending file $pending_path is a symlink")
+    }
+    if has_test {
+        if change.action == .none {
+            let outcome = match observed.check {
+                .Some(value) => value.clone(),
+                .None => return system_review(change, "$target: test was not observed")
+            }
+            if outcome != .Passed {
+                return system_review(change, system_file_test_reason(target, outcome))
+            }
+        } else {
+            if observed.check is .Some(outcome) {
+                if outcome != .Passed {
+                    return system_review(change, system_file_test_reason(target, outcome))
+                }
+            }
         }
-        if pending_entry.kind != .regular {
-            return system_review(change, "$target: pending file $pending_path is not a regular file")
+    }
+    let backup = system_file_observation_backup(observed.clone())
+    if backup.kind != .missing {
+        let backup_path = system_file_backup_path(target.clone())
+        if backup_same {
+            if change.action == .none {
+                change.backup_path = backup_path
+                change.backup_removal = .Some(true)
+            } else if (change.action == .replace || change.action == .correct) && needs_backup {
+                change.backup_path = backup_path
+            } else {
+                return system_review(change, "$target: backup file $backup_path exists")
+            }
+        } else if change.action == .none {
+            if !system_file_backup_valid(observed.clone()) {
+                return system_review(change,
+                    "$target: backup file $backup_path is not a valid leftover backup")
+            }
+            change.backup_path = backup_path
+            change.backup_removal = .Some(true)
+        } else {
+            return system_review(change, "$target: backup file $backup_path exists")
         }
-        if pending_entry.uid != 0 || pending_entry.gid != 0 {
-            return system_review(change, "$target: pending file $pending_path is not owned by root:root")
-        }
-        if pending_entry.nlink != 1 {
-            return system_review(change, "$target: pending file $pending_path has multiple hard links")
-        }
-        let wanted_mode = system_mode_bits(mode) ?? 0u64
-        let pending_mode = pending_entry.mode & 4095u64
-        if pending_mode != 384u64 && pending_mode != wanted_mode {
-            return system_review(change,
-                "$target: pending file $pending_path has mode ${system_octal4(pending_mode)}, expected 0600 or $mode")
-        }
-        if pending_entry.len > 65536 {
-            return system_review(change, "$target: pending file $pending_path exceeds 64 KiB")
-        }
-        let .Some(pending_text) = observed.pending_text else {
-            return system_review(change, "$target: pending file $pending_path is not valid UTF-8")
-        }
-        let private_prefix = pending_mode == 384u64 && text.starts_with(pending_text)
-        let declared_copy = pending_mode == wanted_mode && pending_text == text
-        if !private_prefix && !declared_copy {
-            return system_review(change,
-                "$target: pending file $pending_path does not hold a private prefix or the exact declared copy")
-        }
-        change.pending_path = pending_path
-        change.pending_removal = .Some(true)
     }
     move change
 }
 
-fn system_file_publish(path: str, text: str, mode: str, change: SystemChange,
+fn system_file_restored_ok(observed: SystemObserved, old: SystemEntry, old_text: Option<str>) -> bool {
+    let entry = observed.entry
+    entry.kind == .regular && entry.mode == old.mode && entry.uid == old.uid &&
+        entry.gid == old.gid && entry.len == old.len && entry.digest == old.digest &&
+        entry.nlink == 1 && observed.text == old_text
+}
+
+fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change: SystemChange,
     fresh: SystemObservation) -> SystemPublishOutcome
-    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let target = path.clone()
     let target_name = system_basename(target).clone()
     let parent = system_dirname(target).clone()
     let pending_name = system_pending_name(target)
     let pending_path = system_join(parent, pending_name)
+    let backup_name = system_file_backup_name(target.clone())
+    let backup_path = system_file_backup_path(target.clone())
+    let has_placeholder = system_file_has_placeholder(r#test.clone())
+    let needs_backup = system_file_needs_backup(r#test.clone())
     let dir = std.os.DirFd.open_dir_nofollow(parent)?
     defer std.os.DirFd.close_quiet(move dir)
     let last = fresh.parents[fresh.parents.len() - 1u64]
     let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
     require(dir_meta.dev == last.dev && dir_meta.inode == last.inode &&
         dir_meta.inode_hi == last.inode_hi, "parent changed")?
-    if change.pending_removal == .Some(true) {
-        system_unlink_verified(dir, pending_name, fresh.pending)?
-    }
     if change.action == .none {
+        if change.pending_removal == .Some(true) {
+            system_unlink_verified(dir, pending_name, fresh.pending)?
+        }
+        if change.backup_removal == .Some(true) {
+            let expected_backup = system_file_observation_backup(fresh.clone())
+            system_unlink_verified(dir, backup_name, expected_backup)?
+        }
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
         return .Applied
+    }
+    if change.pending_removal == .Some(true) {
+        system_unlink_verified(dir, pending_name, fresh.pending)?
     }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(pending_path),
         .ReadWriteCreateNew, 384) catch {
@@ -276,11 +508,57 @@ fn system_file_publish(path: str, text: str, mode: str, change: SystemChange,
     }
     let staged_now = system_observe_entry(dir, pending_name)?
     require(staged_now.entry == staged, "pending changed")?
+    if has_placeholder {
+        let outcome = system_file_test_run(r#test.clone(), pending_path.clone())
+        if outcome != .Passed {
+            let reason = system_file_test_reason(target.clone(), outcome)
+            system_unlink_verified(dir, pending_name.clone(), staged.clone())?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+            return .Review { reason: move reason }
+        }
+    }
     let late = system_observe_entry(dir, target_name)?
     if late.entry != fresh.entry || late.text != fresh.text {
         system_unlink_verified(dir, pending_name, staged)?
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
         return .Stale { reason: "$target: target changed before publication" }
+    }
+    let backup_entry = SystemEntry {}
+    if needs_backup && change.action != .create {
+        if fresh.backup is .None {
+            let linked_backup = try {
+                dir.link_at_bytes(target_name.clone(), dir, backup_name.clone(), 0)?
+                true
+            } catch {
+                std.os.Errno { code } => if code == std.os.EEXIST { false } else {
+                    fail std.os.Errno { code: code }
+                }
+            }
+            if !linked_backup {
+                system_unlink_verified(dir, pending_name.clone(), staged.clone())?
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+                return .Review { reason: "$target: backup file $backup_path already exists" }
+            }
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+            let made = system_observe_entry(dir, backup_name.clone())?
+            require(made.entry.kind == .regular && made.entry.nlink == 2 &&
+                made.entry.dev == fresh.entry.dev && made.entry.inode == fresh.entry.inode &&
+                made.entry.inode_hi == fresh.entry.inode_hi &&
+                made.entry.mode == fresh.entry.mode && made.entry.uid == fresh.entry.uid &&
+                made.entry.gid == fresh.entry.gid && made.entry.len == fresh.entry.len &&
+                made.entry.digest == fresh.entry.digest && made.text == fresh.text,
+                "backup changed")?
+            backup_entry = made.entry
+        } else {
+            let expected_backup = system_file_observation_backup(fresh.clone())
+            let now_backup = system_observe_entry(dir, backup_name.clone())?
+            if now_backup.entry != expected_backup || now_backup.text != fresh.backup_text {
+                system_unlink_verified(dir, pending_name.clone(), staged.clone())?
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+                return .Stale { reason: "$target: backup changed before publication" }
+            }
+            backup_entry = now_backup.entry
+        }
     }
     if change.action == .create {
         let linked = try {
@@ -320,12 +598,97 @@ fn system_file_publish(path: str, text: str, mode: str, change: SystemChange,
             "published metadata")?
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
     }
+    let published_entry = staged.clone()
+    if r#test.len() > 0 && !has_placeholder {
+        let outcome = system_file_test_run(r#test.clone(), target.clone())
+        if outcome != .Passed {
+            let reason = system_file_test_reason(target.clone(), outcome)
+            if change.action == .create {
+                let removed = try {
+                    system_unlink_verified(dir, target_name.clone(), published_entry)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                    std.os.Errno { .. } => false
+                    Rejected { .. } => false
+                }
+                if !removed {
+                    return .Incomplete { reason: "$reason; new file removal failed" }
+                }
+                let synced = try {
+                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                if !synced {
+                    return .Incomplete { reason: "$reason; new file removal sync failed" }
+                }
+                return .Incomplete { reason: "$reason; new file removed" }
+            }
+            let restore_error = ""
+            let restored_rename = try {
+                dir.rename_at_bytes(backup_name.clone(), dir, target_name.clone())?
+                true
+            } catch { std.os.Errno { .. } => false }
+            if !restored_rename { restore_error = "old file restore failed" }
+            if restore_error == "" {
+                let synced = try {
+                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                if !synced { restore_error = "old file restore sync failed" }
+            }
+            if restore_error == "" {
+                let after_restore = try { system_observe_entry(dir, target_name.clone())? } catch {
+                    std.sys.IoError { .. } => SystemObserved { entry: SystemEntry {} }
+                    std.os.Errno { .. } => SystemObserved { entry: SystemEntry {} }
+                    Rejected { .. } => SystemObserved { entry: SystemEntry {} }
+                }
+                if !system_file_restored_ok(after_restore, fresh.entry.clone(), fresh.text.clone()) {
+                    restore_error = "old file restore verification failed"
+                }
+            }
+            if restore_error != "" {
+                return .Incomplete { reason: "$reason; $restore_error" }
+            }
+            return .Incomplete { reason: "$reason; old file restored" }
+        }
+        if needs_backup && change.action != .create {
+            let final_backup = SystemEntry {
+                kind: backup_entry.kind, mode: backup_entry.mode, uid: backup_entry.uid,
+                gid: backup_entry.gid, nlink: 1, dev: backup_entry.dev,
+                inode: backup_entry.inode, inode_hi: backup_entry.inode_hi,
+                len: backup_entry.len, digest: backup_entry.digest.clone()
+            }
+            let removed = try {
+                system_unlink_verified(dir, backup_name.clone(), final_backup)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+                std.os.Errno { .. } => false
+                Rejected { .. } => false
+            }
+            if !removed {
+                return .Incomplete {
+                    reason: "$target: test passed but backup $backup_path could not be removed"
+                }
+            }
+            let synced = try {
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !synced {
+                return .Incomplete { reason: "$target: backup removal sync failed" }
+            }
+        }
+    }
     .Applied
 }
 
-fn system_file_apply(path: str, text: str, mode: str, change: SystemChange,
-    fresh: SystemObservation) -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc } {
-    let outcome = system_file_publish(path, text, mode, change, fresh) catch {
+fn system_file_step_apply(path: str, text: str, mode: str, r#test: Option<Vec<str>>,
+    change: SystemChange, fresh: SystemObservation) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let test_list = match r#test { .Some(list) => list.clone(), .None => [] }
+    let outcome = system_file_publish(path, text, mode, test_list, change, fresh) catch {
         std.sys.IoError { kind, .. } => return .Incomplete {
             reason: "$path: publication failed: ${system_io_message(kind)}"
         },
@@ -333,4 +696,243 @@ fn system_file_apply(path: str, text: str, mode: str, change: SystemChange,
         Rejected { reason } => return .Incomplete { reason: "$path: $reason" }
     }
     move outcome
+}
+
+fn system_file_apply(path: str, text: str, mode: str, change: SystemChange,
+    fresh: SystemObservation) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    system_file_step_apply(path, text, mode, .None, change, fresh)
+}
+
+priv fn system_file_test_step(path: str, text: str, mode: str,
+    r#test: Option<Vec<str>> = .None, once: Option<bool> = .None, replaces: Vec<str> = []) -> SystemStep {
+    .file { path: path.clone(), text: text.clone(), mode: mode.clone(), replaces: replaces.clone(),
+        r#test: r#test.clone(), once: once }
+}
+
+test "file test, once and special mode declarations decode exactly" {
+    let good = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/sudoers.d/example\",\"text\":\"one\\n\",\"mode\":\"0440\",\"test\":[\"/usr/sbin/visudo\",\"-cf\",\"{}\"],\"once\":true},{\"kind\":\"file\",\"path\":\"/etc/ssh/sshd_config.d/10-example.conf\",\"text\":\"two\\n\",\"mode\":\"4750\",\"test\":[\"/usr/sbin/sshd\",\"-t\"]},{\"kind\":\"directory\",\"path\":\"/etc/example.d\",\"mode\":\"2755\"}]}"
+    let decl = system_decode(good)?
+    assert decl.steps.len() == 3
+    assert decl.steps[0] == system_file_test_step("/etc/sudoers.d/example", "one\n", "0440",
+        .Some(["/usr/sbin/visudo", "-cf", "{}"]), .Some(true))
+    assert decl.steps[1] == system_file_test_step("/etc/ssh/sshd_config.d/10-example.conf",
+        "two\n", "4750", .Some(["/usr/sbin/sshd", "-t"]), .None)
+    assert decl.steps[2] == system_test_directory("/etc/example.d", "2755")
+    assert system_mode_bits("0440") == .Some(288) && system_mode_bits("2755") == .Some(1517)
+
+    let base = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\","
+    let suffix = "}]}"
+    let many: Vec<str> = []
+    for i in 0u64..64 { many.push("\"/usr/bin/true\"") }
+    let too_many = "${base}\"test\":[${std.text.join(many, ",")}, \"/usr/bin/true\"]}${suffix}"
+    let bad: Vec<str> = [
+        "${base}\"test\":[]}${suffix}",
+        "${base}\"test\":\"/usr/bin/true\"}${suffix}",
+        "${base}\"test\":[\"usr/bin/true\"]}${suffix}",
+        "${base}\"test\":[\"/usr/bin/true\",\"\"]}${suffix}",
+        "${base}\"test\":[\"/usr/bin/true\",\"a\\nb\"]}${suffix}",
+        "${base}\"test\":[\"/usr/bin/true\",\"x{}y\"]}${suffix}",
+        "${base}\"test\":[\"/usr/bin/true\",\"{}\",\"{}\"]}${suffix}",
+        "${base}\"test\":[\"{}\"]}${suffix}",
+        "${base}\"once\":\"yes\"}${suffix}",
+        "${base}\"once\":1}${suffix}",
+        "${base}\"mode\":\"0466\"}${suffix}",
+        "${base}\"mode\":\"2764\"}${suffix}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"file\",\"path\":\"/etc/.a.setright-backup\",\"text\":\"x\",\"mode\":\"0644\"}]}",
+        too_many
+    ]
+    for raw in bad {
+        let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
+        assert !accepted
+    }
+}
+
+test "once leaves existing regular files alone and refuses links and directories" {
+    let step = system_file_test_step("/etc/keep", "declared\n", "0644", .None, .Some(true))
+    let foreign = system_obs_entry(.regular, 384, 1000, 1000, 1, digest("edited\n"), 7)
+    let same = system_step_decide(step, system_obs_file(step, foreign, .Some("edited\n")))
+    assert same.action == .none && same.old_mode == "0600" && same.old_owner == "1000:1000" &&
+        same.once == .Some(true) && same.reason == ""
+    let large = system_obs_entry(.regular, 420, 0, 0, 1, "", 70000)
+    let big = system_step_decide(step, system_obs_file(step, large, .None))
+    assert big.action == .none
+    let missing = system_step_decide(step, system_obs_file(step, SystemEntry {}, .None))
+    assert missing.action == .create && missing.once == .Some(true)
+    let link = system_step_decide(step, system_obs_file(step,
+        system_obs_entry(.symlink, 511, 0, 0, 1, "", 0), .None))
+    assert link.action == .review && link.reason.contains("symlink")
+    let directory = system_step_decide(step, system_obs_file(step,
+        system_obs_entry(.directory, 493, 0, 0, 2, "", 0), .None))
+    assert directory.action == .review && directory.reason.contains("directory")
+    let hard = system_step_decide(step, system_obs_file(step,
+        system_obs_entry(.regular, 420, 0, 0, 2, digest("edited\n"), 7), .Some("edited\n")))
+    assert hard.action == .review && hard.reason.contains("hard link")
+    let normal = system_file_test_step("/etc/keep", "declared\n", "0644")
+    let unexpected = system_step_decide(normal, system_obs_file(normal, foreign, .Some("edited\n")))
+    assert unexpected.action == .review && unexpected.reason.contains("unexpected content")
+
+    let tested = system_file_test_step("/etc/keep", "declared\n", "0644",
+        .Some(["/bin/false"]), .Some(true))
+    let passed = SystemObservation {
+        target: "/etc/keep", entry: foreign.clone(), text: .Some("edited\n"),
+        check: .Some(.Passed)
+    }
+    assert system_step_decide(tested, passed).action == .none
+    let failed = SystemObservation {
+        target: "/etc/keep", entry: foreign.clone(), text: .Some("edited\n"),
+        check: .Some(.ExitFailed { status: "exit code 1" })
+    }
+    let failed_change = system_step_decide(tested, failed)
+    assert failed_change.action == .review && failed_change.reason.contains("/etc/keep") &&
+        failed_change.reason.contains("test failed") && failed_change.reason.contains("exit code 1")
+    let unobserved = SystemObservation {
+        target: "/etc/keep", entry: foreign.clone(), text: .Some("edited\n")
+    }
+    assert system_step_decide(tested, unobserved).reason.contains("test was not observed")
+    let backup_same = system_obs_entry(.regular, 420, 0, 0, 2, digest("edited\n"), 7)
+    let backed = SystemObservation {
+        target: "/etc/keep", entry: system_obs_entry(.regular, 420, 0, 0, 2, digest("edited\n"), 7),
+        text: .Some("edited\n"), backup: .Some(backup_same), backup_text: .Some("edited\n")
+    }
+    let cleanup = system_step_decide(step, backed)
+    assert cleanup.action == .none && cleanup.backup_removal == .Some(true) &&
+        cleanup.backup_path == "/etc/.keep.setright-backup"
+}
+
+test "file test decisions, preview, JSON and leftover backups" {
+    let path = "/etc/example"
+    let old_text = "old\n"
+    let old_entry = system_obs_entry(.regular, 420, 0, 0, 1, digest(old_text), old_text.len())
+    let test_cmd: Vec<str> = ["/bin/grep", "-qx", "new", path.clone()]
+    let step = system_file_test_step(path, "new\n", "0644", .Some(test_cmd.clone()), .None,
+        [digest(old_text)])
+    let replace = system_step_decide(step, system_obs_file(step, old_entry.clone(), .Some(old_text.clone())))
+    assert replace.action == .replace && replace.r#test == test_cmd && replace.once is .None
+    let preview = system_preview_text(SystemReply { result: .change_required, changes: [replace.clone()] })
+    assert preview.contains("/etc/example: replace\n") &&
+        preview.contains("  test: /bin/grep -qx new /etc/example\n") &&
+        preview.contains("  - old\n") && preview.contains("  + new\n")
+    let encoded = std.json.encode(system_public_reply(SystemReply {
+        result: .change_required, changes: [replace]
+    }))
+    assert encoded.contains("\"test\":[\"/bin/grep\",\"-qx\",\"new\",\"/etc/example\"]") &&
+        !encoded.contains("\"once\"")
+
+    let sudo_path = "/etc/sudoers.d/example"
+    let sudo_step = system_file_test_step(sudo_path, "one\n", "0440",
+        .Some(["/usr/sbin/visudo", "-cf", "{}"]), .Some(true))
+    let create = system_step_decide(sudo_step, system_obs_file(sudo_step, SystemEntry {}, .None))
+    assert create.action == .create && create.once == .Some(true) &&
+        create.r#test == ["/usr/sbin/visudo", "-cf", "{}"]
+    let create_preview = system_preview_text(SystemReply {
+        result: .change_required, changes: [create.clone()]
+    })
+    assert create_preview.contains("  once: true\n  test: /usr/sbin/visudo -cf {}\n")
+    let create_json = std.json.encode(system_public_reply(SystemReply {
+        result: .change_required, changes: [create]
+    }))
+    assert create_json.contains("\"once\":true") &&
+        create_json.contains("\"test\":[\"/usr/sbin/visudo\",\"-cf\",\"{}\"]")
+
+    let new_entry = system_obs_entry(.regular, 420, 0, 0, 1, digest("new\n"), 4)
+    let pass_step = system_file_test_step(path, "new\n", "0644", .Some(test_cmd.clone()))
+    let pass_obs = SystemObservation {
+        target: path.clone(), entry: new_entry.clone(), text: .Some("new\n"),
+        check: .Some(.Passed)
+    }
+    let current = system_step_decide(pass_step, pass_obs)
+    assert current.action == .none && current.r#test == test_cmd
+    let fail_obs = SystemObservation {
+        target: path.clone(), entry: new_entry.clone(), text: .Some("new\n"),
+        check: .Some(.TooMuchOutput)
+    }
+    let failed = system_step_decide(pass_step, fail_obs)
+    assert failed.action == .review && failed.reason.contains("test output exceeded 64 KiB") &&
+        !failed.reason.contains("SECRET")
+    let untrusted = SystemObservation {
+        target: path.clone(), entry: old_entry.clone(), text: .Some(old_text.clone()),
+        check: .Some(.Untrusted { reason: "program /bin/grep is writable by group or others" })
+    }
+    let refused = system_step_decide(step, untrusted)
+    assert refused.action == .review && refused.reason.contains("test program is untrusted") &&
+        refused.reason.contains("writable by group or others")
+    let missing = SystemObservation {
+        target: path.clone(), entry: old_entry.clone(), text: .Some(old_text.clone()),
+        check: .Some(.CouldNotStart { missing: true })
+    }
+    let no_program = system_step_decide(step, missing)
+    assert no_program.action == .review && no_program.reason.contains("program not found")
+
+    let backup_entry = system_obs_entry(.regular, 384, 0, 0, 1, digest(old_text), old_text.len())
+    let leftover = SystemObservation {
+        target: path.clone(), entry: new_entry.clone(), text: .Some("new\n"),
+        check: .Some(.Passed), backup: .Some(backup_entry.clone()), backup_text: .Some(old_text.clone())
+    }
+    let clean = system_step_decide(pass_step, leftover)
+    assert clean.action == .none && clean.backup_path == "/etc/.example.setright-backup" &&
+        clean.backup_removal == .Some(true) && system_change_pending(clean)
+    let bad_backup = SystemObservation {
+        target: path.clone(), entry: new_entry.clone(), text: .Some("new\n"),
+        check: .Some(.Passed), backup: .Some(backup_entry.clone()), backup_text: .None
+    }
+    let invalid_backup = system_step_decide(pass_step, bad_backup)
+    assert invalid_backup.action == .review && invalid_backup.reason.contains("leftover backup")
+    let same_inode = system_obs_entry(.regular, 420, 0, 0, 2, digest(old_text), old_text.len())
+    let old_with_backup = SystemObservation {
+        target: path.clone(), entry: same_inode.clone(), text: .Some(old_text.clone()),
+        backup: .Some(same_inode.clone()), backup_text: .Some(old_text.clone())
+    }
+    let reuse = system_step_decide(step, old_with_backup)
+    assert reuse.action == .replace && reuse.backup_path == "/etc/.example.setright-backup"
+    let placeholder_step = system_file_test_step(path, "new\n", "0644",
+        .Some(["/usr/sbin/visudo", "-cf", "{}"]), .None, [digest(old_text)])
+    let placeholder_backup = system_step_decide(placeholder_step, old_with_backup)
+    assert placeholder_backup.action == .review && placeholder_backup.reason.contains("backup file")
+    let separate = SystemObservation {
+        target: path.clone(), entry: old_entry.clone(), text: .Some(old_text.clone()),
+        backup: .Some(backup_entry.clone()), backup_text: .Some(old_text.clone())
+    }
+    let blocked = system_step_decide(step, separate)
+    assert blocked.action == .review && blocked.reason.contains("backup file")
+    let missing_target = SystemObservation {
+        target: path.clone(), backup: .Some(backup_entry), backup_text: .Some(old_text.clone())
+    }
+    let blocked_create = system_step_decide(step, missing_target)
+    assert blocked_create.action == .review && blocked_create.reason.contains("backup file")
+}
+
+test "file test undo restores the old file without a test and keeps special modes" {
+    let path = "/etc/example"
+    let old_text = "old\n"
+    let old_mode = 2536u64
+    let old_entry = system_obs_entry(.regular, old_mode, 0, 0, 1, digest(old_text), old_text.len())
+    let step = system_file_test_step(path, "new\n", "0644",
+        .Some(["/bin/false"]), .Some(false), [digest(old_text)])
+    let observed = system_obs_file(step, old_entry, .Some(old_text.clone()))
+    let change = system_step_decide(step, observed.clone())
+    assert change.action == .replace
+    let piece = system_undo_build_step(step, change, observed)?
+    match piece {
+        .Step { step: restore } => match restore {
+            .file { path: restore_path, text, mode, replaces, r#test, once } => {
+                assert restore_path == path && text == old_text && mode == "4750" &&
+                    replaces == [digest("new\n")] && r#test is .None && once is .None
+            },
+            _ => assert false
+        },
+        _ => assert false
+    }
+    let create_step = system_file_test_step(path, "new\n", "0644",
+        .Some(["/bin/false"]), .Some(true))
+    let created = system_step_decide(create_step, system_obs_file(create_step, SystemEntry {}, .None))
+    assert created.action == .create
+    match system_undo_build_step(create_step, created, system_obs_file(create_step, SystemEntry {}, .None))? {
+        .Step { step: restore } => match restore {
+            .absent { path: restore_path, replaces } => assert restore_path == path &&
+                replaces == [digest("new\n")],
+            _ => assert false
+        },
+        _ => assert false
+    }
 }
