@@ -4,7 +4,11 @@ struct SystemUndoError { reason: str, result: SystemResult = .review }
 
 @derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
-struct SystemUndoRecord { plan: str, declaration: SystemDeclaration, units: Vec<str> }
+struct SystemUndoRecord {
+    plan: str, declaration_digest: str, declaration: SystemDeclaration, units: Vec<str>
+}
+
+struct SystemUndoPlan { reply: SystemReply, digest: str }
 
 @derive(Eq)
 enum SystemUndoPiece { Step { step: SystemStep }, Unit { name: str }, Skip }
@@ -15,7 +19,7 @@ service SystemUndo {
     fn record_write(record: SystemUndoRecord) fails { SystemUndoError }
     fn record_read() -> Option<SystemUndoRecord> fails { SystemUndoError }
     fn record_delete() fails { SystemUndoError }
-    fn plan_file(file: str) -> SystemReply
+    fn plan_file(file: str) -> SystemUndoPlan
     fn apply_declaration(declaration: SystemDeclaration) -> SystemReply
     fn apply_planned(declaration: SystemDeclaration, planned: SystemReply,
         observations: Vec<SystemObservation>, expected: str) -> SystemReply
@@ -47,7 +51,7 @@ fn system_undo_timer_declaration(program: str, seconds: u64) -> SystemDeclaratio
 }
 
 fn system_undo_record_ok(record: SystemUndoRecord) fails { Rejected } {
-    require(hex64(record.plan) && record.declaration.version == 2 &&
+    require(hex64(record.plan) && hex64(record.declaration_digest) && record.declaration.version == 2 &&
         record.declaration.undo_after is .None && record.declaration.steps.len() <= 32 &&
         record.units.len() <= 32, "undo record is invalid or too large")?
     for step in record.declaration.steps {
@@ -127,8 +131,9 @@ fn system_undo_build_step(step: SystemStep, change: SystemChange, observed: Syst
     }
 }
 
-fn system_undo_build(declaration: SystemDeclaration, observations: Vec<SystemObservation>,
-    planned: SystemReply, key: str) -> SystemUndoRecord fails { Rejected } {
+fn system_undo_build(declaration: SystemDeclaration, declaration_digest: str,
+    observations: Vec<SystemObservation>, planned: SystemReply, key: str)
+    -> SystemUndoRecord fails { Rejected } {
     for i in 0u64..declaration.steps.len() {
         if observations[i].pending.kind != .missing {
             let target = system_step_target(declaration.steps[i])
@@ -145,8 +150,8 @@ fn system_undo_build(declaration: SystemDeclaration, observations: Vec<SystemObs
             .Skip => {}
         }
     }
-    SystemUndoRecord { plan: key.clone(), declaration: SystemDeclaration { version: 2, steps: move steps },
-        units: move units }
+    SystemUndoRecord { plan: key.clone(), declaration_digest: declaration_digest.clone(),
+        declaration: SystemDeclaration { version: 2, steps: move steps }, units: move units }
 }
 
 fn system_undo_program_ok(path: str, observed: SystemObservation) -> str {
@@ -205,10 +210,14 @@ fn system_undo_pending() -> Option<str> needs { SystemUndo } {
     .None
 }
 
-fn system_undo_arm(declaration: SystemDeclaration, observations: Vec<SystemObservation>,
-    planned: SystemReply, key: str) needs { SystemUndo } fails { SystemUndoError } {
+fn system_undo_arm(declaration: SystemDeclaration, declaration_digest: str,
+    observations: Vec<SystemObservation>, planned: SystemReply, key: str)
+    needs { SystemUndo } fails { SystemUndoError } {
     let .Some(seconds) = declaration.undo_after else { return }
-    let record = system_undo_build(declaration, observations, planned, key) catch {
+    let record = system_undo_build(declaration, declaration_digest, observations, planned, key) catch {
+        e => fail SystemUndoError { reason: e.reason.clone() }
+    }
+    let _ = system_undo_decode(std.json.encode(record)) catch {
         e => fail SystemUndoError { reason: e.reason.clone() }
     }
     SystemUndo.timer_install(seconds) catch {
@@ -235,13 +244,13 @@ fn system_undo_settle() -> Option<SystemReply> needs { SystemUndo } {
     .None
 }
 
-fn system_undo_apply(declaration: SystemDeclaration, planned: SystemReply,
-    observations: Vec<SystemObservation>, expected: str) -> SystemReply needs { SystemUndo } {
+fn system_undo_apply(declaration: SystemDeclaration, declaration_digest: str,
+    planned: SystemReply, observations: Vec<SystemObservation>, expected: str) -> SystemReply needs { SystemUndo } {
     let seconds = declaration.undo_after ?? 0u64
     if seconds == 0u64 || planned.result != .change_required || planned.fingerprint != expected {
         return SystemUndo.apply_planned(declaration, planned, observations, expected)
     }
-    system_undo_arm(declaration, observations, planned, expected) catch {
+    system_undo_arm(declaration, declaration_digest, observations, planned, expected) catch {
         e => return system_undo_reply(.review, e.reason.clone(), planned.changes.clone())
     }
     let reply = SystemUndo.apply_planned(declaration, planned, observations, expected)
@@ -310,8 +319,11 @@ fn system_confirm_locked(file: str, key: str) -> SystemReply needs { SystemUndo 
         return system_undo_reply(.review, "a different change is waiting for confirmation")
     }
     let planned = SystemUndo.plan_file(file)
-    if planned.result != .current {
-        let detail = if planned.reason != "" { planned.reason.clone() } else { "declaration is not current" }
+    if planned.digest != record.declaration_digest {
+        return system_undo_reply(.review, "declaration does not match the waiting change")
+    }
+    if planned.reply.result != .current {
+        let detail = if planned.reply.reason != "" { planned.reply.reason.clone() } else { "declaration is not current" }
         return system_undo_reply(.review, "change is not complete: $detail")
     }
     if system_undo_settle() is .Some(reply) { return reply }
@@ -322,9 +334,10 @@ fn system_confirm_locked(file: str, key: str) -> SystemReply needs { SystemUndo 
 priv enum UndoTestRead { Missing, Found { record: SystemUndoRecord }, Invalid { reason: str } }
 
 priv struct UndoFakeConfig {
-    read: UndoTestRead, plan: SystemReply, file_reply: SystemReply, apply_reply: SystemReply,
-    pending_reply: SystemReply, unit_reply: SystemReply, timer_ok: bool, record_ok: bool,
-    delete_ok: bool, remove_ok: bool, unit_ok: bool, broken_units: Vec<str>, reload_ok: bool
+    read: UndoTestRead, plan: SystemReply, plan_digest: str, file_reply: SystemReply,
+    apply_reply: SystemReply, pending_reply: SystemReply, unit_reply: SystemReply,
+    timer_ok: bool, record_ok: bool, delete_ok: bool, remove_ok: bool, unit_ok: bool,
+    broken_units: Vec<str>, reload_ok: bool
 }
 
 priv fn undo_test_add(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, line: str) {
@@ -365,9 +378,9 @@ priv layer UndoFake(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cfg: UndoFak
         if !cfg.delete_ok { fail SystemUndoError { result: .incomplete,
             reason: "${system_undo_record_path()}: cannot delete undo record" } }
     }
-    fn plan_file(file: str) -> SystemReply {
+    fn plan_file(file: str) -> SystemUndoPlan {
         undo_test_add(log, "plan_file $file")
-        cfg.plan.clone()
+        SystemUndoPlan { reply: cfg.plan.clone(), digest: cfg.plan_digest.clone() }
     }
     fn apply_declaration(declaration: SystemDeclaration) -> SystemReply {
         let kind = if declaration.steps.is_empty() { "empty" } else { system_step_kind(declaration.steps[0]) }
@@ -395,9 +408,11 @@ priv layer UndoFake(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cfg: UndoFak
     }
 }
 
+priv fn undo_test_digest() -> str { digest("undo-test-declaration") }
+
 priv fn undo_test_config() -> UndoFakeConfig {
     UndoFakeConfig {
-        read: .Missing, plan: SystemReply { result: .current },
+        read: .Missing, plan: SystemReply { result: .current }, plan_digest: undo_test_digest(),
         file_reply: SystemReply { result: .applied }, apply_reply: SystemReply { result: .applied },
         pending_reply: SystemReply { result: .current }, unit_reply: SystemReply { result: .applied },
         timer_ok: true, record_ok: true, delete_ok: true, remove_ok: true, unit_ok: true,
@@ -427,9 +442,10 @@ priv fn undo_test_arm(cfg: UndoFakeConfig, declaration: SystemDeclaration,
     observations: Vec<SystemObservation>, planned: SystemReply, key: str)
     -> (Option<SystemUndoError>, Vec<str>) {
     let log = std.sync.Shared.new_mutex(Vec.new<str>())
+    let declaration_digest = digest(std.json.encode(declaration))
     let failure: Option<SystemUndoError> = provide { UndoFake(log, cfg) } {
-        try { system_undo_arm(declaration, observations, planned, key)?; Option<SystemUndoError>.None }
-            catch { e => .Some(e) }
+        try { system_undo_arm(declaration, declaration_digest, observations, planned, key)?;
+            Option<SystemUndoError>.None } catch { e => .Some(e) }
     }
     (failure, undo_test_log(move log))
 }
@@ -437,8 +453,9 @@ priv fn undo_test_arm(cfg: UndoFakeConfig, declaration: SystemDeclaration,
 priv fn undo_test_apply(cfg: UndoFakeConfig, declaration: SystemDeclaration,
     planned: SystemReply, observations: Vec<SystemObservation>, expected: str) -> (SystemReply, Vec<str>) {
     let log = std.sync.Shared.new_mutex(Vec.new<str>())
+    let declaration_digest = digest(std.json.encode(declaration))
     let reply = provide { UndoFake(log, cfg) } {
-        system_undo_apply(declaration, planned, observations, expected)
+        system_undo_apply(declaration, declaration_digest, planned, observations, expected)
     }
     (reply, undo_test_log(move log))
 }
@@ -448,7 +465,8 @@ priv fn undo_test_key() -> str {
 }
 
 priv fn undo_test_record(declaration: SystemDeclaration, units: Vec<str>) -> SystemUndoRecord {
-    SystemUndoRecord { plan: undo_test_key(), declaration: declaration.clone(), units: units.clone() }
+    SystemUndoRecord { plan: undo_test_key(), declaration_digest: undo_test_digest(),
+        declaration: declaration.clone(), units: units.clone() }
 }
 
 priv fn undo_test_step_reason(step: SystemStep, change: SystemChange,
@@ -470,9 +488,10 @@ priv fn undo_test_parent(path: str, safe: bool) -> ParentObservation {
 priv fn undo_test_build(declaration: SystemDeclaration, observations: Vec<SystemObservation>)
     -> SystemUndoRecord fails { Rejected } {
     let raw = std.json.encode(declaration)
+    let declaration_digest = digest(raw.clone())
     let planned = system_plan(declaration, raw, "boot-a", observations)
     require(planned.result == .change_required, "undo test plan is not change_required")?
-    system_undo_build(declaration, observations, planned, undo_test_key())?
+    system_undo_build(declaration, declaration_digest, observations, planned, undo_test_key())?
 }
 
 priv fn undo_test_build_reason(declaration: SystemDeclaration, observations: Vec<SystemObservation>) -> str {
@@ -700,6 +719,8 @@ test "undo record decoding rejects malformed and unsafe records" {
     assert system_undo_decode(raw)?.plan == undo_test_key()
     let empty = undo_test_record(SystemDeclaration { version: 2, steps: [] }, [])
     assert system_undo_decode(std.json.encode(empty))?.declaration.steps.is_empty()
+    let bad_digest = undo_test_record(SystemDeclaration { version: 2, steps: [] }, [])
+    bad_digest.declaration_digest = "bad"
     let bad: Vec<str> = [
         "",
         "[]",
@@ -713,7 +734,8 @@ test "undo record decoding rejects malformed and unsafe records" {
             .unit { name: "example.service" }] }, [])),
         std.json.encode(undo_test_record(SystemDeclaration { version: 2, steps: [
             system_test_file("/etc/a", "one\n", "0644"),
-            system_test_file("/etc/a", "two\n", "0644")] }, []))
+            system_test_file("/etc/a", "two\n", "0644")] }, [])),
+        std.json.encode(bad_digest)
     ]
     for item in bad {
         let rejected = try { let _ = system_undo_decode(item)?; false } catch { Rejected { .. } => true }
@@ -778,6 +800,32 @@ test "apply undo arm orders timer before record and handles record write failure
     let plain = SystemDeclaration { version: 2, steps: [step] }
     let (no_undo, log) = undo_test_arm(undo_test_config(), plain, observations, planned, undo_test_key())
     assert no_undo is .None && log.is_empty()
+}
+
+test "undo arm refuses a record that cannot be decoded" {
+    let old = std.text.repeat("\x01", 65536u64)
+    let steps: Vec<SystemStep> = []
+    let observations: Vec<SystemObservation> = []
+    let changes: Vec<SystemChange> = []
+    for i in 0u64..16u64 {
+        let path = "/etc/undo-big-$i"
+        let step = system_test_file(path.clone(), "new\n", "0644")
+        steps.push(step.clone())
+        observations.push(system_obs_file(step,
+            system_obs_entry(.regular, 420, 0, 0, 1, digest(old), old.len()),
+            .Some(old.clone())))
+        changes.push(SystemChange { kind: "file", target: path.clone(), action: .replace })
+    }
+    let decl = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: move steps }
+    let planned = SystemReply { result: .change_required, changes: move changes,
+        fingerprint: undo_test_key() }
+    let (failure, log) = undo_test_arm(undo_test_config(), decl, observations, planned, undo_test_key())
+    assert failure is .Some(_)
+    match failure {
+        .Some(error) => assert error.result == .review && error.reason.contains("undo record"),
+        .None => assert false
+    }
+    assert log.is_empty()
 }
 
 test "apply loop settles record for review stale current and keeps it for applied incomplete" {
@@ -889,6 +937,26 @@ test "confirm checks waiting key and current plan then deletes record before tim
     let (remove_failed, log) = undo_test_confirm(cannot_remove, "/etc/decl.json", undo_test_key())
     assert remove_failed.result == .incomplete && remove_failed.reason.contains("cannot remove timer")
     assert log == ["record_read", "plan_file /etc/decl.json", "record_delete", "timer_remove"]
+}
+
+test "confirm refuses a shortened declaration after an incomplete apply" {
+    let full = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [
+        system_test_file("/etc/a", "a\n", "0644"),
+        system_test_file("/etc/b", "b\n", "0644")
+    ] }
+    let full_raw = std.json.encode(full.clone())
+    let shortened = SystemDeclaration { version: 2, steps: [full.steps[0].clone()] }
+    let shortened_raw = std.json.encode(shortened)
+    let record = SystemUndoRecord { plan: undo_test_key(),
+        declaration_digest: digest(full_raw),
+        declaration: SystemDeclaration { version: 2, steps: [] }, units: [] }
+    let config = undo_test_config()
+    config.read = .Found { record: record.clone() }
+    config.plan = SystemReply { result: .current }
+    config.plan_digest = digest(shortened_raw)
+    let (reply, log) = undo_test_confirm(config, "/etc/decl.json", undo_test_key())
+    assert reply.result == .review && reply.reason.contains("declaration")
+    assert log == ["record_read", "plan_file /etc/decl.json"]
 }
 
 test "undo cleans pending files restores files reloads once restarts units and keeps record on failure" {
@@ -1050,7 +1118,17 @@ test "program path and timer declaration enforce owner, parents, monotonic time 
     assert declaration.steps[0] == system_test_file(system_undo_timer_path(), timer, "0644")
     assert declaration.steps[1] == system_test_file(system_undo_service_path(), service, "0644")
     assert declaration.steps[2] == system_test_unit("setright-undo.timer", true, true)
-    let _ = system_decode(std.json.encode(declaration))?
+    let raw = std.json.encode(declaration)
+    let reserved = try { let _ = system_decode(raw.clone())?; false } catch {
+        SystemInvalid { .. } => true
+    }
+    assert reserved
+    let timer_obs = system_obs_file(declaration.steps[0], SystemEntry {}, .None)
+    let service_obs = system_obs_file(declaration.steps[1], SystemEntry {}, .None)
+    let state = system_test_unit_state("disabled", "inactive", "")
+    let unit_obs = SystemObservation { target: system_undo_timer_name(), unit: .Some(state) }
+    let planned = system_plan(declaration, raw, "boot-a", [timer_obs, service_obs, unit_obs])
+    assert planned.result == .change_required && planned.changes.len() == 3
 }
 
 test "declarations validate undo_after and replies carry pending confirmation duration" {
