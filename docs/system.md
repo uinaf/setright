@@ -124,7 +124,10 @@ system plan FILE
 system apply FILE --plan FINGERPRINT
 system confirm FILE --plan FINGERPRINT
 system undo
+system --version
 ```
+
+`--version` prints the release version, or `0.0.0` for a build without one.
 
 `preview` prints target, action, old/new mode and owner, and removed/added
 lines. It escapes backslash as `\\`, tab/CR/LF as `\t`, `\r`, `\n`, other C0
