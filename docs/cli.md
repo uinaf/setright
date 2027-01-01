@@ -166,7 +166,7 @@ Follow `next`: `help`, `inspect`, `check`, `apply`, `done` or `review`.
 | Reply | What to do |
 | --- | --- |
 | `review` | Stop and preserve the directory. Failed restoration, a detached first install (`no_active_release`) and a conflicting pending link need manual review. |
-| Missing output or `incomplete` without `review` | Inspect before retrying. The change may already be live. For uncertain output from an older writer, follow the [offline steps](#resolve-an-unconfirmed-probe-offline) before upgrading. |
+| Missing output or `incomplete` without `review` | Inspect before retrying. The change may already be live. Output from an older writer needs the [offline steps](#resolve-an-unconfirmed-probe-offline) instead. |
 | `busy` | Inspect again when the other command finishes. |
 | `recovery_required` | Repeat the original apply only if you still want that version. Another writer may finish recovery first. |
 | `recovered_not_applied` | Check the requested version again. |
@@ -183,7 +183,11 @@ Removing the marker does not clear an unconfirmed probe.
 **`probe_unconfirmed`:** Setright journals each probe phase before launch.
 If the writer dies before recording the outcome, further probes stop even
 without a cleanup marker. Treat older `Switching` and `Restoring` records
-the same way. Older writers can leave an empty or `Verified` root during preflight.
+the same way.
+
+Older writers can leave an empty or `Verified` root during preflight, so `inspect`
+can look healthy. After uncertain output from an older writer, follow the
+[offline steps](#resolve-an-unconfirmed-probe-offline) before upgrading.
 
 ### After a rejected executable
 

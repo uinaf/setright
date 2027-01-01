@@ -6,7 +6,8 @@ Setright is an experimental tool for configuring machines. Choose the command by
 
 - **Configure Linux:** the [release build](CONTRIBUTING.md#release) ships `system` for Linux x86_64.
   A trusted operator runs it as root. Read the [system guide](docs/system.md)
-  before previewing YAML: checks can run before approval.
+  before previewing YAML: `preview` and `plan` already run its check commands,
+  file tests and program scripts in check mode, before any approval.
 - **Try a local change:** the example below builds `.lab/setright`. It previews,
   applies and verifies one file, directory or relative symlink at a time.
   On Apple silicon Macs and Linux x86_64 it also switches executable versions

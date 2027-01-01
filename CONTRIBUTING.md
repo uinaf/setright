@@ -171,8 +171,9 @@ local file labs and Linux executable switching. Link manual runs in the PR.
   process or timing behavior changes, run it once on the final commit and wait
   for it to pass before merging.
 - Changes to `src/system_undo*.blood` or boot files require at least
-  [boot.yml](.github/workflows/boot.yml). Labs includes it. If only that check
-  is required, run `gh workflow run boot.yml --ref BRANCH`.
+  [boot.yml](.github/workflows/boot.yml), which Labs includes. If only that check
+  is required, run `gh workflow run boot.yml --ref BRANCH` on the final commit
+  and wait for it to pass before merging.
 
 Run `blood --db .lab/store run -- descendants` to check process cleanup. Timeout, abort and
 output overflow must stop the whole fixture group. After a successful exit, the lab contrasts

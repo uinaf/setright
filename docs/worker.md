@@ -54,7 +54,8 @@ On failure, preserve the printed `.lab/catalog-*` directory. A `Starting` or
 After building the three worker binaries above, run the [comparison](../src/compare.blood)
 from the disposable checkout. [Labs](../.github/workflows/labs.yml) runs the
 Setright arm. For both local references, set `ANSIBLE_PLAYBOOK` to the
-absolute path to `ansible-playbook`.
+absolute path to `ansible-playbook` from the
+[pinned Ansible](../reference/ansible/requirements.txt).
 
 ```sh
 git rev-parse HEAD > .lab/revision
