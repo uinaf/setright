@@ -145,7 +145,9 @@ and `preview` never write.
 
 Setright checks every parent directory of each target path, including `/`: it
 must be a root-owned directory, not a symlink and not writable by group or
-others. Any unsafe parent stops for `review` naming the target and parent. A
+others. Any unsafe parent stops for `review` naming the target and parent. So
+does creating or replacing an entry in a setgid parent whose group isn't root,
+because the new entry would get that group. A
 missing parent also stops for `review`, except for a `file`, `link` or
 `directory` step when an earlier `directory` step in the same declaration
 creates it; nothing else may be missing, and `line` still needs its file to

@@ -135,7 +135,6 @@ fn system_prior_directory_mode(prior: Vec<SystemChange>, path: str) -> Option<st
 fn system_prior_directory_correct(prior: Vec<SystemChange>, path: str) -> Option<(str, str)> {
     for change in prior {
         if change.kind == "directory" && change.target == path && change.action == .correct &&
-            system_mode_bits(change.old_mode) is .Some(_) &&
             system_mode_bits(change.new_mode) is .Some(_) {
             return .Some((change.old_mode.clone(), change.new_mode.clone()))
         }
@@ -155,6 +154,15 @@ fn system_path_parent_review(target: str, parents: Vec<ParentObservation>,
         }
     }
     .None
+}
+
+fn system_parent_group_review(change: SystemChange, parents: Vec<ParentObservation>) -> Option<str> {
+    let publishes = change.action == .create || (change.kind != "directory" &&
+        (change.action == .replace || change.action == .correct))
+    if !publishes || parents.is_empty() { return .None }
+    let parent = parents[parents.len() - 1u64]
+    if (parent.mode & 1024u64) == 0u64 || parent.gid == 0 { return .None }
+    .Some("${change.target}: parent ${parent.path} gives new entries its own group (setgid)")
 }
 
 fn system_path_recheck(approved: SystemObservation, fresh: SystemObservation,
@@ -181,9 +189,8 @@ fn system_path_recheck(approved: SystemObservation, fresh: SystemObservation,
         if left.kind != .directory || left.path != right.path || !left.safe ||
             left.uid != 0 || left.gid != 0 || left.reason != "" { return false }
         let .Some((old_mode, new_mode)) = system_prior_directory_correct(prior, left.path) else { return false }
-        let .Some(old_bits) = system_mode_bits(old_mode) else { return false }
         let .Some(new_bits) = system_mode_bits(new_mode) else { return false }
-        if left.mode != old_bits || right.kind != .directory || right.mode != new_bits ||
+        if system_octal4(left.mode) != old_mode || right.kind != .directory || right.mode != new_bits ||
             right.uid != 0 || right.gid != 0 || !right.safe || right.reason != "" ||
             left.dev != right.dev || left.inode != right.inode || left.inode_hi != right.inode_hi {
             return false
@@ -386,6 +393,14 @@ test "path recheck allows declared missing and corrected parents only" {
         assert system_step_rechecked(step, left, right, corrected)
     }
     assert !system_step_rechecked(file_step, left.clone(), right.clone(), [])
+    let special_old = ParentObservation { mode: 1517, ..old_parent.clone() }
+    let special_prior: Vec<SystemChange> = [SystemChange {
+        kind: "directory", target: "/etc/corrected", action: .correct,
+        old_mode: "2755", new_mode: "0750"
+    }]
+    assert system_step_rechecked(file_step,
+        SystemObservation { parents: [safe.clone(), special_old], ..left.clone() },
+        right.clone(), special_prior)
     let wrong_old: Vec<SystemChange> = [SystemChange {
         kind: "directory", target: "/etc/corrected", action: .correct,
         old_mode: "0755", new_mode: "0750"
@@ -439,6 +454,37 @@ test "directory preview and public JSON show mode, owner and action without pend
         result: .review, reason: review.reason.clone(), changes: [review]
     })
     assert review_text.contains("/etc/example.d: review\n  reason: /etc/example.d: symlink\n")
+}
+
+test "a setgid parent with another group refuses new entries but keeps existing ones" {
+    let setgid = ParentObservation {
+        path: "/srv/shared", kind: .directory, mode: 1517, uid: 0, gid: 50,
+        dev: 1, inode: 1, inode_hi: 0, safe: true, reason: ""
+    }
+    let file_entry = system_obs_entry(.regular, 420, 0, 0, 1, digest("one\n"), 4)
+    let steps: Vec<SystemStep> = [
+        system_test_directory("/srv/shared/new", "0755"),
+        system_test_file("/srv/shared/new", "one\n", "0644"),
+        system_test_link("/srv/shared/new", "/usr/share/a")
+    ]
+    for step in steps {
+        let fresh = SystemObservation { target: "/srv/shared/new", parents: [setgid.clone()] }
+        let refused = system_step_decide(step, fresh.clone())
+        assert refused.action == .review && refused.reason.contains("setgid")
+        let root_group = ParentObservation { gid: 0, ..setgid.clone() }
+        assert system_step_decide(step, SystemObservation { parents: [root_group], ..fresh.clone() }).action == .create
+        let plain = ParentObservation { mode: 493, ..setgid.clone() }
+        assert system_step_decide(step, SystemObservation { parents: [plain], ..fresh }).action == .create
+    }
+    let existing = SystemObservation {
+        target: "/srv/shared/new", parents: [setgid.clone()], entry: file_entry, text: .Some("one\n")
+    }
+    assert system_step_decide(steps[1], existing).action == .none
+    let directory = SystemObservation {
+        target: "/srv/shared/new", parents: [setgid],
+        entry: system_obs_entry(.directory, 448, 0, 0, 0, "", 0)
+    }
+    assert system_step_decide(steps[0], directory).action == .correct
 }
 
 test "directory steps decode with canonical paths and allowed modes only" {
