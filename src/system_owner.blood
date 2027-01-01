@@ -6,16 +6,17 @@ priv extern service OwnerFd {
     fn setegid(gid: u32) -> i32 fails { std.os.Errno } = "setegid"
     fn seteuid(uid: u32) -> i32 fails { std.os.Errno } = "seteuid"
     fn getgroups(size: i32, @ptr mut list: [u32]) -> i32 fails { std.os.Errno } = "getgroups"
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat"
 }
 
 service OwnerRights {
     fn groups() -> Option<Vec<u32>>
     fn drop(uid: u64, gid: u64) -> bool
     fn restore(old: Vec<u32>) -> bool
-    fn chown(fd: i32, uid: u32, gid: u32) -> bool
+    fn chown(fd: i32, expected_uid: u64, uid: u32, gid: u32) -> bool
 }
 
-layer OwnerLive: OwnerRights needs { OwnerFd } {
+layer OwnerLive: OwnerRights needs { OwnerFd, std.sys.Process } {
     fn groups() -> Option<Vec<u32>> {
         let probe: Vec<u32> = Vec.filled(64u64, 0u32)
         let count = OwnerFd.getgroups(64, mut probe.slice_mut(0u64, 64u64)) catch {
@@ -43,8 +44,28 @@ layer OwnerLive: OwnerRights needs { OwnerFd } {
             true
         } catch { std.os.Errno { .. } => false }
     }
-    fn chown(fd: i32, uid: u32, gid: u32) -> bool {
-        try { OwnerFd.fchown(fd, uid, gid)?; true } catch { std.os.Errno { .. } => false }
+    fn chown(fd: i32, expected_uid: u64, uid: u32, gid: u32) -> bool {
+        let st: std.sys.CStat = std.sys.zero_stat()
+        let _ = OwnerFd.fstat(fd, mut st) catch { std.os.Errno { .. } => return false }
+        let meta = std.sys.stat_meta(st)
+        let kind = system_entry_kind(meta.kind)
+        if std.sys.stat_uid(st).to_u64() != expected_uid { return false }
+        if !((kind == .regular && meta.nlink == 1) || kind == .directory) { return false }
+        if expected_uid == 0u64 {
+            try { OwnerFd.fchown(fd, uid, gid)?; true } catch { std.os.Errno { .. } => false }
+        } else {
+            if uid != 4294967295u32 { return false }
+            let root = try { OwnerFd.seteuid(0)?; true } catch { std.os.Errno { .. } => false }
+            if !root { return false }
+            let changed = try { OwnerFd.fchown(fd, 4294967295u32, gid)?; true } catch {
+                std.os.Errno { .. } => false
+            }
+            let back = try { OwnerFd.seteuid(expected_uid.to_u32())?; true } catch {
+                std.os.Errno { .. } => false
+            }
+            if !back { system_owner_end(101) }
+            changed
+        }
     }
 }
 
@@ -437,7 +458,7 @@ fn system_owner_chown_raw(raw_fd: i32, uid: u64, gid: u64, from_uid: u64, from_g
     if from_uid == uid && from_gid == gid { return true }
     let want_uid = if from_uid == uid { 4294967295u32 } else { uid.to_u32() }
     let want_gid = if from_gid == gid { 4294967295u32 } else { gid.to_u32() }
-    OwnerRights.chown(raw_fd, want_uid, want_gid)
+    OwnerRights.chown(raw_fd, from_uid, want_uid, want_gid)
 }
 
 fn system_owner_walk_publish(dir: std.os.DirFd, below: Vec<ParentObservation>, at: u64,
@@ -507,7 +528,7 @@ fn system_owner_publish_in_owner(owner: OwnerObservation, parents: Vec<ParentObs
     }
     let below: Vec<ParentObservation> = []
     for i in index + 1u64..parents.len() { below.push(parents[i].clone()) }
-    system_owner_run(owner.uid, owner.gid, move anchor) {
+    system_owner_run(owner.uid, owner.owner_main_gid, move anchor) {
         anchor_dir => system_owner_walk_publish(anchor_dir, below.clone(), 0u64,
             target.clone(), work)
     }
@@ -909,7 +930,7 @@ fn system_owner_observe_path(path: str, owner_name: Option<str>, group_name: Opt
         owner_ready.place = .owner
         owner_ready.place_reason = ""
         let walk_parents = observed_parents.clone()
-        let outcome = system_owner_run(owner.uid, owner.gid, move anchor) {
+        let outcome = system_owner_run(owner.uid, owner.owner_main_gid, move anchor) {
             anchor_dir => system_owner_walk_below(anchor_dir, path.clone(), below.clone(), 0u64,
                 owner_ready.uid, mut walk_parents, max_digest, directory)
         }
