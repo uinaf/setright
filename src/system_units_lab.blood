@@ -114,43 +114,65 @@ fn lab_cleanup(units: LabUnits)
     }
 }
 
-fn lab_want(name: str) -> UnitWant {
-    UnitWant { name: name.clone(), enabled: true, active: true }
+fn lab_want(name: str) -> Step {
+    .unit { name: name.clone(), enabled: true, active: true }
 }
 
-fn lab_expect_applied(want: UnitWant, planned: UnitState, action: UnitAction) -> UnitState
+fn lab_want_name(want: Step) -> str {
+    match want {
+        .unit { name, .. } => name.clone(),
+        _ => ""
+    }
+}
+
+fn lab_decision(want: Step, state: UnitState) -> UnitDecision {
+    match want {
+        .unit { name, enabled, active } => unit_decision(name, enabled, active, state),
+        _ => unit_decision("", false, false, state)
+    }
+}
+
+fn lab_apply(want: Step, planned: UnitState) -> UnitApply
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
-    let decision = unit_decision(want, planned)
-    require(decision.action == action && decision.reason == .none, "wrong plan for ${want.name}")?
-    let outcome = apply_unit(want, planned)?
+    match want {
+        .unit { name, enabled, active } => apply_unit(name, enabled, active, planned)?,
+        _ => apply_unit("", false, false, planned)?
+    }
+}
+
+fn lab_expect_applied(want: Step, planned: UnitState, action: SystemAction) -> UnitState
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let decision = lab_decision(want, planned)
+    require(decision.action == action && decision.reason == .none, "wrong plan for ${lab_want_name(want)}")?
+    let outcome = lab_apply(want, planned)?
     require(outcome.result == .applied && outcome.reason == .none && outcome.decision == decision,
-        "expected applied for ${want.name}")?
+        "expected applied for ${lab_want_name(want)}")?
     let .Some(state) = outcome.state else { fail Rejected { reason: "missing applied state" } }
-    let after = unit_decision(want, state)
-    require(after.action == .none && after.reason == .none, "applied state not current for ${want.name}")?
+    let after = lab_decision(want, state)
+    require(after.action == .none && after.reason == .none, "applied state not current for ${lab_want_name(want)}")?
     move state
 }
 
-fn lab_expect_current(want: UnitWant, planned: UnitState, invocation: str)
+fn lab_expect_current(want: Step, planned: UnitState, invocation: str)
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
-    let decision = unit_decision(want, planned)
-    require(decision.action == .none && decision.reason == .none, "expected current plan for ${want.name}")?
-    let outcome = apply_unit(want, planned)?
+    let decision = lab_decision(want, planned)
+    require(decision.action == .none && decision.reason == .none, "expected current plan for ${lab_want_name(want)}")?
+    let outcome = lab_apply(want, planned)?
     require(outcome.result == .current && outcome.reason == .none && outcome.decision.action == .none,
-        "expected current apply for ${want.name}")?
+        "expected current apply for ${lab_want_name(want)}")?
     let .Some(state) = outcome.state else { fail Rejected { reason: "missing current state" } }
-    require(state == planned && state.invocation == invocation, "current apply changed ${want.name}")?
+    require(state == planned && state.invocation == invocation, "current apply changed ${lab_want_name(want)}")?
 }
 
-fn lab_expect_review(want: UnitWant, planned: UnitState, reason: UnitReason)
+fn lab_expect_review(want: Step, planned: UnitState, reason: UnitReason)
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
-    let decision = unit_decision(want, planned)
-    require(decision.action == .review && decision.reason == reason, "wrong review plan for ${want.name}")?
-    let outcome = apply_unit(want, planned)?
+    let decision = lab_decision(want, planned)
+    require(decision.action == .review && decision.reason == reason, "wrong review plan for ${lab_want_name(want)}")?
+    let outcome = lab_apply(want, planned)?
     require(outcome.result == .review && outcome.reason == reason && outcome.decision == decision,
-        "expected review for ${want.name}")?
+        "expected review for ${lab_want_name(want)}")?
     let .Some(state) = outcome.state else { fail Rejected { reason: "missing review state" } }
-    require(state == planned, "review changed ${want.name}")?
+    require(state == planned, "review changed ${lab_want_name(want)}")?
 }
 
 fn lab_exercise(units: LabUnits)
@@ -207,7 +229,7 @@ fn lab_exercise(units: LabUnits)
     let two_planned = observe_unit(units.timer_two)?
     require(two_planned.load == "loaded" && two_planned.unit_file == "disabled" &&
         two_planned.active == "inactive", "unexpected fresh timer two state")?
-    let two_plan = unit_decision(two_want, two_planned)
+    let two_plan = lab_decision(two_want, two_planned)
     require(two_plan.action == .enable_and_start && two_plan.reason == .none,
         "timer two plan should enable and start")?
     require(lab_ctl(["start", units.timer_two.clone()]), "external timer start failed")?
@@ -215,7 +237,7 @@ fn lab_exercise(units: LabUnits)
     require(changed.unit_file == "disabled" && changed.active == "active" && changed != two_planned,
         "timer two did not change after planning")?
     let changed_id = changed.invocation.clone()
-    let stale = apply_unit(two_want, two_planned)?
+    let stale = lab_apply(two_want, two_planned)?
     require(stale.result == .stale_plan && stale.reason == .state_changed &&
         stale.decision.action == .enable, "expected stale plan for timer two")?
     let .Some(stale_state) = stale.state else { fail Rejected { reason: "missing stale state" } }
@@ -354,20 +376,23 @@ priv fn lab_cli_exercise(units: LabUnits, base: str)
     let fresh_link_to = "/usr/share/example/a"
     let fresh_path = "$base/fresh.json"
     let fresh_decl = SystemDeclaration {
-        version: 1,
-        files: [SystemFileDecl { path: fresh_target.clone(), text: "one\n", mode: "0644" }],
-        links: [SystemLinkDecl { path: fresh_link.clone(), to: fresh_link_to.clone() }],
-        units: [lab_want(units.cli_service), lab_want(units.cli_timer)]
+        version: 2,
+        steps: [
+            system_lab_file(fresh_target.clone(), "one\n", "0644"),
+            system_lab_link(fresh_link.clone(), fresh_link_to.clone()),
+            lab_want(units.cli_service),
+            lab_want(units.cli_timer)
+        ]
     }
     lab_decl(fresh_path.clone(), fresh_decl)?
     let plan = lab_cli(["plan", fresh_path.clone()], [])?
-    require(plan.result == .change_required && plan.changes.len() == 1 &&
-        plan.changes[0].action == .create && plan.links.len() == 1 &&
-        plan.links[0].action == .create && plan.links[0].new_to == fresh_link_to &&
-        plan.units.len() == 2 &&
-        plan.units[0].name == units.cli_service && plan.units[0].action == .enable_and_start &&
-        plan.units[0].reason == "" && plan.units[1].name == units.cli_timer &&
-        plan.units[1].action == .enable_and_start && plan.units[1].reason == "",
+    require(plan.result == .change_required && plan.changes.len() == 4 &&
+        plan.changes[0].action == .create &&
+        plan.changes[1].action == .create && plan.changes[1].new == fresh_link_to &&
+        plan.changes[2].target == units.cli_service &&
+        plan.changes[2].action == .enable_and_start && plan.changes[2].reason == "" &&
+        plan.changes[3].target == units.cli_timer &&
+        plan.changes[3].action == .enable_and_start && plan.changes[3].reason == "",
         "cli fresh plan")?
     let preview = lab_cli_text(["preview", fresh_path.clone()], [])?
     require(preview.contains("$fresh_target: create") &&
@@ -377,8 +402,9 @@ priv fn lab_cli_exercise(units: LabUnits, base: str)
         preview.contains("${units.cli_timer}: enable_and_start\n"), "cli fresh preview")?
     let applied = lab_cli(["apply", fresh_path.clone(), "--plan", lab_key(plan)?], [])?
     require(applied.result == .applied && applied.changes[0].action == .create &&
-        applied.links.len() == 1 && applied.links[0].action == .create &&
-        applied.units.len() == 2 && applied.units[0].action == .enable_and_start,
+        applied.changes[1].action == .create &&
+        applied.changes[2].action == .enable_and_start &&
+        applied.changes[3].action == .enable_and_start,
         "cli fresh apply")?
     lab_expect_file(fresh_target.clone(), "one\n", 420)?
     lab_expect_link(fresh_link.clone(), fresh_link_to.clone())?
@@ -394,9 +420,9 @@ priv fn lab_cli_exercise(units: LabUnits, base: str)
 
     let repeat_plan = lab_cli(["plan", fresh_path.clone()], [])?
     require(repeat_plan.result == .current && repeat_plan.changes[0].action == .none &&
-        repeat_plan.links.len() == 1 && repeat_plan.links[0].action == .none &&
-        repeat_plan.units.len() == 2 && repeat_plan.units[0].action == .none &&
-        repeat_plan.units[1].action == .none, "cli repeat plan")?
+        repeat_plan.changes[1].action == .none &&
+        repeat_plan.changes[2].action == .none &&
+        repeat_plan.changes[3].action == .none, "cli repeat plan")?
     let repeat = lab_cli(["apply", fresh_path.clone(), "--plan", lab_fingerprint(repeat_plan)?], [])?
     require(repeat.result == .current, "cli repeat apply")?
     require(std.sys.Fs.lstat(fresh_link.clone())?.file_id() == fresh_link_stat.file_id(),
@@ -409,8 +435,8 @@ priv fn lab_cli_exercise(units: LabUnits, base: str)
     require(stopped.unit_file == "enabled" && stopped.active == "inactive", "cli timer not stopped")?
     let stop_plan = lab_cli(["plan", fresh_path.clone()], [])?
     require(stop_plan.result == .change_required && stop_plan.changes[0].action == .none &&
-        stop_plan.units.len() == 2 && stop_plan.units[0].action == .none &&
-        stop_plan.units[1].action == .start, "cli stopped timer plan")?
+        stop_plan.changes[2].action == .none &&
+        stop_plan.changes[3].action == .start, "cli stopped timer plan")?
     let stop_applied = lab_cli(["apply", fresh_path.clone(), "--plan", lab_fingerprint(stop_plan)?], [])?
     require(stop_applied.result == .applied, "cli stopped timer apply")?
     let restarted = observe_unit(units.cli_timer)?
@@ -424,8 +450,8 @@ priv fn lab_cli_exercise(units: LabUnits, base: str)
         "cli timer not disabled")?
     let enable_plan = lab_cli(["plan", fresh_path.clone()], [])?
     require(enable_plan.result == .change_required && enable_plan.changes[0].action == .none &&
-        enable_plan.units.len() == 2 && enable_plan.units[0].action == .none &&
-        enable_plan.units[1].action == .enable, "cli disabled timer plan")?
+        enable_plan.changes[2].action == .none &&
+        enable_plan.changes[3].action == .enable, "cli disabled timer plan")?
     let enable_applied = lab_cli(["apply", fresh_path.clone(), "--plan", lab_fingerprint(enable_plan)?], [])?
     require(enable_applied.result == .applied, "cli disabled timer apply")?
     let enabled = observe_unit(units.cli_timer)?
@@ -435,16 +461,19 @@ priv fn lab_cli_exercise(units: LabUnits, base: str)
     let review_target = "$base/20-review"
     let review_path = "$base/review.json"
     let review_decl = SystemDeclaration {
-        version: 1,
-        files: [SystemFileDecl { path: review_target.clone(), text: "blocked\n", mode: "0644" }],
-        units: [lab_want(units.masked)]
+        version: 2,
+        steps: [
+            system_lab_file(review_target.clone(), "blocked\n", "0644"),
+            lab_want(units.masked)
+        ]
     }
     lab_decl(review_path.clone(), review_decl)?
     let review_plan = lab_cli(["plan", review_path.clone()], [])?
     require(review_plan.result == .review && review_plan.fingerprint.len() == 0 &&
-        review_plan.changes.len() == 1 && review_plan.changes[0].action == .create &&
-        review_plan.units.len() == 1 && review_plan.units[0].name == units.masked &&
-        review_plan.units[0].action == .review && review_plan.units[0].reason == "unit is masked" &&
+        review_plan.changes.len() == 2 && review_plan.changes[0].action == .create &&
+        review_plan.changes[1].target == units.masked &&
+        review_plan.changes[1].action == .review &&
+        review_plan.changes[1].reason == "unit is masked" &&
         review_plan.reason.contains("${units.masked}: unit is masked"), "cli review plan")?
     let review_preview = lab_cli_text(["preview", review_path.clone()], [])?
     require(review_preview.contains("${units.masked}: review: unit is masked\n"),
@@ -459,16 +488,20 @@ priv fn lab_cli_exercise(units: LabUnits, base: str)
     let kill_link_to = "/usr/share/example/kill"
     let kill_path = "$base/kill.json"
     let kill_decl = SystemDeclaration {
-        version: 1,
-        files: [SystemFileDecl { path: kill_target.clone(), text: "kill\n", mode: "0644" }],
-        links: [SystemLinkDecl { path: kill_link.clone(), to: kill_link_to.clone() }],
-        units: [lab_want(units.cli_kill_service), lab_want(units.cli_kill_timer)]
+        version: 2,
+        steps: [
+            system_lab_file(kill_target.clone(), "kill\n", "0644"),
+            system_lab_link(kill_link.clone(), kill_link_to.clone()),
+            lab_want(units.cli_kill_service),
+            lab_want(units.cli_kill_timer)
+        ]
     }
     lab_decl(kill_path.clone(), kill_decl)?
     let kill_plan = lab_cli(["plan", kill_path.clone()], [])?
-    require(kill_plan.changes.len() == 1 && kill_plan.changes[0].action == .create &&
-        kill_plan.links.len() == 1 && kill_plan.links[0].action == .create &&
-        kill_plan.units.len() == 2, "cli kill plan")?
+    require(kill_plan.changes.len() == 4 && kill_plan.changes[0].action == .create &&
+        kill_plan.changes[1].action == .create &&
+        kill_plan.changes[2].action == .enable_and_start &&
+        kill_plan.changes[3].action == .enable_and_start, "cli kill plan")?
     let kill_key = lab_key(kill_plan)?
     let refused = lab_run(lab_sibling("system-cut")?,
         ["2", kill_path.clone(), "--plan", kill_key.clone()], [])?
@@ -483,11 +516,12 @@ priv fn lab_cli_exercise(units: LabUnits, base: str)
     require(!std.sys.Fs.exists(system_pending_path(kill_target))? &&
         !std.sys.Fs.exists(system_pending_path(kill_link.clone()))?, "system-cut pending")?
     let after_cut = lab_cli(["plan", kill_path.clone()], [])?
-    require(after_cut.result == .change_required && after_cut.changes.len() == 1 &&
-        after_cut.changes[0].action == .none && !after_cut.changes[0].pending_removal &&
-        after_cut.links.len() == 1 && after_cut.links[0].action == .none &&
-        after_cut.units.len() == 2 && after_cut.units[0].action == .enable_and_start &&
-        after_cut.units[1].action == .enable_and_start, "plan after kill")?
+    require(after_cut.result == .change_required && after_cut.changes.len() == 4 &&
+        after_cut.changes[0].action == .none &&
+        after_cut.changes[0].pending_removal == .Some(false) &&
+        after_cut.changes[1].action == .none &&
+        after_cut.changes[2].action == .enable_and_start &&
+        after_cut.changes[3].action == .enable_and_start, "plan after kill")?
     let kill_service = observe_unit(units.cli_kill_service)?
     let kill_timer = observe_unit(units.cli_kill_timer)?
     require(kill_service.unit_file == "disabled" && kill_service.active == "inactive" &&
@@ -497,14 +531,16 @@ priv fn lab_cli_exercise(units: LabUnits, base: str)
     let partial_target = "$base/40-partial"
     let partial_path = "$base/partial.json"
     let partial_decl = SystemDeclaration {
-        version: 1,
-        files: [SystemFileDecl { path: partial_target.clone(), text: "partial\n", mode: "0644" }],
-        units: [lab_want(units.cli_kill_service)]
+        version: 2,
+        steps: [
+            system_lab_file(partial_target.clone(), "partial\n", "0644"),
+            lab_want(units.cli_kill_service)
+        ]
     }
     lab_decl(partial_path.clone(), partial_decl)?
     let partial_plan = lab_cli(["plan", partial_path.clone()], [])?
-    require(partial_plan.units.len() == 1 &&
-        partial_plan.units[0].action == .enable_and_start, "cli partial plan")?
+    require(partial_plan.changes.len() == 2 &&
+        partial_plan.changes[1].action == .enable_and_start, "cli partial plan")?
     let partial_key = lab_key(partial_plan)?
     let partial = lab_cli(["apply", partial_path.clone(), "--plan", partial_key], [])?
     require(partial.result == .incomplete && partial.reason.contains(units.cli_kill_service) &&
@@ -570,33 +606,32 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
     let file_path = "$base/settings-10-file"
     let decl_path = "$base/settings-basic.json"
     let decl = SystemDeclaration {
-        version: 1,
-        files: [SystemFileDecl { path: file_path.clone(), text: "settings\n", mode: "0644" }],
-        settings: [SystemSettingDecl {
-            name: name.clone(), value: desired.clone(), replaces: [ns_before.clone()]
-        }],
-        units: []
+        version: 2,
+        steps: [
+            system_lab_file(file_path.clone(), "settings\n", "0644"),
+            system_lab_setting(name.clone(), desired.clone(), [ns_before.clone()])
+        ]
     }
     lab_decl(decl_path.clone(), decl)?
     let plan = lab_cli(["plan", decl_path.clone()], [], netns.clone())?
     require(plan.result == .change_required && plan.changes[0].action == .create &&
-        plan.settings.len() == 1 && plan.settings[0].action == .set &&
-        plan.settings[0].old_value == ns_before && plan.settings[0].new_value == desired,
+        plan.changes[1].action == .set &&
+        plan.changes[1].old == ns_before && plan.changes[1].new == desired,
         "settings set plan")?
     let preview = lab_cli_text(["preview", decl_path.clone()], [], netns.clone())?
     require(preview.contains("$name: set\n  - $ns_before\n  + $desired\n"),
         "settings set preview")?
     let applied = lab_cli(["apply", decl_path.clone(), "--plan", lab_key(plan)?], [], netns.clone())?
-    require(applied.result == .applied && applied.settings.len() == 1 &&
-        applied.settings[0].action == .set, "settings set apply")?
+    require(applied.result == .applied && applied.changes.len() == 2 &&
+        applied.changes[1].action == .set, "settings set apply")?
     lab_expect_file(file_path.clone(), "settings\n", 420)?
     require(lab_setting_value(path, netns.clone())? == desired &&
         lab_setting_value(path, [])? == host_before, "settings set value")?
 
     let repeat_plan = lab_cli(["plan", decl_path.clone()], [], netns.clone())?
     require(repeat_plan.result == .current && repeat_plan.changes[0].action == .none &&
-        repeat_plan.settings.len() == 1 && repeat_plan.settings[0].action == .none &&
-        repeat_plan.settings[0].old_value == desired && repeat_plan.settings[0].new_value == desired,
+        repeat_plan.changes[1].action == .none &&
+        repeat_plan.changes[1].old == desired && repeat_plan.changes[1].new == desired,
         "settings repeat plan")?
     let repeat_preview = lab_cli_text(["preview", decl_path.clone()], [], netns.clone())?
     require(repeat_preview.contains("$name: none\n  value: $desired\n"),
@@ -616,36 +651,36 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
     let blocked_file = "$base/settings-blocked"
     let blocked_path = "$base/settings-blocked.json"
     let blocked_decl = SystemDeclaration {
-        version: 1,
-        files: [SystemFileDecl { path: blocked_file.clone(), text: "blocked\n", mode: "0644" }],
-        settings: [SystemSettingDecl { name: name.clone(), value: other.clone(), replaces: [] }],
-        units: []
+        version: 2,
+        steps: [
+            system_lab_file(blocked_file.clone(), "blocked\n", "0644"),
+            system_lab_setting(name.clone(), other.clone(), [])
+        ]
     }
     lab_decl(blocked_path.clone(), blocked_decl)?
     let blocked_plan = lab_cli(["plan", blocked_path.clone()], [], netns.clone())?
     require(blocked_plan.result == .review && blocked_plan.fingerprint.len() == 0 &&
-        blocked_plan.changes[0].action == .create && blocked_plan.settings.len() == 1 &&
-        blocked_plan.settings[0].action == .review &&
-        blocked_plan.settings[0].reason.contains("replaces"), "settings unlisted plan")?
+        blocked_plan.changes[0].action == .create && blocked_plan.changes.len() == 2 &&
+        blocked_plan.changes[1].action == .review &&
+        blocked_plan.changes[1].reason.contains("replaces"), "settings unlisted plan")?
     let blocked_apply = lab_cli(["apply", blocked_path.clone(), "--plan", zero], [], netns.clone())?
     require(blocked_apply.result == .review && !std.sys.Fs.exists(blocked_file)? &&
         lab_setting_value(path, netns.clone())? == desired, "settings unlisted wrote")?
 
     let stale_path = "$base/settings-stale.json"
     let stale_decl = SystemDeclaration {
-        version: 1,
-        files: [SystemFileDecl { path: file_path.clone(), text: "settings\n", mode: "0644" }],
-        settings: [SystemSettingDecl {
-            name: name.clone(), value: ns_before.clone(), replaces: [desired.clone()]
-        }],
-        units: []
+        version: 2,
+        steps: [
+            system_lab_file(file_path.clone(), "settings\n", "0644"),
+            system_lab_setting(name.clone(), ns_before.clone(), [desired.clone()])
+        ]
     }
     lab_decl(stale_path.clone(), stale_decl)?
     let stale_plan = lab_cli(["plan", stale_path.clone()], [], netns.clone())?
     require(stale_plan.result == .change_required && stale_plan.changes[0].action == .none &&
-        stale_plan.settings.len() == 1 && stale_plan.settings[0].action == .set &&
-        stale_plan.settings[0].old_value == desired &&
-        stale_plan.settings[0].new_value == ns_before, "settings stale plan")?
+        stale_plan.changes[1].action == .set &&
+        stale_plan.changes[1].old == desired &&
+        stale_plan.changes[1].new == ns_before, "settings stale plan")?
     let stale_key = lab_key(stale_plan)?
     let moved = lab_cli(["apply", stale_path.clone(), "--plan", stale_key.clone()], [],
         netns.clone())?
@@ -658,24 +693,24 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
 
     let refused_path = "$base/settings-refused.json"
     let refused_decl = SystemDeclaration {
-        version: 1,
-        files: [SystemFileDecl { path: file_path.clone(), text: "settings\n", mode: "0644" }],
-        settings: [SystemSettingDecl {
-            name: name.clone(), value: "999", replaces: [ns_before.clone()]
-        }],
-        units: []
+        version: 2,
+        steps: [
+            system_lab_file(file_path.clone(), "settings\n", "0644"),
+            system_lab_setting(name.clone(), "999", [ns_before.clone()])
+        ]
     }
     lab_decl(refused_path.clone(), refused_decl)?
     let refused_plan = lab_cli(["plan", refused_path.clone()], [], netns.clone())?
     require(refused_plan.result == .change_required &&
-        refused_plan.settings.len() == 1 && refused_plan.settings[0].action == .set &&
-        refused_plan.settings[0].old_value == ns_before &&
-        refused_plan.settings[0].new_value == "999", "settings refused plan")?
+        refused_plan.changes.len() == 2 && refused_plan.changes[1].action == .set &&
+        refused_plan.changes[1].old == ns_before &&
+        refused_plan.changes[1].new == "999", "settings refused plan")?
     let refused = lab_cli(["apply", refused_path.clone(), "--plan", lab_key(refused_plan)?], [],
         netns.clone())?
     require(refused.result == .review && refused.reason.contains("write refused") &&
-        refused.reason.contains("EINVAL") && refused.settings.len() == 1 &&
-        refused.settings[0].action == .set && lab_setting_value(path, netns.clone())? == ns_before,
+        refused.reason.contains("EINVAL") && refused.changes.len() == 2 &&
+        refused.changes[1].action == .set &&
+        lab_setting_value(path, netns.clone())? == ns_before,
         "settings refused apply")?
 
     require(lab_ctl(["stop", units.cli_service.clone()]), "stop settings unit failed")?
@@ -688,20 +723,20 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
     let kill_link_to = "/usr/share/example/settings"
     let kill_path = "$base/settings-kill.json"
     let kill_decl = SystemDeclaration {
-        version: 1,
-        files: [SystemFileDecl { path: kill_file.clone(), text: "kill\n", mode: "0644" }],
-        links: [SystemLinkDecl { path: kill_link.clone(), to: kill_link_to.clone() }],
-        settings: [SystemSettingDecl {
-            name: name.clone(), value: desired.clone(), replaces: [ns_before.clone()]
-        }],
-        units: [lab_want(units.cli_service)]
+        version: 2,
+        steps: [
+            system_lab_file(kill_file.clone(), "kill\n", "0644"),
+            system_lab_link(kill_link.clone(), kill_link_to.clone()),
+            system_lab_setting(name.clone(), desired.clone(), [ns_before.clone()]),
+            lab_want(units.cli_service)
+        ]
     }
     lab_decl(kill_path.clone(), kill_decl)?
     let kill_plan = lab_cli(["plan", kill_path.clone()], [], netns.clone())?
     require(kill_plan.result == .change_required && kill_plan.changes[0].action == .create &&
-        kill_plan.links.len() == 1 && kill_plan.links[0].action == .create &&
-        kill_plan.settings.len() == 1 && kill_plan.settings[0].action == .set &&
-        kill_plan.units.len() == 1 && kill_plan.units[0].action == .enable_and_start,
+        kill_plan.changes[1].action == .create &&
+        kill_plan.changes[2].action == .set &&
+        kill_plan.changes[3].action == .enable_and_start,
         "settings kill plan")?
     let cut = lab_run(lab_sibling("system-cut")?,
         ["3", kill_path.clone(), "--plan", lab_key(kill_plan)?], ["SETRIGHT_SYSTEM_LAB=1"],
@@ -716,9 +751,9 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
         "settings cut changed unit")?
     let after_cut = lab_cli(["plan", kill_path.clone()], [], netns.clone())?
     require(after_cut.result == .change_required && after_cut.changes[0].action == .none &&
-        after_cut.links.len() == 1 && after_cut.links[0].action == .none &&
-        after_cut.settings.len() == 1 && after_cut.settings[0].action == .none &&
-        after_cut.units.len() == 1 && after_cut.units[0].action == .enable_and_start,
+        after_cut.changes[1].action == .none &&
+        after_cut.changes[2].action == .none &&
+        after_cut.changes[3].action == .enable_and_start,
         "settings cut plan")?
     let done = lab_cli(["apply", kill_path.clone(), "--plan", lab_fingerprint(after_cut)?], [],
         netns.clone())?
@@ -731,17 +766,16 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
     let order_file = "$base/settings-order-file"
     let order_path = "$base/settings-order.json"
     let order_decl = SystemDeclaration {
-        version: 1,
-        files: [SystemFileDecl { path: order_file.clone(), text: "order\n", mode: "0644" }],
-        settings: [SystemSettingDecl {
-            name: name.clone(), value: ns_before.clone(), replaces: [desired.clone()]
-        }],
-        units: []
+        version: 2,
+        steps: [
+            system_lab_file(order_file.clone(), "order\n", "0644"),
+            system_lab_setting(name.clone(), ns_before.clone(), [desired.clone()])
+        ]
     }
     lab_decl(order_path.clone(), order_decl)?
     let order_plan = lab_cli(["plan", order_path.clone()], [], netns.clone())?
     require(order_plan.result == .change_required && order_plan.changes[0].action == .create &&
-        order_plan.settings.len() == 1 && order_plan.settings[0].action == .set,
+        order_plan.changes[1].action == .set,
         "settings order plan")?
     let order_cut = lab_run(lab_sibling("system-cut")?,
         ["1", order_path.clone(), "--plan", lab_key(order_plan)?], ["SETRIGHT_SYSTEM_LAB=1"],
@@ -753,20 +787,19 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
 
     let normalize_path = "$base/settings-normalize.json"
     let normalize_decl = SystemDeclaration {
-        version: 1,
-        files: [SystemFileDecl { path: file_path.clone(), text: "settings\n", mode: "0644" }],
-        settings: [SystemSettingDecl {
-            name: name.clone(), value: "064", replaces: [desired.clone()]
-        }],
-        units: []
+        version: 2,
+        steps: [
+            system_lab_file(file_path.clone(), "settings\n", "0644"),
+            system_lab_setting(name.clone(), "064", [desired.clone()])
+        ]
     }
     lab_decl(normalize_path.clone(), normalize_decl)?
     let normalize_plan = lab_cli(["plan", normalize_path.clone()], [], netns.clone())?
     require(normalize_plan.result == .change_required &&
-        normalize_plan.changes[0].action == .none && normalize_plan.settings.len() == 1 &&
-        normalize_plan.settings[0].action == .set &&
-        normalize_plan.settings[0].old_value == desired &&
-        normalize_plan.settings[0].new_value == "064", "settings normalize plan")?
+        normalize_plan.changes[0].action == .none && normalize_plan.changes.len() == 2 &&
+        normalize_plan.changes[1].action == .set &&
+        normalize_plan.changes[1].old == desired &&
+        normalize_plan.changes[1].new == "064", "settings normalize plan")?
     let normalize = lab_cli(["apply", normalize_path.clone(), "--plan", lab_key(normalize_plan)?],
         [], netns.clone())?
     require(normalize.result == .incomplete &&

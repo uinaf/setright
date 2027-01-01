@@ -1,0 +1,134 @@
+namespace lab
+
+fn system_setting_valid(name: str, value: str, replaces: Option<Vec<str>>) fails { SystemInvalid } {
+    if !system_setting_name_valid(name) { fail SystemInvalid { reason: "invalid setting name: $name" } }
+    if !system_setting_value_valid(value) { fail SystemInvalid { reason: "invalid setting value for $name" } }
+    for old in system_replaces(replaces) {
+        if !system_setting_value_valid(old) || old == value {
+            fail SystemInvalid { reason: "invalid replaces value for $name" }
+        }
+    }
+}
+
+fn system_setting_walk(dir: std.os.DirFd, path: str, parts: Vec<str>, at: u64,
+    parents: Vec<ParentObservation>) -> SystemObservation
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    require(dir.linux_fs_magic()? == 40864u64, "filesystem is not procfs")?
+    let next = parents.clone()
+    next.push(system_parent_obs(path.clone(), dir.borrow().fstat()?))
+    if !next[next.len() - 1u64].safe {
+        return SystemObservation { target: path.clone(), parents: move next }
+    }
+    if at + 1u64 < parts.len() {
+        let child = dir.open_dir_at_nofollow(parts[at])?
+        defer std.os.DirFd.close_quiet(move child)
+        return system_setting_walk(child, "$path/${parts[at]}", parts, at + 1u64, next)?
+    }
+    let leaf = system_observe_entry(dir, parts[at], true)?
+    SystemObservation {
+        target: "$path/${parts[at]}", parents: move next,
+        entry: move leaf.entry, text: move leaf.text
+    }
+}
+
+fn system_observe_setting(name: str) -> SystemObservation
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let root = std.os.DirFd.open_dir_nofollow("/proc/sys")?
+    defer std.os.DirFd.close_quiet(move root)
+    let observed = system_setting_walk(root, "/proc/sys",
+        std.text.split(name, "."), 0, [])?
+    let .Some(text) = observed.text else { return observed }
+    let value = if text.ends_with("\n") { text[0..text.len() - 1u64].clone() } else { text.clone() }
+    observed.text = .Some(value.clone())
+    observed.entry.dev = 0
+    observed.entry.inode = 0
+    observed.entry.inode_hi = 0
+    for i in 0u64..observed.parents.len() {
+        observed.parents[i].dev = 0
+        observed.parents[i].inode = 0
+        observed.parents[i].inode_hi = 0
+    }
+    observed
+}
+
+fn system_setting_observe(name: str) -> SystemObserveStep needs { std.sys.Fs, std.os.Libc } {
+    let observation = system_observe_setting(name) catch {
+        std.sys.IoError { kind, .. } => return .Failed {
+            reason: "cannot observe setting: ${system_io_message(kind)}"
+        },
+        std.os.Errno { code } => return .Failed {
+            reason: "cannot observe setting: ${std.os.Errno.name(std.os.Errno { code: code })}"
+        },
+        Rejected { reason } => return .Failed { reason: reason.clone() }
+    }
+    .Observed { observation: move observation }
+}
+
+fn system_setting_review(change: SystemChange, reason: str) -> SystemChange {
+    let review = change.clone()
+    review.action = .review
+    review.reason = reason.clone()
+    move review
+}
+
+fn system_setting_decide(name: str, value: str, replaces: Option<Vec<str>>,
+    observed: SystemObservation) -> SystemChange {
+    let change = SystemChange { kind: "setting", target: name.clone(), new: value.clone() }
+    for parent in observed.parents {
+        if !parent.safe {
+            return system_setting_review(change,
+                "$name: parent ${parent.path} ${parent.reason}")
+        }
+    }
+    let entry = observed.entry
+    if entry.kind != .regular || entry.uid != 0 || entry.gid != 0 || (entry.mode & 200u64) == 0 {
+        return system_setting_review(change,
+            "$name: setting is missing, not root-owned, or not writable")
+    }
+    let .Some(current) = observed.text else {
+        return system_setting_review(change,
+            "$name: value is not valid UTF-8 or exceeds 128 bytes")
+    }
+    change.old = current.clone()
+    if current.contains("\t") { return system_setting_review(change, "$name: value contains a tab") }
+    if current.len() > 128u64 { return system_setting_review(change, "$name: value exceeds 128 bytes") }
+    if current == value { return change }
+    if system_replaces(replaces).contains(current) {
+        change.action = .set
+    } else {
+        return system_setting_review(change, "$name: value is not listed in replaces")
+    }
+    change
+}
+
+fn system_setting_apply(name: str, value: str, fresh: SystemObservation)
+    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.os.open(fresh.target,
+        std.os.O_WRONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0) catch {
+        std.os.Errno { code } => return .Review {
+            reason: "$name: cannot open for writing: ${std.os.Errno.name(std.os.Errno { code: code })}"
+        }
+    }
+    defer std.sys.close_quiet(move fd)
+    let payload = std.bytes.of_str(value)
+    let refused = ""
+    let _ = std.os.Libc.write(fd.borrow().raw_fd(), payload.view_of()) catch {
+        std.os.Errno { code } => {
+            refused = std.os.Errno.name(std.os.Errno { code: code })
+            0i64
+        }
+    }
+    let back = try { system_observe_setting(name)?.text } catch {
+        std.sys.IoError { .. } => .None,
+        std.os.Errno { .. } => .None,
+        Rejected { .. } => .None
+    }
+    if refused.len() > 0 {
+        if back == fresh.text.clone() {
+            return .Review { reason: "$name: write refused: $refused" }
+        }
+        return .Incomplete { reason: "$name: write refused: $refused; read-back differs" }
+    }
+    if back == .Some(value.clone()) { return .Applied }
+    .Incomplete { reason: "$name: read-back does not match the written value" }
+}

@@ -1,10 +1,5 @@
 namespace lab
 
-// Version 1 can only ask for a persistent, running system-level unit.
-@derive(Eq, std.Json)
-@std.Json(deny_unknown_fields)
-pub struct UnitWant { name: str, enabled: bool, active: bool }
-
 @derive(Eq, std.Json)
 pub struct UnitState {
     load: str,
@@ -17,9 +12,6 @@ pub struct UnitState {
 }
 
 @derive(Copy, Eq, std.Json)
-pub enum UnitAction { none, enable, start, enable_and_start, review }
-
-@derive(Copy, Eq, std.Json)
 pub enum UnitReason {
     none, invalid_name, invalid_want, invalid_state, missing, masked, static, failed,
     changing, daemon_reload, load_state, unit_file_state, active_state,
@@ -27,7 +19,7 @@ pub enum UnitReason {
 }
 
 @derive(Copy, Eq, std.Json)
-pub struct UnitDecision { action: UnitAction, reason: UnitReason }
+pub struct UnitDecision { action: SystemAction, reason: UnitReason }
 
 @derive(Copy, Eq, std.Json)
 pub enum UnitResult { current, applied, stale_plan, review, incomplete }
@@ -69,8 +61,8 @@ pub fn unit_name_valid(name: str) -> bool {
     !name.contains("..")
 }
 
-pub fn unit_want_valid(want: UnitWant) -> bool {
-    unit_name_valid(want.name) && want.enabled && want.active
+pub fn unit_want_valid(name: str, enabled: bool, active: bool) -> bool {
+    unit_name_valid(name) && enabled && active
 }
 
 fn unit_word(text: str) -> bool {
@@ -186,9 +178,9 @@ fn unit_review(reason: UnitReason) -> UnitDecision {
     UnitDecision { action: .review, reason }
 }
 
-pub fn unit_decision(want: UnitWant, state: UnitState) -> UnitDecision {
-    if !unit_name_valid(want.name) { return unit_review(.invalid_name) }
-    if !unit_want_valid(want) { return unit_review(.invalid_want) }
+pub fn unit_decision(name: str, enabled: bool, want_active: bool, state: UnitState) -> UnitDecision {
+    if !unit_name_valid(name) { return unit_review(.invalid_name) }
+    if !unit_want_valid(name, enabled, want_active) { return unit_review(.invalid_want) }
     if !unit_state_valid(state) { return unit_review(.invalid_state) }
     if state.load == "not-found" { return unit_review(.missing) }
     if state.load == "masked" || state.unit_file == "masked" { return unit_review(.masked) }
@@ -209,8 +201,8 @@ pub fn unit_decision(want: UnitWant, state: UnitState) -> UnitDecision {
     if state.active == "active" && !unit_invocation_valid(state.invocation) {
         return unit_review(.unproven_invocation)
     }
-    let enable = want.enabled && state.unit_file != "enabled"
-    let start = want.active && state.active != "active"
+    let enable = enabled && state.unit_file != "enabled"
+    let start = want_active && state.active != "active"
     if enable && start { return UnitDecision { action: .enable_and_start, reason: .none } }
     if enable { return UnitDecision { action: .enable, reason: .none } }
     if start { return UnitDecision { action: .start, reason: .none } }
@@ -254,15 +246,15 @@ fn unit_action(verb: str, name: str) -> bool needs { std.sys.Process } {
     out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Code(0)
 }
 
-pub fn apply_unit(want: UnitWant, planned: UnitState) -> UnitApply
+pub fn apply_unit(name: str, enabled: bool, want_active: bool, planned: UnitState) -> UnitApply
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
-    let current = observe_unit(want.name)?
+    let current = observe_unit(name)?
     if current != planned {
-        let decision = unit_decision(want, current)
+        let decision = unit_decision(name, enabled, want_active, current)
         return UnitApply { result: .stale_plan, reason: .state_changed, decision,
             state: .Some(move current) }
     }
-    let decision = unit_decision(want, current)
+    let decision = unit_decision(name, enabled, want_active, current)
     if decision.action == .review {
         return UnitApply { result: .review, reason: decision.reason, decision,
             state: .Some(move current) }
@@ -273,26 +265,27 @@ pub fn apply_unit(want: UnitWant, planned: UnitState) -> UnitApply
     }
     let prior = current.clone()
     if decision.action == .enable || decision.action == .enable_and_start {
-        if !unit_action("enable", want.name) {
-            let after: Option<UnitState> = try observe_unit(want.name)
+        if !unit_action("enable", name) {
+            let after: Option<UnitState> = try observe_unit(name)
             return UnitApply { result: .incomplete, reason: .command_failed, decision, state: move after }
         }
     }
     if decision.action == .start || decision.action == .enable_and_start {
-        if !unit_action("start", want.name) {
-            let after: Option<UnitState> = try observe_unit(want.name)
+        if !unit_action("start", name) {
+            let after: Option<UnitState> = try observe_unit(name)
             return UnitApply { result: .incomplete, reason: .command_failed, decision, state: move after }
         }
     }
-    let final: Option<UnitState> = try observe_unit(want.name)
-    unit_apply_outcome(want, prior, decision, move final)
+    let final: Option<UnitState> = try observe_unit(name)
+    unit_apply_outcome(name, enabled, want_active, prior, decision, move final)
 }
 
-fn unit_apply_outcome(want: UnitWant, prior: UnitState, decision: UnitDecision, move final: Option<UnitState>) -> UnitApply {
+fn unit_apply_outcome(name: str, enabled: bool, want_active: bool, prior: UnitState,
+    decision: UnitDecision, move final: Option<UnitState>) -> UnitApply {
     let .Some(state) = final else {
         return UnitApply { result: .incomplete, reason: .verification_failed, decision, state: .None }
     }
-    let verified = unit_decision(want, state)
+    let verified = unit_decision(name, enabled, want_active, state)
     let preserved = if prior.active == "active" {
         state.active == "active" && state.invocation == prior.invocation
     } else { true }
@@ -303,21 +296,59 @@ fn unit_apply_outcome(want: UnitWant, prior: UnitState, decision: UnitDecision, 
     UnitApply { result: .applied, reason: .none, decision, state: .Some(move state) }
 }
 
-priv fn unit_test_state() -> UnitState {
-    UnitState { load: "loaded", unit_file: "disabled", active: "inactive",
-        fragment: "/etc/systemd/system/example.service", dropins: [], need_reload: false, invocation: "" }
+fn system_unit_valid(name: str, enabled: bool, active: bool) fails { SystemInvalid } {
+    if !unit_want_valid(name, enabled, active) {
+        fail SystemInvalid { reason: "invalid unit want: $name" }
+    }
 }
 
-priv fn unit_test_want() -> UnitWant {
-    UnitWant { name: "example.service", enabled: true, active: true }
+fn system_unit_observe(name: str) -> SystemObserveStep needs { std.sys.Process } {
+    let state = observe_unit(name) catch {
+        std.sys.IoError { kind, .. } => return .Failed {
+            reason: "cannot observe unit: ${system_io_message(kind)}"
+        },
+        std.Malformed { .. } => return .Failed { reason: "unit observation is not UTF-8" },
+        Rejected { reason } => return .Failed { reason: reason.clone() }
+    }
+    .Observed { observation: SystemObservation { target: name.clone(), unit: .Some(move state) } }
 }
 
-priv fn unit_test_show(state: UnitState) -> str {
-    let dropins = std.text.join(state.dropins, " ")
-    let reload = if state.need_reload { "yes" } else { "no" }
-    "LoadState=${state.load}\nUnitFileState=${state.unit_file}\nActiveState=${state.active}\nFragmentPath=${state.fragment}\nDropInPaths=$dropins\nNeedDaemonReload=$reload\nInvocationID=${state.invocation}\n"
+fn system_unit_decide(name: str, enabled: bool, active: bool, observed: SystemObservation) -> SystemChange {
+    let change = SystemChange { kind: "unit", target: name.clone() }
+    let .Some(state) = observed.unit else {
+        change.action = .review
+        change.reason = "systemctl reported an invalid unit state"
+        return change
+    }
+    let decision = unit_decision(name, enabled, active, state)
+    change.action = decision.action
+    if decision.action == .review {
+        change.reason = system_unit_reason_text(decision.reason)
+    }
+    change
 }
 
+fn system_unit_apply(name: str, enabled: bool, active: bool, fresh: SystemObservation)
+    -> SystemPublishOutcome needs { std.sys.Process } {
+    let .Some(planned) = fresh.unit else {
+        return .Review { reason: "$name: systemctl reported an invalid unit state" }
+    }
+    let outcome = apply_unit(name, enabled, active, planned) catch {
+        std.sys.IoError { kind, .. } => return .Review {
+            reason: "$name: unit apply failed: ${system_io_message(kind)}"
+        },
+        std.Malformed { .. } => return .Review { reason: "$name: unit observation is not UTF-8" },
+        Rejected { reason } => return .Review { reason: "$name: $reason" }
+    }
+    let reason = system_unit_reason_text(outcome.reason)
+    match outcome.result {
+        .applied => .Applied,
+        .current => .Incomplete { reason: "$name: unit verification failed" },
+        .stale_plan => .Stale { reason: "$name: $reason" },
+        .review => .Review { reason: "$name: $reason" },
+        .incomplete => .Incomplete { reason: "$name: $reason" }
+    }
+}
 test "unit names are bounded safe service or timer names" {
     for good in ["example.service", "example.timer", "a.timer", "a-b_c.1.service", "0.timer",
         "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwx.service"] {
@@ -335,25 +366,31 @@ test "unit names are bounded safe service or timer names" {
 }
 
 test "wanted units require both booleans true and exactly the declared fields" {
-    let good = r#"{"name":"example.timer","enabled":true,"active":true}"#
-    let parsed: Option<UnitWant> = try std.json.decode(good)
-    assert parsed is .Some(want) && want.name == "example.timer" && want.enabled && want.active && unit_want_valid(want)
+    let good = r#"{"kind":"unit","name":"example.timer","enabled":true,"active":true}"#
+    let parsed: Option<Step> = try std.json.decode(good)
+    assert parsed == .Some(system_test_unit("example.timer", true, true))
+    assert unit_want_valid("example.timer", true, true)
     for bad in [
-        "", "{", "$good{}", r#"{"name":"example.timer","enabled":false,"active":true}"#,
-        r#"{"name":"example.timer","enabled":true,"active":false}"#,
-        r#"{"name":"example.timer","enabled":false,"active":false}"#,
-        r#"{"name":"example.timer","enabled":true}"#, r#"{"name":"example.timer","active":true}"#,
-        r#"{"name":"example.timer"}"#,
-        r#"{"name":"example.timer","enabled":"true","active":true}"#,
-        r#"{"name":"example.timer","enabled":1,"active":true}"#,
-        r#"{"name":"example.timer","enabled":true,"active":true,"extra":true}"#,
-        r#"{"name":"example.timer","name":"example.timer","enabled":true,"active":true}"#,
-        r#"{"name":"../example.timer","enabled":true,"active":true}"#,
-        r#"{"name":"example@one.service","enabled":true,"active":true}"#,
-        r#"{"name":"example.socket","enabled":true,"active":true}"#
+        "", "{", "$good{}", r#"{"kind":"unit","name":"example.timer","enabled":false,"active":true}"#,
+        r#"{"kind":"unit","name":"example.timer","enabled":true,"active":false}"#,
+        r#"{"kind":"unit","name":"example.timer","enabled":false,"active":false}"#,
+        r#"{"kind":"unit","name":"example.timer","enabled":true}"#, r#"{"kind":"unit","name":"example.timer","active":true}"#,
+        r#"{"kind":"unit","name":"example.timer"}"#,
+        r#"{"kind":"unit","name":"example.timer","enabled":"true","active":true}"#,
+        r#"{"kind":"unit","name":"example.timer","enabled":1,"active":true}"#,
+        r#"{"kind":"unit","name":"example.timer","enabled":true,"active":true,"extra":true}"#,
+        r#"{"kind":"unit","name":"example.timer","name":"example.timer","enabled":true,"active":true}"#,
+        r#"{"kind":"unit","name":"../example.timer","enabled":true,"active":true}"#,
+        r#"{"kind":"unit","name":"example@one.service","enabled":true,"active":true}"#,
+        r#"{"kind":"unit","name":"example.socket","enabled":true,"active":true}"#
     ] {
-        let invalid: Option<UnitWant> = try std.json.decode(bad)
-        if invalid is .Some(want) { assert !unit_want_valid(want) }
+        let invalid: Option<Step> = try std.json.decode(bad)
+        if invalid is .Some(step) {
+            match step {
+                .unit { name, enabled, active } => assert !unit_want_valid(name, enabled, active),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -362,68 +399,66 @@ test "unit decisions plan each accepted state and refuse unsafe states" {
     let state = unit_test_state()
     let id = "0123456789abcdef0123456789abcdef"
 
-    let missing = unit_decision(want, state)
+    let missing = unit_decision(want, true, true, state)
     assert missing.action == .enable_and_start && missing.reason == .none
     state.unit_file = "enabled"
-    assert unit_decision(want, state).action == .start
+    assert unit_decision(want, true, true, state).action == .start
     state.unit_file = "disabled"
     state.active = "active"
     state.invocation = id.clone()
-    assert unit_decision(want, state).action == .enable
+    assert unit_decision(want, true, true, state).action == .enable
     state.unit_file = "enabled"
-    let current = unit_decision(want, state)
+    let current = unit_decision(want, true, true, state)
     assert current.action == .none && current.reason == .none
 
     state.invocation = ""
-    assert unit_decision(want, state).reason == .unproven_invocation
+    assert unit_decision(want, true, true, state).reason == .unproven_invocation
     state.invocation = "xyz"
-    assert unit_decision(want, state).reason == .invalid_state
+    assert unit_decision(want, true, true, state).reason == .invalid_state
     state.invocation = "00000000000000000000000000000000"
-    assert unit_decision(want, state).reason == .invalid_state
+    assert unit_decision(want, true, true, state).reason == .invalid_state
     state.invocation = id.clone()
 
     state.load = "not-found"
-    assert unit_decision(want, state).reason == .missing
+    assert unit_decision(want, true, true, state).reason == .missing
     state.load = "masked"
-    assert unit_decision(want, state).reason == .masked
+    assert unit_decision(want, true, true, state).reason == .masked
     state.load = "loaded"
     state.unit_file = "masked"
-    assert unit_decision(want, state).reason == .masked
+    assert unit_decision(want, true, true, state).reason == .masked
     state.unit_file = "static"
-    assert unit_decision(want, state).reason == .static
+    assert unit_decision(want, true, true, state).reason == .static
     state.unit_file = "indirect"
-    assert unit_decision(want, state).reason == .unit_file_state
+    assert unit_decision(want, true, true, state).reason == .unit_file_state
     state.unit_file = ""
-    assert unit_decision(want, state).reason == .unit_file_state
+    assert unit_decision(want, true, true, state).reason == .unit_file_state
     state.unit_file = "enabled"
     state.load = "error"
-    assert unit_decision(want, state).reason == .load_state
+    assert unit_decision(want, true, true, state).reason == .load_state
     state.load = "loaded"
     state.active = "failed"
-    assert unit_decision(want, state).reason == .failed
+    assert unit_decision(want, true, true, state).reason == .failed
     for changing in ["activating", "deactivating", "reloading", "maintenance", "refreshing"] {
         state.active = changing.clone()
-        assert unit_decision(want, state).reason == .changing
+        assert unit_decision(want, true, true, state).reason == .changing
     }
     state.active = "unknown"
-    assert unit_decision(want, state).reason == .active_state
+    assert unit_decision(want, true, true, state).reason == .active_state
     state.active = "active"
     state.need_reload = true
-    assert unit_decision(want, state).reason == .daemon_reload
+    assert unit_decision(want, true, true, state).reason == .daemon_reload
     state.need_reload = false
     state.fragment = ""
-    assert unit_decision(want, state).reason == .invalid_state
+    assert unit_decision(want, true, true, state).reason == .invalid_state
     state.fragment = "relative.service"
-    assert unit_decision(want, state).reason == .invalid_state
+    assert unit_decision(want, true, true, state).reason == .invalid_state
     state.fragment = "/etc/systemd/system/example.service"
     state.dropins = ["relative.conf"]
-    assert unit_decision(want, state).reason == .invalid_state
+    assert unit_decision(want, true, true, state).reason == .invalid_state
     state.dropins = []
 
-    let disabled = UnitWant { name: "example.timer", enabled: false, active: true }
-    assert unit_decision(disabled, state).reason == .invalid_want
-    let bad_name = UnitWant { name: "/example.timer", enabled: true, active: true }
-    assert unit_decision(bad_name, state).reason == .invalid_name
+    assert unit_decision("example.timer", false, true, state).reason == .invalid_want
+    assert unit_decision("/example.timer", true, true, state).reason == .invalid_name
 }
 
 test "systemctl show parsing accepts exact bounded properties in any order" {
@@ -461,9 +496,9 @@ test "systemctl show parsing accepts exact bounded properties in any order" {
 test "apply outcome treats a missing final observation as incomplete verification" {
     let want = unit_test_want()
     let prior = unit_test_state()
-    let decision = unit_decision(want, prior)
+    let decision = unit_decision(want, true, true, prior)
     let missing: Option<UnitState> = .None
-    let outcome = unit_apply_outcome(want, prior, decision, move missing)
+    let outcome = unit_apply_outcome(want, true, true, prior, decision, move missing)
     assert outcome.result == .incomplete && outcome.reason == .verification_failed &&
         outcome.decision == decision && outcome.state is .None
 
@@ -472,7 +507,7 @@ test "apply outcome treats a missing final observation as incomplete verificatio
     active.active = "active"
     active.invocation = "0123456789abcdef0123456789abcdef"
     let observed: Option<UnitState> = .Some(active.clone())
-    let applied = unit_apply_outcome(want, prior, decision, move observed)
+    let applied = unit_apply_outcome(want, true, true, prior, decision, move observed)
     assert applied.result == .applied && applied.reason == .none &&
         applied.decision == decision && applied.state is .Some(done) && done == active
 }
@@ -497,4 +532,19 @@ test "malformed systemctl show output is refused" {
     ] {
         assert parse_unit_show(bad) is .None
     }
+}
+
+priv fn unit_test_state() -> UnitState {
+    UnitState { load: "loaded", unit_file: "disabled", active: "inactive",
+        fragment: "/etc/systemd/system/example.service", dropins: [], need_reload: false, invocation: "" }
+}
+
+priv fn unit_test_want() -> str {
+    "example.service"
+}
+
+priv fn unit_test_show(state: UnitState) -> str {
+    let dropins = std.text.join(state.dropins, " ")
+    let reload = if state.need_reload { "yes" } else { "no" }
+    "LoadState=${state.load}\nUnitFileState=${state.unit_file}\nActiveState=${state.active}\nFragmentPath=${state.fragment}\nDropInPaths=$dropins\nNeedDaemonReload=$reload\nInvocationID=${state.invocation}\n"
 }

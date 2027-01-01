@@ -1,0 +1,295 @@
+namespace lab
+
+fn system_file_valid(path: str, text: str, mode: str, replaces: Option<Vec<str>>) fails { SystemInvalid } {
+    if !system_canonical_path(path) {
+        fail SystemInvalid { reason: "invalid file path: $path" }
+    }
+    if system_mode_bits(mode) is .None {
+        fail SystemInvalid { reason: "invalid file mode for $path: $mode" }
+    }
+    if text.len() > 65536 {
+        fail SystemInvalid { reason: "file text exceeds 64 KiB: $path" }
+    }
+    for d in system_replaces(replaces) {
+        if !hex64(d) {
+            fail SystemInvalid { reason: "invalid replaces digest for $path" }
+        }
+    }
+}
+
+fn system_file_observe(path: str) -> SystemObserveStep needs { std.sys.Fs, std.os.Libc } {
+    system_observe_path_step(path)
+}
+
+fn system_file_change(target: str) -> SystemChange {
+    SystemChange {
+        kind: "file", target: target.clone(), pending_removal: .Some(false),
+        removed_no_newline: .Some(false), added_no_newline: .Some(false)
+    }
+}
+
+fn system_file_review(target: str, entry: SystemEntry, reason: str) -> SystemChange {
+    let change = system_file_change(target)
+    change.action = .review
+    if entry.kind != .missing {
+        change.old_mode = system_octal4(entry.mode)
+        change.old_owner = system_owner(entry.uid, entry.gid)
+    }
+    change.reason = reason.clone()
+    change
+}
+
+fn system_file_link_window(text: str, mode: str, observed: SystemObservation) -> bool {
+    let target = observed.entry
+    let pending = observed.pending
+    if target.kind != .regular || pending.kind != .regular { return false }
+    if target.nlink != 2 || pending.nlink != 2 { return false }
+    if target.dev != pending.dev || target.inode != pending.inode ||
+        target.inode_hi != pending.inode_hi { return false }
+    if target.uid != 0 || target.gid != 0 || pending.uid != 0 || pending.gid != 0 { return false }
+    let wanted = system_mode_bits(mode) ?? 0u64
+    if (target.mode & 4095u64) != wanted || (pending.mode & 4095u64) != wanted { return false }
+    let .Some(target_text) = observed.text else { return false }
+    let .Some(pending_text) = observed.pending_text else { return false }
+    target_text == text && pending_text == text
+}
+
+fn system_file_decide(path: str, text: str, mode: str, replaces: Option<Vec<str>>,
+    observed: SystemObservation) -> SystemChange {
+    let target = path.clone()
+    let new_mode = mode.clone()
+    let new_owner = "root:root"
+    for parent in observed.parents {
+        if !parent.safe {
+            return system_file_review(target, observed.entry,
+                "$target: parent ${parent.path} ${parent.reason}")
+        }
+    }
+    let link_window = system_file_link_window(text, mode, observed)
+    let entry = observed.entry.clone()
+    let change = system_file_change(target)
+    match entry.kind {
+        .missing => {
+            change.action = .create
+            change.new_mode = new_mode.clone()
+            change.new_owner = new_owner.clone()
+            change.added_lines = system_lines(text)
+            change.added_no_newline = .Some(system_no_newline(text))
+        },
+        .regular => {
+            if entry.nlink != 1 && !link_window {
+                return system_file_review(target, entry, "$target: has multiple hard links")
+            }
+            if entry.len > 65536 {
+                return system_file_review(target, entry, "$target: existing file exceeds 64 KiB")
+            }
+            let .Some(old_text) = observed.text else {
+                return system_file_review(target, entry, "$target: existing file is not valid UTF-8")
+            }
+            let old_mode = system_octal4(entry.mode)
+            let old_owner = system_owner(entry.uid, entry.gid)
+            let wanted_mode = system_mode_bits(mode) ?? 0u64
+            let mode_ok = (entry.mode & 4095u64) == wanted_mode
+            let owner_ok = entry.uid == 0 && entry.gid == 0
+            if old_text == text {
+                change.action = if mode_ok && owner_ok { .none } else { .correct }
+                change.old_mode = old_mode
+                change.new_mode = new_mode.clone()
+                change.old_owner = old_owner
+                change.new_owner = new_owner.clone()
+            } else if system_replaces(replaces).contains(entry.digest) {
+                change.action = .replace
+                change.old_mode = old_mode
+                change.new_mode = new_mode.clone()
+                change.old_owner = old_owner
+                change.new_owner = new_owner.clone()
+                let (removed, added, removed_no_newline, added_no_newline) = system_diff(old_text, text)
+                change.removed_lines = move removed
+                change.added_lines = move added
+                change.removed_no_newline = .Some(removed_no_newline)
+                change.added_no_newline = .Some(added_no_newline)
+            } else {
+                let (removed, added, removed_no_newline, added_no_newline) = system_diff(old_text, text)
+                let review = system_file_review(target, entry,
+                    "$target: unexpected content sha256=${entry.digest}; add it to replaces to approve")
+                review.removed_lines = move removed
+                review.added_lines = move added
+                review.removed_no_newline = .Some(removed_no_newline)
+                review.added_no_newline = .Some(added_no_newline)
+                return review
+            }
+        },
+        .symlink => return system_file_review(target, entry, "$target: symlink"),
+        .directory => return system_file_review(target, entry, "$target: directory, not a regular file"),
+        .other => return system_file_review(target, entry, "$target: unsupported file type")
+    }
+    let pending_entry = observed.pending.clone()
+    if pending_entry.kind != .missing {
+        let pending_path = system_pending_path(path)
+        if link_window {
+            change.pending_path = pending_path
+            change.pending_removal = .Some(true)
+            return change
+        }
+        if pending_entry.kind == .symlink {
+            change.action = .review
+            change.reason = "$target: pending file $pending_path is a symlink"
+            return change
+        }
+        if pending_entry.kind != .regular {
+            change.action = .review
+            change.reason = "$target: pending file $pending_path is not a regular file"
+            return change
+        }
+        if pending_entry.uid != 0 || pending_entry.gid != 0 {
+            change.action = .review
+            change.reason = "$target: pending file $pending_path is not owned by root:root"
+            return change
+        }
+        if pending_entry.nlink != 1 {
+            change.action = .review
+            change.reason = "$target: pending file $pending_path has multiple hard links"
+            return change
+        }
+        let wanted_mode = system_mode_bits(mode) ?? 0u64
+        let pending_mode = pending_entry.mode & 4095u64
+        if pending_mode != 384u64 && pending_mode != wanted_mode {
+            change.action = .review
+            change.reason = "$target: pending file $pending_path has mode ${system_octal4(pending_mode)}, expected 0600 or $mode"
+            return change
+        }
+        if pending_entry.len > 65536 {
+            change.action = .review
+            change.reason = "$target: pending file $pending_path exceeds 64 KiB"
+            return change
+        }
+        let .Some(pending_text) = observed.pending_text else {
+            change.action = .review
+            change.reason = "$target: pending file $pending_path is not valid UTF-8"
+            return change
+        }
+        let private_prefix = pending_mode == 384u64 && text.starts_with(pending_text)
+        let declared_copy = pending_mode == wanted_mode && pending_text == text
+        if !private_prefix && !declared_copy {
+            change.action = .review
+            change.reason = "$target: pending file $pending_path does not hold a private prefix or the exact declared copy"
+            return change
+        }
+        change.pending_path = pending_path
+        change.pending_removal = .Some(true)
+    }
+    move change
+}
+
+fn system_file_publish(path: str, text: str, mode: str, change: SystemChange,
+    fresh: SystemObservation) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let target = path.clone()
+    let target_name = system_basename(target).clone()
+    let parent = system_dirname(target).clone()
+    let pending_name = system_pending_name(target)
+    let pending_path = system_join(parent, pending_name)
+    let dir = std.os.DirFd.open_dir_nofollow(parent)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let last = fresh.parents[fresh.parents.len() - 1u64]
+    let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
+    require(dir_meta.dev == last.dev && dir_meta.inode == last.inode &&
+        dir_meta.inode_hi == last.inode_hi, "parent changed")?
+    if change.pending_removal == .Some(true) {
+        system_unlink_verified(dir, pending_name, fresh.pending)?
+    }
+    if change.action == .none {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        return .Applied
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(pending_path),
+        .ReadWriteCreateNew, 384) catch {
+        std.sys.IoError { kind, .. } => if kind == .Exists {
+            return .Review { reason: "$target: pending file $pending_path already exists" }
+        } else {
+            fail std.sys.IoError { kind: kind, path: pending_path.clone() }
+        }
+    }
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 384)?
+    let payload = std.bytes.of_str(text)
+    std.sys.Fs.write_all(fd, payload.view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+    let raw0 = fd.fstat()?
+    let meta0 = std.sys.stat_meta(raw0)
+    require(meta0.kind == .File && meta0.nlink == 1 && meta0.len == text.len() &&
+        (meta0.mode & 4095u16) == 384u16 && std.sys.stat_uid(raw0) == 0 &&
+        std.sys.stat_gid(raw0) == 0, "unexpected pending metadata")?
+    let mode_bits = system_mode_bits(mode) ?? 0u64
+    std.sys.set_file_mode(fd, mode_bits.to_u32())?
+    std.sys.Fs.sync(fd, .Stable)?
+    let raw1 = fd.fstat()?
+    let meta1 = std.sys.stat_meta(raw1)
+    require(meta1.kind == .File && meta1.nlink == 1 && meta1.len == text.len() &&
+        (meta1.mode & 4095u16).to_u64() == mode_bits && std.sys.stat_uid(raw1) == 0 &&
+        std.sys.stat_gid(raw1) == 0, "unexpected pending metadata")?
+    let staged = SystemEntry {
+        kind: .regular, mode: mode_bits, uid: 0, gid: 0, nlink: 1,
+        dev: meta1.dev, inode: meta1.inode, inode_hi: meta1.inode_hi,
+        len: text.len(), digest: digest(text)
+    }
+    let staged_now = system_observe_entry(dir, pending_name)?
+    require(staged_now.entry == staged, "pending changed")?
+    let late = system_observe_entry(dir, target_name)?
+    if late.entry != fresh.entry || late.text != fresh.text {
+        system_unlink_verified(dir, pending_name, staged)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        return .Stale { reason: "$target: target changed before publication" }
+    }
+    if change.action == .create {
+        let linked = try {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(pending_path),
+                std.path.OsPath.from_str(target))?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .Exists {
+                    system_unlink_verified(dir, pending_name, staged)?
+                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+                    return .Review { reason: "$target: competing writer created the target; plan again" }
+                }
+                fail std.sys.IoError { kind: kind, path: target.clone() }
+            }
+        }
+        if !linked { fail Rejected { reason: "missing link outcome" } }
+        let pending_raw = dir.fstatat(pending_name, std.os.AT_SYMLINK_NOFOLLOW)?
+        let pending_meta = std.sys.stat_meta(pending_raw)
+        require(pending_meta.kind == .File && pending_meta.nlink == 2 &&
+            pending_meta.dev == meta1.dev && pending_meta.inode == meta1.inode &&
+            pending_meta.inode_hi == meta1.inode_hi &&
+            (pending_meta.mode & 4095u16).to_u64() == mode_bits &&
+            std.sys.stat_uid(pending_raw) == 0 && std.sys.stat_gid(pending_raw) == 0,
+            "pending changed")?
+        dir.unlink_at_bytes(pending_name, 0)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    } else {
+        // The target was observed immediately before this rename. The last
+        // observation and rename cannot be one atomic step; the gap is small.
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(pending_path),
+            std.path.OsPath.from_str(target))?
+        let after_raw = fd.fstat()?
+        let after_meta = std.sys.stat_meta(after_raw)
+        require(after_meta.kind == .File && (after_meta.mode & 4095u16).to_u64() == mode_bits &&
+            std.sys.stat_uid(after_raw) == 0 && std.sys.stat_gid(after_raw) == 0,
+            "published metadata")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    }
+    .Applied
+}
+
+fn system_file_apply(path: str, text: str, mode: str, change: SystemChange,
+    fresh: SystemObservation) -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc } {
+    let outcome = system_file_publish(path, text, mode, change, fresh) catch {
+        std.sys.IoError { kind, .. } => return .Incomplete {
+            reason: "$path: publication failed: ${system_io_message(kind)}"
+        },
+        std.os.Errno { .. } => return .Incomplete { reason: "$path: publication metadata failed" },
+        Rejected { reason } => return .Incomplete { reason: "$path: $reason" }
+    }
+    move outcome
+}
