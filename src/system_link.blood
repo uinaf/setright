@@ -1,0 +1,161 @@
+namespace lab
+
+fn system_link_valid(path: str, to: str, replaces: Vec<str>) fails { SystemInvalid } {
+    if !system_canonical_path(path) {
+        fail SystemInvalid { reason: "invalid link path: $path" }
+    }
+    if !system_link_destination(to) {
+        fail SystemInvalid { reason: "invalid link destination for $path: $to" }
+    }
+    for old in replaces {
+        if !system_link_destination(old) || old == to {
+            fail SystemInvalid { reason: "invalid replaces destination for $path: $old" }
+        }
+    }
+}
+
+fn system_link_decide(path: str, to: str, replaces: Vec<str>,
+    observed: SystemObservation) -> SystemChange {
+    let target = path.clone()
+    let change = SystemChange { kind: "link", target: target.clone(), new: to.clone() }
+    for parent in observed.parents {
+        if !parent.safe {
+            return system_review(change, "$target: parent ${parent.path} ${parent.reason}")
+        }
+    }
+    let entry = observed.entry
+    match entry.kind {
+        .missing => { change.action = .create },
+        .symlink => {
+            if entry.uid != 0 || entry.gid != 0 {
+                return system_review(change, "$target: link is not owned by root:root")
+            }
+            let .Some(old_to) = observed.text else {
+                let reason = if entry.len > 1024 {
+                    "$target: link text exceeds 1024 bytes"
+                } else { "$target: link text is not valid UTF-8" }
+                return system_review(change, reason)
+            }
+            change.old = old_to.clone()
+            if old_to == to {
+                change.action = .none
+            } else if replaces.contains(old_to) {
+                change.action = .replace
+            } else {
+                return system_review(change,
+                    "$target: link destination is not listed in replaces")
+            }
+        },
+        .regular => return system_review(change,
+            "$target: regular file at link path; move it away"),
+        .directory => return system_review(change, "$target: directory, not a symlink"),
+        .other => return system_review(change, "$target: unsupported entry type")
+    }
+    let pending_entry = observed.pending
+    if pending_entry.kind != .missing {
+        let pending_path = system_pending_path(path)
+        if pending_entry.kind != .symlink {
+            return system_review(change,
+                "$target: pending entry $pending_path is not a symlink")
+        }
+        if pending_entry.uid != 0 || pending_entry.gid != 0 {
+            return system_review(change,
+                "$target: pending link $pending_path is not owned by root:root")
+        }
+        let .Some(pending_to) = observed.pending_text else {
+            let reason = if pending_entry.len > 1024 {
+                "$target: pending link $pending_path exceeds 1024 bytes"
+            } else { "$target: pending link $pending_path is not valid UTF-8" }
+            return system_review(change, reason)
+        }
+        if pending_to != to {
+            return system_review(change,
+                "$target: pending link $pending_path does not match the declared destination")
+        }
+    }
+    if pending_entry.kind != .missing && change.action == .none {
+        change.action = .replace
+    }
+    change
+}
+
+fn system_link_publish(path: str, to: str, change: SystemChange, fresh: SystemObservation)
+    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let target = path.clone()
+    let target_name = system_basename(target).clone()
+    let parent = system_dirname(target).clone()
+    let pending_name = system_pending_name(target)
+    let pending_path = system_join(parent, pending_name)
+    let dir = std.os.DirFd.open_dir_nofollow(parent)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let last = fresh.parents[fresh.parents.len() - 1u64]
+    let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
+    require(dir_meta.dev == last.dev && dir_meta.inode == last.inode &&
+        dir_meta.inode_hi == last.inode_hi, "parent changed")?
+    let has_pending = fresh.pending.kind != .missing
+    if !has_pending && change.action == .create {
+        std.os.symlinkat(to, dir, target_name) catch {
+            std.os.Errno { code } => if code == std.os.EEXIST {
+                return .Review { reason: "$target: competing writer created the target; plan again" }
+            } else { fail std.os.Errno { code: code } }
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        return .Applied
+    }
+    if !has_pending {
+        std.os.symlinkat(to, dir, pending_name) catch {
+            std.os.Errno { code } => if code == std.os.EEXIST {
+                return .Review { reason: "$target: pending link $pending_path already exists; plan again" }
+            } else { fail std.os.Errno { code: code } }
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    }
+    if change.action == .create {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(pending_path),
+            std.path.OsPath.from_str(target)) catch {
+            std.sys.IoError { kind, .. } => if kind == .Exists {
+                return .Review { reason: "$target: competing writer created the target; plan again" }
+            } else { fail std.sys.IoError { kind: kind, path: target.clone() } }
+        }
+        let linked = system_observe_entry(dir, pending_name)?
+        require(linked.entry.kind == .symlink && linked.entry.uid == 0 && linked.entry.gid == 0 &&
+            linked.text == .Some(to.clone()), "pending link changed")?
+        dir.unlink_at_bytes(pending_name, 0)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        return .Applied
+    }
+    let late = system_observe_entry(dir, target_name)?
+    if late.entry != fresh.entry || late.text != fresh.text {
+        if !has_pending {
+            let staged = system_observe_entry(dir, pending_name)?
+            system_unlink_verified(dir, pending_name, staged.entry)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        }
+        return .Stale { reason: "$target: target changed before publication" }
+    }
+    let staged = system_observe_entry(dir, pending_name)?
+    require(staged.entry.kind == .symlink && staged.entry.uid == 0 && staged.entry.gid == 0 &&
+        staged.text == .Some(to.clone()), "pending link changed")?
+    if staged.entry.dev == fresh.entry.dev && staged.entry.inode == fresh.entry.inode &&
+        staged.entry.inode_hi == fresh.entry.inode_hi {
+        system_unlink_verified(dir, pending_name, staged.entry)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        return .Applied
+    }
+    dir.rename_at_bytes(pending_name, dir, target_name)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    .Applied
+}
+
+fn system_link_apply(path: str, to: str, change: SystemChange, fresh: SystemObservation)
+    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc } {
+    let outcome = system_link_publish(path, to, change, fresh) catch {
+        std.sys.IoError { kind, .. } => return .Incomplete {
+            reason: "$path: publication failed: ${system_io_message(kind)}"
+        },
+        std.os.Errno { .. } => return .Incomplete { reason: "$path: publication metadata failed" },
+        Rejected { reason } => return .Incomplete { reason: "$path: $reason" }
+    }
+    move outcome
+}

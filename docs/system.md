@@ -6,29 +6,29 @@ trusted operator installs it and runs it as root on Linux; there is no daemon.
 The declaration is one JSON document:
 
 ```json
-{"version":1,
- "files":[{"path":"/etc/example.d/10-example","text":"one\n","mode":"0644","replaces":["<sha256>"]}],
- "links":[{"path":"/etc/example","to":"/usr/share/example/a","replaces":["/usr/share/example/old"]}],
- "settings":[{"name":"net.ipv4.tcp_congestion_control","value":"bbr","replaces":["cubic"]}],
- "units":[{"name":"example.timer","enabled":true,"active":true}]}
+{"version":2,"steps":[
+ {"kind":"file","path":"/etc/example","text":"one\n","mode":"0644","replaces":["<sha256>"]},
+ {"kind":"link","path":"/etc/a","to":"/usr/share/a","replaces":["/usr/share/b"]},
+ {"kind":"setting","name":"net.ipv4.tcp_congestion_control","value":"bbr","replaces":["cubic"]},
+ {"kind":"unit","name":"example.timer","enabled":true,"active":true}]}
 ```
 
-Owner is always `root:root`; `version` is `1`; `files` has 1-8 entries, `links`
-has 0-8, `settings` has 0-8 and `units` has 0-8. Unknown fields, duplicate
-paths, setting names or unit names, and relative or noncanonical paths are
-invalid. `replaces` lists lowercase SHA-256
-digests of older text that may be overwritten. Each file has UTF-8 `text` of at
-most 64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid,
-sticky and group/other write bits are invalid. The basename is at most 230
-bytes so its hidden pending sibling fits a Linux name. The declaration path is
-read without following symlinks, bounded to 4 MiB, and must stay an unchanged
-regular file; otherwise it is `invalid_input`.
+Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
+applied in the order written. Unknown fields, unknown kinds, duplicate targets
+across kinds, duplicate paths, setting names or unit names, and relative or
+noncanonical paths are invalid. `replaces` is optional. For files it lists
+lowercase SHA-256 digests of older text that may be overwritten. Each file has
+UTF-8 `text` of at most 64 KiB and a four-digit octal `mode` such as `"0644"`;
+setuid, setgid, sticky and group/other write bits are invalid. The basename is
+at most 230 bytes so its hidden pending sibling fits a Linux name. The
+declaration path is read without following symlinks, bounded to 4 MiB, and must
+stay an unchanged regular file; otherwise it is `invalid_input`.
 
 Each link has a `path` that follows the file path rules, is not
-`/run/setright-system.lock`, and is unique across files and links including
-their pending names. Its `to` and each `replaces` entry are absolute canonical
-paths of at most 1024 bytes, and `replaces` must not contain `to`. A dangling
-destination is allowed; Setright never checks that `to` exists.
+`/run/setright-system.lock`, and is unique across steps including pending names.
+Its `to` and each `replaces` entry are absolute canonical paths of at most 1024
+bytes, and `replaces` must not contain `to`. A dangling destination is allowed;
+Setright never checks that `to` exists.
 
 Each setting has a unique `name` of 2-8 dot-separated components, each one or
 more lowercase letters, digits, `_` or `-`, at most 128 bytes total. It maps
@@ -37,10 +37,10 @@ settings with dotted interface names such as `eth0.100` are unsupported. Its
 `value` and each `replaces` entry are 1-128 printable ASCII bytes without
 leading or trailing space, and `replaces` must not contain `value`.
 
-Each unit is a `UnitWant`: a bounded lowercase `.service` or `.timer` name
-without a path or template instance, with both `enabled` and `active` true.
-Unknown fields, missing booleans, false `enabled` or `active`, bad names and
-duplicate names are `invalid_input`.
+Each unit step has a bounded lowercase `.service` or `.timer` name without a
+path or template instance, with both `enabled` and `active` true. Unknown
+fields, missing booleans, false `enabled` or `active`, bad names and duplicate
+names are `invalid_input`.
 
 ## Commands
 
@@ -56,38 +56,40 @@ and DEL as `\xHH`, and C1 controls U+0080-U+009F as `\xHH`. A line without a
 trailing newline adds a literal `\ No newline at end of file` marker. Review
 reasons name the target; unexpected content adds its SHA-256 digest for
 `replaces`. For unexpected UTF-8 content, `preview` shows removed/added lines;
-`plan` and `apply` JSON omit them. Preview prints one line per declared link,
-such as `/etc/example: replace` followed by `  - old` and `  + new` with the
-same escaping, one line per declared setting, such as
+`plan` and `apply` JSON omit them. Preview prints one line per declared step in
+declaration order. File steps show target, action, old/new mode and owner, and
+line changes. A link step shows target and action, such as
+`/etc/example: replace` followed by `  - old` and `  + new` with the same
+escaping. A setting step shows target and action, such as
 `net.ipv4.tcp_congestion_control: set` followed by `  - cubic` and `  + bbr`
-(or `  value: bbr` for `none`), and one line per declared unit, for example
-`apt-daily.timer: enable_and_start`, with a plain-English reason for review.
+(or `  value: bbr` for `none`). A unit step shows target and action, for
+example `apt-daily.timer: enable_and_start`, with a plain-English reason for
+review.
 
-`plan` prints one JSON line with every change, link, setting, unit and a
-fingerprint:
+`plan` prints one JSON line with every change in step order and a fingerprint:
 
 ```json
-{"version":1,"result":"change_required","fingerprint":"<sha256>","changes":[{"target":"/etc/example.d/10-example","action":"create","new_mode":"0644","new_owner":"root:root","pending_removal":false,"added_lines":["one"]}],"links":[{"target":"/etc/example","action":"replace","old_to":"/usr/share/example/old","new_to":"/usr/share/example/a"}],"settings":[{"name":"net.ipv4.tcp_congestion_control","action":"set","old_value":"cubic","new_value":"bbr"}],"units":[{"name":"example.timer","action":"enable_and_start"}]}
+{"version":2,"result":"change_required","fingerprint":"<sha256>","changes":[{"kind":"file","target":"/etc/example","action":"create","new_mode":"0644","new_owner":"root:root","pending_removal":false,"added_lines":["one"]},{"kind":"link","target":"/etc/a","action":"replace","old":"/usr/share/b","new":"/usr/share/a"},{"kind":"setting","target":"net.ipv4.tcp_congestion_control","action":"set","old":"cubic","new":"bbr"},{"kind":"unit","target":"example.timer","action":"enable_and_start"}]}
 ```
 
 Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
-`incomplete` and `invalid_input`. Changes carry `target`, `action` (`none`,
-`create`, `replace`, `correct` or `review`), and relevant `old_mode`,
-`new_mode`, `old_owner`, `new_owner`, `removed_lines`, `added_lines`,
-`removed_no_newline`, `added_no_newline`, `pending_path`, `pending_removal`,
-`reason`. `links` has one entry per declared link in order with `target`,
-`action` (`none`, `create`, `replace` or `review`), and relevant `old_to`,
-`new_to`, `reason`; empty fields and `links` itself when none are declared are
-omitted. `settings` has one entry per declared setting in order with `name`,
-`action` (`none`, `set` or `review`), and relevant `old_value`, `new_value`,
-`reason`; empty fields and `settings` itself when none are declared are omitted.
-`units` has one entry per declared unit in order with `name`, `action`
-(`none`, `enable`, `start`, `enable_and_start` or `review`) and `reason` only
-for review; `units` is omitted when none are declared. `plan` has a fingerprint
-for `current` and `change_required`; `review` and `invalid_input` have none.
-`apply` prints the same shape without a fingerprint; `system --help` shows
-usage. Commands exit 0 on refusals: read `result`, stop on `review` and keep the
-target. `plan` and `preview` never write.
+`incomplete` and `invalid_input`. `changes` has one record per declared step in
+order, with `kind` (`file`, `link`, `setting` or `unit`), `target` and `action`.
+File actions are `none`, `create`, `replace`, `correct` or `review`; link
+actions are `none`, `create`, `replace` or `review`; setting actions are `none`,
+`set` or `review`; unit actions are `none`, `enable`, `start`,
+`enable_and_start` or `review`. File records include `old_mode`, `new_mode`,
+`old_owner`, `new_owner`, `removed_lines`, `added_lines`,
+`removed_no_newline`, `added_no_newline`, `pending_path` and `pending_removal`.
+File changes always include `pending_removal`, true when a pending file is
+removed and false otherwise; other kinds omit it. Link and setting records put
+the previous and desired destination or value in `old` and `new`; unit records
+have only `target`, `action` and, for review, `reason`.
+Empty fields are omitted, and `reason` appears only for review. `plan` has a
+fingerprint for `current` and `change_required`; `review` and `invalid_input`
+have none. `apply` prints the same shape without a fingerprint; `system --help`
+shows usage. Commands exit 0 on refusals: read `result`, stop on `review` and
+keep the target. `plan` and `preview` never write.
 
 ## Decisions
 
@@ -143,7 +145,7 @@ unsafe, even when the approval is also stale.
 A unit that is already enabled and active is `none`; otherwise Setright asks
 to `enable`, `start` or `enable_and_start`. Missing, masked, static, failed,
 changing, reload-needed, malformed or otherwise unsafe unit states are
-`review` with a plain-English reason. Version 1 never runs `daemon-reload` or
+`review` with a plain-English reason. Setright never runs `daemon-reload` or
 restarts a unit.
 
 ## Publication and pending files
@@ -204,12 +206,10 @@ nonblocking exclusive lock on it and leaves the file in place. The lock path is
 reserved and cannot be a target. A busy lock returns `review` before any change.
 Under the lock `apply` loads the declaration once and uses those bytes
 throughout; it does not re-read the declaration during or after publication.
-It observes every target, link, setting and unit, refuses a mismatched
-fingerprint as `stale_plan` before its first write, re-observes each file, link
-or setting immediately before its change and each unit through `apply_unit`
-immediately before acting. A fresh observation must equal the approved
-observation; otherwise apply stops. Files are applied in declaration order,
-then links, then settings, then units. A setting write happens once in a single
+It observes every step, refuses a mismatched fingerprint as `stale_plan` before
+its first write, and re-observes each step immediately before acting. A fresh
+observation must equal the approved observation; otherwise apply stops. Steps
+are applied in declaration order. A setting write happens once in a single
 write call and is read back and compared; Setright never retries, rolls back or
 runs `sysctl` or `modprobe`. A setting that cannot be opened for writing
 returns `review` with the kernel error name. A refused write whose read-back
@@ -236,8 +236,9 @@ and two-link pending recovery, unsafe pending files, the writer lock, link
 create and repeat, listed replace, unlisted link, regular file and directory at
 a link target, foreign-owned link, unsafe parent, competing link creator, late
 link target change, pending link recovery, unsafe pending link, a bad link
-blocking a file write, read-only setting plan, preview, current, stale and
-review checks including missing settings, and an invalid unit want. The
+blocking a file write, mixed step order in preview, plan and apply, read-only
+setting plan, preview, current, stale and review checks including missing
+settings, and an invalid unit step. The
 [verify workflow](../.github/workflows/verify.yml) builds `system.main` and
 `system_lab.main` and runs the lab in a disposable root container, never as
 root on the runner's `/etc` and without writing settings.
@@ -247,7 +248,7 @@ The hosted unit lab in [units.yml](../.github/workflows/units.yml) runs the real
 link in a root-owned disposable directory: fresh apply of a file, link and unit
 in one plan, repeat current without changing an invocation ID or link identity,
 stopped and disabled timers, a review unit stopping the file write, a kill after
-the link change followed by a plan listing only units, an incomplete stop
+the link change followed by a plan listing only the remaining unit changes, an incomplete stop
 after a partial change, and a real settings trial in a new network namespace:
 set `net.ipv4.ip_default_ttl`, repeat current, compare the plan fingerprint
 across `drop_caches`, an unlisted value stopping a file write, a late live

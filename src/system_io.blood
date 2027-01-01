@@ -1,6 +1,6 @@
 namespace lab
 
-// Effects for root-owned system files: bounded observation, the root-owned
+// Effects for root-owned system steps: bounded observation, the root-owned
 // writer lock, durable pending publication and verification data for the caller.
 
 enum SystemDeclarationLoad {
@@ -10,7 +10,7 @@ enum SystemDeclarationLoad {
 
 @derive(Eq)
 enum SystemObserveStep {
-    Observed { observation: SystemFileObservation },
+    Observed { observation: SystemObservation },
     Failed { reason: str }
 }
 
@@ -22,26 +22,8 @@ enum SystemPublishOutcome {
     Incomplete { reason: str }
 }
 
-@derive(Eq)
-enum SystemPublishStep {
-    Done { outcome: SystemPublishOutcome },
-    Failed { reason: str }
-}
-
 enum SystemLockStep {
     Acquired { fd: std.os.Fd },
-    Failed { reason: str }
-}
-
-@derive(Eq)
-enum SystemUnitObserveStep {
-    Observed { state: UnitState },
-    Failed { reason: str }
-}
-
-@derive(Eq)
-enum SystemUnitApplyStep {
-    Done { outcome: UnitApply },
     Failed { reason: str }
 }
 
@@ -231,7 +213,7 @@ fn system_observe_entry(dir: std.os.DirFd, name: str, procfs: bool = false) -> S
     move observed
 }
 
-fn system_observe_path(path: str) -> SystemFileObservation
+fn system_observe_path(path: str) -> SystemObservation
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let parents = system_observe_parents(path)?
     let safe = true
@@ -239,10 +221,7 @@ fn system_observe_path(path: str) -> SystemFileObservation
         if !parent.safe { safe = false }
     }
     if !safe {
-        return SystemFileObservation {
-            target: path.clone(), parents: move parents,
-            target_entry: SystemEntry {}, pending_entry: SystemEntry {}
-        }
+        return SystemObservation { target: path.clone(), parents: move parents }
     }
     let parent = system_dirname(path).clone()
     let dir = std.os.DirFd.open_dir_nofollow(parent)?
@@ -253,10 +232,10 @@ fn system_observe_path(path: str) -> SystemFileObservation
         dir_meta.inode_hi == last.inode_hi, "parent changed")?
     let target_obs = system_observe_entry(dir, system_basename(path))?
     let pending_obs = system_observe_entry(dir, system_pending_name(path))?
-    SystemFileObservation {
+    SystemObservation {
         target: path.clone(), parents: move parents,
-        target_entry: move target_obs.entry, target_text: move target_obs.text,
-        pending_entry: move pending_obs.entry, pending_text: move pending_obs.text
+        entry: move target_obs.entry, text: move target_obs.text,
+        pending: move pending_obs.entry, pending_text: move pending_obs.text
     }
 }
 
@@ -269,151 +248,37 @@ fn system_observe_path_step(path: str) -> SystemObserveStep needs { std.sys.Fs, 
     .Observed { observation: move observation }
 }
 
-fn system_observe_unit_step(want: UnitWant) -> SystemUnitObserveStep needs { std.sys.Process } {
-    let state = observe_unit(want.name) catch {
-        std.sys.IoError { kind, .. } => return .Failed {
-            reason: "cannot observe unit: ${system_io_message(kind)}"
-        },
-        std.Malformed { .. } => return .Failed { reason: "unit observation is not UTF-8" },
-        Rejected { reason } => return .Failed { reason: reason.clone() }
+fn system_step_observe(step: SystemStep) -> SystemObserveStep
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    match step {
+        .file { path, .. } => system_observe_path_step(path),
+        .link { path, .. } => system_observe_path_step(path),
+        .setting { name, .. } => system_setting_observe(name),
+        .unit { name, .. } => system_unit_observe(name)
     }
-    .Observed { state: move state }
 }
 
-fn system_apply_unit_step(want: UnitWant, planned: UnitState) -> SystemUnitApplyStep
-    needs { std.sys.Process } {
-    let outcome = apply_unit(want, planned) catch {
-        std.sys.IoError { kind, .. } => return .Failed {
-            reason: "unit apply failed: ${system_io_message(kind)}"
-        },
-        std.Malformed { .. } => return .Failed { reason: "unit observation is not UTF-8" },
-        Rejected { reason } => return .Failed { reason: reason.clone() }
+fn system_step_apply(step: SystemStep, change: SystemChange, fresh: SystemObservation)
+    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    match step {
+        .file { path, text, mode, .. } => system_file_apply(path, text, mode, change, fresh),
+        .link { path, to, .. } => system_link_apply(path, to, change, fresh),
+        .setting { name, value, .. } => system_setting_apply(name, value, fresh),
+        .unit { name, enabled, active } => system_unit_apply(name, enabled, active, fresh)
     }
-    .Done { outcome: move outcome }
 }
 
-fn system_setting_walk(dir: std.os.DirFd, path: str, parts: Vec<str>, at: u64,
-    parents: Vec<ParentObservation>) -> SystemFileObservation
-    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
-    require(dir.linux_fs_magic()? == 40864u64, "filesystem is not procfs")?
-    let next = parents.clone()
-    next.push(system_parent_obs(path.clone(), dir.borrow().fstat()?))
-    if !next[next.len() - 1u64].safe {
-        return SystemFileObservation { target: path.clone(), parents: move next, target_entry: SystemEntry {}, pending_entry: SystemEntry {} }
-    }
-    if at + 1u64 < parts.len() {
-        let child = dir.open_dir_at_nofollow(parts[at])?
-        defer std.os.DirFd.close_quiet(move child)
-        return system_setting_walk(child, "$path/${parts[at]}", parts, at + 1u64, next)?
-    }
-    let leaf = system_observe_entry(dir, parts[at], true)?
-    SystemFileObservation { target: "$path/${parts[at]}", parents: move next, target_entry: move leaf.entry, target_text: move leaf.text, pending_entry: SystemEntry {} }
-}
-
-fn system_observe_setting(decl: SystemSettingDecl) -> SystemFileObservation
-    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
-    let root = std.os.DirFd.open_dir_nofollow("/proc/sys")?
-    defer std.os.DirFd.close_quiet(move root)
-    let observed = system_setting_walk(root, "/proc/sys",
-        std.text.split(decl.name, "."), 0, [])?
-    let .Some(text) = observed.target_text else { return observed }
-    let value = if text.ends_with("\n") { text[0..text.len() - 1u64].clone() } else { text.clone() }
-    observed.target_text = .Some(value.clone())
-    observed.target_entry.dev = 0
-    observed.target_entry.inode = 0
-    observed.target_entry.inode_hi = 0
-    for i in 0u64..observed.parents.len() {
-        observed.parents[i].dev = 0
-        observed.parents[i].inode = 0
-        observed.parents[i].inode_hi = 0
-    }
-    observed
-}
-
-fn system_observe_setting_step(decl: SystemSettingDecl) -> SystemObserveStep
-    needs { std.sys.Fs, std.os.Libc } {
-    let observation = system_observe_setting(decl) catch {
-        std.sys.IoError { kind, .. } => return .Failed {
-            reason: "cannot observe setting: ${system_io_message(kind)}"
-        },
-        std.os.Errno { code } => return .Failed {
-            reason: "cannot observe setting: ${std.os.Errno.name(std.os.Errno { code: code })}"
-        },
-        Rejected { reason } => return .Failed { reason: reason.clone() }
-    }
-    .Observed { observation: move observation }
-}
-
-fn system_apply_setting(decl: SystemSettingDecl, fresh: SystemFileObservation)
-    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc } {
-    let fd = std.os.open(fresh.target,
-        std.os.O_WRONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0) catch {
-        std.os.Errno { code } => return .Review {
-            reason: "${decl.name}: cannot open for writing: ${std.os.Errno.name(std.os.Errno { code: code })}"
-        }
-    }
-    defer std.sys.close_quiet(move fd)
-    let payload = std.bytes.of_str(decl.value)
-    let refused = ""
-    let _ = std.os.Libc.write(fd.borrow().raw_fd(), payload.view_of()) catch {
-        std.os.Errno { code } => {
-            refused = std.os.Errno.name(std.os.Errno { code: code })
-            0i64
-        }
-    }
-    let back = try { system_observe_setting(decl)?.target_text } catch {
-        std.sys.IoError { .. } => .None,
-        std.os.Errno { .. } => .None,
-        Rejected { .. } => .None
-    }
-    if refused.len() > 0 {
-        if back == fresh.target_text.clone() {
-            return .Review { reason: "${decl.name}: write refused: $refused" }
-        }
-        return .Incomplete { reason: "${decl.name}: write refused: $refused; read-back differs" }
-    }
-    if back == .Some(decl.value.clone()) { return .Applied }
-    .Incomplete { reason: "${decl.name}: read-back does not match the written value" }
-}
-
-fn system_observe_all(decl: SystemDeclaration) -> SystemObservation
+fn system_observe_all(decl: SystemDeclaration) -> Vec<SystemObservation>
     needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { SystemObserveError } {
-    let files: Vec<SystemFileObservation> = []
-    for i in 0u64..decl.files.len() {
-        let target = decl.files[i].path.clone()
-        let step = system_observe_path_step(decl.files[i].path)
-        match step {
-            .Observed { observation } => files.push(observation),
+    let observations: Vec<SystemObservation> = []
+    for step in decl.steps {
+        let target = system_step_target(step)
+        match system_step_observe(step) {
+            .Observed { observation } => observations.push(observation),
             .Failed { reason } => fail SystemObserveError { target: target.clone(), reason: move reason }
         }
     }
-    let links: Vec<SystemFileObservation> = []
-    for i in 0u64..decl.links.len() {
-        let target = decl.links[i].path.clone()
-        let step = system_observe_path_step(decl.links[i].path)
-        match step {
-            .Observed { observation } => links.push(observation),
-            .Failed { reason } => fail SystemObserveError { target: target.clone(), reason: move reason }
-        }
-    }
-    let settings: Vec<SystemFileObservation> = []
-    for i in 0u64..decl.settings.len() {
-        let target = decl.settings[i].name.clone()
-        match system_observe_setting_step(decl.settings[i]) {
-            .Observed { observation } => settings.push(observation),
-            .Failed { reason } => fail SystemObserveError { target: target.clone(), reason: move reason }
-        }
-    }
-    let units: Vec<UnitState> = []
-    for i in 0u64..decl.units.len() {
-        let target = decl.units[i].name.clone()
-        let step = system_observe_unit_step(decl.units[i])
-        match step {
-            .Observed { state } => units.push(state),
-            .Failed { reason } => fail SystemObserveError { target: target.clone(), reason: move reason }
-        }
-    }
-    SystemObservation { files: move files, links: move links, settings: move settings, units: move units }
+    move observations
 }
 
 fn system_open_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -467,198 +332,4 @@ fn system_unlink_verified(dir: std.os.DirFd, pending_name: str, expected: System
     let now = system_observe_entry(dir, pending_name)?
     require(now.entry == expected, "pending changed")?
     dir.unlink_at_bytes(pending_name, 0)?
-}
-
-fn system_publish_change(file: SystemFileDecl, change: SystemChange, fresh: SystemFileObservation)
-    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc }
-    fails { std.sys.IoError, std.os.Errno, Rejected } {
-    let target = file.path.clone()
-    let target_name = system_basename(target).clone()
-    let parent = system_dirname(target).clone()
-    let pending_name = system_pending_name(target)
-    let pending_path = system_join(parent, pending_name)
-    let dir = std.os.DirFd.open_dir_nofollow(parent)?
-    defer std.os.DirFd.close_quiet(move dir)
-    let last = fresh.parents[fresh.parents.len() - 1u64]
-    let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
-    require(dir_meta.dev == last.dev && dir_meta.inode == last.inode &&
-        dir_meta.inode_hi == last.inode_hi, "parent changed")?
-    if change.pending_removal {
-        system_unlink_verified(dir, pending_name, fresh.pending_entry)?
-    }
-    if change.action == .none {
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-        return .Applied
-    }
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(pending_path),
-        .ReadWriteCreateNew, 384) catch {
-        std.sys.IoError { kind, .. } => if kind == .Exists {
-            return .Review { reason: "$target: pending file $pending_path already exists" }
-        } else {
-            fail std.sys.IoError { kind: kind, path: pending_path.clone() }
-        }
-    }
-    defer std.sys.close_quiet(move fd)
-    std.sys.set_file_mode(fd, 384)?
-    let payload = std.bytes.of_str(file.text)
-    std.sys.Fs.write_all(fd, payload.view_of())?
-    std.sys.Fs.sync(fd, .Stable)?
-    let raw0 = fd.fstat()?
-    let meta0 = std.sys.stat_meta(raw0)
-    require(meta0.kind == .File && meta0.nlink == 1 && meta0.len == file.text.len() &&
-        (meta0.mode & 4095u16) == 384u16 && std.sys.stat_uid(raw0) == 0 &&
-        std.sys.stat_gid(raw0) == 0, "unexpected pending metadata")?
-    let mode_bits = system_mode_bits(file.mode) ?? 0u64
-    std.sys.set_file_mode(fd, mode_bits.to_u32())?
-    std.sys.Fs.sync(fd, .Stable)?
-    let raw1 = fd.fstat()?
-    let meta1 = std.sys.stat_meta(raw1)
-    require(meta1.kind == .File && meta1.nlink == 1 && meta1.len == file.text.len() &&
-        (meta1.mode & 4095u16).to_u64() == mode_bits && std.sys.stat_uid(raw1) == 0 &&
-        std.sys.stat_gid(raw1) == 0, "unexpected pending metadata")?
-    let staged = SystemEntry {
-        kind: .regular, mode: mode_bits, uid: 0, gid: 0, nlink: 1,
-        dev: meta1.dev, inode: meta1.inode, inode_hi: meta1.inode_hi,
-        len: file.text.len(), digest: digest(file.text)
-    }
-    let staged_now = system_observe_entry(dir, pending_name)?
-    require(staged_now.entry == staged, "pending changed")?
-    let late = system_observe_entry(dir, target_name)?
-    if late.entry != fresh.target_entry || late.text != fresh.target_text {
-        system_unlink_verified(dir, pending_name, staged)?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-        return .Stale { reason: "$target: target changed before publication" }
-    }
-    if change.action == .create {
-        let linked = try {
-            std.sys.Fs.link_os(std.path.OsPath.from_str(pending_path),
-                std.path.OsPath.from_str(target))?
-            true
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind == .Exists {
-                    system_unlink_verified(dir, pending_name, staged)?
-                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-                    return .Review { reason: "$target: competing writer created the target; plan again" }
-                }
-                fail std.sys.IoError { kind: kind, path: target.clone() }
-            }
-        }
-        if !linked { fail Rejected { reason: "missing link outcome" } }
-        let pending_raw = dir.fstatat(pending_name, std.os.AT_SYMLINK_NOFOLLOW)?
-        let pending_meta = std.sys.stat_meta(pending_raw)
-        require(pending_meta.kind == .File && pending_meta.nlink == 2 &&
-            pending_meta.dev == meta1.dev && pending_meta.inode == meta1.inode &&
-            pending_meta.inode_hi == meta1.inode_hi &&
-            (pending_meta.mode & 4095u16).to_u64() == mode_bits &&
-            std.sys.stat_uid(pending_raw) == 0 && std.sys.stat_gid(pending_raw) == 0,
-            "pending changed")?
-        dir.unlink_at_bytes(pending_name, 0)?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-    } else {
-        // The target was observed immediately before this rename. The last
-        // observation and rename cannot be one atomic step; the gap is small.
-        std.sys.Fs.rename_os(std.path.OsPath.from_str(pending_path),
-            std.path.OsPath.from_str(target))?
-        let after_raw = fd.fstat()?
-        let after_meta = std.sys.stat_meta(after_raw)
-        require(after_meta.kind == .File && (after_meta.mode & 4095u16).to_u64() == mode_bits &&
-            std.sys.stat_uid(after_raw) == 0 && std.sys.stat_gid(after_raw) == 0,
-            "published metadata")?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-    }
-    .Applied
-}
-
-fn system_publish_step(file: SystemFileDecl, change: SystemChange, fresh: SystemFileObservation)
-    -> SystemPublishStep needs { std.sys.Fs, std.os.Libc } {
-    let outcome = system_publish_change(file, change, fresh) catch {
-        std.sys.IoError { kind, .. } => return .Failed {
-            reason: "publication failed: ${system_io_message(kind)}"
-        },
-        std.os.Errno { .. } => return .Failed { reason: "publication metadata failed" },
-        Rejected { reason } => return .Failed { reason: reason.clone() }
-    }
-    .Done { outcome: move outcome }
-}
-
-fn system_publish_link(link: SystemLinkDecl, change: SystemLinkChange, fresh: SystemFileObservation)
-    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc }
-    fails { std.sys.IoError, std.os.Errno, Rejected } {
-    let target = link.path.clone()
-    let target_name = system_basename(target).clone()
-    let parent = system_dirname(target).clone()
-    let pending_name = system_pending_name(target)
-    let pending_path = system_join(parent, pending_name)
-    let dir = std.os.DirFd.open_dir_nofollow(parent)?
-    defer std.os.DirFd.close_quiet(move dir)
-    let last = fresh.parents[fresh.parents.len() - 1u64]
-    let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
-    require(dir_meta.dev == last.dev && dir_meta.inode == last.inode &&
-        dir_meta.inode_hi == last.inode_hi, "parent changed")?
-    let has_pending = fresh.pending_entry.kind != .missing
-    if !has_pending && change.action == .create {
-        std.os.symlinkat(link.to, dir, target_name) catch {
-            std.os.Errno { code } => if code == std.os.EEXIST {
-                return .Review { reason: "$target: competing writer created the target; plan again" }
-            } else { fail std.os.Errno { code: code } }
-        }
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-        return .Applied
-    }
-    if !has_pending {
-        std.os.symlinkat(link.to, dir, pending_name) catch {
-            std.os.Errno { code } => if code == std.os.EEXIST {
-                return .Review { reason: "$target: pending link $pending_path already exists; plan again" }
-            } else { fail std.os.Errno { code: code } }
-        }
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-    }
-    if change.action == .create {
-        std.sys.Fs.link_os(std.path.OsPath.from_str(pending_path),
-            std.path.OsPath.from_str(target)) catch {
-            std.sys.IoError { kind, .. } => if kind == .Exists {
-                return .Review { reason: "$target: competing writer created the target; plan again" }
-            } else { fail std.sys.IoError { kind: kind, path: target.clone() } }
-        }
-        let linked = system_observe_entry(dir, pending_name)?
-        require(linked.entry.kind == .symlink && linked.entry.uid == 0 && linked.entry.gid == 0 &&
-            linked.text == .Some(link.to.clone()), "pending link changed")?
-        dir.unlink_at_bytes(pending_name, 0)?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-        return .Applied
-    }
-    let late = system_observe_entry(dir, target_name)?
-    if late.entry != fresh.target_entry || late.text != fresh.target_text {
-        if !has_pending {
-            let staged = system_observe_entry(dir, pending_name)?
-            system_unlink_verified(dir, pending_name, staged.entry)?
-            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-        }
-        return .Stale { reason: "$target: target changed before publication" }
-    }
-    let staged = system_observe_entry(dir, pending_name)?
-    require(staged.entry.kind == .symlink && staged.entry.uid == 0 && staged.entry.gid == 0 &&
-        staged.text == .Some(link.to.clone()), "pending link changed")?
-    if staged.entry.dev == fresh.target_entry.dev && staged.entry.inode == fresh.target_entry.inode &&
-        staged.entry.inode_hi == fresh.target_entry.inode_hi {
-        system_unlink_verified(dir, pending_name, staged.entry)?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-        return .Applied
-    }
-    dir.rename_at_bytes(pending_name, dir, target_name)?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-    .Applied
-}
-
-fn system_publish_link_step(link: SystemLinkDecl, change: SystemLinkChange, fresh: SystemFileObservation)
-    -> SystemPublishStep needs { std.sys.Fs, std.os.Libc } {
-    let outcome = system_publish_link(link, change, fresh) catch {
-        std.sys.IoError { kind, .. } => return .Failed {
-            reason: "publication failed: ${system_io_message(kind)}"
-        },
-        std.os.Errno { .. } => return .Failed { reason: "publication metadata failed" },
-        Rejected { reason } => return .Failed { reason: reason.clone() }
-    }
-    .Done { outcome: move outcome }
 }
