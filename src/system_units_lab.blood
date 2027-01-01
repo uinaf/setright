@@ -3099,6 +3099,325 @@ priv fn lab_packages_exercise(pkgs: LabPackages, base: str)
     require(updates.is_empty(), "package lab left dpkg updates entries")?
 }
 
+fn lab_program_user_exercise(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let probe_args: Vec<str> = ["--reuid", "65534", "--regid", "65534", "--clear-groups",
+        "--no-new-privs", "--", "/bin/true"]
+    let probe = std.sys.run_bytes(system_lab_command("/usr/bin/setpriv", probe_args)?, 4096)?
+    require(!probe.timed_out && !probe.truncated && probe.status == .Code(0),
+        "program user lab requires setpriv to switch users")?
+    std.sys.Fs.create_dir_mode("$base/decl", 448)?
+    let pid = std.sys.Process.pid().to_u64()
+    let pid_text = "${pid}"
+    let name = "srpg$pid"
+    let primary = "${name}g"
+    let extra = "${name}x"
+    let userroot = "/var/lib/setright-program-lab-$pid"
+    require(!std.sys.Fs.exists(userroot.clone())?, "program user lab root exists")?
+    std.sys.Fs.create_dir_mode(userroot.clone(), 493)?
+    std.sys.Fs.create_dir_mode("$userroot/bin", 493)?
+    let home = "$userroot/home"
+    system_lab_run_ok("/usr/sbin/groupadd", [primary.clone()])?
+    system_lab_run_ok("/usr/sbin/groupadd", [extra.clone()])?
+    system_lab_run_ok("/usr/sbin/useradd", ["--no-user-group", "--gid", primary.clone(),
+        "--groups", extra.clone(), "--home-dir", home.clone(), "--create-home",
+        "--shell", "/bin/sh", name.clone()])?
+    let uid = system_lab_output("/usr/bin/id", ["-u", name.clone()])?
+    let gid = system_lab_output("/usr/bin/id", ["-g", name.clone()])?
+    let owner = "${uid}:${gid}"
+    let xdg = "/run/user/$uid"
+    if !std.sys.Fs.exists("/run/user")? {
+        std.sys.Fs.create_dir_mode("/run/user", 493)?
+    }
+    if std.sys.Fs.exists(xdg.clone())? { std.sys.Fs.remove_tree(xdg.clone())? }
+    std.sys.Fs.create_dir_mode(xdg.clone(), 448)?
+    system_lab_chown(xdg.clone(), owner.clone())?
+    let suid = "$userroot/bin/suid-id"
+    let _ = std.sys.Fs.copy_file("/usr/bin/id", suid.clone())?
+    system_lab_chmod(suid.clone(), 2541)?
+    let script = "$userroot/bin/proof"
+    system_lab_install(script.clone(), "#!/bin/sh\n# setright: check apply\ncase $$1 in\n  check)\n    if [ -f \"$$2/done\" ]; then exit 0; fi\n    echo \"check-uid:$$(/usr/bin/id -u)\"\n    echo \"check-groups:$$(/usr/bin/id -Gn)\"\n    echo \"check-home:$$(/usr/bin/pwd)\"\n    echo \"check-xdg:$$XDG_RUNTIME_DIR\"\n    echo \"user proof create $$2/done\"\n    exit 10\n    ;;\n  apply)\n    /usr/bin/id > \"$$2/id.txt\"\n    /usr/bin/id -Gn > \"$$2/groups.txt\"\n    /usr/bin/env | /usr/bin/sort > \"$$2/env.txt\"\n    /usr/bin/grep -E '^(Cap|NoNewPrivs)' /proc/self/status > \"$$2/status.txt\"\n    /usr/bin/pwd > \"$$2/pwd.txt\"\n    kill -0 \"$$3\" > \"$$2/signal.txt\" 2>&1\n    echo \"rc:$$?\" >> \"$$2/signal.txt\"\n    (exec 9</proc/$$3/mem) > \"$$2/ptrace.txt\" 2>&1\n    echo \"rc:$$?\" >> \"$$2/ptrace.txt\"\n    \"$$4\" > \"$$2/suid.txt\"\n    if [ -x /usr/bin/sudo ]; then\n      /usr/bin/sudo -n /usr/bin/id -u > \"$$2/sudo.txt\" 2>&1\n      echo \"rc:$$?\" >> \"$$2/sudo.txt\"\n    else\n      echo absent > \"$$2/sudo.txt\"\n    fi\n    echo \"user-apply-SECRET\"\n    echo done > \"$$2/done\"\n    ;;\nesac\n", 493)?
+    let decl = system_lab_write_decl(base, "program-user-proof", [
+        system_test_program("user-proof", [script.clone(), home.clone(), pid_text.clone(),
+            suid.clone()], [], .Some(name.clone()), .Some(60u64))
+    ])?
+    let preview = system_lab_preview(decl.clone())?
+    require(preview.contains("user-proof: run\n  user: $name\n  wait: 60 seconds\n"),
+        "program user preview: $preview")?
+    let plan = system_lab_plan(decl.clone())?
+    require(plan.result == .change_required && plan.changes[0].action == .run &&
+        plan.changes[0].user == name && plan.changes[0].wait == .Some(60u64) &&
+        plan.changes[0].lines.len() == 5 &&
+        plan.changes[0].lines[0] == "check-uid:$uid" &&
+        plan.changes[0].lines[1].contains(name) &&
+        plan.changes[0].lines[1].contains(primary) &&
+        plan.changes[0].lines[1].contains(extra) &&
+        plan.changes[0].lines[2] == "check-home:$home" &&
+        plan.changes[0].lines[3] == "check-xdg:$xdg" &&
+        plan.changes[0].lines[4] == "user proof create $home/done", "program user plan")?
+    let key = system_lab_key(plan)?
+    let raw = system_lab_cli(["apply", decl.clone(), "--plan", key.clone()])?
+    require(!raw.contains("user-apply-SECRET"), "program user apply output leaked")?
+    let applied = system_lab_decode(raw)?
+    require(applied.result == .applied && applied.changes[0].action == .run &&
+        applied.changes[0].user == name && applied.changes[0].wait == .Some(60u64),
+        "program user apply")?
+    let log_text = system_lab_program_log()?
+    require(log_text.contains("user-apply-SECRET"), "program user log")?
+    let lock_stat = std.sys.Fs.lstat(system_program_lock_path())?
+    let lock_raw = std.os.lstat_bytes(system_program_lock_path())?
+    require(lock_stat.kind == .File && (lock_stat.mode & 4095u16).to_u64() == 384u64 &&
+        std.sys.stat_uid(lock_raw) == 0 && std.sys.stat_gid(lock_raw) == 0,
+        "program lock metadata")?
+    let id_text = std.sys.Fs.read_text("$home/id.txt")?
+    require(id_text.contains("uid=$uid($name)") && id_text.contains("gid=$gid($primary)") &&
+        id_text.contains(extra), "program user identity")?
+    let groups_text = std.sys.Fs.read_text("$home/groups.txt")?
+    require(groups_text.contains(name) && groups_text.contains(primary) &&
+        groups_text.contains(extra), "program user groups")?
+    let env_text = std.sys.Fs.read_text("$home/env.txt")?
+    require(env_text.contains("HOME=$home\n") && env_text.contains("USER=$name\n") &&
+        env_text.contains("LOGNAME=$name\n") &&
+        env_text.contains("PATH=/usr/sbin:/usr/bin:/sbin:/bin\n") &&
+        env_text.contains("LC_ALL=C\n") && env_text.contains("LANG=C\n") &&
+        env_text.contains("XDG_RUNTIME_DIR=$xdg\n") && env_text.contains("PWD=$home\n") &&
+        !env_text.contains("CRABBOX") && !env_text.contains("SETRIGHT") &&
+        std.text.split(env_text.trim(), "\n").len() == 8, "program user environment")?
+    let status_text = std.sys.Fs.read_text("$home/status.txt")?
+    for key in ["CapInh:\t0000000000000000", "CapPrm:\t0000000000000000",
+        "CapEff:\t0000000000000000", "CapBnd:\t0000000000000000",
+        "CapAmb:\t0000000000000000", "NoNewPrivs:\t1"] {
+        require(status_text.contains(key), "program user capabilities")?
+    }
+    require(std.sys.Fs.read_text("$home/pwd.txt")?.trim() == home, "program user cwd")?
+    let signal_text = std.sys.Fs.read_text("$home/signal.txt")?
+    require(signal_text.contains("rc:") && !signal_text.contains("rc:0"),
+        "program user signal")?
+    let ptrace_text = std.sys.Fs.read_text("$home/ptrace.txt")?
+    require(ptrace_text.contains("Permission denied") && !ptrace_text.contains("rc:0"),
+        "program user ptrace")?
+    let suid_text = std.sys.Fs.read_text("$home/suid.txt")?
+    require(suid_text.contains("uid=$uid($name)") && !suid_text.contains("uid=0("),
+        "program user setuid")?
+    let sudo_text = std.sys.Fs.read_text("$home/sudo.txt")?
+    require(sudo_text.trim() == "absent" ||
+        (sudo_text.contains("rc:") && !sudo_text.contains("rc:0")), "program user sudo")?
+    require(system_lab_plan(decl)?.result == .current, "program user current")?
+
+    let missing_name = "srpmiss$pid"
+    let missing_decl = system_lab_write_decl(base, "program-user-missing", [
+        system_test_program("missing", [script.clone(), home.clone(), pid_text.clone(),
+            suid.clone()], [], .Some(missing_name.clone()), .None)
+    ])?
+    let missing_plan = system_lab_plan(missing_decl.clone())?
+    require(missing_plan.result == .review && missing_plan.fingerprint.len() == 0 &&
+        missing_plan.reason.contains("missing") &&
+        missing_plan.reason.contains("user $missing_name not found") &&
+        missing_plan.changes[0].action == .review &&
+        missing_plan.changes[0].user == missing_name, "program missing user plan")?
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    require(system_lab_apply(missing_decl, zero)?.result == .review,
+        "program missing user apply")?
+    // An earlier change the program waits for doesn't hide the missing user.
+    let hidden_path = "$userroot/hidden"
+    let hidden_plan = system_lab_plan(system_lab_write_decl(base, "program-user-hidden", [
+        system_test_file(hidden_path.clone(), "one\n", "0644"),
+        system_test_program("hidden", [script.clone(), home.clone()], [hidden_path.clone()],
+            .Some(missing_name.clone()), .None)
+    ])?)?
+    require(hidden_plan.result == .review && hidden_plan.fingerprint.len() == 0 &&
+        hidden_plan.reason.contains("user $missing_name not found"), "program hidden user plan")?
+
+    let pending_user = "srpu$pid"
+    let pending_group = "srpug$pid"
+    let pending_home = "$userroot/home-pending"
+    let pending_script = system_lab_program_script("$userroot/bin/pending", "case $$1 in\n  check)\n    if [ -f \"$$2\" ]; then exit 0; fi\n    echo \"pending create\"\n    exit 10\n    ;;\n  apply)\n    echo done > \"$$2\"\n    ;;\nesac\n")?
+    let pending_target = "$pending_home/pending-done"
+    let pending_decl = system_lab_write_decl(base, "program-user-pending", [
+        .group { name: pending_group.clone(), gid: .None, system: .None },
+        .user { name: pending_user.clone(), uid: .None, group: pending_group.clone(), groups: [],
+            home: pending_home.clone(), shell: "/bin/sh", comment: .None, system: .None,
+            create_home: .Some(true) },
+        system_test_program("pending", [pending_script, pending_target.clone()], [],
+            .Some(pending_user.clone()), .Some(60u64))
+    ])?
+    let pending_plan = system_lab_plan(pending_decl.clone())?
+    require(pending_plan.result == .change_required && pending_plan.changes.len() == 3 &&
+        pending_plan.changes[0].action == .create &&
+        pending_plan.changes[1].action == .create &&
+        pending_plan.changes[2].action == .pending &&
+        pending_plan.changes[2].reason.contains("depends on earlier changes") &&
+        pending_plan.changes[2].user == pending_user, "program pending user plan")?
+    let pending_applied = system_lab_apply(pending_decl.clone(), system_lab_key(pending_plan)?)?
+    require(pending_applied.result == .applied && pending_applied.changes[2].action == .pending,
+        "program pending user apply")?
+    require(std.sys.Fs.exists(pending_target.clone())?, "program pending user ran")?
+    require(system_lab_plan(pending_decl.clone())?.result == .current, "program pending user current")?
+    // A user whose home an earlier step creates again can still run the program.
+    std.sys.Fs.remove_tree(pending_home.clone())?
+    let homeless_plan = system_lab_plan(pending_decl.clone())?
+    require(homeless_plan.result == .change_required && homeless_plan.changes[1].action == .correct &&
+        homeless_plan.changes[2].action == .pending, "program homeless user plan")?
+    let homeless_applied = system_lab_apply(pending_decl.clone(), system_lab_key(homeless_plan)?)?
+    require(homeless_applied.result == .applied && std.sys.Fs.exists(pending_target)? &&
+        system_lab_plan(pending_decl)?.result == .current, "program homeless user apply")?
+    // A step that only adds a group brings no home, so nothing may start.
+    std.sys.Fs.remove_tree(pending_home.clone())?
+    let grouped = system_lab_write_decl(base, "program-user-grouped", [
+        .user { name: pending_user.clone(), uid: .None, group: pending_group.clone(),
+            groups: [extra.clone()], home: pending_home.clone(), shell: "/bin/sh",
+            comment: .None, system: .None, create_home: .Some(false) },
+        system_test_program("grouped", [script.clone(), pending_home.clone()], [],
+            .Some(pending_user.clone()), .None)
+    ])?
+    let grouped_plan = system_lab_plan(grouped.clone())?
+    require(grouped_plan.result == .review && grouped_plan.fingerprint.len() == 0 &&
+        grouped_plan.changes[0].action == .correct &&
+        grouped_plan.reason.contains("home directory $pending_home is missing"),
+        "program grouped user plan")?
+    let members = system_lab_output("/usr/bin/id", ["-nG", pending_user.clone()])?
+    require(system_lab_apply(grouped, zero.clone())?.result == .review &&
+        !members.contains(extra) &&
+        system_lab_output("/usr/bin/id", ["-nG", pending_user.clone()])? == members,
+        "program grouped user changed something")?
+    // A new account without a home folder stops before it is created; a directory step brings the folder.
+    let bare_user = "srpb$pid"
+    let bare_home = "$userroot/home-bare"
+    let bare_open = "$userroot/open"
+    std.sys.Fs.create_dir_mode(bare_open.clone(), 493)?
+    system_lab_chmod(bare_open.clone(), 1023)?
+    let bare_done = "$bare_open/done"
+    let bare_script = system_lab_program_script("$userroot/bin/bare", "case $$1 in\n  check)\n    if [ -f \"$$2\" ]; then exit 0; fi\n    echo \"bare create\"\n    exit 10\n    ;;\n  apply)\n    /usr/bin/id -un > \"$$2\"\n    ;;\nesac\n")?
+    let bare_step: SystemStep = .user { name: bare_user.clone(), uid: .None, group: pending_group.clone(), groups: [],
+        home: bare_home.clone(), shell: "/bin/sh", comment: .None, system: .None, create_home: .Some(false) }
+    let bare_program = system_test_program("bare", [bare_script, bare_done.clone()], [], .Some(bare_user.clone()), .None)
+    let bare_decl = system_lab_write_decl(base, "program-user-bare", [bare_step.clone(), bare_program.clone()])?
+    let bare_plan = system_lab_plan(bare_decl.clone())?
+    require(bare_plan.result == .review && bare_plan.fingerprint.len() == 0 &&
+        bare_plan.changes[0].action == .create && bare_plan.changes[0].home_missing == .Some(true) &&
+        bare_plan.reason.contains("home directory $bare_home is missing and no earlier step creates it"),
+        "program bare user plan: ${bare_plan.reason}")?
+    require(system_lab_apply(bare_decl, zero.clone())?.result == .review &&
+        !std.sys.Fs.read_text("/etc/passwd")?.contains("$bare_user:"), "program bare user changed something")?
+    let brought = system_lab_write_decl(base, "program-user-brought", [
+        bare_step, .directory { path: bare_home.clone(), mode: "0755" }, bare_program])?
+    let brought_plan = system_lab_plan(brought.clone())?
+    require(brought_plan.result == .change_required && brought_plan.changes[2].action == .pending,
+        "program brought home plan: ${brought_plan.reason}")?
+    require(system_lab_apply(brought.clone(), system_lab_key(brought_plan)?)?.result == .applied &&
+        std.sys.Fs.read_text(bare_done)?.trim() == bare_user &&
+        system_lab_plan(brought)?.result == .current, "program brought home apply")?
+
+    let locked_script = "$userroot/bin/locked"
+    let locked_text = "#!/bin/sh\n# setright: check apply\nexit 0\n"
+    system_lab_install(locked_script.clone(), locked_text, 384)?
+    let locked_decl = system_lab_write_decl(base, "program-user-locked", [
+        system_test_program("locked", [locked_script.clone()], [], .Some(name.clone()), .None)
+    ])?
+    let locked_plan = system_lab_plan(locked_decl)?
+    require(locked_plan.result == .review &&
+        locked_plan.reason.contains("locked") &&
+        locked_plan.reason.contains("as user $name") &&
+        (locked_plan.reason.contains("exit code 126") || locked_plan.reason.contains("exit code 127")) &&
+        locked_plan.reason.contains("Permission denied"),
+        "program user unreadable script")?
+    system_lab_chmod(locked_script.clone(), 420)?
+    let locked_exec_decl = system_lab_write_decl(base, "program-user-unexec", [
+        system_test_program("locked-exec", [locked_script], [], .Some(name.clone()), .None)
+    ])?
+    let locked_exec_plan = system_lab_plan(locked_exec_decl)?
+    require(locked_exec_plan.result == .review &&
+        locked_exec_plan.reason.contains("locked-exec") &&
+        locked_exec_plan.reason.contains("as user $name") &&
+        (locked_exec_plan.reason.contains("exit code 126") || locked_exec_plan.reason.contains("exit code 127")) &&
+        locked_exec_plan.reason.contains("Permission denied"),
+        "program user unexecutable script")?
+
+    let check_script = system_lab_program_script("$userroot/bin/check-wait", "case $$1 in\n  check)\n    /bin/sleep 2\n    if [ -f \"$$2\" ]; then exit 0; fi\n    echo \"slow check create\"\n    exit 10\n    ;;\n  apply)\n    echo done > \"$$2\"\n    ;;\nesac\n")?
+    let check_target = "$home/check-wait-done"
+    let check_decl = system_lab_write_decl(base, "program-user-check-wait", [
+        system_test_program("check-wait", [check_script, check_target], [], .Some(name.clone()),
+            .Some(1u64))
+    ])?
+    let check_plan = system_lab_plan(check_decl)?
+    require(check_plan.result == .change_required && check_plan.changes[0].action == .run &&
+        check_plan.changes[0].lines == ["slow check create"], "program user check timeout")?
+
+    let timeout_script = system_lab_program_script("$userroot/bin/wait-timeout", "case $$1 in\n  check)\n    if [ -f \"$$2\" ]; then exit 0; fi\n    echo \"wait create\"\n    exit 10\n    ;;\n  apply)\n    echo started > \"$$2.started\"\n    /bin/sleep 5\n    echo done > \"$$2\"\n    ;;\nesac\n")?
+    let timeout_done = "$home/wait-done"
+    let timeout_started = "$timeout_done.started"
+    let timeout_decl = system_lab_write_decl(base, "program-user-wait-timeout", [
+        system_test_program("wait-timeout", [timeout_script, timeout_done.clone()], [],
+            .Some(name.clone()), .Some(1u64))
+    ])?
+    let timeout_plan = system_lab_plan(timeout_decl.clone())?
+    let timeout_key = system_lab_key(timeout_plan)?
+    let timeout_applied = system_lab_apply(timeout_decl.clone(), timeout_key)?
+    require(timeout_applied.result == .incomplete &&
+        timeout_applied.reason.contains("wait-timeout") &&
+        timeout_applied.reason.contains("timed out") &&
+        timeout_applied.reason.contains("/run/setright-program.log") &&
+        std.sys.Fs.exists(timeout_started)? && !std.sys.Fs.exists(timeout_done.clone())?,
+        "program user wait timeout")?
+    let lock_free = system_lab_command("/usr/bin/flock",
+        ["-n", system_program_lock_path(), "/bin/true"])?
+    let lock_out = std.sys.run_bytes(lock_free, 1024)?
+    require(!lock_out.timed_out && !lock_out.truncated && lock_out.status == .Code(0),
+        "program user timeout lock release")?
+    let timeout_after = system_lab_plan(timeout_decl)?
+    require(timeout_after.result == .change_required &&
+        timeout_after.changes[0].action == .run, "program user timeout next plan")?
+
+    let long_script = system_lab_program_script("$userroot/bin/long", "case $$1 in\n  check)\n    if [ -f \"$$2\" ]; then exit 0; fi\n    echo \"long create\"\n    exit 10\n    ;;\n  apply)\n    echo working\n    echo started > \"$$2.started\"\n    /bin/sleep 4\n    echo done > \"$$2\"\n    ;;\nesac\n")?
+    let long_done = "$home/long-done"
+    let long_started = "$long_done.started"
+    let long_decl = system_lab_write_decl(base, "program-user-long", [
+        system_test_program("long", [long_script, long_done.clone()], [], .Some(name.clone()),
+            .Some(30u64))
+    ])?
+    let long_plan = system_lab_plan(long_decl.clone())?
+    let long_key = system_lab_key(long_plan)?
+    let long_exit = system_lab_cli_kill_after(
+        ["apply", long_decl.clone(), "--plan", long_key.clone()], long_started.clone(),
+        5_000_000_000u64)?
+    require(long_exit == .Signal(9), "program user long Setright killed")?
+    let long_log = system_lab_program_log()?
+    require(long_log.contains("working"), "program user long log")?
+    let long_second = system_lab_apply(long_decl.clone(), long_key)?
+    require(long_second.result == .incomplete &&
+        long_second.reason.contains("still running") &&
+        long_second.reason.contains("/run/setright-program.log") &&
+        system_lab_program_log()? == long_log, "program user second while locked")?
+    let long_wait = std.sys.Clock.now()
+    while !std.sys.Fs.exists(long_done)? &&
+        std.sys.Clock.now() - long_wait < 8_000_000_000u64 {
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    require(std.sys.Fs.exists(long_done)?, "program user long finished")?
+    let long_plan_after = system_lab_plan(long_decl)?
+    require(long_plan_after.result == .current, "program user long current")?
+
+    system_lab_chown(xdg.clone(), "0:0")?
+    let xdg_script = system_lab_program_script("$userroot/bin/xdg", "case $$1 in\n  check)\n    echo \"xdg:$$XDG_RUNTIME_DIR\"\n    exit 10\n    ;;\n  apply)\n    ;;\nesac\n")?
+    let xdg_decl = system_lab_write_decl(base, "program-user-xdg", [
+        system_test_program("xdg", [xdg_script], [], .Some(name.clone()), .None)
+    ])?
+    let xdg_plan = system_lab_plan(xdg_decl)?
+    require(xdg_plan.result == .change_required && xdg_plan.changes[0].action == .run &&
+        xdg_plan.changes[0].lines == ["xdg:"], "program user runtime dir owner")?
+
+    let _ = std.sys.run_bytes(system_lab_command("/usr/sbin/userdel", [pending_user.clone()])?, 4096)?
+    let _ = std.sys.run_bytes(system_lab_command("/usr/sbin/userdel", [bare_user])?, 4096)?
+    let _ = std.sys.run_bytes(system_lab_command("/usr/sbin/groupdel", [pending_group.clone()])?, 4096)?
+    let _ = std.sys.run_bytes(system_lab_command("/usr/sbin/userdel", [name.clone()])?, 4096)?
+    let _ = std.sys.run_bytes(system_lab_command("/usr/sbin/groupdel", [primary.clone()])?, 4096)?
+    let _ = std.sys.run_bytes(system_lab_command("/usr/sbin/groupdel", [extra.clone()])?, 4096)?
+    std.sys.Fs.remove(xdg)?
+    std.sys.Fs.remove_tree(userroot)?
+}
+
+
 pub fn system_units_lab.main()
     fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected, std.os.Errno } {
     provide { std.sys.Host, std.os.Libc } {
@@ -3187,6 +3506,11 @@ pub fn system_units_lab.main()
                 std.sys.Stdio.eprintln("account lab: $path: ${system_io_message(kind)}")
                 fail Rejected { reason: "account lab could not use $path" }
             }
+            _ => ?
+        }
+        std.sys.Fs.create_dir_mode("$base/program-user", 448)?
+        lab_program_user_exercise("$base/program-user") catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
             _ => ?
         }
         lab_timed_undo_exercise(units, base.clone()) catch {
