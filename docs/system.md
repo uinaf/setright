@@ -640,7 +640,7 @@ to its text, and its mode must be `0700`, `0750` or `0755`; anything else is
 `invalid_input` before the first change.
 
 With `user`, both the check and the change run as that account. A missing
-account stops for `review`, unless an earlier `user` step plans to create or
+account or home folder stops for `review`, unless an earlier `user` step plans to create or
 correct it, in which case the program is `pending`. The program runs through
 `/usr/bin/setpriv` with the account's uid, gid and `--init-groups` groups, its
 home directory as working directory, and exactly `HOME`, `USER`, `LOGNAME`, the
