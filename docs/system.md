@@ -27,8 +27,9 @@ as root on Linux; there is no daemon. The declaration is one JSON document:
 Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
 applied in the order written. `undo_after` is optional and sets the confirmation
 duration in seconds from 30 to 3600, counted from before the first change; it is
-part of the declaration and its fingerprint. All `wait` values together must be
-less than `undo_after`. Unknown fields, unknown kinds,
+part of the declaration and its fingerprint. All `wait` values together,
+with 20 seconds for a unit that sets `active` without one, must be less than
+`undo_after`. Unknown fields, unknown kinds,
 duplicate targets across kinds, duplicate paths including pending names,
 setting names or unit names, and relative or noncanonical paths are invalid.
 `replaces` is optional.
