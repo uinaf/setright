@@ -120,12 +120,16 @@ password; new accounts are created locked. It handles local accounts only: a
 name or id that getent finds outside the local files stops for `review`.
 Existing extra groups an existing user has are left alone. A group created by
 an earlier `group` step or by an earlier `packages` step may satisfy a later
-`user` step; the plan names it as provided. If `create_home` is true and the
-home folder already exists with another owner, is not a directory, or its
-parent is missing or unsafe, the step stops for `review`. Another uid, home,
-shell, comment or main group stops for `review`, and so does a name or id that
-already belongs to someone else. With `undo_after`, an account change stops
-for `review` before any change.
+`user` step; the plan names it as provided. If `create_home` is true, the home
+tree matches `useradd -m`: it copies `/etc/skel` and takes its mode from
+`/etc/login.defs` (`HOME_MODE`, else `UMASK`, else `0755`). The home is staged
+as a hidden `.NAME.setright-pending` directory in the same parent; that pending
+name is reserved against declared paths, and a leftover pending directory is
+removed and rebuilt. If `create_home` is true and the home folder already exists
+with another owner, is not a directory, or its parent is missing or unsafe, the
+step stops for `review`. Another uid, home, shell, comment or main group stops
+for `review`, and so does a name or id that already belongs to someone else.
+With `undo_after`, an account change stops for `review` before any change.
 
 A `check` step runs one declared command to read state and changes nothing.
 `name` is 1-128 bytes, unique across targets, with no control characters.
@@ -196,7 +200,8 @@ asks`, or `locale: review` with a reason. A program reason names the failed
 script check without apply output. A `group` step shows target, action and gid,
 or `(system picks)`. A `user` step shows target, action, uid or
 `(system picks)`, main group, added groups, shell, home, comment when given,
-and `create home: PATH` when it will create a missing home folder.
+`create home: PATH` when it will create a missing home folder, and
+`remove pending: PATH` when it will remove a leftover home pending folder.
 
 `plan` prints one JSON line with every change in step order and a fingerprint:
 
@@ -226,8 +231,9 @@ records also include `"reload":true` when the step reloads before its action
 and `"provided":"packages"` when a missing unit relies on an earlier `packages`
 step; they are omitted otherwise. Group records include `gid` when known. User
 records include `uid` when known, `group`, `add_groups`, `home`, `shell`,
-`comment` when given, `create_home` when true and `provided` when an added
-group relies on an earlier step. File and line
+`comment` when given, `create_home` when true, `provided` when an added group
+relies on an earlier step, and `pending_path` and `pending_removal` when a
+leftover home pending folder is removed. File and line
 records include `old_mode`, `new_mode`, `old_owner`, `new_owner`,
 `removed_lines`, `added_lines`, `removed_no_newline`, `added_no_newline`,
 `pending_path` and `pending_removal`. File and line changes always include
@@ -706,12 +712,21 @@ only whether a password is missing, locked or set, never the hash. Apply
 re-observes under the lock, runs the distribution's `groupadd`, `useradd` and
 `usermod -aG` with fixed arguments and a fixed environment, never through a
 shell, and reads the result back. A new user is created without a home folder,
-then its missing groups are added with `usermod -aG`, then its home folder is
-created owned by the user and main group with mode 0755 and verified. A kill
-after `useradd` leaves the account matching its declared fields; the next plan
-finishes its missing groups or home folder. A home folder that survives with
-another owner stops for `review` with its path and owner. A later step in the
-same run observes the new account.
+then its missing groups are added with `usermod -aG`. When `create_home` is
+true, its home is built as a hidden `.NAME.setright-pending` directory in the
+verified root-owned parent with private mode `0700`, `/etc/skel` is copied with
+`cp`, the tree is chowned to the user and main group without following links,
+the final mode from `/etc/login.defs` (`HOME_MODE`, else `UMASK`, else `0755`)
+is set last and synced, then the directory is renamed to the home path without
+replacing anything. The resulting tree matches `useradd -m`. A leftover pending
+home folder from an interrupted run is removed safely without following
+symlinks, listed as `remove pending` in the plan, and rebuilt. A kill after
+`useradd`, after groups or at any home stage leaves the account matching its
+declared fields and the next plan finishes it. A competing writer that creates
+the home before the rename stops for `review` and leaves that home untouched. A
+home folder that survives with another owner stops for `review` with its path
+and owner. The plan binds the observed home mode and pending folder. A later
+step in the same run observes the new account.
 
 ## Timed undo
 
