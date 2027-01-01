@@ -40,6 +40,15 @@ fn system_package_name_valid(name: str) -> bool {
     true
 }
 
+fn system_package_token_valid(token: str) -> bool {
+    if token.len() == 0 || !system_package_printable(token, 97) { return false }
+    let parts = std.text.split(token, ":")
+    if parts.len() == 1 { return system_package_name_valid(parts[0]) }
+    if parts.len() != 2 { return false }
+    system_package_name_valid(parts[0]) && parts[1].len() > 0 && parts[1].len() <= 32 &&
+        !parts[1].contains(" ") && system_package_printable(parts[1], 32)
+}
+
 fn system_packages_valid(names: Vec<str>) fails { SystemInvalid } {
     if names.is_empty() || names.len() > 64 { fail SystemInvalid { reason: "packages must contain 1 to 64 names" } }
     let seen: Vec<str> = []
@@ -200,6 +209,28 @@ fn system_packages_changes_reason(changes: Vec<PackageChange>) -> str {
     move out
 }
 
+fn system_packages_removal(line: str) -> Option<(str, str)> {
+    let rest = line[5..line.len()].clone()
+    if rest.len() == 0 { return .None }
+    let sep = rest.find(" ") catch { std.NotFound { .. } => {
+        if system_package_token_valid(rest) { return .Some((rest.clone(), "")) }
+        return .None
+    } }
+    let token = rest[0..sep].clone()
+    let tail = rest[sep..rest.len()].clone()
+    if !system_package_token_valid(token) { return .None }
+    if system_package_short_breaks_valid(tail) { return .Some((token, "")) }
+    if !tail.starts_with(" [") { return .None }
+    let close = tail.find("]") catch { std.NotFound { .. } => return .None }
+    let version = tail[2u64..close].clone()
+    if version.len() == 0 || !system_package_printable(version, 128) { return .None }
+    let after = tail[close + 1u64..tail.len()].clone()
+    if after.len() == 0 || system_package_short_breaks_valid(after) {
+        return .Some((token, version))
+    }
+    .None
+}
+
 fn system_packages_parse(text: str, err: str, ok: bool) -> PackageSim {
     let sim = PackageSim { attempted: true }
     if !ok {
@@ -217,22 +248,10 @@ fn system_packages_parse(text: str, err: str, ok: bool) -> PackageSim {
     for line in text.split("\n") {
         if line.starts_with("Remv ") || line.starts_with("Purg ") {
             sim.changes = true
-            let body = line[5..line.len()].trim().clone()
-            let parts = std.text.split(body, " ")
-            let token = if parts.len() > 0 { parts[0].clone() } else { "" }
-            let name = if token.contains(":") { token.split(":")[0].clone() } else { token.clone() }
-            let old_version = ""
-            let valid = system_package_name_valid(name)
-            if valid && parts.len() != 1 {
-                if parts.len() == 2 && parts[1].starts_with("[") && parts[1].ends_with("]") {
-                    let v = parts[1][1u64..parts[1].len() - 1u64].clone()
-                    if v.len() == 0 || !system_package_printable(v, 128) { valid = false }
-                    else { old_version = v }
-                } else { valid = false }
-            }
-            if valid {
-                sim.change_items.push(PackageChange { action: "remove", name: name.clone(),
-                    old_version: old_version.clone() })
+            let parsed = system_packages_removal(line)
+            if parsed is .Some(item) {
+                sim.change_items.push(PackageChange { action: "remove", name: item.0.clone(),
+                    old_version: item.1.clone() })
             } else { sim.change_unknown = true }
         }
         else if line.ends_with(" not upgraded.") {
@@ -299,7 +318,8 @@ fn system_packages_parse(text: str, err: str, ok: bool) -> PackageSim {
                 version = pair.before.clone()
                 origin = pair.after.trim().clone()
             }
-            if !system_package_name_valid(name) || version.len() == 0 || !system_package_printable(version, 128) ||
+            if !system_package_token_valid(token) || !system_package_name_valid(name) ||
+                version.len() == 0 || !system_package_printable(version, 128) ||
                 arch.len() == 0 || arch.contains(" ") || !system_package_printable(arch, 32) ||
                 !system_package_printable(origin, 256) {
                 sim.error = "invalid apt simulation output"
@@ -313,7 +333,7 @@ fn system_packages_parse(text: str, err: str, ok: bool) -> PackageSim {
             }
             if change_present {
                 if old_valid {
-                    sim.change_items.push(PackageChange { action: "version", name: name.clone(),
+                    sim.change_items.push(PackageChange { action: "version", name: token.clone(),
                         old_version: old_version.clone(), new_version: version.clone() })
                 } else { sim.change_unknown = true }
             }
@@ -1196,6 +1216,118 @@ test "package review groups removals first and caps each group" {
     ], false, mixed_sim))
     assert mixed_plan.action == .review &&
         mixed_plan.reason == "packages: apt would change the version of rev-down (2.0 to 1.0) and rev-up1 (1.0 to 2.0)"
+}
+
+test "removal lines accept ShortBreaks lists and keep package architecture" {
+    let cycle = package_test_lines([
+        "Reading package lists...",
+        "Building dependency tree...",
+        "Reading state information...",
+        "The following packages will be REMOVED:",
+        "  cyc-a cyc-b",
+        "The following NEW packages will be installed:",
+        "  cyc-remove",
+        "0 upgraded, 1 newly installed, 2 to remove and 1 not upgraded.",
+        "Remv cyc-a [1.0] [cyc-b:amd64 ]",
+        "Remv cyc-b [1.0]",
+        "Inst cyc-remove (1.0 localhost [all])",
+        "Conf cyc-remove (1.0 localhost [all])"
+    ])
+    let cycle_sim = system_packages_parse(cycle, "", true)
+    assert cycle_sim.error == "" && cycle_sim.changes && cycle_sim.change_items.len() == 2
+    let cycle_plan = system_packages_decide(package_test_obs([
+        package_test_state("cyc-remove", "")
+    ], false, cycle_sim))
+    assert cycle_plan.action == .review &&
+        cycle_plan.reason == "packages: apt would remove cyc-a (1.0) and cyc-b (1.0)"
+
+    let purge = package_test_lines([
+        "Reading package lists...",
+        "Building dependency tree...",
+        "Reading state information...",
+        "The following packages will be REMOVED:",
+        "  cyc-a* cyc-b*",
+        "0 upgraded, 0 newly installed, 2 to remove and 1 not upgraded.",
+        "Purg cyc-a [1.0] [cyc-b:amd64 ]",
+        "Purg cyc-b [1.0]"
+    ])
+    let purge_sim = system_packages_parse(purge, "", true)
+    assert purge_sim.error == "" && purge_sim.changes && purge_sim.change_items.len() == 2
+    let purge_plan = system_packages_decide(package_test_obs([
+        package_test_state("cyc-a", "")
+    ], false, purge_sim))
+    assert purge_plan.action == .review &&
+        purge_plan.reason == "packages: apt would remove cyc-a (1.0) and cyc-b (1.0)"
+
+    let multi = package_test_lines([
+        "Reading package lists...",
+        "Building dependency tree...",
+        "Reading state information...",
+        "The following packages will be REMOVED:",
+        "  mprobe:i386 mprobe",
+        "The following NEW packages will be installed:",
+        "  mremove-all",
+        "0 upgraded, 1 newly installed, 2 to remove and 0 not upgraded.",
+        "Remv mprobe:i386 [1.0]",
+        "Remv mprobe [1.0]",
+        "Inst mremove-all (1.0 localhost [all])",
+        "Conf mremove-all (1.0 localhost [all])"
+    ])
+    let multi_sim = system_packages_parse(multi, "", true)
+    assert multi_sim.error == "" && multi_sim.changes && multi_sim.change_items.len() == 2
+    let multi_plan = system_packages_decide(package_test_obs([
+        package_test_state("mremove-all", "")
+    ], false, multi_sim))
+    assert multi_plan.action == .review &&
+        multi_plan.reason == "packages: apt would remove mprobe:i386 (1.0) and mprobe (1.0)"
+
+    let upgrade = package_test_lines([
+        "Reading package lists...",
+        "Building dependency tree...",
+        "Reading state information...",
+        "The following additional packages will be installed:",
+        "  mfoo:i386",
+        "The following NEW packages will be installed:",
+        "  mupgrade",
+        "The following packages will be upgraded:",
+        "  mfoo:i386",
+        "1 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.",
+        "Inst mfoo:i386 [1.0] (2.0 localhost [i386])",
+        "Inst mupgrade (1.0 localhost [all])",
+        "Conf mfoo:i386 (2.0 localhost [i386])",
+        "Conf mupgrade (1.0 localhost [all])"
+    ])
+    let upgrade_sim = system_packages_parse(upgrade, "", true)
+    assert upgrade_sim.error == "" && upgrade_sim.changes && upgrade_sim.change_items.len() == 1
+    let upgrade_plan = system_packages_decide(SystemObservation { target: "packages",
+        package: .Some(PackageObservation { names: [package_test_state("mupgrade", "")],
+            unfinished: false, sim: upgrade_sim, architecture: "i386" }) })
+    assert upgrade_plan.action == .review &&
+        upgrade_plan.reason == "packages: apt would upgrade mfoo:i386 (1.0 to 2.0)"
+
+    let forms = package_test_lines([
+        "0 upgraded, 0 newly installed, 2 to remove and 0 not upgraded.",
+        "Remv old [1.0] []",
+        "Purg purged:i386 [2.0] [dep:amd64 ]"
+    ])
+    let forms_sim = system_packages_parse(forms, "", true)
+    assert forms_sim.error == "" && forms_sim.changes && forms_sim.change_items.len() == 2
+    let forms_plan = system_packages_decide(package_test_obs([
+        package_test_state("old", "")
+    ], false, forms_sim))
+    assert forms_plan.action == .review &&
+        forms_plan.reason == "packages: apt would remove old (1.0) and purged:i386 (2.0)"
+
+    for bad in [
+        "Remv old [1.0] [] extra",
+        "Remv old [1.0] [dep:amd64]",
+        "Remv old [1.0] junk",
+        "Purg old [1.0] [dep:amd64 ] extra",
+        "Purg old [1.0] []x"
+    ] {
+        let sim = system_packages_parse(package_test_lines([bad.clone()]), "", true)
+        assert sim.changes && sim.change_unknown && sim.change_items.is_empty()
+    }
 }
 
 test "apt simulation parser reads the complete set and flags every refusal" {
