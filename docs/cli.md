@@ -88,7 +88,7 @@ declaration. Replace `FINGERPRINT` with the exact value from that response:
 .lab/setright resource apply sandbox --plan FINGERPRINT
 ```
 
-Plan reads without writing. Its fingerprint binds the root, target identity or absence,
+Resource plan reads without writing. Its fingerprint binds the root, target identity or absence,
 contents, permissions, declaration bytes and action. It detects drift and grants no authority.
 Apply checks the binding under lock, even for a no-op. A `stale_plan` refusal changes
 nothing. Plan again and get fresh approval before applying. Never fall back to version 1.

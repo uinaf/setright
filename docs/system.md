@@ -207,7 +207,8 @@ for `current` and `change_required`; `review` and `invalid_input` have none.
 change, while confirmation is pending; `system --help` shows usage. Commands
 exit 0 on refusals: read `result`, stop on `review` and keep the target.
 `system undo` exits nonzero when it fails so the timer service retries. `plan`
-and `preview` never write.
+and `preview` never change targets; a `packages` step creates a temporary
+directory under `/run` for apt's answer and removes it when the simulation ends.
 
 ## Decisions
 
@@ -361,27 +362,36 @@ is the run itself: a service that starts after that observation is not
 caught. When idle, the step still reloads a unit that needs it; a running
 unit with no earlier change and no reload needed is `none`.
 
-For `packages`, Setright reads the dpkg state of every name and checks the
-status of all packages plus leftover entries in `/var/lib/dpkg/updates` for
-unfinished dpkg work. When a name is missing, it runs apt's own simulation of
-installing only the missing names, without recommended packages. It reads the
-complete simulated set with name, version, architecture and origin when apt
-reports one. All names installed is `none`. Otherwise it plans `install`, and
-the preview lists every package with its version, dependencies included. It
-stops for `review` when the simulation would upgrade, downgrade or remove
-anything, including an upgrade a dependency needs, when it includes a package
-for another architecture, when a name has no candidate, when a package is not
-authenticated, when a name is held or only partly installed, or when dpkg has
-unfinished work; unfinished dpkg names `dpkg --configure -a`. The review reason
-lists removals first, then downgrades and upgrades, naming up to three in each
-group with their versions and counting the rest; apt's summary counts decide
-upgrade or downgrade, mixed cases say `change the version of`, and unreadable
-change output keeps the general reason. Installed names are not simulated, so an
-installed version with a newer candidate is left alone. The fingerprint covers the
-whole simulated set. Just before installing, Setright simulates the missing
-names again; any difference stops the run. Setright never runs `apt-get
-update`: the apt lists are part of the observed state, so refresh them before
-planning. A busy dpkg lock before any change is `review`.
+For `packages`, Setright reads all dpkg package states in one query and checks
+them plus leftover entries in `/var/lib/dpkg/updates` for unfinished dpkg work.
+When a name is missing, it runs apt's own simulation of installing only the
+missing names, without recommended packages, with the `system` binary as apt's
+JSON hook. Each simulation creates `/run/setright-apt-<pid>-<slot>` with mode
+`0700` and removes it when done. A later run removes leftover directories of
+that name only when root owns them and the pid in the name is dead, so they do
+not pile up and are never read as answers. The hook negotiates protocol 0.2,
+tolerates unknown fields, bounds messages and answers, merges repeated package
+lists and writes one answer file only after apt's bye notification. Setright
+reads the complete simulated set with name, version, architecture and origin
+when apt reports one; a missing, partial, invalid or conflicting hook answer,
+or an answer that does not list every requested missing name in `install` mode,
+stops for `review`. All names installed is `none`. Otherwise it plans `install`,
+and the preview lists every package with its version, dependencies included. It
+stops for `review` when the
+simulation would upgrade, downgrade or remove anything, including an upgrade a
+dependency needs, when it includes a package for another architecture, when a
+name has no candidate, when a package is not authenticated, when a name is held
+or only partly installed, or when dpkg has unfinished work; unfinished dpkg
+names `dpkg --configure -a`. Authentication still uses apt's
+`Checking index: ... (Trusted=0)` diagnostic from the simulation because the
+JSON protocol does not carry a trusted flag. The review reason is a plain
+bounded list of the changed packages, removals first, with versions. Installed
+names are not simulated, so an installed version with a newer candidate is left
+alone. The fingerprint covers the whole simulated set. Just before installing,
+Setright simulates the missing names again; any difference stops the run.
+Setright never runs `apt-get update`: the apt lists are part of the observed
+state, so refresh them before planning. A busy dpkg lock before any change is
+`review`.
 `daemon-reload` affects the whole manager, so Setright runs it once for each
 unit step that needs it.
 
