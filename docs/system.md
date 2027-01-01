@@ -81,6 +81,8 @@ steps:
     name: example build
     run: [/usr/local/sbin/example-build, /etc/default/example]
     after: [/etc/default/example]
+    user: deploy
+    wait: 300
 ```
 
 The file holds one YAML 1.2 document. Comments are fine. Duplicate keys, anchors,
@@ -274,11 +276,13 @@ A check reason names the exit code or signal, `equals`, or the
 `locale: run` followed by the check lines, or `locale: pending` followed by
 `changes can't be shown yet` and `script runs after those steps if its check
 asks`, or `locale: review` with a reason. A program reason names the failed
-script check without apply output. A `group` step shows target, action and gid,
-or `(system picks)`. A `user` step shows target, action, uid or
-`(system picks)`, main group, added groups, shell, home, comment when given,
-`create home: PATH` when it will create a missing home folder, and
-`remove pending: PATH` when it will remove a leftover home pending folder.
+script check without apply output. A program with `user` or `wait` also shows
+`  user: NAME` or `  wait: SECONDS seconds` before its lines or reason. A
+`group` step shows target, action and gid, or `(system picks)`. A `user` step
+shows target, action, uid or `(system picks)`, main group, added groups, shell,
+home, comment when given, `create home: PATH` when it will create a missing
+home folder, and `remove pending: PATH` when it will remove a leftover home
+pending folder.
 
 `plan` prints one JSON line with every change in step order and a fingerprint:
 
@@ -309,7 +313,8 @@ records also include `"reload":true` when the step reloads before its action
 and `"provided":"packages"` when a missing unit relies on an earlier `packages`
 step; they are omitted otherwise. Group records include `gid` when known. User
 records include `uid` when known, `group`, `add_groups`, `home`, `shell`,
-`comment` when given, `create_home` when true, `provided` when an added group
+`comment` when given, `create_home` when true, `home_missing` when a new account
+gets no home folder and none is there, `provided` when an added group
 relies on an earlier step, and `pending_path` and `pending_removal` when a
 leftover home pending folder is removed. File and line
 records include `old_mode`, `new_mode`, `old_owner`, `new_owner`,
@@ -328,7 +333,8 @@ record has `target`, `action` and, for pending or review, `reason` naming the
 failed expectation without command output; a pending check with `wait` also has
 `wait`. A program record has `target`,
 `action`, `lines` with the check lines for `run`, and `reason` for pending or
-review; apply output never appears. Empty fields are omitted, and `reason`
+review; it also has `user` when declared and `wait` when declared. Apply output
+never appears. Empty fields are omitted, and `reason`
 appears for review and for a pending check or program. `plan` has a fingerprint
 for `current` and `change_required`; `review` and `invalid_input` have none.
 `apply` prints the same shape without a fingerprint and includes
@@ -618,7 +624,11 @@ A `program` step runs a one-off job only when its own check asks. `name` is
 1-64 entries: an absolute canonical script path and arguments of 1-1024 bytes
 each. `after` is an optional list of up to 128 unique targets of earlier steps
 the script depends on. The script's own path counts as named when an earlier
-step writes it. A program has no shell, regex, JSON, retry or exit-code fields.
+step writes it. `user` is an optional local account name of 1-32 lowercase
+letters, digits, `_` or `-`, starting with a letter or `_`, other than `root`.
+`wait` is optional, 1 to 7200 seconds, default 900, and limits the change only;
+the check timeout stays 30 seconds. A program has no shell, regex, JSON, retry
+or exit-code fields.
 
 Setright reads the script before running it. It must pass the same trust rule as
 a check program, be UTF-8 text starting with `#!`, and contain the line
@@ -629,6 +639,20 @@ the trust rule too. `env` and every interpreter whose name starts with `python`
 are refused. When an earlier `file` step writes the script, the same rules apply
 to its text, and its mode must be `0700`, `0750` or `0755`; anything else is
 `invalid_input` before the first change.
+
+With `user`, both the check and the change run as that account. A missing
+account or home folder stops for `review`, unless earlier steps plan to create
+everything that is missing, in which case the program is `pending`: a `user` step
+the account, and a `user` or `directory` step the home folder. The program runs through
+`/usr/bin/setpriv` with the account's uid, gid and `--init-groups` groups, its
+home directory as working directory, and exactly `HOME`, `USER`, `LOGNAME`, the
+usual `PATH`, `LC_ALL=C`, `LANG=C` and, only when `/run/user/UID` exists and
+belongs to the account, `XDG_RUNTIME_DIR`. It has no new privileges,
+capabilities or root rights. The kernel decides whether that account can reach
+the script and interpreter: an unreadable or unexecutable script fails its check
+through `setpriv` with exit code 126 or 127 and stops for `review`, with a
+reason naming the user, exit code and bounded escaped first stderr line when
+captured.
 
 Setright runs `SCRIPT check ARGS...` during `plan`. Exit 0 means nothing to do
 (`none`). Exit 10 means a change is needed and stdout must be 1-64 printable
@@ -652,16 +676,18 @@ for a pending program whose script or dependency was replaced by an earlier
 step. After a successful `SCRIPT apply ARGS...`, the check must exit 0; otherwise
 apply ends `incomplete` and later steps do not run. The script's apply must be
 safe to rerun after an interruption. Check waits are 30 seconds and apply waits
-are 15 minutes; a timeout or kill ends `incomplete`, and the next plan starts
-over from the check. Apply output goes to the fixed root-owned mode 0600 log
-`/run/setright-program.log`, never to the reply; output does not limit or kill
-the script. A failed apply names its exit code or signal and that log path. If
-Setright is killed, the script may go on alone; it keeps
+are `wait` seconds, 900 by default; a timeout or kill ends `incomplete`, and the
+next plan starts over from the check. Apply output goes to the fixed root-owned
+mode 0600 log `/run/setright-program.log`, never to the reply; output does not
+limit or kill the script. A failed apply names its exit code or signal and that
+log path. If Setright is killed, the script may go on alone; it keeps
 `/run/setright-program.lock` until it ends, and another program step ends
-`incomplete` meanwhile and leaves its log alone. A background process that a
-script leaves behind keeps that lock too and blocks every later program step, so
-a script must not leave one running; start services through systemd. Scripts run
-with umask 022.
+`incomplete` meanwhile and leaves its log alone. Root and user programs inherit
+the program lock descriptor on fd 9 and any descriptor Setright inherited from
+its caller without close-on-exec; Setright opens its own descriptors
+close-on-exec except that lock and does not close caller descriptors. Do not
+leave processes running; start services through systemd. Scripts run with umask
+022.
 Setright never shows apply output. With `undo_after`, a program that would run
 or is pending stops for `review` before any change, like packages.
 
@@ -914,7 +940,7 @@ attempts with no systemd start limit. If the timer fires while apply still
 holds the writer lock, undo cannot take the lock: it exits nonzero with
 `review` naming the busy lock, and the service retries every 2 seconds until
 apply releases the lock, so undo still happens then. A declaration whose
-`wait` values total `undo_after` or more is `invalid_input`. A timer without a record removes itself
+check and unit `wait` values total `undo_after` or more is `invalid_input`. A timer without a record removes itself
 and succeeds. If the apply loop ends `review`, `stale_plan` or `current`, apply
 removes the record and timer and returns no `undo_after`; only `applied` and
 `incomplete` keep them.
@@ -1034,7 +1060,13 @@ root on the runner's `/etc` and without writing settings.
 
 The hosted unit lab in [units.yml](../.github/workflows/units.yml) runs the real
 `system` binary against disposable `setright-lab-*` systemd units, a file and a
-link in a root-owned disposable directory. It also builds small packages with
+link in a root-owned disposable directory. It also runs the local account cases
+and user-program cases against disposable accounts: identity, groups, home,
+fixed environment, no capabilities, no sudo or setuid escalation, missing user
+review and pending behind an earlier `user` step, unreadable or unexecutable
+scripts stopping for review, `wait` apply timeout and check timeout
+independence, and a killed Setright during a long user program still keeping
+the lock. It also builds small packages with
 `dpkg-deb` and serves them from a local directory repository that is removed
 afterwards, without a public mirror: a package whose service postinst calls
 both `deb-systemd-invoke start` and `systemctl start` starts nothing, then an
