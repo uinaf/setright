@@ -144,7 +144,7 @@ build `.lab/setright` and run:
 
 The [rollout trial](../examples/src/exporter_rollout.blood) runs three
 commands on disposable hosted Linux. Set `EXPORTER` for all three to the
-node_exporter version in the [workflow](../.github/workflows/verify.yml). `select` stages the pinned
+node_exporter version in the [workflow](../.github/workflows/labs.yml). `select` stages the pinned
 exporter and switches `releases/live`. `publish UNIT` writes the metric
 and unit file without starting the service. `activate UNIT APPROVAL`
 checks the selected bytes, unit, metric and runtime directory before
