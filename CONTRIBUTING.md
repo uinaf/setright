@@ -159,7 +159,9 @@ Remove the disposable checkout to discard the store and evidence.
 
 To reproduce one timing group, append `-- time-local` (startup, inspect, check, current and slowdown),
 `-- time-probes` (upgrade and resume) or `-- time-rollback` (rollback) to the lab command.
-Omit the argument to run all groups in one checkout.
+Omit the argument to run all groups in one checkout. Append `-- work` to run process supervision and
+the deterministic controls without paired timing measurements. CI runs `work` on every PR and runs
+the three timing groups only when timing inputs change or on `workflow_dispatch`.
 
 Run `blood --db .lab/store run -- descendants` to check process cleanup. Timeout, abort and
 output overflow must stop the whole fixture group. After a successful exit, the lab contrasts
@@ -168,12 +170,12 @@ gone before the next probe and at command return.
 
 | Change | Check | Expected failure replay |
 | --- | --- | --- |
-| Process ownership | `blood --db .lab/store run` | Each killed parent leaves a probe that must answer before release |
-| Result | Same run | `blood --db .lab/store run -- false` |
-| Disk history | Same run | `blood --db .lab/store run -- disk` |
-| Same bytes, replaced file | Same run | `blood --db .lab/store run -- replace` |
-| Same bytes, same inode | Same run | `blood --db .lab/store run -- rewrite` |
-| Probe count | Same run | `blood --db .lab/store run -- extra` |
+| Process ownership | `blood --db .lab/store run -- work` | Each killed parent leaves a probe that must answer before release |
+| Result | `blood --db .lab/store run -- work` | `blood --db .lab/store run -- false` |
+| Disk history | `blood --db .lab/store run -- work` | `blood --db .lab/store run -- disk` |
+| Same bytes, replaced file | `blood --db .lab/store run -- work` | `blood --db .lab/store run -- replace` |
+| Same bytes, same inode | `blood --db .lab/store run -- work` | `blood --db .lab/store run -- rewrite` |
+| Probe count | `blood --db .lab/store run -- work` | `blood --db .lab/store run -- extra` |
 | Timing | `blood --db .lab/store test` and the full run | `blood --db .lab/store run -- slow` |
 
 Each replay must exit nonzero at its named gate. A setup error or inconclusive timing proves nothing.

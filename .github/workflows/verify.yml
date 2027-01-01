@@ -10,6 +10,61 @@ concurrency:
 permissions:
   contents: read
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      timing: ${{ steps.compare.outputs.timing }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: compare
+        name: Check whether timing inputs changed
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          timing_inputs=(
+            package.blood
+            .github/blood.sha256
+            .github/actions/blood
+            .github/workflows/verify.yml
+            src/main.blood
+            src/timing.blood
+            src/control.blood
+            src/descendants.blood
+            src/recovery.blood
+            src/root.blood
+            src/elf_header.blood
+            src/agent.blood
+          )
+          base=""
+          head=""
+          range=..
+          case "$EVENT_NAME" in
+            # Compare with the merge base so later changes on main don't count.
+            pull_request) base="$PR_BASE"; head="$PR_HEAD"; range=... ;;
+            push) base="$PUSH_BEFORE"; head="$PUSH_AFTER" ;;
+          esac
+          run_timing=true
+          if [[ -n "$base" && -n "$head" &&
+                "$base" != 0000000000000000000000000000000000000000 &&
+                "$head" != 0000000000000000000000000000000000000000 ]]; then
+            git fetch --no-tags --quiet origin "$base" "$head" 2>/dev/null || true
+            if git cat-file -e "$base^{commit}" 2>/dev/null && git cat-file -e "$head^{commit}" 2>/dev/null; then
+              if changed=$(git diff --name-only "$base$range$head" -- "${timing_inputs[@]}" 2>/dev/null); then
+                if [[ -n "$changed" ]]; then run_timing=true; else run_timing=false; fi
+              fi
+            fi
+          fi
+          echo "timing=$run_timing" >> "$GITHUB_OUTPUT"
   ssh:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -699,12 +754,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: time-local
-            evidence: current-slow
-          - group: time-probes
-            evidence: resume-identical
-          - group: time-rollback
-            evidence: rollback-identical
+          - group: work
+            evidence: upgrade
           - group: recovery
             evidence: failed-restore-cost
           - group: cli
@@ -714,10 +765,12 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - &mac-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Check public documentation and artwork
+      - &public-docs
+        name: Check public documentation and artwork
         shell: bash
         run: |
           grep -Fx 'MIT License' LICENSE
@@ -727,15 +780,19 @@ jobs:
           curl -fsSL --retry 2 https://uinaf.dev/og/banner/setright.png -o "$RUNNER_TEMP/banner.png"
           sips -g format "$RUNNER_TEMP/banner.png" | grep -Fx '  format: png'
       - *compiler
-      - name: Record environment
+      - &record-environment
+        name: Record environment
         shell: bash
         run: |
           .lab/compiler/blood --version 2>&1 | tee .lab/environment.txt
           git rev-parse HEAD | tee -a .lab/environment.txt
           sw_vers | tee -a .lab/environment.txt
-      - run: .lab/compiler/blood --db .lab/store check
-      - run: .lab/compiler/blood --db .lab/store lint
-      - run: .lab/compiler/blood --db .lab/store test
+      - &blood-check
+        run: .lab/compiler/blood --db .lab/store check
+      - &blood-lint
+        run: .lab/compiler/blood --db .lab/store lint
+      - &blood-test
+        run: .lab/compiler/blood --db .lab/store test
       - name: Verify target-local references with synthetic values
         if: matrix.group == 'cli'
         run: |
@@ -981,11 +1038,13 @@ jobs:
         if: matrix.group == 'cli'
         shell: bash
         run: .lab/compiler/blood --db .lab/store run resource_plan_lab.main 2>&1 | tee .lab/approval.log
-      - shell: bash
+      - &run-group
+        shell: bash
         env:
           GROUP: ${{ matrix.group }}
         run: .lab/compiler/blood --db .lab/store run -- "$GROUP" 2>&1 | tee .lab/run.log
-      - name: Check evidence
+      - &check-evidence
+        name: Check evidence
         env:
           EVIDENCE: ${{ matrix.evidence }}
         run: test -s .lab/run-*/"$EVIDENCE.json"
@@ -1001,7 +1060,8 @@ jobs:
             ([.launch_trials[] | select(.receipt_bytes == 1 and .reported_attempts == 0)] | length == 2) and
             ([.launch_trials[] | select(.verdict == "quiet" and .receipt_bytes == 0)] | length == 8)
           ' .lab/run-*/resources/crash/resource.json
-      - name: Preserve lab evidence
+      - &preserve-lab-evidence
+        name: Preserve lab evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -1045,13 +1105,57 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
+  timing:
+    needs: changes
+    if: needs.changes.outputs.timing == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: time-local
+            evidence: current-slow
+          - group: time-probes
+            evidence: resume-identical
+          - group: time-rollback
+            evidence: rollback-identical
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - *mac-checkout
+      - *public-docs
+      - *compiler
+      - *record-environment
+      - *blood-check
+      - *blood-lint
+      - *blood-test
+      - *run-group
+      - *check-evidence
+      - *preserve-lab-evidence
   verify:
-    needs: [lab, ssh, timers-monitoring]
+    needs: [changes, lab, ssh, timers-monitoring, timing]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - env:
-          RESULT: ${{ needs.lab.result }}
+      - name: Require every required check and a valid timing decision
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          LAB_RESULT: ${{ needs.lab.result }}
           SSH_RESULT: ${{ needs.ssh.result }}
           TIMERS_RESULT: ${{ needs.timers-monitoring.result }}
-        run: test "$RESULT" = success && test "$SSH_RESULT" = success && test "$TIMERS_RESULT" = success
+          TIMING_RESULT: ${{ needs.timing.result }}
+          TIMING_CHANGED: ${{ needs.changes.outputs.timing }}
+        run: |
+          set -eu
+          test "$CHANGES_RESULT" = success
+          test "$LAB_RESULT" = success
+          test "$SSH_RESULT" = success
+          test "$TIMERS_RESULT" = success
+          case "$TIMING_CHANGED" in
+            true|false) ;;
+            *) exit 1 ;;
+          esac
+          if [ "$TIMING_RESULT" = skipped ]; then
+            test "$TIMING_CHANGED" = false
+          else
+            test "$TIMING_RESULT" = success
+          fi
