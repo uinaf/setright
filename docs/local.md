@@ -215,7 +215,7 @@ The separate account trial below starts without those tools installed.
 The [toolchain trial](../examples/src/toolchain_lab.blood) uses the same
 disposable checkout and `.lab/batch`. Keep the [pinned Blood archive](../.github/blood.sha256)
 at `.lab/compiler.tar.gz`. Only use the official macOS arm64 or Linux
-x86_64 archive. Build the trial:
+x86_64 archive. The lab reads its digest from that checksum file once at startup. Build the trial:
 
 ```sh
 (cd examples && blood --db ../.lab/example-store build toolchain_lab.main -o ../.lab/toolchain-lab)
