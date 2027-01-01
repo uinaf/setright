@@ -879,6 +879,24 @@ fn system_step_unchanged(step: SystemStep, approved: SystemObservation, fresh: S
     }
 }
 
+// Approval binds only what the decision reads. A firing timer changes its own
+// timestamps, which must not make an unrelated approval stale.
+fn unit_observation_relevant(move observed: SystemObservation, reloads: bool) -> SystemObservation {
+    let .Some(found) = observed.unit else { return observed }
+    let state = found.clone()
+    if !reloads {
+        state.can_reload = false
+        state.state_change = 0
+        state.reload_result = "success"
+    }
+    if state.active != "failed" {
+        state.inactive_enter = 0
+        observed.unit_files = []
+    }
+    observed.unit = .Some(move state)
+    observed
+}
+
 fn system_unit_observe(name: str, restart_on: Vec<str>, reload_on: Vec<str>) -> SystemObserveStep
     needs { std.sys.Process, std.sys.Fs } {
     let watched = unit_watched_paths(restart_on, reload_on)
@@ -889,7 +907,7 @@ fn system_unit_observe(name: str, restart_on: Vec<str>, reload_on: Vec<str>) -> 
         std.Malformed { .. } => return .Failed { reason: "unit observation is not UTF-8" },
         Rejected { reason } => return .Failed { reason: reason.clone() }
     }
-    .Observed { observation: move observation }
+    .Observed { observation: unit_observation_relevant(move observation, !reload_on.is_empty()) }
 }
 
 fn system_unit_decide(name: str, enabled: Option<bool>, active: Option<bool>,
@@ -988,6 +1006,26 @@ fn system_unit_apply(name: str, enabled: Option<bool>, active: Option<bool>,
         return .Incomplete { reason: "$name: unit verification failed" }
     }
     .Applied
+}
+
+test "approval ignores unit details that the decision does not read" {
+    let state = unit_test_state()
+    state.state_change = 5
+    state.inactive_enter = 7
+    state.can_reload = true
+    state.reload_result = "exit-code"
+    let file = UnitWatch { path: "/etc/systemd/system/example.timer", present: true, changed_ns: 9 }
+    let observed = SystemObservation { target: "example.timer", unit: .Some(state.clone()),
+        unit_files: [file.clone()] }
+    let quiet = unit_observation_relevant(observed.clone(), false)
+    assert quiet == SystemObservation { target: "example.timer", unit: .Some(unit_test_state()) }
+    let .Some(reloading) = unit_observation_relevant(observed.clone(), true).unit else { assert false; return }
+    assert reloading.state_change == 5 && reloading.can_reload && reloading.inactive_enter == 0
+    state.active = "failed"
+    observed.unit = .Some(state)
+    let failed = unit_observation_relevant(observed, false)
+    let .Some(kept) = failed.unit else { assert false; return }
+    assert kept.inactive_enter == 7 && failed.unit_files == [file]
 }
 
 test "unit names are bounded safe service or timer names" {
