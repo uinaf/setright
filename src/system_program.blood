@@ -1,0 +1,131 @@
+namespace lab
+
+@derive(Eq)
+enum ProgramTrust {
+    Trusted { resolved: str },
+    Missing,
+    Untrusted { reason: str }
+}
+
+@derive(Eq)
+priv enum ProgramEntry {
+    Found { entry: SystemEntry },
+    Missing,
+    Error { reason: str }
+}
+
+fn system_program_file_reason(entry: SystemEntry) -> str {
+    if entry.kind != .regular { return "is not a regular file" }
+    if entry.uid != 0 { return "is not owned by root" }
+    if (entry.mode & 18u64) != 0u64 { return "is writable by group or others" }
+    ""
+}
+
+fn system_program_append_part(base: str, part: str) -> str {
+    if base == "/" { "/$part" } else { "$base/$part" }
+}
+
+fn system_program_parent(path: str) -> str {
+    let at = std.text.rfind(path, "/") catch { std.NotFound {} => 0u64 }
+    if at == 0u64 { "/" } else { path[0..at].clone() }
+}
+
+// Like the kernel: `..` leaves the directory a link led to, not the link's own.
+fn system_program_follow(target: str, rest: Vec<str>) -> Vec<str> {
+    let parts: Vec<str> = []
+    for part in std.text.split(target, "/") { parts.push(part.clone()) }
+    for part in rest { parts.push(part.clone()) }
+    move parts
+}
+
+priv fn system_program_lstat(path: str) -> ProgramEntry needs { std.os.Libc } {
+    let raw = std.os.lstat_bytes(path) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .Missing }
+            return .Error { reason: "cannot inspect $path" }
+        }
+    }
+    .Found { entry: system_entry_from_stat(raw) }
+}
+
+priv fn system_program_walk(path: str) -> ProgramTrust needs { std.sys.Fs, std.os.Libc } {
+    match system_program_lstat("/") {
+        .Missing => return .Missing,
+        .Error { reason } => return .Untrusted { reason: reason.clone() },
+        .Found { entry } => {
+            let reason = system_directory_reason(entry.kind, entry.mode, entry.uid)
+            if reason.len() > 0 { return .Untrusted { reason: "program parent / $reason" } }
+        }
+    }
+    // `current` is a verified real directory, so it holds no links.
+    let current = "/"
+    let left = system_program_follow(path, [])
+    let links = 0u64
+    while !left.is_empty() {
+        let part = left[0].clone()
+        let rest: Vec<str> = []
+        for i in 1u64..left.len() { rest.push(left[i].clone()) }
+        left = move rest
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            current = system_program_parent(current)
+            continue
+        }
+        let next = system_program_append_part(current.clone(), part)
+        let entry = match system_program_lstat(next.clone()) {
+            .Missing => return .Missing,
+            .Error { reason } => return .Untrusted { reason: reason.clone() },
+            .Found { entry } => entry.clone()
+        }
+        if entry.kind == .symlink {
+            links += 1u64
+            if links > 32u64 { return .Untrusted { reason: "program symlink chain is too deep" } }
+            let target = std.sys.Fs.read_link(next.clone()) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == .NotFound { return .Missing }
+                    return .Untrusted { reason: "cannot read program symlink $next: ${system_io_message(kind)}" }
+                }
+            }
+            if target.starts_with("/") { current = "/" }
+            left = system_program_follow(target, left)
+            continue
+        }
+        if left.is_empty() {
+            let reason = system_program_file_reason(entry)
+            if reason.len() > 0 { return .Untrusted { reason: "program $next $reason" } }
+            return .Trusted { resolved: next }
+        }
+        let reason = system_directory_reason(entry.kind, entry.mode, entry.uid)
+        if reason.len() > 0 { return .Untrusted { reason: "program parent $next $reason" } }
+        current = next
+    }
+    .Untrusted { reason: "program path is a directory" }
+}
+
+fn system_program_trust(program: str) -> ProgramTrust needs { std.sys.Fs, std.os.Libc } {
+    system_program_walk(program)
+}
+
+test "program file rules and path steps are exact" {
+    let safe = SystemEntry { kind: .regular, mode: 493, uid: 0, gid: 0 }
+    assert system_program_file_reason(safe) == ""
+    assert system_program_file_reason(SystemEntry { mode: 509, ..safe.clone() }) ==
+        "is writable by group or others"
+    assert system_program_file_reason(SystemEntry { mode: 501, ..safe.clone() }) ==
+        "is writable by group or others"
+    assert system_program_file_reason(SystemEntry { uid: 1000, ..safe.clone() }) ==
+        "is not owned by root"
+    assert system_program_file_reason(SystemEntry { kind: .directory, ..safe.clone() }) ==
+        "is not a regular file"
+    assert system_program_file_reason(SystemEntry { kind: .symlink, ..safe.clone() }) ==
+        "is not a regular file"
+    assert system_directory_reason(.directory, 493, 0) == ""
+    assert system_directory_reason(.directory, 509, 0) == "is writable by group or others"
+    assert system_directory_reason(.directory, 493, 1000) == "is not owned by root"
+    assert system_directory_reason(.symlink, 511, 0) == "is a symlink"
+    assert system_directory_reason(.regular, 493, 0) == "is not a directory"
+    assert system_program_parent("/usr/bin") == "/usr"
+    assert system_program_parent("/usr") == "/"
+    assert system_program_parent("/") == "/"
+    assert system_program_follow("jump/../tool", ["rest"]) == ["jump", "..", "tool", "rest"]
+}
