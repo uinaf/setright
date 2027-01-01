@@ -146,7 +146,7 @@ priv fn system_lab_cli_raw(args: Vec<str>, timeout_ns: u64) -> std.sys.BytesOutp
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound } {
     let cmd = system_lab_command(system_lab_sibling("system")?, args)?
     cmd.timeout_ns = timeout_ns
-    std.sys.run_bytes(cmd, 2_097_152)?
+    std.sys.run_bytes(cmd, system_declaration_limit() * 4u64)?
 }
 
 priv fn system_lab_cli_timeout(args: Vec<str>, timeout_ns: u64) -> str
@@ -251,7 +251,7 @@ priv fn system_lab_write_decl(base: str, name: str, steps: Vec<SystemStep>) -> s
 priv fn system_lab_undo(record: SystemUndoRecord) -> SystemReply
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
-    let reply = provide { SystemQuietChanges, UnitSystemLive } {
+    let reply = provide { SystemQuietChanges, UnitSystemLive, CheckAttemptLive } {
         system_undo_apply_declaration(record.declaration.clone())
     }
     if reply.result != .applied && reply.result != .current { return reply }
@@ -1486,6 +1486,68 @@ priv fn system_lab_line_limit(base: str)
         system_lab_snapshot(dir)? == over_before, "line limit oversized wrote")?
 }
 
+priv fn system_lab_step_limit(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "step-limit")?
+    let count = system_steps_limit()
+    let old = "${std.text.repeat("a", 65535u64)}\n"
+    let new = "${std.text.repeat("b", 65535u64)}\n"
+    let old_digest = digest(old.clone())
+    let steps: Vec<SystemStep> = []
+    for i in 0u64..count {
+        let target = "$dir/10-step-$i"
+        system_lab_install(target.clone(), old, 420)?
+        steps.push(system_lab_file(target, new, "0644", [old_digest.clone()]))
+    }
+    let decl = SystemDeclaration { version: 2, steps: move steps }
+    let raw = std.json.encode(decl)
+    require(raw.len() > count * 65536u64 && raw.len() <= system_declaration_limit(),
+        "step limit declaration size")?
+    let decl_path = "$base/decl/step-limit.json"
+    system_lab_install(decl_path.clone(), raw.clone(), 384)?
+    let plan = system_lab_plan(decl_path.clone())?
+    require(plan.result == .change_required && plan.changes.len() == count &&
+        plan.changes[0].action == .replace && plan.changes[count - 1u64].action == .replace,
+        "step limit plan")?
+    let observations = system_observe_all(decl.clone()) catch {
+        SystemObserveError { reason, .. } => fail Rejected { reason: reason.clone() }
+    }
+    let key = system_lab_key(plan.clone())?
+    let applied = system_lab_apply(decl_path, key.clone())?
+    require(applied.result == .applied, "step limit apply")?
+    for i in 0u64..count {
+        system_lab_expect_file("$dir/10-step-$i", new, 420)?
+    }
+    let record = system_undo_build(decl, digest(raw), observations, plan, key)?
+    require(record.declaration.steps.len() == count, "step limit undo record")?
+    let record_raw = std.json.encode(record.clone())
+    require(record_raw.len() <= system_undo_record_limit(), "step limit undo record size")?
+    let _ = system_undo_decode(record_raw)?
+    let undone = system_lab_undo(record)?
+    require(undone.result == .applied, "step limit undo")?
+    for i in 0u64..count {
+        system_lab_expect_file("$dir/10-step-$i", old, 420)?
+    }
+
+    let over_steps: Vec<SystemStep> = []
+    for i in 0u64..count + 1u64 {
+        over_steps.push(system_lab_file("$dir/20-over-$i", "x\n", "0644"))
+    }
+    let over_path = system_lab_write_decl(base, "step-limit-over", over_steps)?
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let over_reply = system_lab_apply(over_path, zero.clone())?
+    require(over_reply.result == .invalid_input && over_reply.reason.contains("steps") &&
+        !std.sys.Fs.exists("$dir/20-over-0")?, "step limit over refused")?
+    let huge_target = "$dir/30-oversized"
+    let huge = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"$huge_target\",\"text\":\"${std.text.repeat("x", system_declaration_limit())}\",\"mode\":\"0644\"}]}"
+    let huge_path = "$base/decl/step-limit-huge.json"
+    system_lab_install(huge_path.clone(), huge, 384)?
+    let huge_reply = system_lab_apply(huge_path, zero)?
+    require(huge_reply.result == .invalid_input && huge_reply.reason.contains("exceeds") &&
+        !std.sys.Fs.exists(huge_target)?, "declaration size over refused")?
+}
+
 priv fn system_lab_absent_cases(base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -1958,6 +2020,16 @@ priv fn system_lab_directories(base: str)
     system_lab_expect_dir(restore_root, 448)?
 }
 
+priv fn system_lab_later_flag(flag: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "sleep 4; : > '$flag'"]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 30_000_000_000
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+}
+
 priv fn system_lab_checks(base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -2157,6 +2229,112 @@ priv fn system_lab_checks(base: str)
     let undone = system_lab_undo(undo_record)?
     require(undone.result == .applied && !std.sys.Fs.exists(undo_target)?,
         "check undo restore")?
+
+    let wait_dir = system_lab_dir(base, "check-wait")?
+    let wait_target = "$wait_dir/10-file"
+    let wait_flag = "$wait_dir/flag"
+    let wait_decl = system_lab_write_decl(base, "check-wait", [
+        system_lab_file(wait_target.clone(), "new\n", "0644"),
+        system_test_check("answers", ["/bin/sh", "-c", "test -f '$wait_flag'"],
+            .None, .None, .None, .Some(8))
+    ])?
+    let wait_plan = system_lab_plan(wait_decl.clone())?
+    require(wait_plan.result == .change_required && wait_plan.changes[0].action == .create &&
+        wait_plan.changes[1].action == .pending && wait_plan.changes[1].wait == .Some(8) &&
+        wait_plan.changes[1].reason.contains("exit code 1"), "check wait plan")?
+    let wait_preview = system_lab_preview(wait_decl.clone())?
+    require(wait_preview.contains("answers: pending") &&
+        wait_preview.contains("waits up to 8 seconds during apply"), "check wait preview")?
+    let wait_job = system_lab_later_flag(wait_flag)?
+    defer wait_job.abort()
+    let wait_applied = system_lab_apply(wait_decl, system_lab_key(wait_plan)?)?
+    require(wait_applied.result == .applied, "check wait apply")?
+    require(wait_job.wait_within(5_000_000_000)? is .Some(.Code(0)), "check wait job")?
+    system_lab_expect_file(wait_target, "new\n", 420)?
+
+    let nowait_dir = system_lab_dir(base, "check-nowait")?
+    let nowait_target = "$nowait_dir/10-file"
+    let nowait_flag = "$nowait_dir/flag"
+    let nowait_decl = system_lab_write_decl(base, "check-nowait", [
+        system_lab_file(nowait_target.clone(), "new\n", "0644"),
+        system_test_check("answers", ["/bin/sh", "-c", "test -f '$nowait_flag'"])
+    ])?
+    let nowait_plan = system_lab_plan(nowait_decl.clone())?
+    require(nowait_plan.result == .change_required && nowait_plan.changes[1].action == .pending,
+        "check nowait plan")?
+    let nowait_job = system_lab_later_flag(nowait_flag)?
+    defer nowait_job.abort()
+    let nowait_applied = system_lab_apply(nowait_decl, system_lab_key(nowait_plan)?)?
+    require(nowait_applied.result == .incomplete && nowait_applied.reason.contains("answers") &&
+        nowait_applied.reason.contains("exit code 1") &&
+        !nowait_applied.reason.contains("tried for"), "check nowait apply")?
+    system_lab_expect_file(nowait_target, "new\n", 420)?
+    let _ = nowait_job.wait_within(5_000_000_000)?
+
+    let plan_wait_dir = system_lab_dir(base, "check-plan-nowait")?
+    let plan_wait_target = "$plan_wait_dir/10-file"
+    let plan_wait_decl = system_lab_write_decl(base, "check-plan-nowait", [
+        system_lab_file(plan_wait_target, "new\n", "0644"),
+        system_test_check("never", ["/bin/false"], .None, .None, .None, .Some(30))
+    ])?
+    let plan_wait_start = std.sys.Clock.now()
+    let plan_wait_plan = system_lab_plan(plan_wait_decl)?
+    require(plan_wait_plan.result == .change_required &&
+        plan_wait_plan.changes[1].action == .pending &&
+        std.sys.Clock.now() - plan_wait_start < 5_000_000_000, "check plan does not wait")?
+
+    let recheck_dir = system_lab_dir(base, "check-recheck-nowait")?
+    let recheck_target = "$recheck_dir/10-file"
+    let recheck_decl = system_lab_write_decl(base, "check-recheck-nowait", [
+        system_lab_file(recheck_target.clone(), "new\n", "0644"),
+        system_test_check("exists", ["/bin/sh", "-c", "test -f '$recheck_target'"],
+            .None, .None, .None, .Some(30))
+    ])?
+    let recheck_plan = system_lab_plan(recheck_decl.clone())?
+    require(recheck_plan.result == .change_required && recheck_plan.changes[1].action == .pending,
+        "check recheck plan")?
+    let recheck_start = std.sys.Clock.now()
+    let recheck_applied = system_lab_apply(recheck_decl, system_lab_key(recheck_plan)?)?
+    require(recheck_applied.result == .applied &&
+        std.sys.Clock.now() - recheck_start < 5_000_000_000, "check recheck does not wait")?
+
+    let kill_dir = system_lab_dir(base, "check-wait-kill")?
+    let kill_target = "$kill_dir/10-file"
+    let kill_flag = "$kill_dir/flag"
+    let kill_marker = "$kill_dir/attempts"
+    let kill_decl = system_lab_write_decl(base, "check-wait-kill", [
+        system_lab_file(kill_target.clone(), "new\n", "0644"),
+        system_test_check("answers", ["/bin/sh", "-c",
+            "if [ -f '$kill_target' ]; then echo x >> '$kill_marker'; fi; test -f '$kill_flag'"],
+            .None, .None, .None, .Some(30))
+    ])?
+    let kill_plan = system_lab_plan(kill_decl.clone())?
+    require(kill_plan.result == .change_required && kill_plan.changes[1].action == .pending &&
+        kill_plan.changes[1].wait == .Some(30), "check wait kill plan")?
+    let kill_cmd = std.sys.command(system_lab_sibling("system")?)
+    kill_cmd.args = ["apply", kill_decl.clone(), "--plan", system_lab_key(kill_plan)?]
+    kill_cmd.env = .Some([])
+    kill_cmd.timeout_ns = 60_000_000_000
+    let kill_child = std.sys.spawn_io(kill_cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    defer kill_child.abort()
+    let kill_deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        if std.sys.Fs.exists(kill_marker)? { break }
+        require(std.sys.Clock.now() < kill_deadline, "check wait kill: check did not start")?
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sys.Process.kill(kill_child.pid().to_u64(), 9)?
+    let kill_exit = kill_child.wait_within(5_000_000_000)?
+    require(kill_exit is .Some(.Signal(9)), "check wait kill: apply was not killed")?
+    system_lab_expect_file(kill_target.clone(), "new\n", 420)?
+    require(!std.sys.Fs.exists(system_pending_path(kill_target))?, "check wait kill pending")?
+    let kill_after = system_lab_plan(kill_decl)?
+    require(kill_after.result == .review && kill_after.fingerprint == "" &&
+        kill_after.changes[0].action == .none && kill_after.changes[1].action == .review &&
+        kill_after.reason.contains("answers") && kill_after.reason.contains("exit code 1"),
+        "check wait kill fresh plan")?
 }
 
 priv fn system_lab_program_trust(base: str)
@@ -2734,6 +2912,7 @@ priv fn system_lab_suite(base: str)
     system_lab_mixed_order(base)?
     system_lab_line_edits(base)?
     system_lab_line_limit(base)?
+    system_lab_step_limit(base)?
     system_lab_absent_cases(base)?
     system_lab_directories(base)?
     system_lab_checks(base)?
@@ -2752,7 +2931,7 @@ priv fn system_lab_cut_main(args: Vec<str>)
     let decl = args[3].clone()
     let key = args[4].clone()
     let alt = if args.len() >= 6 { args[5].clone() } else { "" }
-    let reply = provide { SystemCutFs(mode, target, alt), SystemQuietChanges, UnitSystemLive, SystemUndoLive } {
+    let reply = provide { SystemCutFs(mode, target, alt), SystemQuietChanges, UnitSystemLive, SystemUndoLive, CheckAttemptLive } {
         system_command(["apply", decl, "--plan", key])
     }
     let encoded = std.json.encode(reply)

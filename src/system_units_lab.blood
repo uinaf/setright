@@ -7,7 +7,8 @@ struct LabUnits {
     line_service: str, dropin_service: str,
     unowned_reload: str, restart_failed: str, sshd: str, slow: str, slow_start: str, slow_stop: str,
     reload_service: str, reload_unsupported: str, active_service: str, failed_fix: str,
-    instance_service: str
+    instance_service: str,
+    answer_service: str
 }
 
 priv fn lab_installed(units: LabUnits) -> Vec<str> {
@@ -21,7 +22,8 @@ priv fn lab_installed(units: LabUnits) -> Vec<str> {
         units.unowned_reload.clone(), units.restart_failed.clone(), units.sshd.clone(),
         units.slow.clone(), units.slow_start.clone(), units.slow_stop.clone(),
         units.reload_service.clone(), units.reload_unsupported.clone(),
-        units.active_service.clone(), units.failed_fix.clone(), units.instance_service.clone()
+        units.active_service.clone(), units.failed_fix.clone(), units.instance_service.clone(),
+        units.answer_service.clone()
     ]
 }
 
@@ -172,6 +174,9 @@ fn lab_setup(units: LabUnits)
         lab_service_named(units.active_service, "active"))?
     std.sys.write_text("$root/${units.failed_fix}", lab_failed_fix_text("fail"))?
     std.sys.write_text(instance_template, lab_instance_text("old"))?
+    let answer_marker = "/run/${units.answer_service}.ready"
+    std.sys.write_text("$root/${units.answer_service}",
+        "[Unit]\nDescription=Setright lab answer\n\n[Service]\nType=simple\nExecStart=/bin/sh -c 'sleep 5; : > $answer_marker; exec /usr/bin/sleep 300'\nRestart=no\n\n[Install]\nWantedBy=multi-user.target\n")?
     let dropin_dir = "$root/${units.dropin_service}.d"
     require(lab_absent(dropin_dir.clone()), "disposable unit drop-in in use: $dropin_dir")?
     std.sys.Fs.create_dir_mode(dropin_dir.clone(), 493)?
@@ -196,6 +201,7 @@ fn lab_cleanup(units: LabUnits)
     lab_remove(instance_template.clone())
     lab_remove_tree("${instance_template}.d")
     lab_remove_tree("$root/${units.instance_service}.d")
+    lab_remove("/run/${units.answer_service}.ready")
     lab_remove_tree("$root/${units.dropin_service}.d")
     lab_remove_tree("$root/${units.sshd}.d")
     lab_undo_cleanup()
@@ -1317,6 +1323,29 @@ priv fn lab_unit_control(units: LabUnits, base: str)
     let slow_stop_done = observe_unit(units.slow_stop.clone())?
     require(slow_stop_done.unit_file == "disabled" && slow_stop_done.active == "inactive",
         "slow stop kill: final state")?
+
+    let answer_marker = "/run/${units.answer_service}.ready"
+    lab_remove(answer_marker.clone())
+    let answer_path = "$base/unit-answer-check.json"
+    let answer_decl = SystemDeclaration { version: 2, steps: [
+        .unit { name: units.answer_service.clone(), enabled: .Some(true), active: .Some(true) },
+        system_test_check("answers", ["/bin/sh", "-c", "test -f $answer_marker"],
+            .None, .None, .None, .Some(30))
+    ] }
+    lab_decl(answer_path.clone(), answer_decl)?
+    let answer_plan = lab_cli(["plan", answer_path.clone()], [])?
+    require(answer_plan.result == .change_required &&
+        answer_plan.changes[0].action == .enable_and_start &&
+        answer_plan.changes[1].action == .pending && answer_plan.changes[1].wait == .Some(30),
+        "answer check plan")?
+    let answer_preview = lab_cli_text(["preview", answer_path.clone()], [])?
+    require(answer_preview.contains("waits up to 30 seconds during apply"), "answer check preview")?
+    let answer_applied = lab_cli(["apply", answer_path.clone(), "--plan", lab_key(answer_plan)?],
+        [], [], 60_000_000_000)?
+    require(answer_applied.result == .applied, "answer check apply")?
+    require(std.sys.Fs.exists(answer_marker.clone())?, "answer check marker")?
+    require(lab_ctl(["stop", units.answer_service.clone()]) &&
+        lab_ctl(["disable", units.answer_service.clone()]), "answer check cleanup")?
 }
 
 priv fn lab_line_restart(units: LabUnits, base: str)
@@ -2378,7 +2407,7 @@ priv fn lab_timed_undo_exercise(units: LabUnits, base: str)
         .unit { name: units.slow.clone(), enabled: .Some(true), active: .Some(true),
             restart_on: [config.clone()] },
         .unit { name: sshd.clone(), enabled: .Some(true), active: .Some(true),
-            restart_on: [config.clone()] }
+            restart_on: [config.clone()], wait: .Some(5u64) }
     ]})?
     let kill_key = lab_timed_plan(base, kill_decl.clone(), "kill-before-restart")?
     let before_kill = observe_unit(sshd.clone())?
@@ -2788,6 +2817,19 @@ priv fn lab_packages_setup(pkgs: LabPackages, base: str)
     lab_packages_update()?
 }
 
+priv fn lab_dead_pid() -> u64 needs { std.sys.Process } {
+    let pid = 4_000_000u64
+    while pid > 1000u64 {
+        let dead = false
+        std.sys.Process.kill(pid, 0) catch { e => {
+            if e.code == std.os.ESRCH { dead = true }
+        } }
+        if dead { return pid }
+        pid -= 1u64
+    }
+    999_999u64
+}
+
 priv fn lab_packages_exercise(pkgs: LabPackages, base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -2939,18 +2981,11 @@ priv fn lab_packages_exercise(pkgs: LabPackages, base: str)
     require(dep_repeat.result == .current && dep_repeat.changes[0].action == .none,
         "package dependency repeat: expected current")?
 
-    // Mutually dependent packages produce a ShortBreaks list in raw simulation.
+    // Mutually dependent packages are planned as one install set.
     let cycle_path = "$base/pkg-cycle.json"
     lab_decl(cycle_path.clone(), SystemDeclaration { version: 2, steps: [
         .packages { names: [pkgs.cycle_a.clone()] }
     ]})?
-    let raw = lab_run("/usr/bin/apt-get", ["-o", "Debug::pkgAcquire::Auth=1",
-        "--no-install-recommends", "--simulate", "install", pkgs.cycle_a.clone()], lab_packages_env())?
-    require(raw.status == .Code(0) && !raw.timed_out && !raw.truncated,
-        "package cycle raw simulation failed")?
-    let raw_text = std.text.from_utf8(raw.stdout)?
-    require(raw_text.contains("localhost [all]) []\n"),
-        "package cycle raw simulation has no ShortBreaks list")?
     let cycle_plan = lab_cli(["plan", cycle_path.clone()], [])?
     require(cycle_plan.result == .change_required && cycle_plan.changes[0].action == .install &&
         cycle_plan.changes[0].packages.len() == 2,
@@ -3009,14 +3044,31 @@ priv fn lab_packages_exercise(pkgs: LabPackages, base: str)
         lab_package_version(pkgs.removal_pkg.clone()) == "",
         "removal plan changed packages")?
 
+    // A killed run leaves its hook directory; a later run removes dead leftovers
+    // and never reads them as answers. A live process directory stays.
+    let dead_pid = lab_dead_pid()
+    let stale_dir = "/run/setright-apt-${dead_pid}-0"
+    lab_remove_tree(stale_dir.clone())
+    std.sys.Fs.create_dir_mode(stale_dir.clone(), 448)?
+    let stale_answer = "{\"protocol\":\"0.2\",\"packages\":[{\"name\":\"${pkgs.failing_pkg}\",\"architecture\":\"amd64\",\"mode\":\"install\",\"versions\":{\"install\":{\"version\":\"9.9\",\"architecture\":\"all\"}}}]}"
+    lab_write("$stale_dir/hook-999.json", stale_answer, 384)?
+    let live_dir = "/run/setright-apt-${std.sys.Process.pid()}-0"
+    lab_remove_tree(live_dir.clone())
+    std.sys.Fs.create_dir_mode(live_dir.clone(), 448)?
+
     // A failing postinst ends incomplete; the next plan names dpkg --configure -a.
     let fail_path = "$base/pkg-fail.json"
     lab_decl(fail_path.clone(), SystemDeclaration { version: 2, steps: [
         .packages { names: [pkgs.failing_pkg.clone()] }
     ]})?
     let fail_plan = lab_cli(["plan", fail_path.clone()], [])?
-    require(fail_plan.result == .change_required && fail_plan.changes[0].action == .install,
-        "failing postinst plan: expected install")?
+    require(fail_plan.result == .change_required && fail_plan.changes[0].action == .install &&
+        fail_plan.changes[0].packages.len() == 1 &&
+        fail_plan.changes[0].packages[0].version == "1.0",
+        "failing postinst plan: expected install 1.0")?
+    require(lab_absent(stale_dir.clone()), "stale hook directory remains")?
+    require(std.sys.Fs.lstat(live_dir.clone())?.kind == .Dir, "live hook directory removed")?
+    lab_remove_tree(live_dir)
     let fail_applied = lab_cli(["apply", fail_path.clone(), "--plan", lab_key(fail_plan)?], [])?
     require(fail_applied.result == .incomplete &&
         fail_applied.reason.contains("apt-get install failed"),
@@ -3081,7 +3133,8 @@ pub fn system_units_lab.main()
             reload_unsupported: "setright-lab-$token-no-reload.service",
             active_service: "setright-lab-$token-active.service",
             failed_fix: "setright-lab-$token-failed-fix.service",
-            instance_service: "setright-lab-$token-instance@home.service"
+            instance_service: "setright-lab-$token-instance@home.service",
+            answer_service: "setright-lab-$token-answer.service"
         }
         let base = "/root/setright-system-lab-cli-$token"
         let packages = lab_packages(token.clone(), base.clone())
