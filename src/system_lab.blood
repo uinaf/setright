@@ -39,6 +39,14 @@ priv fn system_lab_unit(name: str, enabled: bool = true, active: bool = true) ->
     .unit { name: name.clone(), enabled, active }
 }
 
+priv fn system_lab_line(path: str, key: str, line: Option<str> = .None, replaces: Vec<str> = []) -> SystemStep {
+    .line { path: path.clone(), key: key.clone(), line: line.clone(), replaces: replaces.clone() }
+}
+
+priv fn system_lab_absent(path: str, replaces: Vec<str> = []) -> SystemStep {
+    .absent { path: path.clone(), replaces: replaces.clone() }
+}
+
 priv fn system_lab_die() needs { std.sys.Process } fails { std.sys.IoError } {
     std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9) catch {
         e => fail std.sys.io_of(e.code, "kill")
@@ -1249,6 +1257,299 @@ priv fn system_lab_mixed_order(base: str)
     system_lab_expect_file(file_target, "mixed\n", 420)?
 }
 
+priv fn system_lab_line_edits(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "line-edits")?
+    let target = "$dir/10-defaults"
+    system_lab_install(target.clone(), "A=1\nKEY=old\n", 384)?
+    let decl = system_lab_write_decl(base, "line-replace", [
+        system_lab_line(target.clone(), "KEY=", .Some("KEY=new"), ["KEY=old"])
+    ])?
+    let preview = system_lab_preview(decl.clone())?
+    require(preview.contains("$target: replace") && preview.contains("mode: 0600 -> 0600") &&
+        preview.contains("owner: root:root -> root:root") && preview.contains("  - KEY=old\n") &&
+        preview.contains("  + KEY=new\n"), "line replace preview")?
+    let plan = system_lab_plan(decl.clone())?
+    require(plan.result == .change_required && plan.changes.len() == 1 &&
+        plan.changes[0].kind == "line" && plan.changes[0].action == .replace &&
+        plan.changes[0].removed_lines == ["KEY=old"] && plan.changes[0].added_lines == ["KEY=new"] &&
+        plan.changes[0].pending_removal == .Some(false), "line replace plan")?
+    let applied = system_lab_apply(decl.clone(), system_lab_key(plan)?)?
+    require(applied.result == .applied && applied.changes[0].action == .replace, "line replace apply")?
+    system_lab_expect_file(target.clone(), "A=1\nKEY=new\n", 384)?
+    require(!std.sys.Fs.exists(system_pending_path(target.clone()))?, "line replace pending")?
+    let current = system_lab_plan(decl.clone())?
+    require(current.result == .current && current.changes[0].action == .none, "line current plan")?
+    let current_preview = system_lab_preview(decl)?
+    require(current_preview == "$target: none\n  mode: 0600\n  owner: root:root\n", "line current preview")?
+    let before = system_lab_snapshot(dir.clone())?
+    let repeat = system_lab_apply(decl, system_lab_fingerprint(current)?)?
+    require(repeat.result == .current && system_lab_snapshot(dir)? == before, "line current wrote")?
+
+    let append_dir = system_lab_dir(base, "line-append")?
+    let append_target = "$append_dir/10-defaults"
+    system_lab_install(append_target.clone(), "A=1", 420)?
+    let append_decl = system_lab_write_decl(base, "line-append", [
+        system_lab_line(append_target.clone(), "KEY=", .Some("KEY=new"))
+    ])?
+    let append_plan = system_lab_plan(append_decl.clone())?
+    let append_applied = system_lab_apply(append_decl.clone(), system_lab_key(append_plan)?)?
+    require(append_applied.result == .applied, "line append apply")?
+    system_lab_expect_file(append_target.clone(), "A=1\nKEY=new\n", 420)?
+    let remove_decl = system_lab_write_decl(base, "line-remove", [
+        system_lab_line(append_target.clone(), "KEY=", .None, ["KEY=new"])
+    ])?
+    let remove_plan = system_lab_plan(remove_decl.clone())?
+    let remove_applied = system_lab_apply(remove_decl, system_lab_key(remove_plan)?)?
+    require(remove_applied.result == .applied, "line remove apply")?
+    system_lab_expect_file(append_target, "A=1\n", 420)?
+
+    let review_dir = system_lab_dir(base, "line-review")?
+    let review_target = "$review_dir/10-defaults"
+    system_lab_install(review_target.clone(), "KEY=other\n", 420)?
+    let review_decl = system_lab_write_decl(base, "line-review", [
+        system_lab_line(review_target.clone(), "KEY=", .Some("KEY=new"), ["KEY=old"])
+    ])?
+    let review_before = system_lab_snapshot(review_dir.clone())?
+    let review_plan = system_lab_plan(review_decl.clone())?
+    system_lab_expect_review(review_plan.clone(), review_target.clone(), "not listed in replaces")?
+    require(!std.json.encode(review_plan).contains("KEY=other"), "line review leaked content")?
+    let review_preview = system_lab_preview(review_decl)?
+    require(review_preview.contains("  - KEY=other\n") && review_preview.contains("  + KEY=new\n"),
+        "line review preview")?
+    require(system_lab_snapshot(review_dir.clone())? == review_before, "line review wrote")?
+    system_lab_install(review_target.clone(), "KEY=a\nKEY=b\n", 420)?
+    let multiple_decl = system_lab_write_decl(base, "line-multiple", [
+        system_lab_line(review_target.clone(), "KEY=", .Some("KEY=new"), ["KEY=a", "KEY=b"])
+    ])?
+    let multiple_before = system_lab_snapshot(review_dir.clone())?
+    let multiple_plan = system_lab_plan(multiple_decl)?
+    system_lab_expect_review(multiple_plan, review_target.clone(), "multiple")?
+    require(system_lab_snapshot(review_dir)? == multiple_before, "line multiple wrote")?
+
+    let cut_dir = system_lab_dir(base, "line-cut")?
+    let cut_target = "$cut_dir/10-defaults"
+    system_lab_install(cut_target.clone(), "A=1\nKEY=old\n", 420)?
+    let cut_decl = system_lab_write_decl(base, "line-cut", [
+        system_lab_line(cut_target.clone(), "KEY=", .Some("KEY=new"), ["KEY=old"])
+    ])?
+    let cut_key = system_lab_key(system_lab_plan(cut_decl.clone())?)?
+    system_lab_cut_killed(["partial", cut_target.clone(), cut_decl.clone(), cut_key])?
+    let cut_pending = system_pending_path(cut_target.clone())
+    require(std.sys.Fs.exists(cut_pending.clone())? &&
+        std.sys.Fs.read_text(cut_target.clone())? == "A=1\nKEY=old\n", "line partial state")?
+    let cut_plan = system_lab_plan(cut_decl.clone())?
+    require(cut_plan.result == .change_required && cut_plan.changes[0].action == .replace &&
+        cut_plan.changes[0].pending_removal == .Some(true) &&
+        cut_plan.changes[0].pending_path == cut_pending, "line partial plan")?
+    let cut_preview = system_lab_preview(cut_decl.clone())?
+    require(cut_preview.contains("remove pending: $cut_pending"), "line partial preview")?
+    let cut_applied = system_lab_apply(cut_decl, system_lab_key(cut_plan)?)?
+    require(cut_applied.result == .applied, "line partial apply")?
+    system_lab_expect_file(cut_target.clone(), "A=1\nKEY=new\n", 420)?
+    require(!std.sys.Fs.exists(cut_pending)?, "line partial residue")?
+
+    let late_dir = system_lab_dir(base, "line-late")?
+    let late_target = "$late_dir/10-defaults"
+    system_lab_install(late_target.clone(), "A=1\nKEY=old\n", 420)?
+    let late_decl = system_lab_write_decl(base, "line-late", [
+        system_lab_line(late_target.clone(), "KEY=", .Some("KEY=new"), ["KEY=old"])
+    ])?
+    let late_key = system_lab_key(system_lab_plan(late_decl.clone())?)?
+    let late_out = system_lab_cut(["late-edit", late_target.clone(), late_decl, late_key])?
+    require(late_out.status == .Code(0) && late_out.stderr.len() == 0, "line late transport")?
+    let late_reply = system_lab_decode(std.text.from_utf8(late_out.stdout)?)?
+    require(late_reply.result == .stale_plan && late_reply.reason.contains(late_target),
+        "line late result")?
+    require(std.sys.Fs.read_text(late_target.clone())? == "edited\n", "line late overwritten")?
+    require(!std.sys.Fs.exists(system_pending_path(late_target))?, "line late pending")?
+
+    let between_dir = system_lab_dir(base, "line-between")?
+    let between_line = "$between_dir/10-defaults"
+    let between_absent = "$between_dir/20-old"
+    system_lab_install(between_line.clone(), "A=1\nKEY=old\n", 420)?
+    system_lab_install(between_absent.clone(), "gone\n", 420)?
+    let between_decl = system_lab_write_decl(base, "line-between", [
+        system_lab_line(between_line.clone(), "KEY=", .Some("KEY=new"), ["KEY=old"]),
+        system_lab_absent(between_absent.clone(), [digest("gone\n")])
+    ])?
+    let between_key = system_lab_key(system_lab_plan(between_decl.clone())?)?
+    system_lab_cut_killed(["between", between_line.clone(), between_decl.clone(), between_key])?
+    system_lab_expect_file(between_line.clone(), "A=1\nKEY=new\n", 420)?
+    system_lab_expect_file(between_absent.clone(), "gone\n", 420)?
+    let between_plan = system_lab_plan(between_decl.clone())?
+    require(between_plan.result == .change_required && between_plan.changes.len() == 2 &&
+        between_plan.changes[0].action == .none && between_plan.changes[1].action == .remove,
+        "line between plan")?
+    let between_applied = system_lab_apply(between_decl, system_lab_key(between_plan)?)?
+    require(between_applied.result == .applied, "line between apply")?
+    system_lab_expect_file(between_line, "A=1\nKEY=new\n", 420)?
+    require(!std.sys.Fs.exists(between_absent)?, "line between absent residue")?
+}
+
+priv fn system_lab_absent_cases(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "absent-file")?
+    let target = "$dir/10-old"
+    system_lab_install(target.clone(), "one\ntwo\n", 420)?
+    let decl = system_lab_write_decl(base, "absent-file", [
+        system_lab_absent(target.clone(), [digest("one\ntwo\n")])
+    ])?
+    let preview = system_lab_preview(decl.clone())?
+    require(preview.contains("$target: remove") && preview.contains("  - one\n") &&
+        preview.contains("  - two\n"), "absent preview")?
+    let plan = system_lab_plan(decl.clone())?
+    require(plan.result == .change_required && plan.changes[0].kind == "absent" &&
+        plan.changes[0].action == .remove && plan.changes[0].removed_lines == ["one", "two"],
+        "absent plan")?
+    let applied = system_lab_apply(decl.clone(), system_lab_key(plan)?)?
+    require(applied.result == .applied && applied.changes[0].action == .remove, "absent apply")?
+    require(!std.sys.Fs.exists(target.clone())?, "absent target remains")?
+    let current = system_lab_plan(decl.clone())?
+    require(current.result == .current && current.changes[0].action == .none, "absent current")?
+    let current_preview = system_lab_preview(decl)?
+    require(current_preview == "$target: none\n", "absent current preview")?
+    let before = system_lab_snapshot(dir.clone())?
+    let repeat = system_lab_apply(decl, system_lab_fingerprint(current)?)?
+    require(repeat.result == .current && system_lab_snapshot(dir)? == before, "absent current wrote")?
+
+    let missing_parent_path = "$dir/missing/deep/old"
+    let missing_parent_decl = system_lab_write_decl(base, "absent-missing-parent", [
+        system_lab_absent(missing_parent_path.clone())
+    ])?
+    let missing_parent_plan = system_lab_plan(missing_parent_decl.clone())?
+    require(missing_parent_plan.result == .current && missing_parent_plan.changes[0].action == .none,
+        "absent missing parent plan")?
+    let missing_parent_preview = system_lab_preview(missing_parent_decl.clone())?
+    require(missing_parent_preview == "$missing_parent_path: none\n", "absent missing parent preview")?
+    let missing_parent_apply = system_lab_apply(missing_parent_decl,
+        system_lab_fingerprint(missing_parent_plan)?)?
+    require(missing_parent_apply.result == .current && !std.sys.Fs.exists("$dir/missing")?,
+        "absent missing parent wrote")?
+
+    let unsafe_parent = "$base/absent-parent"
+    std.sys.Fs.create_dir_mode(unsafe_parent.clone(), 511)?
+    system_lab_chmod(unsafe_parent.clone(), 511)?
+    let unsafe_target = "$unsafe_parent/10-old"
+    let unsafe_decl = system_lab_write_decl(base, "absent-parent", [
+        system_lab_absent(unsafe_target.clone())
+    ])?
+    system_lab_expect_review(system_lab_plan(unsafe_decl)?, unsafe_target,
+        "writable by group or others")?
+
+    let review_dir = system_lab_dir(base, "absent-review")?
+    let review_target = "$review_dir/10-old"
+    system_lab_install(review_target.clone(), "secret\n", 420)?
+    let review_decl = system_lab_write_decl(base, "absent-review", [
+        system_lab_absent(review_target.clone(), [digest("other\n")])
+    ])?
+    let review_before = system_lab_snapshot(review_dir.clone())?
+    let review_plan = system_lab_plan(review_decl.clone())?
+    system_lab_expect_review(review_plan.clone(), review_target.clone(), "unexpected content")?
+    require(review_plan.reason.contains(digest("secret\n")) &&
+        !std.json.encode(review_plan).contains("secret"), "absent review digest")?
+    let review_preview = system_lab_preview(review_decl)?
+    require(review_preview.contains("  - secret\n"), "absent review preview")?
+    require(system_lab_snapshot(review_dir)? == review_before, "absent review wrote")?
+
+    let dir_root = system_lab_dir(base, "absent-dir")?
+    let old_dir = "$dir_root/10-old-dir"
+    std.sys.Fs.create_dir_mode(old_dir.clone(), 493)?
+    let dir_decl = system_lab_write_decl(base, "absent-dir", [
+        system_lab_absent(old_dir.clone())
+    ])?
+    let dir_preview = system_lab_preview(dir_decl.clone())?
+    require(dir_preview.contains("$old_dir: remove") && dir_preview.contains("mode: 0755 -> 0755"),
+        "absent dir preview")?
+    let dir_plan = system_lab_plan(dir_decl.clone())?
+    require(dir_plan.result == .change_required && dir_plan.changes[0].action == .remove,
+        "absent dir plan")?
+    let dir_applied = system_lab_apply(dir_decl, system_lab_key(dir_plan)?)?
+    require(dir_applied.result == .applied && !std.sys.Fs.exists(old_dir.clone())?,
+        "absent dir apply")?
+
+    let full_dir = "$dir_root/20-full-dir"
+    std.sys.Fs.create_dir_mode(full_dir.clone(), 493)?
+    system_lab_install("$full_dir/keep", "keep\n", 420)?
+    let full_decl = system_lab_write_decl(base, "absent-full-dir", [
+        system_lab_absent(full_dir.clone())
+    ])?
+    let full_before = system_lab_snapshot(dir_root.clone())?
+    system_lab_expect_review(system_lab_plan(full_decl)?, full_dir.clone(), "root-owned and empty")?
+    require(system_lab_snapshot(dir_root.clone())? == full_before, "absent full dir wrote")?
+
+    let link_dir = system_lab_dir(base, "absent-link")?
+    let link_target = "$link_dir/10-old"
+    std.sys.Fs.symlink("other", link_target.clone())?
+    let link_decl = system_lab_write_decl(base, "absent-link", [
+        system_lab_absent(link_target.clone())
+    ])?
+    system_lab_expect_review(system_lab_plan(link_decl)?, link_target, "symlink")?
+
+    let pending_dir = system_lab_dir(base, "absent-pending")?
+    let pending_target = "$pending_dir/10-old"
+    system_lab_install(pending_target.clone(), "old\n", 420)?
+    let pending_path = system_pending_path(pending_target.clone())
+    system_lab_install(pending_path.clone(), "x", 384)?
+    let pending_decl = system_lab_write_decl(base, "absent-pending", [
+        system_lab_absent(pending_target.clone(), [digest("old\n")])
+    ])?
+    let pending_before = system_lab_snapshot(pending_dir.clone())?
+    system_lab_expect_review(system_lab_plan(pending_decl)?, pending_target, pending_path)?
+    require(system_lab_snapshot(pending_dir)? == pending_before, "absent pending wrote")?
+
+    let readback_dir = system_lab_dir(base, "absent-readback")?
+    let readback_target = "$readback_dir/10-old"
+    system_lab_install(readback_target.clone(), "old\n", 420)?
+    let readback_decl = system_lab_write_decl(base, "absent-readback", [
+        system_lab_absent(readback_target.clone(), [digest("old\n")])
+    ])?
+    let readback_key = system_lab_key(system_lab_plan(readback_decl.clone())?)?
+    let readback_out = system_lab_cut([
+        "second-unexpected", readback_target.clone(), readback_decl, readback_key
+    ])?
+    require(readback_out.status == .Code(0) && readback_out.stderr.len() == 0,
+        "absent readback transport")?
+    let readback_reply = system_lab_decode(std.text.from_utf8(readback_out.stdout)?)?
+    require(readback_reply.result == .incomplete &&
+        readback_reply.reason.contains(readback_target) &&
+        readback_reply.reason.contains("read-back") &&
+        std.sys.Fs.exists(readback_target)?, "absent readback")?
+
+    let late_dir = system_lab_dir(base, "absent-late")?
+    let late_target = "$late_dir/10-old"
+    system_lab_install(late_target.clone(), "old\n", 420)?
+    let late_step = system_lab_absent(late_target.clone(), [digest("old\n")])
+    let late_fresh = system_observe_path(late_target.clone())?
+    let late_change = system_step_decide(late_step, late_fresh)
+    require(late_change.action == .remove, "absent late plan")?
+    system_lab_install(late_target.clone(), "edited\n", 420)?
+    let late_outcome = system_step_apply(late_step, late_change, late_fresh)
+    let late_stale = match late_outcome {
+        .Stale { reason } => reason.contains(late_target),
+        _ => false
+    }
+    require(late_stale && std.sys.Fs.read_text(late_target.clone())? == "edited\n",
+        "absent late recheck")?
+
+    let dir_late = "$late_dir/20-dir"
+    std.sys.Fs.create_dir_mode(dir_late.clone(), 493)?
+    let dir_late_step = system_lab_absent(dir_late.clone())
+    let dir_late_fresh = system_observe_path(dir_late.clone())?
+    let dir_late_change = system_step_decide(dir_late_step, dir_late_fresh)
+    require(dir_late_change.action == .remove, "absent dir late plan")?
+    system_lab_install("$dir_late/added", "new\n", 420)?
+    let dir_late_outcome = system_step_apply(dir_late_step, dir_late_change, dir_late_fresh)
+    let dir_late_stale = match dir_late_outcome {
+        .Stale { .. } => true,
+        _ => false
+    }
+    require(dir_late_stale && std.sys.Fs.exists("$dir_late/added")?,
+        "absent dir late recheck")?
+}
+
 priv fn system_lab_suite(base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -1270,6 +1571,8 @@ priv fn system_lab_suite(base: str)
     system_lab_leftovers(base)?
     system_lab_links(base)?
     system_lab_mixed_order(base)?
+    system_lab_line_edits(base)?
+    system_lab_absent_cases(base)?
     system_lab_settings(base)?
     system_lab_units(base)?
 }

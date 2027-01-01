@@ -1,0 +1,119 @@
+namespace lab
+
+fn system_absent_valid(path: str, replaces: Vec<str>) fails { SystemInvalid } {
+    if !system_canonical_path(path) { fail SystemInvalid { reason: "invalid absent path: $path" } }
+    for d in replaces {
+        if !hex64(d) { fail SystemInvalid { reason: "invalid replaces digest for $path" } }
+    }
+}
+
+fn system_absent_observe(path: str) -> SystemObserveStep needs { std.sys.Fs, std.os.Libc } {
+    let observed = match system_observe_path_step(path) {
+        .Failed { reason } => return .Failed { reason: move reason },
+        .Observed { observation } => observation
+    }
+    if observed.entry.kind == .directory {
+        let entries = std.sys.Fs.list(path) catch {
+            std.sys.IoError { .. } => return .Failed { reason: "cannot list directory" }
+        }
+        let count = 0u64
+        for entry in entries {
+            if entry.name != "." && entry.name != ".." { count += 1u64 }
+        }
+        observed.entry.digest = if count == 0u64 { "" } else { "nonempty" }
+    }
+    .Observed { observation: move observed }
+}
+
+fn system_absent_decide(path: str, replaces: Vec<str>, observed: SystemObservation) -> SystemChange {
+    let target = path.clone()
+    let change = SystemChange { kind: "absent", target: target.clone() }
+    let missing_parent = false
+    for parent in observed.parents {
+        if parent.kind == .missing { missing_parent = true }
+        else if !parent.safe {
+            return system_review(change, "$target: parent ${parent.path} ${parent.reason}")
+        }
+    }
+    if missing_parent { return change }
+    let entry = observed.entry.clone()
+    if entry.kind != .missing {
+        change.old_mode = system_octal4(entry.mode)
+        change.new_mode = system_octal4(entry.mode)
+        change.old_owner = system_owner(entry.uid, entry.gid)
+        change.new_owner = "root:root"
+    }
+    if observed.pending.kind != .missing {
+        return system_review(change, "$target: pending file ${system_pending_path(target)} exists")
+    }
+    if entry.kind == .missing { return change }
+    if entry.kind == .symlink || entry.kind == .other {
+        return system_review(change, "$target: symlink or unsupported entry type")
+    }
+    if entry.kind == .directory {
+        if entry.uid != 0 || entry.gid != 0 || entry.digest != "" {
+            return system_review(change, "$target: directory is not root-owned and empty")
+        }
+        change.action = .remove
+        return change
+    }
+    if entry.uid != 0 || entry.gid != 0 || entry.nlink != 1 {
+        return system_review(change, "$target: file is not root-owned with one link")
+    }
+    if entry.len > 65536 { return system_review(change, "$target: existing file exceeds 64 KiB") }
+    if observed.text is .Some(text) {
+        change.removed_lines = system_lines(text)
+        change.removed_no_newline = .Some(system_no_newline(text))
+    }
+    if !replaces.contains(entry.digest) {
+        return system_review(change, "$target: unexpected content sha256=${entry.digest}; add it to replaces to approve")
+    }
+    change.action = .remove
+    move change
+}
+
+fn system_absent_remove(path: str, fresh: SystemObservation) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let target = path.clone()
+    let target_name = system_basename(target).clone()
+    let parent = system_dirname(target).clone()
+    let dir = std.os.DirFd.open_dir_nofollow(parent)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let last = fresh.parents[fresh.parents.len() - 1u64]
+    let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
+    require(dir_meta.dev == last.dev && dir_meta.inode == last.inode &&
+        dir_meta.inode_hi == last.inode_hi, "parent changed")?
+    let expected = fresh.entry.clone()
+    if expected.kind == .directory { expected.digest = "" }
+    let late = system_observe_entry(dir, target_name)?
+    if late.entry != expected || (fresh.entry.kind != .directory && late.text != fresh.text) {
+        return .Stale { reason: "$target: target changed before removal" }
+    }
+    let flags = if fresh.entry.kind == .directory { std.os.AT_REMOVEDIR } else { 0 }
+    dir.unlink_at_bytes(target_name, flags) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTEMPTY {
+                return .Stale { reason: "$target: target changed before removal" }
+            }
+            fail std.os.Errno { code: code }
+        }
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    let after = system_observe_entry(dir, target_name)?
+    if after.entry.kind != .missing {
+        return .Incomplete { reason: "$target: removal read-back still exists" }
+    }
+    .Applied
+}
+
+fn system_absent_apply(path: str, fresh: SystemObservation) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.os.Libc } {
+    let outcome = system_absent_remove(path, fresh) catch {
+        std.sys.IoError { kind, .. } => return .Incomplete {
+            reason: "$path: removal failed: ${system_io_message(kind)}"
+        },
+        std.os.Errno { .. } => return .Incomplete { reason: "$path: removal metadata failed" },
+        Rejected { reason } => return .Incomplete { reason: "$path: $reason" }
+    }
+    move outcome
+}

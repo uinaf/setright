@@ -18,6 +18,8 @@ struct SystemDeclaration {
 @std.Json(tag: "kind", deny_unknown_fields)
 enum SystemStep {
     file { path: str, text: str, mode: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
+    line { path: str, key: str, @std.Json(omit_empty) line: Option<str> = .None, @std.Json(omit_empty) replaces: Vec<str> = [] },
+    absent { path: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
     link { path: str, to: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
     setting { name: str, value: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
     unit { name: str, enabled: bool, active: bool }
@@ -30,7 +32,7 @@ struct SystemVersion { version: u64 }
 enum SystemResult { current, change_required, applied, stale_plan, review, incomplete, invalid_input }
 
 @derive(Copy, Eq, std.Json)
-enum SystemAction { none, create, replace, correct, set, enable, start, enable_and_start, review }
+enum SystemAction { none, create, replace, correct, remove, set, enable, start, enable_and_start, review }
 
 @derive(Copy, Eq, std.Json)
 enum EntryKind { missing, regular, directory, symlink, other }
@@ -187,6 +189,8 @@ fn system_parents(path: str) -> Vec<str> {
 fn system_step_kind(step: SystemStep) -> str {
     match step {
         .file { .. } => "file",
+        .line { .. } => "line",
+        .absent { .. } => "absent",
         .link { .. } => "link",
         .setting { .. } => "setting",
         .unit { .. } => "unit"
@@ -195,8 +199,7 @@ fn system_step_kind(step: SystemStep) -> str {
 
 fn system_step_target(step: SystemStep) -> str {
     match step {
-        .file { path, .. } => path.clone(),
-        .link { path, .. } => path.clone(),
+        .file { path, .. } | .link { path, .. } | .line { path, .. } | .absent { path, .. } => path.clone(),
         .setting { name, .. } => name.clone(),
         .unit { name, .. } => name.clone()
     }
@@ -204,8 +207,7 @@ fn system_step_target(step: SystemStep) -> str {
 
 fn system_step_stale(step: SystemStep) -> str {
     match step {
-        .file { .. } => "target changed before its change",
-        .link { .. } => "target changed before its change",
+        .file { .. } | .link { .. } | .line { .. } | .absent { .. } => "target changed before its change",
         .setting { .. } => "setting changed before its change",
         .unit { .. } => "unit state changed before apply"
     }
@@ -214,6 +216,8 @@ fn system_step_stale(step: SystemStep) -> str {
 fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
     match step {
         .file { path, text, mode, replaces } => system_file_valid(path, text, mode, replaces)?,
+        .line { path, key, line, replaces } => system_line_valid(path, key, line, replaces)?,
+        .absent { path, replaces } => system_absent_valid(path, replaces)?,
         .link { path, to, replaces } => system_link_valid(path, to, replaces)?,
         .setting { name, value, replaces } => system_setting_valid(name, value, replaces)?,
         .unit { name, enabled, active } => system_unit_valid(name, enabled, active)?
@@ -223,6 +227,8 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
 fn system_step_decide(step: SystemStep, observed: SystemObservation) -> SystemChange {
     match step {
         .file { path, text, mode, replaces } => system_file_decide(path, text, mode, replaces, observed),
+        .line { path, key, line, replaces } => system_line_decide(path, key, line, replaces, observed),
+        .absent { path, replaces } => system_absent_decide(path, replaces, observed),
         .link { path, to, replaces } => system_link_decide(path, to, replaces, observed),
         .setting { name, value, replaces } => system_setting_decide(name, value, replaces, observed),
         .unit { name, enabled, active } => system_unit_decide(name, enabled, active, observed)
@@ -259,7 +265,7 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
         }
         targets.push(target.clone())
         let kind = system_step_kind(step)
-        if kind == "file" || kind == "link" {
+        if kind == "file" || kind == "link" || kind == "line" || kind == "absent" {
             paths.push(target.clone())
             pending.push(system_pending_path(target))
         }
@@ -321,6 +327,7 @@ fn system_action_name(action: SystemAction) -> str {
         .create => "create",
         .replace => "replace",
         .correct => "correct",
+        .remove => "remove",
         .set => "set",
         .enable => "enable",
         .start => "start",
@@ -359,15 +366,15 @@ fn system_preview_text(reply: SystemReply) -> str {
         return out
     }
     for change in reply.changes {
-        if change.kind == "file" {
+        if change.kind == "file" || change.kind == "line" || change.kind == "absent" {
             out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
             if change.action == .review {
                 out.push("  reason: ${system_escape(change.reason)}\n")
                 out.push(system_preview_diff("  -", change.removed_lines, change.removed_no_newline))
                 out.push(system_preview_diff("  +", change.added_lines, change.added_no_newline))
             } else if change.action == .none {
-                out.push("  mode: ${change.old_mode}\n")
-                out.push("  owner: ${change.old_owner}\n")
+                if change.old_mode.len() > 0 { out.push("  mode: ${change.old_mode}\n") }
+                if change.old_owner.len() > 0 { out.push("  owner: ${change.old_owner}\n") }
             } else {
                 let old_mode = if change.old_mode.len() == 0 { "(missing)" } else { change.old_mode.clone() }
                 let old_owner = if change.old_owner.len() == 0 { "(missing)" } else { change.old_owner.clone() }
@@ -1372,6 +1379,329 @@ test "fingerprint binds complete setting observation" {
     assert parent_plan.fingerprint != base.fingerprint && parent_plan.changes[1].action == .set
 }
 
+test "line and absent steps decode with bounded single-line fields" {
+    let old = digest("old")
+    let raw = "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/default/example\",\"key\":\"EXAMPLE_FLAG=\",\"line\":\"EXAMPLE_FLAG=true\",\"replaces\":[\"EXAMPLE_FLAG=false\"]},{\"kind\":\"line\",\"path\":\"/etc/default/remove\",\"key\":\"OLD=\"},{\"kind\":\"absent\",\"path\":\"/etc/example.old\",\"replaces\":[\"$old\"]},{\"kind\":\"absent\",\"path\":\"/etc/empty\"}]}"
+    let decl = system_decode(raw)?
+    assert decl.steps.len() == 4
+    assert decl.steps[0] == system_test_line("/etc/default/example", "EXAMPLE_FLAG=",
+        .Some("EXAMPLE_FLAG=true"), ["EXAMPLE_FLAG=false"])
+    assert decl.steps[1] == system_test_line("/etc/default/remove", "OLD=")
+    assert decl.steps[2] == system_test_absent("/etc/example.old", [old])
+    assert decl.steps[3] == system_test_absent("/etc/empty")
+
+    let edge = std.text.repeat("k", 1024)
+    assert system_line_text_valid(edge)
+    assert !system_line_text_valid("${edge}k")
+    assert !system_line_text_valid("")
+    assert !system_line_text_valid("a\nb")
+    assert !system_line_text_valid("a\tb")
+    assert !system_line_text_valid("a\x01b")
+    let c1_bytes = std.bytes.Bytes.new()
+    c1_bytes.push_byte(0xc2u8)
+    c1_bytes.push_byte(0x85u8)
+    assert !system_line_text_valid(c1_bytes.to_str()?)
+
+    let long = std.text.repeat("k", 1025)
+    let bad: Vec<str> = [
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"etc/a\",\"key\":\"K=\",\"line\":\"K=1\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/run/setright-system.lock\",\"key\":\"K=\",\"line\":\"K=1\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"\",\"line\":\"K=1\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K\\n=\",\"line\":\"K=1\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K=\",\"line\":\"X=1\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K=\",\"line\":\"K=\\t1\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K=\",\"line\":\"$long\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"$long\",\"line\":\"$long\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K=\",\"replaces\":[\"X=1\"]}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K=\",\"replaces\":[\"K=\\n1\"]}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K=\",\"line\":\"K=1\",\"extra\":1}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K=\",\"line\":\"K=1\",\"replaces\":null}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K=\"},{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K=\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K=\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K=\"},{\"kind\":\"absent\",\"path\":\"/etc/a\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"line\",\"path\":\"/etc/.a.setright-pending\",\"key\":\"K=\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"absent\",\"path\":\"etc/a\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"absent\",\"path\":\"/etc/a\",\"replaces\":[\"bad\"]}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"absent\",\"path\":\"/etc/a\",\"replaces\":null}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"absent\",\"path\":\"/etc/a\",\"extra\":1}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"absent\",\"path\":\"/etc/.a.setright-pending\"}]}"
+    ]
+    for text in bad {
+        let accepted = try { let _ = system_decode(text)?; true } catch { SystemInvalid { .. } => false }
+        assert !accepted
+    }
+    let good_edge = std.json.encode(SystemDeclaration {
+        version: 2,
+        steps: [system_test_line("/etc/a", edge.clone(), .Some(edge.clone()), [edge.clone()])]
+    })
+    assert system_decode(good_edge)?.steps[0] == system_test_line("/etc/a", edge.clone(), .Some(edge.clone()), [edge])
+}
+
+test "line decisions append, replace, remove and review with exact lines" {
+    let path = "/etc/default/example"
+    let decl = system_test_line(path, "KEY=", .Some("KEY=new"), ["KEY=old"])
+    let old = "keep\nKEY=old\nother\n"
+    let entry = system_obs_entry(.regular, 420, 0, 0, 1, digest(old), old.len())
+    let replace = system_step_decide(decl, system_obs_file(decl, entry, .Some(old.clone())))
+    assert replace.kind == "line" && replace.action == .replace
+    assert replace.old_mode == "0644" && replace.new_mode == "0644"
+    assert replace.old_owner == "root:root" && replace.new_owner == "root:root"
+    assert replace.removed_lines == ["KEY=old"] && replace.added_lines == ["KEY=new"]
+    assert replace.pending_removal == .Some(false)
+
+    let same = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("KEY=new\n"), 8), .Some("KEY=new\n")))
+    assert same.kind == "line" && same.action == .none && same.removed_lines.is_empty()
+
+    let unlisted_text = "KEY=other\n"
+    let unlisted = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(unlisted_text), unlisted_text.len()),
+        .Some(unlisted_text.clone())))
+    assert unlisted.kind == "line" && unlisted.action == .review
+    assert unlisted.reason.contains(path) && unlisted.reason.contains("not listed in replaces")
+    assert unlisted.removed_lines == ["KEY=other"] && unlisted.added_lines == ["KEY=new"]
+
+    let many_text = "KEY=a\nKEY=b\n"
+    let multiple = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(many_text), many_text.len()),
+        .Some(many_text)))
+    assert multiple.action == .review && multiple.reason.contains(path) &&
+        multiple.reason.contains("multiple") && multiple.removed_lines == ["KEY=a", "KEY=b"]
+
+    let remove_decl = system_test_line(path, "KEY=", .None, ["KEY=old"])
+    let removed_text = "a\nKEY=old\nb\n"
+    let removed = system_step_decide(remove_decl, system_obs_file(remove_decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(removed_text), removed_text.len()),
+        .Some(removed_text)))
+    assert removed.action == .replace && removed.removed_lines == ["KEY=old"] && removed.added_lines.is_empty()
+    let remove_none = system_step_decide(remove_decl, system_obs_file(remove_decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("a\nb\n"), 4), .Some("a\nb\n")))
+    assert remove_none.action == .none
+    let remove_unlisted = system_step_decide(remove_decl, system_obs_file(remove_decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("KEY=other\n"), 10), .Some("KEY=other\n")))
+    assert remove_unlisted.action == .review && remove_unlisted.reason.contains("not listed in replaces")
+
+    let append = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("a"), 1), .Some("a")))
+    assert append.action == .replace && append.added_lines == ["KEY=new"] &&
+        append.removed_lines.is_empty() && append.removed_no_newline == .Some(true) &&
+        append.added_no_newline == .Some(false)
+    let append_nl = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("a\n"), 2), .Some("a\n")))
+    assert append_nl.action == .replace && append_nl.added_lines == ["KEY=new"] &&
+        append_nl.removed_no_newline == .Some(false)
+
+    let literal = "XKEY=old\nKEY=old\n"
+    let prefixed = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(literal), literal.len()), .Some(literal)))
+    assert prefixed.action == .replace && prefixed.removed_lines == ["KEY=old"] &&
+        prefixed.added_lines == ["KEY=new"]
+
+    let missing = system_step_decide(decl, system_obs_file(decl, SystemEntry {}, .None))
+    assert missing.action == .review && missing.reason.contains(path) && missing.reason.contains("regular file")
+    let foreign = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 1000, 1000, 1, digest(old), old.len()), .Some(old.clone())))
+    assert foreign.action == .review && foreign.reason.contains(path) && foreign.reason.contains("root")
+    let hard = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 2, digest(old), old.len()), .Some(old.clone())))
+    assert hard.action == .review && hard.reason.contains("one link")
+    let big = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, "", 65537), .None))
+    assert big.action == .review && big.reason.contains("64 KiB")
+    let binary = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("bin"), 3), .None))
+    assert binary.action == .review && binary.reason.contains("UTF-8")
+    let unsafe_mode = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 436, 0, 0, 1, digest(old), old.len()), .Some(old.clone())))
+    assert unsafe_mode.action == .review && unsafe_mode.reason.contains("mode")
+    let bad_parent = ParentObservation {
+        path: "/etc/default", kind: .directory, mode: 511, uid: 0, gid: 0,
+        dev: 1, inode: 1, inode_hi: 0, safe: false, reason: "is writable by group or others"
+    }
+    let unsafe_parent = system_step_decide(decl, system_obs_file(decl, SystemEntry {}, .None,
+        SystemEntry {}, .None, [bad_parent]))
+    assert unsafe_parent.action == .review && unsafe_parent.reason.contains(path) &&
+        unsafe_parent.reason.contains("parent /etc/default") &&
+        unsafe_parent.reason.contains("writable by group or others")
+
+    let pending_decl = system_test_line(path, "KEY=", .Some("KEY=new"))
+    let pending = system_step_decide(pending_decl, system_obs_file(pending_decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("a\n"), 2), .Some("a\n"),
+        system_obs_entry(.regular, 384, 0, 0, 1, digest("a\n"), 2), .Some("a\n")))
+    assert pending.action == .replace && pending.pending_removal == .Some(true) &&
+        pending.pending_path == system_pending_path(path)
+    let bad_pending = system_step_decide(pending_decl, system_obs_file(pending_decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("a\n"), 2), .Some("a\n"),
+        system_obs_entry(.regular, 384, 1000, 1000, 1, digest("a\n"), 2), .Some("a\n")))
+    assert bad_pending.action == .review && bad_pending.reason.contains("root:root")
+}
+
+test "absent decisions remove listed files and empty directories only" {
+    let path = "/etc/example.old"
+    let decl = system_test_absent(path, [digest("old\n")])
+    let missing = system_step_decide(decl, system_obs_file(decl, SystemEntry {}, .None))
+    assert missing.kind == "absent" && missing.action == .none && missing.reason == ""
+    let safe_parent = ParentObservation {
+        path: "/etc", kind: .directory, mode: 493, uid: 0, gid: 0,
+        dev: 1, inode: 1, inode_hi: 0, safe: true, reason: ""
+    }
+    let missing_parent = ParentObservation {
+        path: "/etc/missing", kind: .missing, mode: 0, uid: 0, gid: 0,
+        dev: 0, inode: 0, inode_hi: 0, safe: false, reason: "is missing"
+    }
+    let absent_parent = system_step_decide(decl, system_obs_file(decl, SystemEntry {}, .None,
+        SystemEntry {}, .None, [safe_parent, missing_parent]))
+    assert absent_parent.action == .none && absent_parent.reason == ""
+    let bad_parent = ParentObservation {
+        path: "/etc", kind: .directory, mode: 511, uid: 0, gid: 0,
+        dev: 1, inode: 1, inode_hi: 0, safe: false, reason: "is writable by group or others"
+    }
+    let unsafe_parent = system_step_decide(decl, system_obs_file(decl, SystemEntry {}, .None,
+        SystemEntry {}, .None, [bad_parent]))
+    assert unsafe_parent.action == .review && unsafe_parent.reason.contains("parent /etc") &&
+        unsafe_parent.reason.contains("writable by group or others")
+
+    let pending_path = system_pending_path(path)
+    let pending = system_step_decide(decl, system_obs_file(decl, SystemEntry {}, .None,
+        system_obs_entry(.regular, 384, 0, 0, 1, digest("x"), 1), .Some("x")))
+    assert pending.action == .review && pending.reason.contains(pending_path)
+
+    let listed = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("old\n"), 4), .Some("old\n")))
+    assert listed.action == .remove && listed.old_mode == "0644" && listed.new_mode == "0644"
+    assert listed.old_owner == "root:root" && listed.new_owner == "root:root"
+    assert listed.removed_lines == ["old"] && listed.removed_no_newline == .Some(false)
+    let no_nl = "one\ntwo"
+    let no_nl_decl = system_test_absent(path, [digest(no_nl)])
+    let listed_no_nl = system_step_decide(no_nl_decl, system_obs_file(no_nl_decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(no_nl), no_nl.len()), .Some(no_nl.clone())))
+    assert listed_no_nl.action == .remove && listed_no_nl.removed_lines == ["one", "two"] &&
+        listed_no_nl.removed_no_newline == .Some(true)
+
+    let unlisted_text = "surprise\n"
+    let unlisted = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(unlisted_text), unlisted_text.len()),
+        .Some(unlisted_text.clone())))
+    assert unlisted.action == .review && unlisted.reason.contains(path) &&
+        unlisted.reason.contains("unexpected content") && unlisted.reason.contains(digest(unlisted_text))
+    assert unlisted.removed_lines == ["surprise"]
+    let public_review = system_public_reply(SystemReply { result: .review, changes: [unlisted] })
+    assert public_review.changes[0].removed_lines.is_empty() &&
+        !std.json.encode(public_review).contains("surprise")
+
+    let binary = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("old\n"), 4), .None))
+    assert binary.action == .remove && binary.removed_lines.is_empty()
+    let foreign = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 1000, 1000, 1, digest("old\n"), 4), .Some("old\n")))
+    assert foreign.action == .review && foreign.reason.contains("root")
+    let hard = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 2, digest("old\n"), 4), .Some("old\n")))
+    assert hard.action == .review && hard.reason.contains("one link")
+    let big = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, "", 65537), .None))
+    assert big.action == .review && big.reason.contains("64 KiB")
+    let symlink = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.symlink, 511, 0, 0, 1, "", 0), .None))
+    assert symlink.action == .review && symlink.reason.contains("symlink")
+    let other = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.other, 493, 0, 0, 1, "", 0), .None))
+    assert other.action == .review && other.reason.contains("unsupported")
+
+    let empty_dir = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.directory, 493, 0, 0, 2, "", 0), .None))
+    assert empty_dir.action == .remove && empty_dir.old_mode == "0755" && empty_dir.removed_lines.is_empty()
+    let full_dir = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.directory, 493, 0, 0, 2, "nonempty", 0), .None))
+    assert full_dir.action == .review && full_dir.reason.contains("directory") &&
+        full_dir.reason.contains("empty")
+    let foreign_dir = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.directory, 493, 1000, 1000, 2, "", 0), .None))
+    assert foreign_dir.action == .review && foreign_dir.reason.contains("root")
+}
+
+test "line and absent previews and public replies follow file records" {
+    let path = "/etc/default/example"
+    let decl = system_test_line(path, "KEY=", .Some("KEY=new"), ["KEY=old"])
+    let old = "keep\nKEY=old\n"
+    let change = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(old), old.len()), .Some(old)))
+    let line_preview = system_preview_text(SystemReply { result: .change_required, changes: [change.clone()] })
+    assert line_preview == "$path: replace\n  mode: 0644 -> 0644\n  owner: root:root -> root:root\n  - KEY=old\n  + KEY=new\n"
+    let line_json = std.json.encode(system_public_reply(SystemReply {
+        result: .change_required, changes: [change]
+    }))
+    assert line_json.contains("\"kind\":\"line\",\"target\":\"$path\",\"action\":\"replace\"") &&
+        line_json.contains("\"pending_removal\":false")
+
+    let unlisted_text = "KEY=other\n"
+    let line_review = system_step_decide(decl, system_obs_file(decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(unlisted_text), unlisted_text.len()),
+        .Some(unlisted_text.clone())))
+    let review_preview = system_preview_text(SystemReply { result: .review, changes: [line_review.clone()] })
+    assert review_preview.contains("$path: review\n  reason: $path: matching line is not listed in replaces\n") &&
+        review_preview.contains("  - KEY=other\n") && review_preview.contains("  + KEY=new\n")
+    let review_json = std.json.encode(system_public_reply(SystemReply {
+        result: .review, changes: [line_review]
+    }))
+    assert !review_json.contains("KEY=other") && !review_json.contains("KEY=new")
+
+    let absent_decl = system_test_absent("/etc/example.old", [digest("old\n")])
+    let absent = system_step_decide(absent_decl, system_obs_file(absent_decl,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("old\n"), 4), .Some("old\n")))
+    let absent_preview = system_preview_text(SystemReply { result: .change_required, changes: [absent.clone()] })
+    assert absent_preview == "/etc/example.old: remove\n  mode: 0644 -> 0644\n  owner: root:root -> root:root\n  - old\n"
+    let absent_json = std.json.encode(system_public_reply(SystemReply {
+        result: .change_required, changes: [absent]
+    }))
+    assert absent_json.contains("\"kind\":\"absent\",\"target\":\"/etc/example.old\",\"action\":\"remove\"") &&
+        !absent_json.contains("\"pending_removal\"")
+    let absent_none = system_step_decide(absent_decl, system_obs_file(absent_decl, SystemEntry {}, .None))
+    let none_preview = system_preview_text(SystemReply { result: .current, changes: [absent_none] })
+    assert none_preview == "/etc/example.old: none\n"
+}
+
+test "fingerprint binds line and absent observations" {
+    let line = system_test_line("/etc/default/example", "KEY=", .Some("KEY=new"), ["KEY=old"])
+    let absent = system_test_absent("/etc/example.old", [digest("old\n")])
+    let decl = SystemDeclaration { version: 2, steps: [line.clone(), absent.clone()] }
+    let raw = std.json.encode(decl)
+    let line_old = "KEY=old\n"
+    let line_obs = system_obs_file(line,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest(line_old), line_old.len()), .Some(line_old.clone()))
+    let absent_obs = system_obs_file(absent,
+        system_obs_entry(.regular, 420, 0, 0, 1, digest("old\n"), 4), .Some("old\n"))
+    let base = system_plan(decl, raw.clone(), "boot-a", [line_obs.clone(), absent_obs.clone()])
+    assert base.result == .change_required && base.fingerprint.len() == 64
+    assert base.changes[0].kind == "line" && base.changes[0].action == .replace
+    assert base.changes[1].kind == "absent" && base.changes[1].action == .remove
+    let same = system_plan(decl, raw.clone(), "boot-a", [line_obs.clone(), absent_obs.clone()])
+    assert same.fingerprint == base.fingerprint
+    let line_new = "KEY=new\n"
+    let line_changed = system_plan(decl, raw.clone(), "boot-a", [
+        system_obs_file(line, system_obs_entry(.regular, 420, 0, 0, 1, digest(line_new), line_new.len()),
+            .Some(line_new)),
+        absent_obs.clone()
+    ])
+    assert line_changed.fingerprint != base.fingerprint && line_changed.changes[0].action == .none
+    let absent_changed = system_plan(decl, raw.clone(), "boot-a", [
+        line_obs.clone(),
+        system_obs_file(absent, SystemEntry {}, .None,
+            SystemEntry {}, .None, [ParentObservation {
+                path: "/etc", kind: .directory, mode: 493, uid: 0, gid: 0,
+                dev: 1, inode: 1, inode_hi: 0, safe: true, reason: ""
+            }])
+    ])
+    assert absent_changed.fingerprint != base.fingerprint && absent_changed.changes[1].action == .none
+    let line_pending = system_plan(decl, raw, "boot-a", [
+        system_obs_file(line,
+            system_obs_entry(.regular, 420, 0, 0, 1, digest(line_old), line_old.len()), .Some(line_old.clone()),
+            system_obs_entry(.regular, 384, 0, 0, 1, digest("K"), 1), .Some("K")),
+        absent_obs
+    ])
+    assert line_pending.fingerprint != base.fingerprint && line_pending.changes[0].pending_removal == .Some(true)
+}
+
 test "mixed step order is respected in plans" {
     let decl = SystemDeclaration {
         version: 2,
@@ -1428,6 +1758,14 @@ priv fn system_test_file(path: str, text: str, mode: str, replaces: Vec<str> = [
 
 priv fn system_test_link(path: str, to: str, replaces: Vec<str> = []) -> SystemStep {
     .link { path: path.clone(), to: to.clone(), replaces: replaces.clone() }
+}
+
+priv fn system_test_line(path: str, key: str, line: Option<str> = .None, replaces: Vec<str> = []) -> SystemStep {
+    .line { path: path.clone(), key: key.clone(), line: line.clone(), replaces: replaces.clone() }
+}
+
+priv fn system_test_absent(path: str, replaces: Vec<str> = []) -> SystemStep {
+    .absent { path: path.clone(), replaces: replaces.clone() }
 }
 
 priv fn system_test_setting(name: str, value: str, replaces: Vec<str> = []) -> SystemStep {

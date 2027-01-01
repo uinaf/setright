@@ -1,0 +1,120 @@
+namespace lab
+
+fn system_line_text_valid(text: str) -> bool {
+    if text.len() == 0 || text.len() > 1024u64 { return false }
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if c < 32u8 || c == 127u8 || (c == 194u8 && i + 1u64 < text.len() &&
+            text.byte(i + 1u64) >= 128u8 && text.byte(i + 1u64) <= 159u8) { return false }
+    }
+    true
+}
+
+fn system_line_valid(path: str, key: str, line: Option<str>, replaces: Vec<str>) fails { SystemInvalid } {
+    if !system_canonical_path(path) { fail SystemInvalid { reason: "invalid line path: $path" } }
+    if !system_line_text_valid(key) { fail SystemInvalid { reason: "invalid line key for $path" } }
+    if line is .Some(text) {
+        if !system_line_text_valid(text) || !text.starts_with(key) {
+            fail SystemInvalid { reason: "invalid line text for $path" }
+        }
+    }
+    for old in replaces {
+        if !system_line_text_valid(old) || !old.starts_with(key) {
+            fail SystemInvalid { reason: "invalid replaces line for $path" }
+        }
+    }
+}
+
+enum SystemLineEdit { Same, Replace { text: str }, Multiple { lines: Vec<str> }, Unlisted { text: str } }
+fn system_line_splice(text: str, span: (u64, u64), replacement: Option<str>) -> str {
+    let end = if replacement is .None && span.1 < text.len() && text.byte(span.1) == 10u8 { span.1 + 1u64 } else { span.1 }
+    let out = text[0..span.0].clone()
+    if replacement is .Some(line) { out.push(line) }
+    out.push(text[end..text.len()])
+    move out
+}
+
+fn system_line_edit(text: str, key: str, line: Option<str>, replaces: Vec<str>) -> SystemLineEdit {
+    let spans: Vec<(u64, u64)> = []
+    let start = 0u64
+    for i in 0u64..=text.len() {
+        if i == text.len() || text.byte(i) == 10u8 {
+            if text[start..i].starts_with(key) { spans.push((start, i)) }
+            start = i + 1u64
+        }
+    }
+    if spans.len() > 1u64 {
+        let matched: Vec<str> = []
+        for span in spans { matched.push(text[span.0..span.1].clone()) }
+        return .Multiple { lines: move matched }
+    }
+    if spans.is_empty() {
+        let .Some(new_line) = line else { return .Same }
+        let out = if system_no_newline(text) { "${text}\n" } else { text.clone() }
+        out.push("${new_line}\n")
+        return .Replace { text: move out }
+    }
+    let span = spans[0]
+    let old_line = text[span.0..span.1].clone()
+    let .Some(new_line) = line else {
+        let cut = system_line_splice(text, span, .None)
+        if !replaces.contains(old_line) { return .Unlisted { text: cut.clone() } }
+        return .Replace { text: cut }
+    }
+    if old_line == new_line { return .Same }
+    let next = system_line_splice(text, span, .Some(new_line.clone()))
+    if !replaces.contains(old_line) { return .Unlisted { text: next.clone() } }
+    .Replace { text: next }
+}
+
+fn system_line_decide(path: str, key: str, line: Option<str>, replaces: Vec<str>,
+    observed: SystemObservation) -> SystemChange {
+    let change = system_file_change(path)
+    change.kind = "line"
+    for parent in observed.parents {
+        if !parent.safe { return system_review(change, "$path: parent ${parent.path} ${parent.reason}") }
+    }
+    let entry = observed.entry.clone()
+    if entry.kind != .regular || entry.uid != 0 || entry.gid != 0 || entry.nlink != 1 || entry.len > 65536 {
+        return system_review(change, "$path: not a root-owned regular file with one link within 64 KiB")
+    }
+    let mode = system_octal4(entry.mode)
+    if system_mode_bits(mode) is .None { return system_review(change, "$path: file mode $mode is not allowed") }
+    let .Some(old_text) = observed.text else {
+        return system_review(change, "$path: existing file is not valid UTF-8")
+    }
+    change.old_mode = mode.clone()
+    change.old_owner = system_owner(entry.uid, entry.gid)
+    let result = match system_line_edit(old_text, key, line, replaces) {
+        .Same => system_file_decide(path, old_text, mode, [], observed),
+        .Replace { text } => system_file_decide(path, text, mode, [entry.digest.clone()], observed),
+        .Multiple { lines } => {
+            change.removed_lines = lines
+            system_review(change, "$path: line key matches multiple lines")
+        },
+        .Unlisted { text } => {
+            let (removed, added, removed_no, added_no) = system_diff(old_text, text)
+            change.removed_lines = move removed
+            change.added_lines = move added
+            change.removed_no_newline = .Some(removed_no)
+            change.added_no_newline = .Some(added_no)
+            system_review(change, "$path: matching line is not listed in replaces")
+        }
+    }
+    result.kind = "line"
+    move result
+}
+
+fn system_line_apply(path: str, key: str, line: Option<str>, replaces: Vec<str>,
+    change: SystemChange, fresh: SystemObservation) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.os.Libc } {
+    let .Some(old_text) = fresh.text else {
+        return .Incomplete { reason: "$path: existing file is not valid UTF-8" }
+    }
+    let text = match system_line_edit(old_text, key, line, replaces) {
+        .Same => old_text.clone(),
+        .Replace { text } => text,
+        _ => return .Incomplete { reason: "$path: line edit no longer applies" }
+    }
+    system_file_apply(path, text, system_octal4(fresh.entry.mode), change, fresh)
+}
