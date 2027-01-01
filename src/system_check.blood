@@ -18,6 +18,10 @@ fn system_check_limit() -> u64 { 65536 }
 
 fn system_check_timeout_ns() -> u64 { 30_000_000_000 }
 
+fn system_check_wait_max() -> u64 { 900 }
+
+fn system_check_retry_delay_ns() -> u64 { 2_000_000_000 }
+
 fn system_check_run_limit() -> u64 { 64 }
 
 fn system_check_name_limit() -> u64 { 128 }
@@ -44,9 +48,12 @@ fn system_check_text_valid(text: str, max: u64) -> bool {
 }
 
 fn system_check_valid(name: str, run: Vec<str>, equals: Option<str>,
-    contains: Option<Vec<str>>, lacks: Option<Vec<str>>) fails { SystemInvalid } {
+    contains: Option<Vec<str>>, lacks: Option<Vec<str>>, wait: Option<u64>) fails { SystemInvalid } {
     if !system_check_text_valid(name, system_check_name_limit()) {
         fail SystemInvalid { reason: "invalid check name" }
+    }
+    if wait is .Some(seconds) && (seconds < 1 || seconds > system_check_wait_max()) {
+        fail SystemInvalid { reason: "check $name wait must be 1 to 900 seconds" }
     }
     if run.len() < 1 || run.len() > system_check_run_limit() {
         fail SystemInvalid { reason: "check $name run must contain 1 to 64 entries" }
@@ -124,9 +131,10 @@ fn system_check_program_missing(program: str) -> bool needs { std.sys.Fs } {
 }
 
 fn system_check_command(program: str, move args: Vec<str>, equals: Option<str>,
-    contains: Vec<str>, lacks: Vec<str>) -> CheckOutcome needs { std.sys.Process, std.sys.Fs } {
+    contains: Vec<str>, lacks: Vec<str>, timeout_ns: u64) -> CheckOutcome
+    needs { std.sys.Process, std.sys.Fs } {
     match system_command_run(program.clone(), move args, move system_check_env(),
-        system_check_timeout_ns(), system_check_limit()) {
+        timeout_ns, system_check_limit()) {
         SystemCommandResult.Finished { status, stdout, .. } =>
             system_check_finished(status, stdout, equals, contains, lacks),
         SystemCommandResult.CouldNotStart =>
@@ -137,25 +145,44 @@ fn system_check_command(program: str, move args: Vec<str>, equals: Option<str>,
     }
 }
 
-fn system_check_observe(name: str, run: Vec<str>, equals: Option<str>,
-    contains: Option<Vec<str>>, lacks: Option<Vec<str>>) -> SystemObserveStep
+fn system_check_attempt(run: Vec<str>, equals: Option<str>, contains: Vec<str>,
+    lacks: Vec<str>, timeout_ns: u64) -> CheckOutcome
     needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     let program = run[0].clone()
     let args: Vec<str> = []
     for i in 1u64..run.len() { args.push(run[i].clone()) }
-    let contains_texts = match contains { .Some(texts) => texts.clone(), .None => [] }
-    let lacks_texts = match lacks { .Some(texts) => texts.clone(), .None => [] }
     // Run the declared path, not the resolved one: busybox and alternatives
     // dispatch on argv[0]. Validation followed every symlink and required every
     // directory traversed and the final file to be root-owned and not writable
     // by group or others, so no other user can swap a link or target before exec.
     let trust = system_program_trust(program.clone())
-    let outcome = match trust {
+    match trust {
         ProgramTrust.Missing => CheckOutcome.CouldNotStart { missing: true },
         ProgramTrust.Untrusted { reason } => CheckOutcome.Untrusted { reason: reason.clone() },
         ProgramTrust.Trusted { .. } => system_check_command(program.clone(), move args,
-            equals, contains_texts, lacks_texts)
+            equals, contains, lacks, timeout_ns)
     }
+}
+
+service CheckAttempt {
+    fn observe(run: Vec<str>, equals: Option<str>, contains: Vec<str>,
+        lacks: Vec<str>, timeout_ns: u64) -> CheckOutcome
+}
+
+layer CheckAttemptLive: CheckAttempt needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    fn observe(run: Vec<str>, equals: Option<str>, contains: Vec<str>,
+        lacks: Vec<str>, timeout_ns: u64) -> CheckOutcome {
+        system_check_attempt(run, equals, contains, lacks, timeout_ns)
+    }
+}
+
+fn system_check_observe(name: str, run: Vec<str>, equals: Option<str>,
+    contains: Option<Vec<str>>, lacks: Option<Vec<str>>) -> SystemObserveStep
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let contains_texts = match contains { .Some(texts) => texts.clone(), .None => [] }
+    let lacks_texts = match lacks { .Some(texts) => texts.clone(), .None => [] }
+    let outcome = system_check_attempt(run, equals, contains_texts, lacks_texts,
+        system_check_timeout_ns())
     .Observed { observation: SystemObservation {
         target: name.clone(), check: .Some(move outcome)
     } }
@@ -179,7 +206,7 @@ fn system_check_reason(name: str, outcome: CheckOutcome) -> str {
 }
 
 fn system_check_decide(name: str, observed: SystemObservation,
-    prior: Vec<SystemChange> = []) -> SystemChange {
+    prior: Vec<SystemChange> = [], wait: Option<u64> = .None) -> SystemChange {
     let change = SystemChange { kind: "check", target: name.clone() }
     let outcome = match observed.check {
         .Some(value) => value.clone(),
@@ -198,6 +225,7 @@ fn system_check_decide(name: str, observed: SystemObservation,
     if pending {
         change.action = .pending
         change.reason = reason
+        change.wait = wait
         return change
     }
     system_review(change, reason)
@@ -208,19 +236,55 @@ fn system_check_apply(name: str, observed: SystemObservation) -> SystemPublishOu
         .Some(value) => value.clone(),
         .None => return .Incomplete { reason: "$name: check was not observed" }
     }
+    system_check_publish(name, outcome)
+}
+
+fn system_check_retryable(outcome: CheckOutcome) -> bool {
+    match outcome {
+        .ExitFailed { .. } | .EqualsMismatch | .MissingContains { .. } |
+            .PresentLacks { .. } | .TimedOut => true,
+        .Passed | .CouldNotStart { .. } | .Untrusted { .. } | .TooMuchOutput | .NotUtf8 => false
+    }
+}
+
+fn system_check_publish(name: str, outcome: CheckOutcome) -> SystemPublishOutcome {
     if outcome == .Passed { return .Applied }
     .Incomplete { reason: system_check_reason(name, outcome) }
 }
 
+fn system_check_apply_at(name: str, run: Vec<str>, equals: Option<str>,
+    contains: Option<Vec<str>>, lacks: Option<Vec<str>>, wait: Option<u64>)
+    -> SystemPublishOutcome needs { CheckAttempt, std.sys.Clock } {
+    let contains_texts = match contains { .Some(texts) => texts.clone(), .None => [] }
+    let lacks_texts = match lacks { .Some(texts) => texts.clone(), .None => [] }
+    let seconds = wait ?? 0
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
+    let timeout = system_check_timeout_ns()
+    if wait is .Some(_) { timeout = std.num.min<u64>(timeout, seconds * 1_000_000_000) }
+    loop {
+        let outcome = CheckAttempt.observe(run, equals, contains_texts, lacks_texts, timeout)
+        if wait is .None || outcome == .Passed || !system_check_retryable(outcome) {
+            return system_check_publish(name, outcome)
+        }
+        let next = std.sys.Clock.now() + system_check_retry_delay_ns()
+        if next >= deadline {
+            return .Incomplete { reason: "${system_check_reason(name, outcome)}; tried for $seconds seconds" }
+        }
+        std.sys.Clock.sleep(std.time.nanos(system_check_retry_delay_ns()))
+        timeout = std.num.min<u64>(system_check_timeout_ns(), deadline - next)
+    }
+}
+
 priv fn system_test_check(name: str, run: Vec<str>, equals: Option<str> = .None,
-    contains: Option<Vec<str>> = .None, lacks: Option<Vec<str>> = .None) -> SystemStep {
+    contains: Option<Vec<str>> = .None, lacks: Option<Vec<str>> = .None,
+    wait: Option<u64> = .None) -> SystemStep {
     .check { name: name.clone(), run: run.clone(), equals: equals.clone(),
-        contains: contains.clone(), lacks: lacks.clone() }
+        contains: contains.clone(), lacks: lacks.clone(), wait: wait }
 }
 
 priv fn system_check_valid_ok(name: str, run: Vec<str>, equals: Option<str>,
-    contains: Option<Vec<str>>, lacks: Option<Vec<str>>) -> bool {
-    let accepted = try { system_check_valid(name, run, equals, contains, lacks)?; true } catch {
+    contains: Option<Vec<str>>, lacks: Option<Vec<str>>, wait: Option<u64> = .None) -> bool {
+    let accepted = try { system_check_valid(name, run, equals, contains, lacks, wait)?; true } catch {
         SystemInvalid { .. } => false
     }
     accepted
@@ -238,6 +302,9 @@ test "check declarations validate commands, bounds, controls and one expectation
     let good = r#"{"version":2,"steps":[{"kind":"check","name":"architecture","run":["/usr/bin/dpkg","--print-architecture"],"equals":"amd64"}]}"#
     let decl = system_decode(good)?
     assert decl.steps[0] == system_test_check("architecture", ["/usr/bin/dpkg", "--print-architecture"], .Some("amd64"))
+    let waiting = r#"{"version":2,"steps":[{"kind":"check","name":"service answers","run":["/usr/bin/curl","-fsS","http://127.0.0.1:8080/health"],"wait":60}]}"#
+    assert system_decode(waiting)?.steps[0] == system_test_check("service answers",
+        ["/usr/bin/curl", "-fsS", "http://127.0.0.1:8080/health"], .None, .None, .None, .Some(60u64))
     let contained = r#"{"version":2,"steps":[{"kind":"check","name":"version","run":["/usr/bin/printf","x"],"contains":["x","y"],"lacks":["z"]}]}"#
     assert system_decode(contained)?.steps.len() == 1
     let lacks_only = r#"{"version":2,"steps":[{"kind":"check","name":"lacks","run":["/usr/bin/true"],"lacks":["bad"]}]}"#
@@ -260,12 +327,34 @@ test "check declarations validate commands, bounds, controls and one expectation
         r#"{"version":2,"steps":[{"kind":"check","name":"x","run":["/usr/bin/true"],"lacks":["a\nb"]}]}"#,
         r#"{"version":2,"steps":[{"kind":"check","name":"x","run":["/usr/bin/true"],"contains":["a"],"equals":"a"}]}"#,
         r#"{"version":2,"steps":[{"kind":"check","name":"x","run":["/usr/bin/true"],"contains":[],"equals":"a"}]}"#,
+        r#"{"version":2,"steps":[{"kind":"check","name":"x","run":["/usr/bin/true"],"wait":0}]}"#,
+        r#"{"version":2,"steps":[{"kind":"check","name":"x","run":["/usr/bin/true"],"wait":901}]}"#,
+        r#"{"version":2,"steps":[{"kind":"check","name":"x","run":["/usr/bin/true"],"wait":-1}]}"#,
+        r#"{"version":2,"steps":[{"kind":"check","name":"x","run":["/usr/bin/true"],"wait":30.5}]}"#,
+        r#"{"version":2,"steps":[{"kind":"check","name":"x","run":["/usr/bin/true"],"wait":"30"}]}"#,
+        r#"{"version":2,"undo_after":30,"steps":[{"kind":"check","name":"x","run":["/usr/bin/true"],"wait":30}]}"#,
+        r#"{"version":2,"undo_after":30,"steps":[{"kind":"check","name":"a","run":["/usr/bin/true"],"wait":20},{"kind":"check","name":"b","run":["/usr/bin/true"],"wait":10}]}"#,
         r#"{"version":2,"steps":[{"kind":"check","name":"x","run":["/usr/bin/true"]},{"kind":"check","name":"x","run":["/usr/bin/false"]}]}"#
     ]
     for raw in bad {
         let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
         assert !accepted
     }
+    for wait in [1u64, 900u64] {
+        let raw = "{\"version\":2,\"steps\":[{\"kind\":\"check\",\"name\":\"x\",\"run\":[\"/usr/bin/true\"],\"wait\":$wait}]}"
+        assert system_decode(raw)?.steps.len() == 1
+    }
+    let undo_ok = r#"{"version":2,"undo_after":30,"steps":[{"kind":"check","name":"a","run":["/usr/bin/true"],"wait":20},{"kind":"check","name":"b","run":["/usr/bin/true"],"wait":9}]}"#
+    assert system_decode(undo_ok)?.steps.len() == 2
+    let unit_sums = [(",\"wait\":9", true), (",\"wait\":10", false), ("", false)]
+    for (own, accepted) in unit_sums {
+        let raw = "{\"version\":2,\"undo_after\":30,\"steps\":[{\"kind\":\"unit\",\"name\":\"a.service\",\"enabled\":true,\"active\":true},{\"kind\":\"unit\",\"name\":\"b.service\",\"enabled\":true,\"active\":true$own}]}"
+        assert (try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }) == accepted
+    }
+    let sum_reason = try { let _ = system_decode(bad[23])?; "" } catch {
+        SystemInvalid { reason } => reason.clone()
+    }
+    assert sum_reason.contains("wait values") && sum_reason.contains("undo_after")
     let base_run: Vec<str> = ["/usr/bin/true"]
     let long_name = std.text.repeat("a", 129)
     assert !system_check_valid_ok(long_name, base_run.clone(), .None, .None, .None)
@@ -526,4 +615,131 @@ test "check observation runs real commands and classifies outcomes" {
         }
         assert loud_obs.check == .Some(.TooMuchOutput)
     }
+}
+
+priv struct CheckScriptState {
+    answers: Vec<CheckOutcome>,
+    at: u64,
+    timeouts: Vec<u64>
+}
+
+priv layer CheckAttemptScripted(state: std.sync.Shared<std.sync.Mutex<CheckScriptState>>): CheckAttempt {
+    fn observe(_run: Vec<str>, _equals: Option<str>, _contains: Vec<str>, _lacks: Vec<str>,
+        timeout_ns: u64) -> CheckOutcome {
+        std.sync.Shared.with_mutex(state, |mut st: CheckScriptState| -> CheckOutcome {
+            st.timeouts.push(timeout_ns)
+            let index = st.at
+            if index < st.answers.len() {
+                st.at = index + 1u64
+                st.answers[index].clone()
+            } else if st.answers.len() > 0 {
+                st.answers[st.answers.len() - 1u64].clone()
+            } else {
+                .Passed
+            }
+        })
+    }
+}
+
+priv fn system_check_wait_probe(move answers: Vec<CheckOutcome>, wait: Option<u64>)
+    -> (SystemPublishOutcome, Vec<u64>, u64) {
+    let state = std.sync.Shared.new_mutex(CheckScriptState {
+        answers: answers, at: 0u64, timeouts: []
+    })
+    let run: Vec<str> = ["/usr/bin/true"]
+    let result = provide { CheckAttemptScripted(state), std.sys.Clock.Test } {
+        let outcome = system_check_apply_at("probe", run, .None, .None, .None, wait)
+        let elapsed = std.sys.Clock.Test.reading()
+        (outcome, elapsed)
+    }
+    let timeouts = std.sync.Shared.with_mutex(state, |mut st: CheckScriptState| -> Vec<u64> {
+        st.timeouts.clone()
+    })
+    std.sync.Shared.release_mutex_with(state, |move st: CheckScriptState| -> () { let _ = st })
+    (result.0, timeouts, result.1)
+}
+
+test "check wait retries only retryable answers on a monotonic clock and bounds attempts" {
+    assert system_check_retryable(.TimedOut) && system_check_retryable(.EqualsMismatch)
+    assert system_check_retryable(.ExitFailed { status: "exit code 1" })
+    assert system_check_retryable(.MissingContains { text: "x" })
+    assert system_check_retryable(.PresentLacks { text: "x" })
+    assert !system_check_retryable(.Untrusted { reason: "x" }) &&
+        !system_check_retryable(.CouldNotStart { missing: true }) &&
+        !system_check_retryable(.TooMuchOutput) && !system_check_retryable(.NotUtf8)
+
+    let passed = system_check_wait_probe([.Passed], .Some(60))
+    assert passed.0 == .Applied && passed.1 == [30_000_000_000] && passed.2 == 0
+
+    let third = system_check_wait_probe([
+        .ExitFailed { status: "exit code 1" }, .EqualsMismatch, .Passed
+    ], .Some(60))
+    assert third.0 == .Applied &&
+        third.1 == [30_000_000_000, 30_000_000_000, 30_000_000_000] &&
+        third.2 == 4_000_000_000
+
+    let never = system_check_wait_probe([.PresentLacks { text: "bad" }], .Some(3))
+    assert never.0 == .Incomplete {
+        reason: "probe: check failed: lacks \"bad\"; tried for 3 seconds"
+    }
+    assert never.1 == [3_000_000_000, 1_000_000_000] && never.2 == 2_000_000_000
+
+    let cut = system_check_wait_probe([
+        .ExitFailed { status: "exit code 1" }, .Passed
+    ], .Some(5))
+    assert cut.0 == .Applied && cut.1 == [5_000_000_000, 3_000_000_000] &&
+        cut.2 == 2_000_000_000
+
+    let untrusted = system_check_wait_probe([
+        .ExitFailed { status: "exit code 1" },
+        .Untrusted { reason: "program /x is not owned by root" }
+    ], .Some(60))
+    assert untrusted.0 == .Incomplete {
+        reason: "probe: check program is untrusted: program /x is not owned by root"
+    }
+    assert untrusted.1.len() == 2 && untrusted.2 == 2_000_000_000
+
+    let timed = system_check_wait_probe([.TimedOut, .Passed], .Some(60))
+    assert timed.0 == .Applied && timed.1.len() == 2 && timed.2 == 2_000_000_000
+
+    let once = system_check_wait_probe([.ExitFailed { status: "exit code 1" }], .None)
+    assert once.0 == .Incomplete { reason: "probe: check failed: exit code 1" } &&
+        once.1 == [30_000_000_000] && once.2 == 0
+
+    let errors: Vec<CheckOutcome> = [
+        .CouldNotStart { missing: false }, .CouldNotStart { missing: true },
+        .Untrusted { reason: "program /x is not owned by root" },
+        .TooMuchOutput, .NotUtf8
+    ]
+    for outcome in errors {
+        let stopped = system_check_wait_probe([outcome.clone()], .Some(60))
+        match stopped.0 {
+            .Incomplete { reason } => assert reason == system_check_reason("probe", outcome.clone()) &&
+                !reason.contains("tried for"),
+            _ => assert false
+        }
+        assert stopped.1.len() == 1 && stopped.2 == 0
+    }
+}
+
+test "pending waiting checks show wait in preview and replies" {
+    let change = SystemChange { kind: "file", target: "/etc/a", action: .create, new_mode: "0644" }
+    let pending = system_check_decide("answers", system_check_obs("answers", .EqualsMismatch),
+        [change.clone()], .Some(60u64))
+    assert pending.action == .pending && pending.wait == .Some(60u64) &&
+        pending.reason.contains("equals")
+    let preview = system_preview_text(SystemReply {
+        result: .change_required, changes: [change.clone(), pending.clone()]
+    })
+    assert preview.contains("answers: pending") && preview.contains("waits up to 60 seconds during apply")
+    let encoded = std.json.encode(system_public_reply(SystemReply {
+        result: .change_required, changes: [change, pending]
+    }))
+    assert encoded.contains("\"wait\":60")
+    let review = system_check_decide("answers", system_check_obs("answers", .EqualsMismatch),
+        [], .Some(60u64))
+    assert review.action == .review && review.wait is .None
+    let passed = system_check_decide("answers", system_check_obs("answers", .Passed),
+        [], .Some(60u64))
+    assert passed.action == .none && passed.wait is .None
 }

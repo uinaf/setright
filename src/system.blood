@@ -38,7 +38,8 @@ enum SystemStep {
         run: Vec<str>,
         @std.Json(omit_empty) equals: Option<str> = .None,
         @std.Json(omit_empty) contains: Option<Vec<str>> = .None,
-        @std.Json(omit_empty) lacks: Option<Vec<str>> = .None
+        @std.Json(omit_empty) lacks: Option<Vec<str>> = .None,
+        @std.Json(omit_empty) wait: Option<u64> = .None
     },
     program {
         name: str,
@@ -138,6 +139,7 @@ struct SystemChange {
     @std.Json(omit_empty) packages: Vec<PackageItem> = [],
     @std.Json(omit_empty) lines: Vec<str> = [],
     @std.Json(omit_empty) provided: str = "",
+    @std.Json(omit_empty) wait: Option<u64> = .None,
     @std.Json(omit_empty) reason: str = ""
 }
 
@@ -293,8 +295,8 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
         .unit { name, enabled, active, restart_on, idle, wait } =>
             system_unit_valid(name, enabled, active, restart_on, idle, wait)?,
         .packages { names } => system_packages_valid(names)?,
-        .check { name, run, equals, contains, lacks } =>
-            system_check_valid(name, run, equals, contains, lacks)?,
+        .check { name, run, equals, contains, lacks, wait } =>
+            system_check_valid(name, run, equals, contains, lacks, wait)?,
         .program { name, run, after } => system_program_valid(name, run, after)?
     }
 }
@@ -311,7 +313,7 @@ fn system_step_decide(step: SystemStep, observed: SystemObservation,
         .setting { name, value, replaces } => system_setting_decide(name, value, replaces, observed),
         .unit { name, enabled, active, idle, .. } => system_unit_decide(name, enabled, active, idle == .Some(true), observed, prior),
         .packages { .. } => system_packages_decide(observed),
-        .check { name, .. } => system_check_decide(name, observed, prior),
+        .check { name, wait, .. } => system_check_decide(name, observed, prior, wait),
         .program { name, run, after } => system_program_decide(name, run, after, observed, prior)
     }
     let group_reason = system_parent_group_review(change, observed.parents)
@@ -341,6 +343,7 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
     let targets: Vec<str> = []
     let paths: Vec<str> = []
     let pending: Vec<str> = []
+    let waits = 0u64
     for step in decl.steps {
         system_step_valid(step)?
         let target = system_step_target(step)
@@ -358,10 +361,20 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
         } else if kind == "directory" {
             paths.push(target.clone())
         }
+        match step {
+            .check { wait, .. } => waits += wait ?? 0,
+            .unit { active, wait, .. } => if active is .Some(_) { waits += unit_wait_seconds(wait) },
+            _ => {}
+        }
     }
     for path in pending {
         if paths.contains(path) {
             fail SystemInvalid { reason: "pending path collides with a target: $path" }
+        }
+    }
+    if decl.undo_after is .Some(seconds) && waits >= seconds {
+        fail SystemInvalid {
+            reason: "wait values total $waits seconds and must be less than undo_after $seconds seconds"
         }
     }
     system_units_check(decl.steps)?
@@ -504,6 +517,9 @@ fn system_preview_text(reply: SystemReply) -> str {
             if change.action == .pending {
                 out.push("  fails now: ${system_escape(change.reason)}\n")
                 out.push("  checked again after the changes above it\n")
+                if change.wait is .Some(seconds) {
+                    out.push("  waits up to $seconds seconds during apply\n")
+                }
             } else if change.action == .review {
                 out.push("  reason: ${system_escape(change.reason)}\n")
             }
