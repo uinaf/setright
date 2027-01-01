@@ -12,13 +12,24 @@ struct SystemObserveError { target: str, reason: str }
 struct SystemDeclaration {
     version: u64,
     @std.Json(omit_empty) undo_after: Option<u64> = .None,
-    steps: Vec<SystemStep>
+    steps: Vec<SystemStep>,
+    @std.Json(omit_empty) base: str = ""
 }
 
 @derive(Eq, std.Json)
 @std.Json(tag: "kind", deny_unknown_fields)
 enum SystemStep {
     file { path: str, text: str, mode: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
+    download {
+        path: str,
+        @std.Json(omit_empty) url: Option<str> = .None,
+        sha256: str,
+        @std.Json(omit_empty) member: Option<str> = .None,
+        @std.Json(omit_empty) file_sha256: Option<str> = .None,
+        @std.Json(omit_empty) from: Option<str> = .None,
+        mode: str,
+        @std.Json(omit_empty) replaces: Vec<str> = []
+    },
     directory { path: str, mode: str },
     line { path: str, key: str, @std.Json(omit_empty) line: Option<str> = .None, @std.Json(omit_empty) replaces: Vec<str> = [] },
     absent { path: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
@@ -106,7 +117,8 @@ struct SystemObservation {
     @std.Json(omit_empty) watched: Vec<UnitWatch> = [],
     package: Option<PackageObservation> = .None,
     @std.Json(omit_empty) check: Option<CheckOutcome> = .None,
-    @std.Json(omit_empty) program: Option<ProgramObservation> = .None
+    @std.Json(omit_empty) program: Option<ProgramObservation> = .None,
+    @std.Json(omit_empty) download: Option<DownloadObservation> = .None
 }
 
 @derive(Eq, std.Json)
@@ -138,6 +150,7 @@ struct SystemChange {
     @std.Json(omit_empty) packages: Vec<PackageItem> = [],
     @std.Json(omit_empty) lines: Vec<str> = [],
     @std.Json(omit_empty) provided: str = "",
+    @std.Json(omit_empty) sha256: str = "",
     @std.Json(omit_empty) reason: str = ""
 }
 
@@ -240,6 +253,7 @@ fn system_parents(path: str) -> Vec<str> {
 fn system_step_kind(step: SystemStep) -> str {
     match step {
         .file { .. } => "file",
+        .download { .. } => "download",
         .directory { .. } => "directory",
         .line { .. } => "line",
         .absent { .. } => "absent",
@@ -254,8 +268,8 @@ fn system_step_kind(step: SystemStep) -> str {
 
 fn system_step_target(step: SystemStep) -> str {
     match step {
-        .file { path, .. } | .directory { path, .. } | .link { path, .. } |
-            .line { path, .. } | .absent { path, .. } => path.clone(),
+        .file { path, .. } | .download { path, .. } | .directory { path, .. } |
+            .link { path, .. } | .line { path, .. } | .absent { path, .. } => path.clone(),
         .setting { name, .. } => name.clone(),
         .unit { name, .. } => name.clone(),
         .packages { .. } => "packages",
@@ -266,8 +280,8 @@ fn system_step_target(step: SystemStep) -> str {
 
 fn system_step_stale(step: SystemStep) -> str {
     match step {
-        .file { .. } | .directory { .. } | .link { .. } | .line { .. } | .absent { .. } =>
-            "target changed before its change",
+        .file { .. } | .download { .. } | .directory { .. } | .link { .. } |
+            .line { .. } | .absent { .. } => "target changed before its change",
         .setting { .. } => "setting changed before its change",
         .unit { .. } => "unit state changed before apply",
         .packages { .. } => "package state changed before install",
@@ -279,6 +293,8 @@ fn system_step_stale(step: SystemStep) -> str {
 fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
     match step {
         .file { path, text, mode, replaces } => system_file_valid(path, text, mode, replaces)?,
+        .download { path, url, sha256, member, file_sha256, from, mode, replaces } =>
+            system_download_valid(path, url, sha256, member, file_sha256, from, mode, replaces)?,
         .directory { path, mode } => system_directory_valid(path, mode)?,
         .line { path, key, line, replaces } => system_line_valid(path, key, line, replaces)?,
         .absent { path, replaces } => system_absent_valid(path, replaces)?,
@@ -298,6 +314,8 @@ fn system_step_decide(step: SystemStep, observed: SystemObservation,
     let change = match step {
         .file { path, text, mode, replaces } =>
             system_file_decide(path, text, mode, replaces, observed, prior),
+        .download { path, url, sha256, member, file_sha256, from, mode, replaces } =>
+            system_download_decide(path, url, sha256, member, file_sha256, from, mode, replaces, observed, prior),
         .directory { path, mode } => system_directory_decide(path, mode, observed, prior),
         .line { path, key, line, replaces } => system_line_decide(path, key, line, replaces, observed),
         .absent { path, replaces } => system_absent_decide(path, replaces, observed),
@@ -329,6 +347,7 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
     if decl.undo_after is .Some(seconds) && (seconds < 30 || seconds > 3600) {
         fail SystemInvalid { reason: "undo_after must be 30 to 3600 seconds" }
     }
+    if decl.base.len() > 0 { fail SystemInvalid { reason: "unknown field base" } }
     if decl.steps.is_empty() || decl.steps.len() > 32 {
         fail SystemInvalid { reason: "steps must contain 1 to 32 entries" }
     }
@@ -346,7 +365,7 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
         }
         targets.push(target.clone())
         let kind = system_step_kind(step)
-        if kind == "file" || kind == "link" || kind == "line" || kind == "absent" {
+        if kind == "file" || kind == "download" || kind == "link" || kind == "line" || kind == "absent" {
             paths.push(target.clone())
             pending.push(system_pending_path(target))
         } else if kind == "directory" {
@@ -460,7 +479,26 @@ fn system_preview_text(reply: SystemReply) -> str {
         return out
     }
     for change in reply.changes {
-        if change.kind == "file" || change.kind == "directory" ||
+        if change.kind == "download" {
+            out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
+            if change.action == .review {
+                out.push("  reason: ${system_escape(change.reason)}\n")
+            } else {
+                if change.action == .none {
+                    if change.old_mode.len() > 0 { out.push("  mode: ${change.old_mode}\n") }
+                    if change.old_owner.len() > 0 { out.push("  owner: ${change.old_owner}\n") }
+                } else {
+                    let old_mode = if change.old_mode.len() == 0 { "(missing)" } else { change.old_mode.clone() }
+                    let old_owner = if change.old_owner.len() == 0 { "(missing)" } else { change.old_owner.clone() }
+                    out.push(if change.new_mode.len() == 0 { "  mode: $old_mode\n" } else { "  mode: $old_mode -> ${change.new_mode}\n" })
+                    out.push(if change.new_owner.len() == 0 { "  owner: $old_owner\n" } else { "  owner: $old_owner -> ${change.new_owner}\n" })
+                }
+                if change.sha256.len() > 0 { out.push("  sha256: ${change.sha256}\n") }
+            }
+            if change.pending_removal == .Some(true) {
+                out.push("  remove pending: ${system_escape(change.pending_path)}\n")
+            }
+        } else if change.kind == "file" || change.kind == "directory" ||
             change.kind == "line" || change.kind == "absent" {
             out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
             if change.action == .review {

@@ -94,6 +94,7 @@ fn system_load_declaration(path: str) -> SystemDeclarationLoad needs { std.sys.F
     let decl = system_decode(text) catch {
         SystemInvalid { reason } => return .Invalid { reason: move reason }
     }
+    decl.base = system_dirname(path).clone()
     .Ok { raw: move text, declaration: move decl }
 }
 
@@ -239,11 +240,13 @@ fn system_observe_path_step(path: str) -> SystemObserveStep needs { std.sys.Fs, 
     .Observed { observation: move observation }
 }
 
-fn system_step_observe(step: SystemStep) -> SystemObserveStep
+fn system_step_observe(step: SystemStep, base: str) -> SystemObserveStep
     needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     match step {
         .file { path, .. } | .directory { path, .. } | .link { path, .. } |
             .line { path, .. } => system_observe_path_step(path),
+        .download { path, url, sha256, member, file_sha256, from, mode, .. } =>
+            system_download_observe(path, base, url, sha256, member, file_sha256, from, mode),
         .absent { path, .. } => system_absent_observe(path),
         .setting { name, .. } => system_setting_observe(name),
         .unit { name, restart_on, .. } => system_unit_observe(name, restart_on),
@@ -255,9 +258,20 @@ fn system_step_observe(step: SystemStep) -> SystemObserveStep
 }
 
 fn system_step_apply(step: SystemStep, change: SystemChange, fresh: SystemObservation)
-    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem } {
+    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem, SystemChangeHook } {
+    let downloads = DownloadRun {}
+    let outcome = system_step_apply_run(step, change, fresh, mut downloads)
+    system_download_run_cleanup_quiet(downloads)
+    move outcome
+}
+
+fn system_step_apply_run(step: SystemStep, change: SystemChange, fresh: SystemObservation,
+    mut downloads: DownloadRun)
+    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem, SystemChangeHook } {
     match step {
         .file { path, text, mode, .. } => system_file_apply(path, text, mode, change, fresh),
+        .download { path, url, sha256, member, file_sha256, from, mode, .. } =>
+            system_download_apply(path, url, sha256, member, file_sha256, from, mode, change, fresh, mut downloads),
         .directory { path, mode } => system_directory_apply(path, mode, change, fresh),
         .line { path, key, line, replaces } => system_line_apply(path, key, line, replaces, change, fresh),
         .absent { path, .. } => system_absent_apply(path, fresh),
@@ -276,6 +290,7 @@ fn system_observe_all(decl: SystemDeclaration) -> Vec<SystemObservation>
     needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { SystemObserveError } {
     let observations: Vec<SystemObservation> = []
     let changes: Vec<SystemChange> = []
+    let base = decl.base.clone()
     for step in decl.steps {
         let target = system_step_target(step)
         let skip_program = match step {
@@ -289,7 +304,7 @@ fn system_observe_all(decl: SystemDeclaration) -> Vec<SystemObservation>
             }
             SystemObservation { target: target.clone(), program: .Some(move program) }
         } else {
-            match system_step_observe(step) {
+            match system_step_observe(step, base) {
                 .Observed { observation } => observation,
                 .Failed { reason } => fail SystemObserveError {
                     target: target.clone(), reason: move reason

@@ -1,9 +1,10 @@
 # Guarded system steps
 
 The `system` binary previews, plans and applies guarded changes to root-owned
-files, system directories, live kernel settings, Debian or Ubuntu packages,
-systemd units, checks and programs. A trusted operator installs it and runs it
-as root on Linux; there is no daemon. The declaration is one JSON document:
+files, system directories, downloaded files, live kernel settings, Debian or
+Ubuntu packages, systemd units, checks and programs. A trusted operator installs
+it and runs it as root on Linux; there is no daemon. The declaration is one JSON
+document:
 
 ```json
 {"version":2,"steps":[
@@ -12,6 +13,8 @@ as root on Linux; there is no daemon. The declaration is one JSON document:
  {"kind":"line","path":"/etc/default/example","key":"EXAMPLE_FLAG=","line":"EXAMPLE_FLAG=true","replaces":["EXAMPLE_FLAG=false"]},
  {"kind":"absent","path":"/etc/example.old","replaces":["<sha256>"]},
  {"kind":"link","path":"/etc/a","to":"/usr/share/a","replaces":["/usr/share/b"]},
+ {"kind":"download","path":"/usr/local/bin/example","url":"https://example.com/example-1.2.tar.gz","sha256":"<archive>","member":"example-1.2/example","file_sha256":"<program>","mode":"0755"},
+ {"kind":"download","path":"/usr/local/bin/ours","from":"ours","sha256":"<program>","mode":"0755"},
  {"kind":"setting","name":"net.ipv4.tcp_congestion_control","value":"bbr","replaces":["cubic"]},
  {"kind":"packages","names":["restic","sqlite3"]},
  {"kind":"unit","name":"example.service","idle":true},
@@ -62,6 +65,19 @@ unique across steps including pending names.
 Its `to` and each `replaces` entry are absolute canonical paths of at most 1024
 bytes, and `replaces` must not contain `to`. A dangling destination is allowed;
 Setright never checks that `to` exists.
+
+A `download` step writes one root-owned regular file from an `https` URL or a
+file next to the declaration. It has a unique `path` following the file path
+rules and a four-digit octal `mode` with the same restrictions as files.
+Exactly one of `url` and `from` is required. `sha256` is a required lowercase
+SHA-256 digest: the archive or direct file for `url`, the source file for
+`from`. With `url`, `member` takes one regular file out of a `.tar.gz`,
+`.tar.xz` or `.zip` archive and requires `file_sha256`, the member's SHA-256;
+`file_sha256` without `member` is invalid. A direct URL omits both. `from` is a
+basename with no slash, resolved beside the declaration, and must be a
+root-owned regular file not writable by group or others under safe parents.
+`replaces` lists lowercase SHA-256 digests of old installed files that may be
+replaced. URLs are 9-2048 printable ASCII bytes starting with `https://`.
 
 Each setting has a unique `name` of 2-8 dot-separated components, each one or
 more lowercase letters, digits, `_` or `-`, at most 128 bytes total. It maps
@@ -137,7 +153,9 @@ only `none`. When there is no new mode or owner, preview prints just
 as `/etc/example: replace` followed by `  - old` and `  + new` with the same
 escaping. A setting step shows target and action, such as
 `net.ipv4.tcp_congestion_control: set` followed by `  - cubic` and `  + bbr`
-(or `  value: bbr` for `none`). A unit step shows target and action, for
+(or `  value: bbr` for `none`). A download step shows target, action, old/new
+mode and owner, and `sha256` of the installed file, without archive or file
+bytes. A unit step shows target and action, for
 example `apt-daily.timer: enable_and_start` or `old.timer: disable_and_stop`,
 with a plain-English reason for review. When a unit reloads first, preview puts
 `reload, ` before its action,
@@ -166,9 +184,10 @@ script check without apply output.
 
 Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
 `incomplete` and `invalid_input`. `changes` has one record per declared step in
-order, with `kind` (`directory`, `file`, `line`, `absent`, `link`, `setting`,
-`packages`, `unit`, `check` or `program`), `target` and `action`. File actions
-are `none`, `create`, `replace`, `correct` or `review`; directory actions are
+order, with `kind` (`directory`, `file`, `download`, `line`, `absent`, `link`,
+`setting`, `packages`, `unit`, `check` or `program`), `target` and `action`.
+File and download actions are `none`, `create`, `replace`, `correct` or
+`review`; directory actions are
 `none`, `create`, `correct` or `review`; line actions are `none`, `replace` or
 `review`; absent actions are `none`, `remove` or `review`; link actions are
 `none`, `create`, `replace` or `review`; setting actions are `none`, `set` or
@@ -187,7 +206,9 @@ records include `old_mode`, `new_mode`, `old_owner`, `new_owner`,
 `removed_lines`, `added_lines`, `removed_no_newline`, `added_no_newline`,
 `pending_path` and `pending_removal`. File and line changes always include
 `pending_removal`, true when a pending file is removed and false otherwise;
-other kinds omit it. Directory records include `old_mode`, `new_mode`,
+other kinds omit it. Download records also include `sha256` of the installed file, the same
+`pending_path` and `pending_removal` fields as files, and never archive or file
+bytes. Directory records include `old_mode`, `new_mode`,
 `old_owner` and `new_owner` and omit line and pending fields. Absent records include `old_mode`,
 `old_owner`, `removed_lines` and `removed_no_newline` for an existing target
 and never include `new_mode` or `new_owner`. Link and setting records put the
@@ -213,10 +234,10 @@ must be a root-owned directory, not a symlink and not writable by group or
 others. Any unsafe parent stops for `review` naming the target and parent. So
 does creating or replacing an entry in a setgid parent whose group isn't root,
 because the new entry would get that group. A
-missing parent also stops for `review`, except for a `file`, `link` or
-`directory` step when an earlier `directory` step in the same declaration
-creates it; nothing else may be missing, and `line` still needs its file to
-exist. The plan allows this ahead of time from one observation. At the apply
+missing parent also stops for `review`, except for a `file`, `link`,
+`download` or `directory` step when an earlier `directory` step in the same
+declaration creates it; nothing else may be missing, and `line` still needs its
+file to exist. The plan allows this ahead of time from one observation. At the apply
 recheck, a parent may differ from the approved observation only in two ways: a
 parent that was missing may now be the root-owned directory the earlier step
 declared, with its declared mode and safe, with a new device and inode, and the
@@ -275,6 +296,59 @@ directory means `none`. A leftover pending sibling of the target path is
 Regular files are read up to 64 KiB. File and line steps stop for review on
 invalid UTF-8; an absent step still removes a listed digest when its bytes are
 not UTF-8 and shows no removed lines.
+
+| Existing download target | Decision |
+| --- | --- |
+| Missing | `create` without replacing a competing file |
+| Regular file with the declared SHA-256, owner and mode | `none` |
+| Regular file with the declared SHA-256, different owner or mode | `correct` the mode and owner by copying the installed bytes locally |
+| Regular file with an unlisted SHA-256 | `review` with the content digest |
+| Regular file with a listed SHA-256 | `replace` atomically by rename |
+| Symlink, directory, other type, multiple hard links, over 512 MiB | `review` |
+
+For a `download` step, plan never downloads or runs the network. It observes an
+installed regular file by streaming SHA-256 in 64 KiB chunks and checks the
+`from` source by streaming SHA-256 too. A `from` source that is missing,
+non-root, writable by group or others, not a regular file, under an untrusted
+parent, or whose digest differs stops for `review`. A leftover
+`.NAME.setright-download` folder in the target parent is accepted only when it
+is a root-owned mode `0700` directory whose marker matches the declaration and
+whose entries are a `0600` marker, a `0600` archive, and a root-owned safe
+`extract` tree; anything else stops for `review` without deletion. A pending
+`.NAME.setright-pending` file is accepted for removal only as in file steps,
+or as a root-owned `0600` regular file when the marker proves the download
+folder is ours. A leftover folder or pending file that is ours is removed and
+the step retried; a foreign one is never deleted.
+
+Apply downloads with `/usr/bin/curl -q --fail --silent --show-error --location
+--proto =https --proto-redir =https`, so only HTTPS is allowed including every
+redirect. It uses `/usr/bin/tar` or `/usr/bin/unzip` for a member and
+`/usr/bin/df -k --output=avail` for free space, each through the same program
+trust rule as check and program steps. Limits are 512 MiB for the archive,
+direct file and extracted member, 300 seconds for the download and 120 seconds
+for extraction; a direct download is also capped by curl. Before staging,
+apply requires at least 512 MiB free in the target parent for a URL, the source
+length for `from`, and the installed length for `correct`; otherwise it stops
+for `review` and leaves the old file in place. A kill or failure before
+publication leaves the old program in place.
+
+The archive or direct file is downloaded into a fresh root-owned mode `0700`
+folder in the target parent on the same filesystem, and its SHA-256 is checked
+before extraction or copying. For a member, the archive must list exactly one
+exact entry with that name and it must be a regular file; tar hard links,
+symlinks, devices, duplicate entries, and zip symlinks or duplicate entries are
+refused, as are member paths with empty, `.` or `..` parts, a leading `/` or
+`-`, backslashes or wildcards. The extracted member's path components must be
+root-owned safe directories and the final file a root-owned regular file with
+one link and the declared `file_sha256`. Same `url` and `sha256` download once
+per run and reuse the first archive until the run ends. The staged bytes are
+copied into the hidden pending sibling with streaming SHA-256 verification and
+no bytes in the plan or reply. Publication uses the same hard-link create and
+rename replace paths as files, so a running executable that refuses a write
+open (`ETXTBSY`) is still replaced by rename. The root-only staging folder is
+removed after the run or kept until the run ends when another step shares its
+archive. A download cannot be undone, so `undo_after` stops for `review` before
+any change.
 
 | Existing link target | Decision |
 | --- | --- |
@@ -473,9 +547,12 @@ watched files but no main process start time is `review`.
 
 ## Publication and pending files
 
-Each file and each `line` edit is published through a hidden sibling
-`.NAME.setright-pending` in the same directory, ignored by loaders that skip
-dot files. Setright creates it with no-replace semantics as a root-owned `0600`
+Each file, `download` and each `line` edit is published through a hidden
+sibling `.NAME.setright-pending` in the same directory, ignored by loaders that
+skip dot files. A download first stages its archive and extraction in a
+root-owned mode `0700` `.NAME.setright-download` folder in the target parent and
+copies the verified bytes into the pending sibling. Setright creates the
+pending file with no-replace semantics as a root-owned `0600`
 file with one hard link, writes and syncs the declared text, sets the target
 mode (the declared mode for a file, the existing mode for a line edit) and syncs
 again before publication, so the target never appears with the staging mode.
@@ -536,7 +613,9 @@ A plan fingerprint is SHA-256 over the exact declaration bytes, the Linux boot
 identity (`/proc/sys/kernel/random/boot_id`) and the complete observation: every
 parent's kind, owner, mode and identity; every target's kind, owner, mode, link
 count, identity, length and content digest, with an absent directory recording
-whether it is occupied; every file and line pending entry; every link's kind,
+whether it is occupied; every file, line and download pending entry and download staging marker and
+entries, each download's source state, trusted tools and source digest; every
+link's kind,
 owner, identity and exact link text (bound as a digest) including its pending
 entry; each setting's path, parent safety and metadata, entry kind, owner, mode
 and raw content digest and stripped value, with procfs inode identity zeroed
@@ -674,6 +753,7 @@ kinds and plan checks:
 | `program`: none | not a change: skipped in the undo record |
 | `program`: run or pending | not undoable: `review` before any change |
 | `packages`: install | not undoable: `review` before any change |
+| `download`: create, replace or correct | not undoable: `review` before any change |
 | anything else: removed file or directory, created link, newly enabled, started, stopped or disabled unit, old file not root-owned or not UTF-8, or old mode refused by `file` or `directory` | not undoable: `review` before any change |
 
 Undo steps are in reverse order, so files created by the run are removed before
@@ -757,6 +837,23 @@ invalid unit step. The
 [labs workflow](../.github/workflows/labs.yml) builds `system.main` and
 `system_lab.main` and runs the lab in a disposable root container, never as
 root on the runner's `/etc` and without writing settings.
+
+The download lab in `src/system_download_lab.blood` runs as root on Linux with a
+local HTTPS server and its own temporary CA installed in the system trust store
+and removed afterwards. It builds `system.main`, `system_cut.main` and
+`system_download_lab.main` beside each other and needs `/usr/bin/curl`,
+`/usr/bin/df`, `/usr/bin/tar`, `/usr/bin/unzip`, `/usr/bin/zip`,
+`/usr/bin/openssl`, `/usr/sbin/update-ca-certificates` and a tmpfs mount for the
+full-disk case. It covers plan making no request, tar.gz, tar.xz and zip members,
+direct files over one chunk, wrong archive and member checksums, HTTPS redirects
+and refusal of HTTP redirects, duplicate, symlink, hardlink and missing members,
+same URL and SHA-256 downloading once per run, hand edits and listed replaces,
+from source trust and checksum, directory plan-ahead, mode correction, undo_after
+review, busy executable rename, partial pending and foreign leftover recovery,
+full disk, a kill at every download completion point for URL archive, direct URL,
+from and correct steps followed by a fresh plan and apply, and plan time for 32
+installed files of 16 MiB. It prints the measured plan time and removes its
+root-owned temporary directory.
 
 The hosted unit lab in [units.yml](../.github/workflows/units.yml) runs the real
 `system` binary against disposable `setright-lab-*` systemd units, a file and a
