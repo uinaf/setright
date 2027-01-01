@@ -31,107 +31,17 @@ fn system_command_outcome(move out: std.sys.BytesOutput) -> SystemCommandResult 
     .Finished { status: status, stdout: move stdout, stderr: move stderr }
 }
 
-fn system_command_run(program: str, move args: Vec<str>, move env: Vec<str>, timeout_ns: u64, limit: u64)
-    -> SystemCommandResult needs { std.sys.Process } {
+fn system_command_run(program: str, move args: Vec<str>, move env: Vec<str>, timeout_ns: u64,
+    limit: u64, cwd: str = "/") -> SystemCommandResult needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     cmd.args = move args
     cmd.env = .Some(move env)
-    cmd.cwd = "/"
+    cmd.cwd = cwd.clone()
     cmd.timeout_ns = timeout_ns
     match try std.sys.run_bytes(cmd, limit) {
         .Ok(out) => system_command_outcome(move out),
         .Err(error) => system_command_error(error)
     }
-}
-
-// Like system_command_run, but starts the command in a new session so it has no controlling
-// terminal and can outlive Setright. The caller bounds output per stream and waits with the clock.
-fn system_command_run_detached(program: str, move args: Vec<str>, move env: Vec<str>, cwd: str,
-    timeout_ns: u64, limit: u64) -> SystemCommandResult needs { std.sys.Process, std.sys.Clock } {
-    let cmd = std.sys.command(program)
-    cmd.args = move args
-    cmd.env = .Some(move env)
-    cmd.cwd = cwd.clone()
-    cmd.timeout_ns = 0u64
-    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Capture, stderr: .Capture,
-        own_group: true, reset_sigpipe: true, detached: true
-    }) {
-        .Ok(value) => value,
-        .Err(error) => return system_command_error(error),
-    }
-    let start = std.sys.Clock.now()
-    let out = std.bytes.Bytes.with_capacity(0)
-    let err = std.bytes.Bytes.with_capacity(0)
-    let status = std.sys.Exit.Unknown
-    let done = false
-    while !done {
-        if timeout_ns > 0u64 && std.sys.Clock.now() - start >= timeout_ns {
-            child.abort()
-            return .TimedOut
-        }
-        let n = child.read_stdout_within(mut out, 0u64) catch {
-            std.sys.IoError { kind, .. } => {
-                if kind == .TimedOut { 0u64 } else { child.abort(); return .CouldNotStart }
-            }
-        }
-        let m = child.read_stderr_within(mut err, 0u64) catch {
-            std.sys.IoError { kind, .. } => {
-                if kind == .TimedOut { 0u64 } else { child.abort(); return .CouldNotStart }
-            }
-        }
-        if out.len() > limit || err.len() > limit {
-            child.abort()
-            return .TooMuchOutput
-        }
-        let exited = child.try_wait() catch {
-            std.sys.IoError { .. } => { child.abort(); return .CouldNotStart }
-        }
-        match exited {
-            .Some(exit) => {
-                let draining = true
-                while draining {
-                    if timeout_ns > 0u64 && std.sys.Clock.now() - start >= timeout_ns {
-                        child.abort()
-                        return .TimedOut
-                    }
-                    let a = child.read_stdout_within(mut out, 0u64) catch {
-                        std.sys.IoError { kind, .. } => {
-                            if kind == .TimedOut { 0u64 } else { child.abort(); return .CouldNotStart }
-                        }
-                    }
-                    let b = child.read_stderr_within(mut err, 0u64) catch {
-                        std.sys.IoError { kind, .. } => {
-                            if kind == .TimedOut { 0u64 } else { child.abort(); return .CouldNotStart }
-                        }
-                    }
-                    if out.len() > limit || err.len() > limit {
-                        child.abort()
-                        return .TooMuchOutput
-                    }
-                    if a == 0u64 && b == 0u64 { draining = false }
-                }
-                status = exit
-                done = true
-            },
-            .None => {
-                if n == 0u64 && m == 0u64 {
-                    std.sys.Clock.sleep(std.time.millis(1))
-                }
-            }
-        }
-    }
-    let closed_status = child.close_exit() catch {
-        std.sys.IoError { .. } => return .CouldNotStart
-    }
-    if closed_status != status { status = closed_status }
-    let stdout = std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch {
-        std.Malformed { at } => return .NotUtf8 { at: at }
-    }
-    let stderr = std.text.from_utf8(std.bytes.Bytes.into_vec(move err)) catch {
-        std.Malformed { at } => return .NotUtf8 { at: at }
-    }
-    .Finished { status: status, stdout: move stdout, stderr: move stderr }
 }
 
 test "command results separate start, timeout, output, encoding and exit" {
