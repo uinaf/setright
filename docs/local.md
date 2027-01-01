@@ -70,9 +70,9 @@ reports `node_textfile_scrape_error 1`. The trial repairs the file, checks
 the new sample and confirms the listener closed.
 
 The [switch trial](../examples/src/exporter_switch.blood) stages two pinned
-node_exporter releases in a separate private root. It activates 1.12.1,
-discards the apply reply for 1.13.1, inspects the result and switches back
-to 1.12.1. Each time, the lab checks the link, binary bytes and version,
+node_exporter releases in a separate private root. It activates the older
+one, discards the apply reply for the newer one, inspects the result and
+switches back. Each time, the lab checks the link, binary bytes and version,
 then starts a fresh process through `live` and scrapes the sample.
 Switching the link leaves any already running process alone.
 
@@ -246,7 +246,7 @@ for each tool after a successful call with a nonempty regular output file.
 Version queries and dry runs don't count. The staged workspace trial keeps
 its original search path.
 
-Each project gets `tools/blood-VERSION`, a workspace and a private build
+Each project gets `tools/blood`, a workspace and a private build
 home. The lab checks the archive digest before extraction and binds approval
 to the project, tools directory, release and observed compiler bytes.
 It builds distinct programs, replaces one compiler with incorrect bytes

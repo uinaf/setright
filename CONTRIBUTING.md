@@ -12,9 +12,9 @@ For `examples/`, run `blood --db ../.lab/example-store check` from that director
 then repeat with `lint` and `test`. For `worker/`, use `../.lab/fixture-store` instead.
 
 To upgrade Blood, change `toolchain` in the three `package.blood` files, both digests and archive
-filenames in [`.github/blood.sha256`](.github/blood.sha256), and the version and digests in the
+filenames in [`.github/blood.sha256`](.github/blood.sha256), and the digests in the
 [provisioning pin](examples/src/toolchain_pin.blood).
-The `examples/` tests fail if they disagree. Update the release links in the README files too.
+The `examples/` tests fail if the digests disagree.
 
 | Change | Additional checks |
 | --- | --- |

@@ -122,10 +122,11 @@ RUN printf 'setright-pair\n' > /guest/etc/hostname \
 
 # Start from pair-base so this image carries one guest disk, not two.
 FROM pair-base AS comparison
+COPY requirements.txt /opt/
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     python3-venv ca-certificates && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/tools \
-    && /opt/tools/bin/pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: ansible-core==2.21.7
+    && /opt/tools/bin/pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: -r /opt/requirements.txt
 COPY --from=comparison-disk --chown=1000:1000 --chmod=0600 /kernel /initrd /root.img /vm/
 COPY --chown=1000:1000 --chmod=0700 parcel-study parcel-phase /vm/
 COPY --chown=1000:1000 --chmod=0600 parcel.yml parcel.ini parcel.cfg deploy-plan deploy-helper pair-agent sr-parcel sr-parcel.service /vm/

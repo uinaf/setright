@@ -143,7 +143,7 @@ build `.lab/setright` and run:
 ### Roll out the selected binary and repair a live metric
 
 The [rollout trial](../examples/src/exporter_rollout.blood) runs three
-commands on disposable hosted Linux. `select 1.13.1` stages the pinned
+commands on disposable hosted Linux. `select` stages the pinned
 exporter and switches `releases/live`. `publish UNIT` writes the metric
 and unit file without starting the service. `activate UNIT APPROVAL`
 checks the selected bytes, unit, metric and runtime directory before
