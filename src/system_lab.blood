@@ -1079,6 +1079,113 @@ priv fn system_lab_links(base: str)
         system_lab_snapshot(block_dir.clone())? == block_before, "link block wrote")?
 }
 
+priv fn system_lab_write_decl_settings(base: str, name: str, files: Vec<SystemFileDecl>,
+    links: Vec<SystemLinkDecl>, settings: Vec<SystemSettingDecl>, units: Vec<UnitWant>) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.json.encode(SystemDeclaration {
+        version: 1, files: files.clone(), links: links.clone(),
+        settings: settings.clone(), units: units.clone()
+    })
+    let path = "$base/decl/$name.json"
+    system_lab_install(path.clone(), raw, 384)?
+    move path
+}
+
+priv fn system_lab_setting_value(path: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read_text(path)?
+    std.text.trim(raw).clone()
+}
+
+priv fn system_lab_settings(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    let path = "/proc/sys/net/ipv4/ip_default_ttl"
+    let current = system_lab_setting_value(path)?
+    let desired = if current == "65" { "64" } else { "65" }
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let dir = system_lab_dir(base, "settings")?
+    let target = "$dir/10-settings"
+    system_lab_install(target.clone(), "settings\n", 420)?
+    let file = SystemFileDecl { path: target.clone(), text: "settings\n", mode: "0644" }
+    let name = "net.ipv4.ip_default_ttl"
+
+    let current_decl = system_lab_write_decl_settings(base, "settings-current", [file.clone()], [],
+        [SystemSettingDecl { name: name.clone(), value: current.clone(), replaces: [] }], [])?
+    let current_plan = system_lab_plan(current_decl.clone())?
+    require(current_plan.result == .current && current_plan.fingerprint.len() == 64 &&
+        current_plan.settings.len() == 1 && current_plan.settings[0].name == name &&
+        current_plan.settings[0].action == .none && current_plan.settings[0].old_value == current &&
+        current_plan.settings[0].new_value == current, "settings current plan")?
+    let current_preview = system_lab_preview(current_decl.clone())?
+    require(current_preview.contains("$name: none\n  value: $current\n"),
+        "settings current preview")?
+    let current_apply = system_lab_apply(current_decl, system_lab_fingerprint(current_plan)?)?
+    require(current_apply.result == .current && system_lab_setting_value(path)? == current,
+        "settings current apply")?
+
+    let set_decl = system_lab_write_decl_settings(base, "settings-set", [file.clone()], [],
+        [SystemSettingDecl { name: name.clone(), value: desired.clone(), replaces: [current.clone()] }], [])?
+    let set_plan = system_lab_plan(set_decl.clone())?
+    require(set_plan.result == .change_required && set_plan.settings.len() == 1 &&
+        set_plan.settings[0].action == .set && set_plan.settings[0].old_value == current &&
+        set_plan.settings[0].new_value == desired, "settings set plan")?
+    let set_preview = system_lab_preview(set_decl.clone())?
+    require(set_preview.contains("$name: set\n  - $current\n  + $desired\n"),
+        "settings set preview")?
+    let stale = system_lab_apply(set_decl, zero)?
+    require(stale.result == .stale_plan && system_lab_setting_value(path)? == current,
+        "settings stale apply wrote")?
+
+    let blocked_target = "$dir/20-blocked"
+    let blocked_decl = system_lab_write_decl_settings(base, "settings-review",
+        [SystemFileDecl { path: blocked_target.clone(), text: "blocked\n", mode: "0644" }], [],
+        [SystemSettingDecl { name: name.clone(), value: "999", replaces: [] }], [])?
+    let blocked_plan = system_lab_plan(blocked_decl.clone())?
+    require(blocked_plan.result == .review && blocked_plan.fingerprint.len() == 0 &&
+        blocked_plan.changes.len() == 1 && blocked_plan.changes[0].action == .create &&
+        blocked_plan.settings.len() == 1 && blocked_plan.settings[0].action == .review &&
+        blocked_plan.settings[0].reason.contains("replaces") &&
+        blocked_plan.reason.contains(name), "settings review plan")?
+    let blocked_preview = system_lab_preview(blocked_decl.clone())?
+    require(blocked_preview.contains("$name: review\n") &&
+        blocked_preview.contains("  reason: "), "settings review preview")?
+    let blocked_apply = system_lab_apply(blocked_decl, zero)?
+    require(blocked_apply.result == .review && !std.sys.Fs.exists(blocked_target)? &&
+        system_lab_setting_value(path)? == current, "settings review wrote")?
+
+    let missing_path = "/proc/sys/net/ipv4/setright_lab_missing"
+    let missing_decl = system_lab_write_decl_settings(base, "settings-missing", [file.clone()], [],
+        [SystemSettingDecl { name: "net.ipv4.setright_lab_missing", value: "1", replaces: [] }], [])?
+    let missing_plan = system_lab_plan(missing_decl.clone())?
+    require(missing_plan.result == .review && missing_plan.settings.len() == 1 &&
+        missing_plan.settings[0].action == .review &&
+        missing_plan.settings[0].reason.contains("missing") &&
+        !std.sys.Fs.exists(missing_path)?, "settings missing plan")?
+    let missing_apply = system_lab_apply(missing_decl, zero)?
+    require(missing_apply.result == .review && !std.sys.Fs.exists(missing_path)?,
+        "settings missing apply")?
+
+    let synthetic = "$dir/30-readback"
+    system_lab_install(synthetic.clone(), "", 420)?
+    let readback_value = if current == "65" { "64" } else { "65" }
+    let readback_decl = SystemSettingDecl {
+        name: name.clone(), value: readback_value.clone(), replaces: []
+    }
+    let fresh = SystemFileObservation {
+        target: synthetic.clone(), parents: [], target_entry: SystemEntry {},
+        target_text: .Some("old"), pending_entry: SystemEntry {}, pending_text: .None
+    }
+    let outcome = system_apply_setting(readback_decl, fresh)
+    let readback_reason = match outcome {
+        .Incomplete { reason } => reason.clone(),
+        _ => ""
+    }
+    require(readback_reason.contains("read-back does not match the written value") &&
+        std.sys.Fs.read_text(synthetic)? == readback_value &&
+        system_lab_setting_value(path)? == current, "settings read-back")?
+}
+
 priv fn system_lab_suite(base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -1099,6 +1206,7 @@ priv fn system_lab_suite(base: str)
     system_lab_pending(base)?
     system_lab_leftovers(base)?
     system_lab_links(base)?
+    system_lab_settings(base)?
     system_lab_units(base)?
 }
 
@@ -1137,6 +1245,6 @@ pub fn system_lab.main() fails { std.sys.IoError, std.NotFound, std.os.Errno, Re
             _ => ?
         }
         std.sys.Fs.remove_tree(base)?
-        std.sys.Stdio.write_out("system lab: preview, plan, apply, review, lock, pending, leftovers, stale, compete and cut verified\n")?
+        std.sys.Stdio.write_out("system lab: preview, plan, apply, review, lock, pending, leftovers, stale, compete, cut and read-only settings verified\n")?
     }
 }
