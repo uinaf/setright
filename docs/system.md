@@ -14,10 +14,9 @@ The declaration is one JSON document:
 ```
 
 Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
-applied in the order written. Version 1 declarations are refused with a clear
-reason; there is no compatibility path. Unknown fields, unknown kinds, duplicate
-targets across kinds, duplicate paths, setting names or unit names, and relative
-or noncanonical paths are invalid. `replaces` is optional. For files it lists
+applied in the order written. Unknown fields, unknown kinds, duplicate targets
+across kinds, duplicate paths, setting names or unit names, and relative or
+noncanonical paths are invalid. `replaces` is optional. For files it lists
 lowercase SHA-256 digests of older text that may be overwritten. Each file has
 UTF-8 `text` of at most 64 KiB and a four-digit octal `mode` such as `"0644"`;
 setuid, setgid, sticky and group/other write bits are invalid. The basename is
@@ -38,10 +37,10 @@ settings with dotted interface names such as `eth0.100` are unsupported. Its
 `value` and each `replaces` entry are 1-128 printable ASCII bytes without
 leading or trailing space, and `replaces` must not contain `value`.
 
-Each unit is a `UnitWant`: a bounded lowercase `.service` or `.timer` name
-without a path or template instance, with both `enabled` and `active` true.
-Unknown fields, missing booleans, false `enabled` or `active`, bad names and
-duplicate names are `invalid_input`.
+Each unit step has a bounded lowercase `.service` or `.timer` name without a
+path or template instance, with both `enabled` and `active` true. Unknown
+fields, missing booleans, false `enabled` or `active`, bad names and duplicate
+names are `invalid_input`.
 
 ## Commands
 
@@ -70,7 +69,7 @@ review.
 `plan` prints one JSON line with every change in step order and a fingerprint:
 
 ```json
-{"version":2,"result":"change_required","fingerprint":"<sha256>","changes":[{"kind":"file","target":"/etc/example","action":"create","new_mode":"0644","new_owner":"root:root","pending_removal":false,"added_lines":["one"]},{"kind":"link","target":"/etc/a","action":"replace","old":"/usr/share/example/old","new":"/usr/share/example/a"},{"kind":"setting","target":"net.ipv4.tcp_congestion_control","action":"set","old":"cubic","new":"bbr"},{"kind":"unit","target":"example.timer","action":"enable_and_start"}]}
+{"version":2,"result":"change_required","fingerprint":"<sha256>","changes":[{"kind":"file","target":"/etc/example","action":"create","new_mode":"0644","new_owner":"root:root","pending_removal":false,"added_lines":["one"]},{"kind":"link","target":"/etc/a","action":"replace","old":"/usr/share/b","new":"/usr/share/a"},{"kind":"setting","target":"net.ipv4.tcp_congestion_control","action":"set","old":"cubic","new":"bbr"},{"kind":"unit","target":"example.timer","action":"enable_and_start"}]}
 ```
 
 Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
@@ -79,12 +78,13 @@ order, with `kind` (`file`, `link`, `setting` or `unit`), `target` and `action`.
 File actions are `none`, `create`, `replace`, `correct` or `review`; link
 actions are `none`, `create`, `replace` or `review`; setting actions are `none`,
 `set` or `review`; unit actions are `none`, `enable`, `start`,
-`enable_and_start` or `review`. File records keep `old_mode`, `new_mode`,
+`enable_and_start` or `review`. File records include `old_mode`, `new_mode`,
 `old_owner`, `new_owner`, `removed_lines`, `added_lines`,
-`removed_no_newline`, `added_no_newline`, `pending_path` and `pending_removal`;
-`pending_removal` is present only on file changes, where it is present today.
-Link and setting records use `old` and `new` for the old/new destination or
-value; unit records have only `target`, `action` and, for review, `reason`.
+`removed_no_newline`, `added_no_newline`, `pending_path` and `pending_removal`.
+File changes always include `pending_removal`, true when a pending file is
+removed and false otherwise; other kinds omit it. Link and setting records put
+the previous and desired destination or value in `old` and `new`; unit records
+have only `target`, `action` and, for review, `reason`.
 Empty fields are omitted, and `reason` appears only for review. `plan` has a
 fingerprint for `current` and `change_required`; `review` and `invalid_input`
 have none. `apply` prints the same shape without a fingerprint; `system --help`
@@ -145,7 +145,7 @@ unsafe, even when the approval is also stale.
 A unit that is already enabled and active is `none`; otherwise Setright asks
 to `enable`, `start` or `enable_and_start`. Missing, masked, static, failed,
 changing, reload-needed, malformed or otherwise unsafe unit states are
-`review` with a plain-English reason. Version 1 never runs `daemon-reload` or
+`review` with a plain-English reason. Setright never runs `daemon-reload` or
 restarts a unit.
 
 ## Publication and pending files
@@ -238,7 +238,7 @@ a link target, foreign-owned link, unsafe parent, competing link creator, late
 link target change, pending link recovery, unsafe pending link, a bad link
 blocking a file write, mixed step order in preview, plan and apply, read-only
 setting plan, preview, current, stale and review checks including missing
-settings, and an invalid unit want. The
+settings, and an invalid unit step. The
 [verify workflow](../.github/workflows/verify.yml) builds `system.main` and
 `system_lab.main` and runs the lab in a disposable root container, never as
 root on the runner's `/etc` and without writing settings.
