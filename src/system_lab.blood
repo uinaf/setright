@@ -5,7 +5,8 @@ namespace lab
 
 @derive(Copy, Eq)
 enum SystemCutMode {
-    Between, Compete, Partial, StaleBoot, LateEdit, BeforeLink, AfterLink, SecondUnexpected, LateLink
+    Between, Compete, Partial, StaleBoot, LateEdit, BeforeLink, AfterLink, AfterRename,
+    SecondUnexpected, LateLink
 }
 
 priv fn system_cut_mode(raw: str) -> SystemCutMode fails { Rejected } {
@@ -17,6 +18,7 @@ priv fn system_cut_mode(raw: str) -> SystemCutMode fails { Rejected } {
         "late-edit" => .LateEdit,
         "before-link" => .BeforeLink,
         "after-link" => .AfterLink,
+        "after-rename" => .AfterRename,
         "second-unexpected" => .SecondUnexpected,
         "late-link" => .LateLink,
         _ => fail Rejected { reason: "unknown system cut mode" }
@@ -25,6 +27,16 @@ priv fn system_cut_mode(raw: str) -> SystemCutMode fails { Rejected } {
 
 priv fn system_lab_file(path: str, text: str, mode: str, replaces: Vec<str> = []) -> SystemStep {
     .file { path: path.clone(), text: text.clone(), mode: mode.clone(), replaces: replaces.clone() }
+}
+
+priv fn system_lab_file_test(path: str, text: str, mode: str, r#test: Vec<str>,
+    replaces: Vec<str> = [], once: bool = false) -> SystemStep {
+    .file { path: path.clone(), text: text.clone(), mode: mode.clone(), replaces: replaces.clone(),
+        r#test: .Some(r#test.clone()), once: if once { .Some(true) } else { .None } }
+}
+
+priv fn system_lab_file_once(path: str, text: str, mode: str) -> SystemStep {
+    .file { path: path.clone(), text: text.clone(), mode: mode.clone(), once: .Some(true) }
 }
 
 priv fn system_lab_link(path: str, to: str, replaces: Vec<str> = []) -> SystemStep {
@@ -101,6 +113,7 @@ priv layer SystemCutFs(mode: SystemCutMode, target: str, alt_boot: str): std.sys
             }
         }
         std.sys.Fs.rename_os(from, to)?
+        if mode == .AfterRename && to.display_safe() == target { system_lab_die()? }
     }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
         std.sys.Fs.sync_dir_os(dir)?
@@ -2889,6 +2902,384 @@ priv fn system_lab_programs(base: str)
     std.sys.Fs.remove_tree(root)?
 }
 
+priv fn system_lab_file_tests(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let dir = system_lab_dir(base, "file-tests")?
+    let secret = "SECRET-FILE-TEST-OUTPUT"
+    let sudo_check = "[ \"$$(/usr/bin/stat -c %a:%u:%g \"$$1\")\" = \"440:0:0\" ] && /usr/bin/grep -qx good \"$$1\" && [ \"$$PATH\" = \"/usr/sbin:/usr/bin:/sbin:/bin\" ] && [ \"$$HOME\" = \"/root\" ] && [ \"$$LC_ALL\" = \"C\" ]"
+    let fail_check = "/usr/bin/grep -qx good \"$$1\" || { echo SECRET-FILE-TEST-OUTPUT; exit 1; }"
+
+    // {} form: failed test leaves the old file untouched and removes the pending candidate.
+    let sudo_path = "$dir/10-sudo"
+    system_lab_install(sudo_path.clone(), "old\n", 288)?
+    let sudo_decl = system_lab_write_decl(base, "file-test-sudo-fail", [
+        system_lab_file_test(sudo_path.clone(), "bad\n", "0440",
+            ["/bin/sh", "-c", sudo_check.clone(), "probe", "{}"], [digest("old\n")])
+    ])?
+    let sudo_preview = system_lab_preview(sudo_decl.clone())?
+    require(sudo_preview.contains("$sudo_path: replace") &&
+        sudo_preview.contains("  test: /bin/sh -c ") && sudo_preview.contains(" {}") &&
+        !sudo_preview.contains(secret), "sudo preview")?
+    let sudo_plan = system_lab_plan(sudo_decl.clone())?
+    require(sudo_plan.result == .change_required && sudo_plan.changes[0].action == .replace &&
+        sudo_plan.changes[0].r#test.len() == 5, "sudo plan")?
+    let sudo_before = system_lab_snapshot(dir.clone())?
+    let sudo_applied = system_lab_apply(sudo_decl, system_lab_key(sudo_plan)?)?
+    require(sudo_applied.result == .review && sudo_applied.reason.contains(sudo_path) &&
+        sudo_applied.reason.contains("test failed: exit code 1") &&
+        !sudo_applied.reason.contains(secret), "sudo fail apply")?
+    system_lab_expect_file(sudo_path.clone(), "old\n", 288)?
+    require(system_lab_snapshot(dir.clone())? == sudo_before, "sudo fail wrote")?
+
+    // {} form: the staged candidate has final owner and mode, and passes with the right environment.
+    let sudo_ok_decl = system_lab_write_decl(base, "file-test-sudo-ok", [
+        system_lab_file_test(sudo_path.clone(), "good\n", "0440",
+            ["/bin/sh", "-c", sudo_check.clone(), "probe", "{}"], [digest("old\n")])
+    ])?
+    let sudo_ok_plan = system_lab_plan(sudo_ok_decl.clone())?
+    let sudo_ok_applied = system_lab_apply(sudo_ok_decl.clone(), system_lab_key(sudo_ok_plan)?)?
+    require(sudo_ok_applied.result == .applied, "sudo ok apply")?
+    system_lab_expect_file(sudo_path.clone(), "good\n", 288)?
+    require(!std.sys.Fs.exists(system_pending_path(sudo_path.clone()))? &&
+        !std.sys.Fs.exists(system_file_backup_path(sudo_path.clone()))?, "sudo ok residue")?
+    let sudo_current = system_lab_plan(sudo_ok_decl.clone())?
+    require(sudo_current.result == .current, "sudo ok current")?
+    let sudo_repeat = system_lab_apply(sudo_ok_decl, system_lab_fingerprint(sudo_current)?)?
+    require(sudo_repeat.result == .current, "sudo ok repeat")?
+
+    // {} form: a created file that fails its test is never left behind.
+    let sudo_new = "$dir/11-sudo-new"
+    let sudo_new_decl = system_lab_write_decl(base, "file-test-sudo-create-fail", [
+        system_lab_file_test(sudo_new.clone(), "bad\n", "0440",
+            ["/bin/sh", "-c", sudo_check.clone(), "probe", "{}"])
+    ])?
+    let sudo_new_plan = system_lab_plan(sudo_new_decl.clone())?
+    let sudo_new_applied = system_lab_apply(sudo_new_decl, system_lab_key(sudo_new_plan)?)?
+    require(sudo_new_applied.result == .review && !std.sys.Fs.exists(sudo_new.clone())? &&
+        !std.sys.Fs.exists(system_pending_path(sudo_new.clone()))?, "sudo create fail")?
+
+    // Whole-config form: failed test puts the old bytes and mode back immediately.
+    let whole_path = "$dir/20-whole"
+    system_lab_install(whole_path.clone(), "old\n", 384)?
+    let whole_decl = system_lab_write_decl(base, "file-test-whole-fail", [
+        system_lab_file_test(whole_path.clone(), "bad\n", "0644",
+            ["/bin/sh", "-c", fail_check.clone(), "probe", whole_path.clone()], [digest("old\n")])
+    ])?
+    let whole_plan = system_lab_plan(whole_decl.clone())?
+    require(whole_plan.result == .change_required && whole_plan.changes[0].action == .replace,
+        "whole fail plan")?
+    let whole_applied = system_lab_apply(whole_decl.clone(), system_lab_key(whole_plan)?)?
+    require(whole_applied.result == .incomplete && whole_applied.reason.contains(whole_path) &&
+        whole_applied.reason.contains("test failed: exit code 1") &&
+        whole_applied.reason.contains("old file restored") &&
+        !whole_applied.reason.contains(secret), "whole fail apply")?
+    system_lab_expect_file(whole_path.clone(), "old\n", 384)?
+    require(!std.sys.Fs.exists(system_pending_path(whole_path.clone()))? &&
+        !std.sys.Fs.exists(system_file_backup_path(whole_path.clone()))?, "whole fail residue")?
+
+    // Whole-config form: a created file that fails its test is removed again.
+    let whole_new = "$dir/21-whole-new"
+    let whole_new_decl = system_lab_write_decl(base, "file-test-whole-create-fail", [
+        system_lab_file_test(whole_new.clone(), "bad\n", "0644",
+            ["/bin/sh", "-c", fail_check.clone(), "probe", whole_new.clone()])
+    ])?
+    let whole_new_plan = system_lab_plan(whole_new_decl.clone())?
+    let whole_new_applied = system_lab_apply(whole_new_decl, system_lab_key(whole_new_plan)?)?
+    require(whole_new_applied.result == .incomplete &&
+        whole_new_applied.reason.contains("test failed: exit code 1") &&
+        whole_new_applied.reason.contains("new file removed") &&
+        !std.sys.Fs.exists(whole_new.clone())? &&
+        !std.sys.Fs.exists(system_pending_path(whole_new.clone()))? &&
+        !std.sys.Fs.exists(system_file_backup_path(whole_new.clone()))?, "whole create fail")?
+
+    // Whole-config form: success, and a repeat plan runs the test on the correct file.
+    let marker = "$dir/30-marker"
+    system_lab_install(marker.clone(), "on\n", 420)?
+    let marker_check = "/usr/bin/grep -qx good \"$$1\" && [ -f \"$$2\" ]"
+    let whole_ok_decl = system_lab_write_decl(base, "file-test-whole-ok", [
+        system_lab_file_test(whole_path.clone(), "good\n", "0644",
+            ["/bin/sh", "-c", marker_check, "probe", whole_path.clone(), marker.clone()],
+            [digest("old\n")])
+    ])?
+    let whole_ok_plan = system_lab_plan(whole_ok_decl.clone())?
+    let whole_ok_applied = system_lab_apply(whole_ok_decl.clone(), system_lab_key(whole_ok_plan)?)?
+    require(whole_ok_applied.result == .applied, "whole ok apply")?
+    system_lab_expect_file(whole_path.clone(), "good\n", 420)?
+    let whole_ok_current = system_lab_plan(whole_ok_decl.clone())?
+    require(whole_ok_current.result == .current, "whole ok current")?
+    std.sys.Fs.remove(marker.clone())?
+    let missing_marker = system_lab_plan(whole_ok_decl.clone())?
+    require(missing_marker.result == .review && missing_marker.fingerprint == "" &&
+        missing_marker.changes[0].action == .review &&
+        missing_marker.reason.contains(whole_path) &&
+        missing_marker.reason.contains("test failed: exit code 1"), "plan runs test")?
+    let whole_ok_apply = system_lab_apply(whole_ok_decl.clone(), zero)?
+    require(whole_ok_apply.result == .review, "failing correct file apply")?
+    system_lab_install(marker.clone(), "on\n", 420)?
+    require(system_lab_plan(whole_ok_decl.clone())?.result == .current, "marker restored current")?
+
+    // Whole-config form: create success.
+    let whole_create = "$dir/31-whole-create"
+    let whole_create_decl = system_lab_write_decl(base, "file-test-whole-create-ok", [
+        system_lab_file_test(whole_create.clone(), "good\n", "0644",
+            ["/bin/sh", "-c", fail_check.clone(), "probe", whole_create.clone()])
+    ])?
+    let whole_create_plan = system_lab_plan(whole_create_decl.clone())?
+    let whole_create_applied = system_lab_apply(whole_create_decl.clone(),
+        system_lab_key(whole_create_plan)?)?
+    require(whole_create_applied.result == .applied, "whole create ok")?
+    system_lab_expect_file(whole_create.clone(), "good\n", 420)?
+    require(system_lab_plan(whole_create_decl)?.result == .current, "whole create current")?
+
+    // Test failures from output limit and untrusted or missing programs stop for review.
+    let loud_decl = system_lab_write_decl(base, "file-test-loud", [
+        system_lab_file_test(whole_path.clone(), "good\n", "0644",
+            ["/usr/bin/printf", "%070000d", "0"])
+    ])?
+    let loud_plan = system_lab_plan(loud_decl)?
+    require(loud_plan.result == .review && loud_plan.reason.contains("test output exceeded 64 KiB"),
+        "file test output limit")?
+    let untrusted_tool = "$dir/untrusted-test"
+    system_lab_program(untrusted_tool.clone(), 511)?
+    let untrusted_decl = system_lab_write_decl(base, "file-test-untrusted", [
+        system_lab_file_test("$dir/40-untrusted".clone(), "good\n", "0644",
+            [untrusted_tool.clone()])
+    ])?
+    let untrusted_plan = system_lab_plan(untrusted_decl)?
+    require(untrusted_plan.result == .review &&
+        untrusted_plan.reason.contains("test program is untrusted") &&
+        untrusted_plan.reason.contains("writable by group or others") &&
+        !std.sys.Fs.exists("$dir/40-untrusted".clone())?, "file test trust")?
+    let missing_decl = system_lab_write_decl(base, "file-test-missing", [
+        system_lab_file_test("$dir/41-missing".clone(), "good\n", "0644",
+            ["/usr/bin/setright-missing-file-test"])
+    ])?
+    let missing_plan = system_lab_plan(missing_decl)?
+    require(missing_plan.result == .review &&
+        missing_plan.reason.contains("test could not start: program not found"), "file test missing")?
+
+    // A test program created by an earlier step: the first plan proceeds and apply passes.
+    let ok_tool = "$dir/42-tool-ok"
+    let ok_target = "$dir/43-before-tool"
+    system_lab_install(ok_target.clone(), "old\n", 384)?
+    let ok_program_decl = system_lab_write_decl(base, "file-test-program-ok", [
+        system_lab_file(ok_tool.clone(), "#!/bin/sh\nexit 0\n", "0755"),
+        system_lab_file_test(ok_target.clone(), "good\n", "0644",
+            [ok_tool.clone(), "{}"], [digest("old\n")])
+    ])?
+    let ok_program_plan = system_lab_plan(ok_program_decl.clone())?
+    require(ok_program_plan.result == .change_required &&
+        ok_program_plan.changes[0].action == .create &&
+        ok_program_plan.changes[1].action == .replace, "earlier program plan")?
+    let ok_program_applied = system_lab_apply(ok_program_decl.clone(),
+        system_lab_key(ok_program_plan)?)?
+    require(ok_program_applied.result == .applied, "earlier program apply")?
+    system_lab_expect_file(ok_target.clone(), "good\n", 420)?
+    system_lab_expect_file(ok_tool.clone(), "#!/bin/sh\nexit 0\n", 493)?
+    require(system_lab_plan(ok_program_decl.clone())?.result == .current,
+        "earlier program current")?
+
+    // The same when the earlier program fails the test: apply is incomplete and rolls the file back.
+    let bad_tool = "$dir/44-tool-bad"
+    let bad_target = "$dir/45-before-bad-tool"
+    system_lab_install(bad_target.clone(), "old\n", 384)?
+    let bad_program_decl = system_lab_write_decl(base, "file-test-program-fail", [
+        system_lab_file(bad_tool.clone(), "#!/bin/sh\nexit 1\n", "0755"),
+        system_lab_file_test(bad_target.clone(), "good\n", "0644",
+            [bad_tool.clone()], [digest("old\n")])
+    ])?
+    let bad_program_plan = system_lab_plan(bad_program_decl.clone())?
+    require(bad_program_plan.result == .change_required &&
+        bad_program_plan.changes[0].action == .create &&
+        bad_program_plan.changes[1].action == .replace, "earlier failing program plan")?
+    let bad_program_applied = system_lab_apply(bad_program_decl,
+        system_lab_key(bad_program_plan)?)?
+    require(bad_program_applied.result == .incomplete &&
+        bad_program_applied.reason.contains("test failed: exit code 1") &&
+        bad_program_applied.reason.contains("old file restored"),
+        "earlier failing program apply")?
+    system_lab_expect_file(bad_target.clone(), "old\n", 384)?
+    require(!std.sys.Fs.exists(system_pending_path(bad_target.clone()))? &&
+        !std.sys.Fs.exists(system_file_backup_path(bad_target.clone()))?,
+        "earlier failing program residue")?
+
+    // Leftover backup from a kill after a passing test is cleaned by the next apply.
+    let leftover = "$dir/50-leftover"
+    system_lab_install(leftover.clone(), "good\n", 420)?
+    let leftover_backup = system_file_backup_path(leftover.clone())
+    system_lab_install(leftover_backup.clone(), "old\n", 384)?
+    let leftover_decl = system_lab_write_decl(base, "file-test-leftover", [
+        system_lab_file_test(leftover.clone(), "good\n", "0644",
+            ["/bin/sh", "-c", fail_check.clone(), "probe", leftover.clone()])
+    ])?
+    let leftover_plan = system_lab_plan(leftover_decl.clone())?
+    require(leftover_plan.result == .change_required &&
+        leftover_plan.changes[0].action == .none &&
+        leftover_plan.changes[0].backup_removal == .Some(true) &&
+        leftover_plan.changes[0].backup_path == leftover_backup, "leftover backup plan")?
+    require(system_lab_preview(leftover_decl.clone())?.contains("  remove backup: $leftover_backup"),
+        "leftover backup preview")?
+    let leftover_applied = system_lab_apply(leftover_decl.clone(), system_lab_key(leftover_plan)?)?
+    require(leftover_applied.result == .applied && !std.sys.Fs.exists(leftover_backup.clone())? &&
+        system_lab_plan(leftover_decl)?.result == .current, "leftover backup apply")?
+    system_lab_expect_file(leftover, "good\n", 420)?
+
+    // Kills: {} form dies during staging; the old file stays and the next apply refuses the bad file.
+    let cut_sudo = "$dir/60-cut-sudo"
+    system_lab_install(cut_sudo.clone(), "old\n", 288)?
+    let cut_sudo_decl = system_lab_write_decl(base, "file-test-cut-sudo", [
+        system_lab_file_test(cut_sudo.clone(), "bad\n", "0440",
+            ["/bin/sh", "-c", sudo_check.clone(), "probe", "{}"], [digest("old\n")])
+    ])?
+    let cut_sudo_key = system_lab_key(system_lab_plan(cut_sudo_decl.clone())?)?
+    system_lab_cut_killed(["partial", cut_sudo.clone(), cut_sudo_decl.clone(), cut_sudo_key])?
+    system_lab_expect_file(cut_sudo.clone(), "old\n", 288)?
+    let cut_sudo_after = system_lab_plan(cut_sudo_decl.clone())?
+    require(cut_sudo_after.result == .change_required &&
+        cut_sudo_after.changes[0].action == .replace &&
+        cut_sudo_after.changes[0].pending_removal == .Some(true), "cut sudo plan")?
+    let cut_sudo_apply = system_lab_apply(cut_sudo_decl, system_lab_key(cut_sudo_after)?)?
+    require(cut_sudo_apply.result == .review &&
+        !std.sys.Fs.exists(system_pending_path(cut_sudo.clone()))?, "cut sudo apply")?
+    system_lab_expect_file(cut_sudo, "old\n", 288)?
+
+    // Kills: whole-config form dies after the backup link, before the rename.
+    let cut_before = "$dir/61-cut-before"
+    system_lab_install(cut_before.clone(), "old\n", 384)?
+    let cut_before_decl = system_lab_write_decl(base, "file-test-cut-before", [
+        system_lab_file_test(cut_before.clone(), "bad\n", "0644",
+            ["/bin/sh", "-c", fail_check.clone(), "probe", cut_before.clone()], [digest("old\n")])
+    ])?
+    let cut_before_key = system_lab_key(system_lab_plan(cut_before_decl.clone())?)?
+    system_lab_cut_killed(["between", cut_before.clone(), cut_before_decl.clone(), cut_before_key])?
+    let cut_before_stat = std.sys.Fs.lstat(cut_before.clone())?
+    require(cut_before_stat.kind == .File && cut_before_stat.nlink == 2 &&
+        (cut_before_stat.mode & 4095u16).to_u64() == 384 &&
+        std.sys.Fs.read_text(cut_before.clone())? == "old\n", "cut before target")?
+    require(std.sys.Fs.exists(system_file_backup_path(cut_before.clone()))? &&
+        std.sys.Fs.exists(system_pending_path(cut_before.clone()))?, "cut before evidence")?
+    let cut_before_after = system_lab_plan(cut_before_decl.clone())?
+    require(cut_before_after.result == .change_required &&
+        cut_before_after.changes[0].action == .replace, "cut before plan")?
+    let cut_before_apply = system_lab_apply(cut_before_decl,
+        system_lab_key(cut_before_after)?)?
+    require(cut_before_apply.result == .incomplete &&
+        cut_before_apply.reason.contains("old file restored"), "cut before apply")?
+    system_lab_expect_file(cut_before.clone(), "old\n", 384)?
+    require(!std.sys.Fs.exists(system_file_backup_path(cut_before.clone()))? &&
+        !std.sys.Fs.exists(system_pending_path(cut_before.clone()))?, "cut before residue")?
+
+    // Kills: whole-config form dies after the rename, before the test; the next plan reviews.
+    let cut_after = "$dir/62-cut-after"
+    system_lab_install(cut_after.clone(), "old\n", 384)?
+    let cut_after_decl = system_lab_write_decl(base, "file-test-cut-after", [
+        system_lab_file_test(cut_after.clone(), "bad\n", "0644",
+            ["/bin/sh", "-c", fail_check.clone(), "probe", cut_after.clone()], [digest("old\n")])
+    ])?
+    let cut_after_key = system_lab_key(system_lab_plan(cut_after_decl.clone())?)?
+    system_lab_cut_killed(["after-rename", cut_after.clone(), cut_after_decl.clone(), cut_after_key])?
+    system_lab_expect_file(cut_after.clone(), "bad\n", 420)?
+    system_lab_expect_file(system_file_backup_path(cut_after.clone()), "old\n", 384)?
+    let cut_after_plan = system_lab_plan(cut_after_decl)?
+    let cut_after_backup = system_file_backup_path(cut_after.clone())
+    require(cut_after_plan.result == .review && cut_after_plan.fingerprint == "" &&
+        cut_after_plan.changes[0].action == .review &&
+        cut_after_plan.reason.contains(cut_after) &&
+        cut_after_plan.reason.contains("test failed: exit code 1") &&
+        cut_after_plan.reason.contains("old file is kept at $cut_after_backup"),
+        "cut after plan")?
+
+    // Kills: whole-config create dies after publication, before the test; the next plan reviews.
+    let cut_create = "$dir/63-cut-create"
+    let cut_create_decl = system_lab_write_decl(base, "file-test-cut-create", [
+        system_lab_file_test(cut_create.clone(), "bad\n", "0644",
+            ["/bin/sh", "-c", fail_check.clone(), "probe", cut_create.clone()])
+    ])?
+    let cut_create_key = system_lab_key(system_lab_plan(cut_create_decl.clone())?)?
+    system_lab_cut_killed(["between", cut_create.clone(), cut_create_decl.clone(), cut_create_key])?
+    system_lab_expect_file(cut_create.clone(), "bad\n", 420)?
+    require(!std.sys.Fs.exists(system_file_backup_path(cut_create.clone()))?, "cut create backup")?
+    let cut_create_plan = system_lab_plan(cut_create_decl)?
+    require(cut_create_plan.result == .review &&
+        cut_create_plan.changes[0].action == .review &&
+        cut_create_plan.reason.contains("test failed: exit code 1"), "cut create plan")?
+
+    // Undo restores the old file and mode without rerunning a test the old file would fail.
+    let undo_path = "$dir/70-undo"
+    system_lab_install(undo_path.clone(), "old\n", 2536)?
+    let undo_steps: Vec<SystemStep> = [
+        system_lab_file_test(undo_path.clone(), "good\n", "0644",
+            ["/bin/sh", "-c", fail_check.clone(), "probe", undo_path.clone()], [digest("old\n")])
+    ]
+    let undo_decl = SystemDeclaration { version: 2, steps: undo_steps.clone() }
+    let undo_raw = std.json.encode(undo_decl)
+    let undo_decl_path = "$base/decl/file-test-undo.json"
+    system_lab_install(undo_decl_path.clone(), undo_raw.clone(), 384)?
+    let undo_plan = system_lab_plan(undo_decl_path.clone())?
+    let undo_observations = system_observe_all(undo_decl.clone()) catch {
+        SystemObserveError { target, reason } => fail Rejected { reason: "$target: $reason" }
+    }
+    let undo_key = system_lab_key(undo_plan.clone())?
+    let undo_applied = system_lab_apply(undo_decl_path, undo_key.clone())?
+    require(undo_applied.result == .applied, "file test undo apply")?
+    system_lab_expect_file(undo_path.clone(), "good\n", 420)?
+    let undo_record = system_undo_build(undo_decl, digest(undo_raw),
+        undo_observations, undo_plan, undo_key)?
+    let undone = system_lab_undo(undo_record)?
+    require(undone.result == .applied, "file test undo restore")?
+    system_lab_expect_file(undo_path, "old\n", 2536)?
+
+    // once leaves an existing regular file alone, including its owner and mode.
+    let once_path = "$dir/80-once"
+    system_lab_install(once_path.clone(), "user\n", 384)?
+    system_lab_chown(once_path.clone(), "1000:1000")?
+    let once_decl = system_lab_write_decl(base, "file-test-once", [
+        system_lab_file_once(once_path.clone(), "declared\n", "0644")
+    ])?
+    let once_preview = system_lab_preview(once_decl.clone())?
+    require(once_preview.contains("$once_path: none") && once_preview.contains("  once: true"),
+        "once preview")?
+    let once_plan = system_lab_plan(once_decl.clone())?
+    require(once_plan.result == .current && once_plan.changes[0].action == .none &&
+        once_plan.changes[0].once == .Some(true), "once plan")?
+    let once_stat = std.sys.Fs.lstat(once_path.clone())?
+    let once_raw = std.os.lstat_bytes(once_path.clone())?
+    require(once_stat.kind == .File && (once_stat.mode & 4095u16).to_u64() == 384 &&
+        std.sys.stat_uid(once_raw) == 1000 && std.sys.stat_gid(once_raw) == 1000 &&
+        std.sys.Fs.read_text(once_path.clone())? == "user\n", "once changed target")?
+    let once_apply = system_lab_apply(once_decl, system_lab_fingerprint(once_plan)?)?
+    require(once_apply.result == .current, "once apply")?
+    let once_link = "$dir/81-once-link"
+    std.sys.Fs.symlink(once_path.clone(), once_link.clone())?
+    let once_link_decl = system_lab_write_decl(base, "file-test-once-link", [
+        system_lab_file_once(once_link.clone(), "declared\n", "0644")
+    ])?
+    system_lab_expect_review(system_lab_plan(once_link_decl)?, once_link, "symlink")?
+    let once_dir = "$dir/82-once-dir"
+    std.sys.Fs.create_dir_mode(once_dir.clone(), 493)?
+    let once_dir_decl = system_lab_write_decl(base, "file-test-once-dir", [
+        system_lab_file_once(once_dir.clone(), "declared\n", "0644")
+    ])?
+    system_lab_expect_review(system_lab_plan(once_dir_decl)?, once_dir, "directory")?
+
+    // Special modes are applied and kept.
+    let special_file = "$dir/90-special-file"
+    let special_dir = "$dir/91-special-dir"
+    let special_decl = system_lab_write_decl(base, "file-test-special", [
+        system_lab_file(special_file.clone(), "special\n", "4750"),
+        system_lab_directory(special_dir.clone(), "2755")
+    ])?
+    let special_plan = system_lab_plan(special_decl.clone())?
+    require(special_plan.result == .change_required, "special plan")?
+    let special_applied = system_lab_apply(special_decl.clone(), system_lab_key(special_plan)?)?
+    require(special_applied.result == .applied, "special apply")?
+    system_lab_expect_file(special_file, "special\n", 2536)?
+    system_lab_expect_dir(special_dir, 1517)?
+    require(system_lab_plan(special_decl)?.result == .current, "special current")?
+}
+
 priv fn system_lab_suite(base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -2897,6 +3288,7 @@ priv fn system_lab_suite(base: str)
     system_lab_lock(base)?
     system_lab_correct(base)?
     system_lab_replace(base)?
+    system_lab_file_tests(base)?
     system_lab_escape(base)?
     system_lab_late_edit(base)?
     system_lab_unexpected(base)?
