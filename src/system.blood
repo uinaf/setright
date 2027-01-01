@@ -11,6 +11,7 @@ struct SystemObserveError { target: str, reason: str }
 @std.Json(deny_unknown_fields)
 struct SystemDeclaration {
     version: u64,
+    @std.Json(omit_empty) undo_after: Option<u64> = .None,
     steps: Vec<SystemStep>
 }
 
@@ -124,7 +125,8 @@ struct SystemReply {
     result: SystemResult = .invalid_input,
     @std.Json(omit_empty) fingerprint: str = "",
     @std.Json(omit_empty) changes: Vec<SystemChange> = [],
-    @std.Json(omit_empty) reason: str = ""
+    @std.Json(omit_empty) reason: str = "",
+    @std.Json(omit_empty) undo_after: Option<u64> = .None
 }
 
 fn system_review(change: SystemChange, reason: str) -> SystemChange {
@@ -181,6 +183,16 @@ fn system_pending_path(path: str) -> str {
 
 fn system_lock_path() -> str {
     "/run/setright-system.lock"
+}
+
+fn system_target_reserved(target: str) -> bool {
+    target == system_lock_path() || target == system_undo_dir_path() ||
+        target.starts_with("${system_undo_dir_path()}/") ||
+        target == system_undo_timer_path() || target == system_undo_service_path() ||
+        target == system_pending_path(system_undo_timer_path()) ||
+        target == system_pending_path(system_undo_service_path()) ||
+        target == system_undo_wants_path() ||
+        target == system_undo_timer_name() || target == system_undo_service_name()
 }
 
 fn system_parents(path: str) -> Vec<str> {
@@ -257,6 +269,9 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
     let .Some(decl) = move decoded else {
         fail SystemInvalid { reason: "invalid declaration JSON" }
     }
+    if decl.undo_after is .Some(seconds) && (seconds < 30 || seconds > 3600) {
+        fail SystemInvalid { reason: "undo_after must be 30 to 3600 seconds" }
+    }
     if decl.steps.is_empty() || decl.steps.len() > 32 {
         fail SystemInvalid { reason: "steps must contain 1 to 32 entries" }
     }
@@ -266,8 +281,8 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
     for step in decl.steps {
         system_step_valid(step)?
         let target = system_step_target(step)
-        if target == system_lock_path() {
-            fail SystemInvalid { reason: "target is reserved for the system lock: $target" }
+        if system_target_reserved(target) {
+            fail SystemInvalid { reason: "target is reserved: $target" }
         }
         if targets.contains(target) {
             fail SystemInvalid { reason: "duplicate target: $target" }
@@ -468,7 +483,7 @@ fn system_public_reply(reply: SystemReply) -> SystemReply {
     }
     SystemReply {
         version: reply.version, result: reply.result, fingerprint: reply.fingerprint.clone(),
-        changes: move changes, reason: reply.reason.clone()
+        changes: move changes, reason: reply.reason.clone(), undo_after: reply.undo_after
     }
 }
 test "decodes the full declaration including validated units" {
@@ -551,6 +566,29 @@ test "rejects invalid declarations at each boundary" {
         version: 2, steps: [system_test_file("/etc/a", edge, "0644")]
     })
     assert system_decode(accepted)?.steps[0] == system_test_file("/etc/a", edge.clone(), "0644")
+}
+
+test "declarations cannot target Setright's own files or units" {
+    let paths = [
+        "/var/lib/setright", "/var/lib/setright/undo.json", "/var/lib/setright/other",
+        "/etc/systemd/system/setright-undo.timer",
+        "/etc/systemd/system/setright-undo.service",
+        "/etc/systemd/system/.setright-undo.timer.setright-pending",
+        "/etc/systemd/system/.setright-undo.service.setright-pending",
+        "/etc/systemd/system/timers.target.wants/setright-undo.timer"
+    ]
+    for path in paths {
+        let raw = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"$path\",\"text\":\"x\",\"mode\":\"0644\"}]}"
+        let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
+        assert !accepted
+    }
+    for name in ["setright-undo.timer", "setright-undo.service"] {
+        let raw = "{\"version\":2,\"steps\":[{\"kind\":\"unit\",\"name\":\"$name\",\"enabled\":true,\"active\":true}]}"
+        let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
+        assert !accepted
+    }
+    let near = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/var/lib/setright-other\",\"text\":\"x\",\"mode\":\"0644\"}]}"
+    assert system_decode(near)?.steps.len() == 1
 }
 
 test "paths, parents, pending names and modes are exact" {

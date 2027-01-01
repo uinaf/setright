@@ -16,9 +16,12 @@ declaration is one JSON document:
 ```
 
 Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
-applied in the order written. Unknown fields, unknown kinds, duplicate targets
-across kinds, duplicate paths including pending names, setting names or unit
-names, and relative or noncanonical paths are invalid. `replaces` is optional.
+applied in the order written. `undo_after` is optional and sets the confirmation
+duration in seconds from 30 to 3600, counted from before the first change; it is
+part of the declaration and its fingerprint. Unknown fields, unknown kinds,
+duplicate targets across kinds, duplicate paths including pending names,
+setting names or unit names, and relative or noncanonical paths are invalid.
+`replaces` is optional.
 For file and `absent` steps it lists lowercase SHA-256 digests of older text
 that may be overwritten or removed. Each file has UTF-8 `text` of at most
 64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid, sticky
@@ -41,8 +44,8 @@ optional `replaces` entries are lowercase SHA-256 digests. It removes only a
 listed regular file or an empty root-owned directory, never a symlink or a
 non-empty directory, and never removes recursively.
 
-Each link has a `path` that follows the file path rules, is not
-`/run/setright-system.lock`, and is unique across steps including pending names.
+Each link has a `path` that follows the file path rules, is not reserved, and is
+unique across steps including pending names.
 Its `to` and each `replaces` entry are absolute canonical paths of at most 1024
 bytes, and `replaces` must not contain `to`. A dangling destination is allowed;
 Setright never checks that `to` exists.
@@ -70,6 +73,8 @@ earlier file or line step.
 system preview FILE
 system plan FILE
 system apply FILE --plan FINGERPRINT
+system confirm FILE --plan FINGERPRINT
+system undo
 ```
 
 `preview` prints target, action, old/new mode and owner, and removed/added
@@ -120,9 +125,12 @@ previous and desired destination or value in `old` and `new`; unit records
 otherwise have only `target`, `action` and, for review, `reason`.
 Empty fields are omitted, and `reason` appears only for review. `plan` has a
 fingerprint for `current` and `change_required`; `review` and `invalid_input`
-have none. `apply` prints the same shape without a fingerprint; `system --help`
-shows usage. Commands exit 0 on refusals: read `result`, stop on `review` and
-keep the target. `plan` and `preview` never write.
+have none. `apply` prints the same shape without a fingerprint and includes
+`"undo_after":SECONDS`, the configured duration counted from before the first
+change, while confirmation is pending; `system --help` shows usage. Commands
+exit 0 on refusals: read `result`, stop on `review` and keep the target.
+`system undo` exits nonzero when it fails so the timer service retries. `plan`
+and `preview` never write.
 
 ## Decisions
 
@@ -302,8 +310,10 @@ identity or any bound observation field changes the fingerprint.
 
 `apply` opens `/run/setright-system.lock` without following symlinks, checks
 that it is a root-owned regular file with mode `0600` and one hard link, takes a
-nonblocking exclusive lock on it and leaves the file in place. The lock path is
-reserved and cannot be a target. A busy lock returns `review` before any change.
+nonblocking exclusive lock on it and leaves the file in place. The lock path,
+`/var/lib/setright` and below, the undo timer and service files, their pending
+names, the wants link and the two undo units are reserved and cannot be targets.
+A busy lock returns `review` before any change.
 Under the lock `apply` loads the declaration once and uses those bytes
 throughout; it does not re-read the declaration during or after publication.
 It observes every step, refuses a mismatched fingerprint as `stale_plan` before
@@ -335,6 +345,67 @@ system returns `current`, writes nothing and runs no `systemctl` command other
 than `show`. Before any change it reports `review` or `stale_plan`; once any
 step has changed, any later stop reports `incomplete`.
 Plan again to see only the remaining work.
+
+## Timed undo
+
+With `undo_after`, `apply` arms a deadline before its first change. Under the
+writer lock it builds an undo record from the approved observations; if any
+change cannot be undone it stops with `review`, names the target and changes
+nothing. It then installs `/etc/systemd/system/setright-undo.timer` and
+`setright-undo.service`, enables the timer, starts it and checks that systemd
+reports it active, and writes `/var/lib/setright/undo.json` durably in a
+root-owned `0700` directory as a root-owned `0600` file. Only then does it run
+the normal apply loop. The reply carries `undo_after` with the configured
+duration; the countdown started before the first change, so less remains when
+the reply arrives. An `incomplete` apply keeps the record, so the deadline
+still undoes it.
+
+The timer uses monotonic time (`OnActiveSec`), so a clock change does not move
+the deadline; because the timer is enabled, a reboot while waiting starts the
+countdown again. The service runs the absolute path of the `system` program,
+which must be a root-owned regular file under safe root-owned parents; keep the
+program at that path while a change is waiting. The service retries failed undo
+attempts with no systemd start limit. A timer without a record removes itself
+and succeeds. If the apply loop ends `review`, `stale_plan` or `current`, apply
+removes the record and timer and returns no `undo_after`; only `applied` and
+`incomplete` keep them.
+
+The record holds the plan key, restore steps in reverse order and unit names.
+It holds old file contents, so keep the directory and file private. Undo reuses
+the ordinary kinds and plan checks:
+
+| Change | Undo |
+| --- | --- |
+| `file` or `line`: replace or correct | `file` with the old text and mode, `replaces` = new digest |
+| `file`: create | `absent`, `replaces` = new digest |
+| `link`: replace | `link` to the old destination |
+| `setting`: set | `setting` with the old value |
+| `unit`: reload or restart, already enabled and active | unit name to restart |
+| anything else: removed file or directory, created link, newly enabled or started unit, old file not root-owned or not UTF-8, or old mode refused by `file` | not undoable: `review` before any change |
+
+Under the writer lock `undo` removes the timer when no record exists. Otherwise
+it first removes pending siblings of recorded file and link targets through
+their verified parent when they are root-owned with at most two links, stopping
+for `review` if one is foreign. It then plans and applies the restore steps;
+already restored is fine. If another change touched a file since approval
+(`review`), it stops before touching any service, keeps the record and fails
+loudly. When the record names any unit, undo runs `daemon-reload` once. It then
+runs `reset-failed` and restarts every recorded unit, even after one fails, and
+verifies that each is active and needs no reload. Units that recovered leave the
+record, so a retry restarts only the failed ones and doesn't cut connections
+again. A failure keeps the record and timer. Finally undo deletes the record
+and then removes the timer. Undo is safe to kill and retry.
+
+`confirm` under the lock requires a waiting record with the given key, the same
+declaration bytes that were applied, and a fresh plan that is `current`. It deletes the record and then
+removes the timer. Otherwise it returns `review` with a reason: nothing is
+waiting, a different change or declaration is waiting, or the change is not
+complete. Setright
+cannot tell whether the connection is new, so the caller must open a new
+connection before confirming. While a record exists, any other `apply` stops
+with `review`; `preview` and `plan` still work. If the caller's connection dies
+with a restarted daemon during apply, systemd finishes the queued restart; the
+caller reconnects and confirms only when a fresh plan is current.
 
 ## Lab
 
@@ -380,7 +451,15 @@ set `net.ipv4.ip_default_ttl`, repeat current, compare the plan fingerprint
 across `drop_caches`, an unlisted value stopping a file write, a late live
 change making the plan stale, a kernel-refused value, `system-cut` after the
 setting change leaving only the unit, and a host value check after deleting the
-namespace. The disposable trial helper
+namespace. It also runs timed-undo cases against a second loopback `sshd` lab
+unit: a good change confirmed over a new connection and still changed after the
+deadline while a created drop-in is undone, a config that stops `sshd`, a valid
+config that refuses the user, nobody confirming, a timer restarted from its
+enabled state, a kill after the file change before restart, a kill during undo
+while a slow recorded unit is still restarting with small restored files, a
+file edited while waiting, and pending files placed as apply would leave them
+after a partial write and during a two-link create (the lab cannot hook
+mid-pending). The disposable trial helper
 `system-cut N FILE --plan FINGERPRINT` runs the real apply path and SIGKILLs
 after the Nth completed file, link, setting or unit change before printing a
 reply; it refuses unless `/proc/cmdline` marks the system disposable or it runs
