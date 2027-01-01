@@ -2,13 +2,15 @@
 
 # Setright
 
-Setright is an experimental CLI that previews a change to one local file,
-directory or relative symlink, applies it and checks the result on disk. On Apple silicon Macs and Linux x86_64,
-it can also switch between executable versions and recover interrupted upgrades.
+Setright is an experimental tool for configuring machines. Choose the command by task:
 
-Suppose you change the port in `worker.conf` from `8080` to `9090` and lose
-the reply to `resource apply`. Run `resource check` to see what reached disk.
-If the file already matches, applying again leaves it untouched.
+- **Configure Linux:** the [release build](CONTRIBUTING.md#release) ships `system` for Linux x86_64.
+  A trusted operator runs it as root. Read the [system guide](docs/system.md)
+  before previewing YAML: checks can run before approval.
+- **Try a local change:** the example below builds `.lab/setright`. It previews,
+  applies and verifies one file, directory or relative symlink at a time.
+  On Apple silicon Macs and Linux x86_64 it also switches executable versions
+  and recovers interrupted upgrades.
 
 ## Try a file and a directory
 
@@ -26,7 +28,8 @@ blood --db .lab/store build agent.main -o .lab/setright &&
 
 The [example](examples/src/main.blood) creates a [config file](examples/file/desired.json)
 and a [cache directory](examples/directory/desired.json) under `.lab`. It changes the
-port and discards the reply. Look for these lines (paths omitted):
+port from `8080` to `9090` and discards the apply reply. The check finds the
+new file and the next apply leaves it untouched (paths omitted):
 
 ```text
 web apply: output discarded
@@ -48,7 +51,7 @@ If the example fails after printing an evidence path, inspect that directory.
 
 ## After a lost reply
 
-Use a private directory with one writer. Keep secrets out of declarations.
+For `.lab/setright`, use a private directory with one writer. Keep secrets out of declarations.
 Setright can refuse a change and exit with status 0. Read `result`, `cause`
 and `next` in the JSON reply. **On `review`, stop and preserve the directory.**
 

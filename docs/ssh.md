@@ -45,9 +45,9 @@ and the Setright controller against the same prices, processes and files.
 ## Container fixtures
 
 Run these commands only inside the disposable CI fixture. Never supply fleet credentials.
-Run `.lab/remote --help`, `.lab/remote-rollout --help`, `.lab/service --help`
-or `.lab/deb --help` for the JSON command reference. All four work offline
-before you prepare the fixture. Malformed arguments also return usage.
+For offline JSON help before setup, pass `--help` to `.lab/remote`,
+`.lab/remote-rollout`, `.lab/service`, `.lab/service-fleet` or `.lab/deb`.
+Malformed arguments also return usage.
 
 ## Request a target-local input over SSH
 
@@ -73,23 +73,24 @@ host keys. All publish SSH only on loopback. The targets need OpenSSH with
 SFTP, a shell, coreutils and a compatible Linux runtime. They need no Blood
 compiler. Use only disposable targets with a trusted home directory and one writer.
 
-Run from a trusted working directory. The operator creates `.operator` with
-mode `0700` alongside `.lab`. The [resolver](../src/operator.blood) looks up
-each selected alias in `.operator/NAME.port` and reads the host pins from
-`.operator/known_hosts`. Both files require mode `0600`. The lab uses only
-`tester@127.0.0.1` and a disposable identity at `/dev/shm/setright/client`.
-Never supply fleet keys.
+Use a trusted controller and working directory. Processes running as the
+same user aren't isolated. The project supplies names and declarations under
+`.lab` and cannot add endpoints. Only the operator may change the mapping or
+identity. OpenSSH uses `tester@127.0.0.1` and the disposable key at
+`/dev/shm/setright/client`. Never supply fleet keys.
 
-The project supplies logical names and resource declarations under `.lab`.
-Files there cannot add an endpoint. Only the operator may change the mapping
-or identity. This assumes a trusted controller and working directory; it
-does not isolate processes running as the same user.
+The operator creates `.operator` (`0700`) beside `.lab` for the
+[resolver](../src/operator.blood). Before connecting, the controller checks
+these local files. Each must be a nonempty regular file owned by the current
+user with one link. Keep them stable until the command finishes.
 
-Before connecting, the controllers check the local port file (up to 64 bytes),
-pin file (64 KiB) and required programs (16 MiB each). Each must be a nonempty
-regular file owned by the current user with one link. Keep them stable until
-the command finishes. OpenSSH reads the client identity. Service installation
-checks both programs before creating directories on the target.
+| File | Maximum size |
+| --- | --- |
+| `.operator/NAME.port` (`0600`), port 1024–65535 for each selected alias | 64 bytes |
+| `.operator/known_hosts` (`0600`) for host pins | 64 KiB |
+| Each required program | 16 MiB |
+
+Service installation checks both programs before creating target directories.
 
 Inside that fixture the commands are:
 
@@ -391,18 +392,19 @@ current selection returns `current` and `next: done`.
 
 ## Converge a Debian fixture over SSH
 
-Before setup, write `.lab/NAME.packages.json` as a private `0600` file.
-Setup binds the exact manifest bytes to a fresh root. Keep the file unchanged
-through purge. Use a new disposable target to change the manifest or upgrade
-from the old runner. The same binaries run the [map project](../examples/src/deb_project_lab.blood)
-and the examples below.
+**On `incomplete`, stop for review.** SSH stops waiting after 15 seconds.
+The runner may still hold the lock and change packages. Confirm it has
+stopped and inspect the private database and payloads before retrying.
 
-The controller must own the local runner and archives even when they are
-readable by everyone. The [ownership trial](../src/owner_lab.blood) changes
-one owner at a time in a disposable Linux container. With matching owners,
-the controller reaches a deliberately invalid port. With a foreign owner,
-it returns `unsafe_state` before transport. The trial compares file bytes
-and metadata after each command.
+Use one writer, a trusted home and locally built, script-free archives.
+Never substitute third-party packages. The [runner](../src/deb_runner.blood)
+uses unprivileged `dpkg` with a private database under `deb/root`.
+It cannot resolve dependencies or manage system packages.
+
+Before setup, write `.lab/NAME.packages.json` (`0600`). Setup binds its exact
+bytes and command family to a fresh root. Keep it unchanged through purge.
+Use a new disposable target when changing the manifest, upgrading from an
+old runner or replacing an unmarked root. Example from the [map project](../examples/src/deb_project_lab.blood):
 
 ```json
 {"packages":[
@@ -418,42 +420,39 @@ For `pair-setup`, list the dependency first and use separate payload paths.
 For `setup`, give two versions of one package with the same path, different
 contents and empty dependencies. Use decimal version components, `all` or
 `amd64`, distinct `.deb` basenames in `.lab` and literal payloads of 1–4096
-bytes under `usr/share/`. Supply trusted SHA-256 digests separately. Apply
-checks archive metadata before installation and payload bytes afterwards.
+bytes under `usr/share/`. Supply trusted SHA-256 digests separately as 64
+lowercase hex digits. Apply checks archive metadata before installation and
+payload bytes afterwards.
 Purge needs the manifest but can run without the archives.
 
-The [native upgrade trial](../examples/src/deb_upgrade_lab.blood) requires
-`linux/amd64` containers. It checks the architecture on both targets before
-setup. It also tests an archive whose metadata and digest match but whose
-installed bytes differ from the declaration. Preserve that root for review.
+Before connecting, the controller checks the runner and required archives:
+regular files you own even if publicly readable, one link, 1–16,777,216 bytes,
+no symlinks or changes during reads. Keep them private and stable through
+upload. Inspect the fixture before retrying `unsafe_state`, `io_error` or
+`metadata_error`.
 
-The [package lab](../examples/src/deb_lab.blood) builds two trusted, script-free
-`setright-demo` archives. The [controller](../src/deb.blood) copies them to each
-fresh disposable target. Run `.lab/deb setup one` once inside the fixture,
-then `.lab/deb apply one 1 "$SHA256"` with the digest of `.lab/v1.deb`.
-Use version `2` and its digest to upgrade. `.lab/deb remove one` purges it.
+- The [ownership trial](../src/owner_lab.blood) changes one owner at a time
+  in a disposable Linux container. Matching owners reach a deliberately invalid
+  port. A foreign owner gives `unsafe_state` before transport. The trial checks
+  bytes and metadata after each command.
+- The [native upgrade trial](../examples/src/deb_upgrade_lab.blood) checks both
+  containers for `linux/amd64` before setup. Preserve the root for review
+  when archive metadata and digest match but installed bytes differ.
 
-Before contacting a host, the controller checks the local runner and any
-archives the command needs. Each must be a regular file you own with one
-link and 1–16,777,216 bytes. It refuses symlinks and checks for changes
-during the read. Keep these files private and stable through upload.
-On `unsafe_state`, `io_error` or `metadata_error`, inspect the fixture
-before trying again.
+For the [package lab](../examples/src/deb_lab.blood), the [controller](../src/deb.blood)
+copies both `setright-demo` archives to each fresh disposable target:
 
-The [runner](../src/deb_runner.blood) uses unprivileged `dpkg` under `deb/root`
-with a separate database. It checks the installed version and literal payload
-before reporting success. If the package is unpacked but unconfigured, both
-apply and remove return `incomplete` with `next: review` even when the
-payload matches. The same stop applies to partial installation or configuration,
-outstanding triggers and packages marked for reinstallation.
-Any entry in the private `var/lib/dpkg/updates` directory also stops work.
-On `shoal` the lab copies the installed status into `updates/0000`.
-The version and payload still match, but applying that version, upgrading
-and removing all require review. The journal stays until container teardown.
-Leave the private root intact for inspection. The lab
-assumes one writer, a trusted home and locally built archives.
-Never substitute third-party packages. This fixture does not resolve
-dependencies or manage system packages.
+1. Run `.lab/deb setup one` once inside the fixture.
+2. Run `.lab/deb apply one 1 "$SHA256"` with the digest of `.lab/v1.deb`.
+   To upgrade, use version `2` and its digest.
+3. Purge with `.lab/deb remove one`.
+
+The runner verifies installed version and payload. Even with matching bytes,
+apply and remove return `incomplete` with `next: review` for unpacked but
+unconfigured packages, partial installs or configurations, outstanding triggers,
+reinstallation flags or any entry in private `var/lib/dpkg/updates`.
+On `shoal`, copying installed status to `updates/0000` blocks repeat, upgrade
+and removal. Preserve the private root and journal until container teardown.
 
 The offline [interruption trial](../examples/src/deb_interrupt.blood) limits
 the file size of a single unprivileged `dpkg --unpack` child on Debian 12.
@@ -530,11 +529,7 @@ changes each input in turn, starting with an empty database and again
 with only the demo installed. Both cases must preserve the starting state.
 Removal purges the add-on first. Each step checks the entire private package
 list and both payloads. A verified demo alone lets either command finish
-its remaining step. Keep unfinished installations for review. Setup marks
-the root for one command family. Use a fresh fixture for older unmarked roots.
-SSH stops waiting after 15 seconds. A runner may still hold the lock and
-change packages after `incomplete`. Confirm it has stopped and inspect the
-private database and payloads before retrying.
+its remaining step. Keep unfinished installations for review.
 
 ## Compare SSH role behavior
 

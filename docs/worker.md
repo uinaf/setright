@@ -13,24 +13,11 @@ blood --db .lab/store build worker_lab.main -o .lab/worker-lab
 .lab/worker-lab smoke > .lab/smoke.jsonl
 ```
 
-The [recovery policy](../src/service_recovery.blood) also drives a
-[catalog reload](../src/catalog_lab.blood). The catalog keeps its region in
-memory and answers a separate read request. The lab compares that answer
-with the file, saved progress and reload count. It checks a stale response,
-failed restoration and an acknowledgement discarded after reload.
+Check `interrupt` and `lost` in `.lab/smoke.jsonl`:
 
-```sh
-blood --db .lab/store build catalog_process.main -o .lab/catalog-process
-blood --db .lab/store run catalog_lab.main
-```
-
-On failure, preserve the printed `.lab/catalog-*` directory. A `Starting` or
-`Returning` record blocks both generations until an operator reviews it.
-
-Read `interrupt` and `lost` in `.lab/smoke.jsonl`. After the writer dies, disk contains
-the new port but the worker still reports `workers=1` on the old port. A new writer
-reads the pending change, restarts the worker and loses its reply. The next run must
-read `workers=4` on the new port without another restart. The old port must refuse connections.
+1. `interrupt`: the writer died. Disk has the new port but the old port still reports `workers=1`.
+2. A new writer resumes the pending change, restarts the worker and loses its reply.
+3. `lost`: the next run must read `workers=4` on the new port without restarting. The old port must refuse connections.
 
 Run `.lab/worker-lab > .lab/worker.jsonl` for the full set of interruptions, rollback,
 failed restoration and drift. Keep the JSON lines and `git rev-parse HEAD` together.
@@ -38,22 +25,36 @@ Run `.lab/worker-lab wrong-count` to check the judge. Expect a nonzero exit with
 `wrong-count: loaded generation mismatch`. The other controls are `stale`,
 `missing-restart` and `false-success`.
 
-The [writer](../src/worker_io.blood) records intent before publishing and records each
-restart before requesting it. If a repair fails, it restores the most recently verified
-profile, even when that profile is also the repair target.
-An unconfirmed restart or rejected change blocks further
-activation. Preserve both directories and the evidence. Let the lab owner stop the
-supervisor, verify both ports are closed and start a fresh trial. Never signal a saved PID.
-The [judge](../src/worker_lab.blood) checks the loaded profile over TCP and counts restart
-requests received by the [supervisor](../worker/src/manager.blood). These checks cover
-local process death at the named boundaries. They do not establish power-loss durability
-or recovery on a remote host.
+**An unconfirmed restart or rejected change blocks activation.** Preserve both
+directories and the evidence. Let the lab owner stop the supervisor, verify both
+ports are closed and start a fresh trial. Never signal a saved PID.
+
+The [writer](../src/worker_io.blood) records intent before publication and each
+restart before requesting it. Failed repair restores the last verified profile,
+even if it was the repair target. The [judge](../src/worker_lab.blood) checks
+the profile over TCP and counts [supervisor](../worker/src/manager.blood) restart
+requests. This covers local process death at the named boundaries only.
+Power-loss durability and remote recovery remain unproven.
+
+To test the [same policy](../src/service_recovery.blood) on a
+[catalog reload](../src/catalog_lab.blood):
+
+```sh
+blood --db .lab/store build catalog_process.main -o .lab/catalog-process
+blood --db .lab/store run catalog_lab.main
+```
+
+The lab compares the served region with disk, saved progress and reload count
+after a stale response, failed restoration or lost reload acknowledgement.
+On failure, preserve the printed `.lab/catalog-*` directory. A `Starting` or
+`Returning` record blocks both generations until an operator reviews it.
 
 ## Compare reload behavior
 
 After building the three worker binaries above, run the [comparison](../src/compare.blood)
-from the disposable checkout. CI runs the Setright arm. The two local reference arms
-require an absolute path to `ansible-playbook` (tested with Ansible 15.1.0).
+from the disposable checkout. [Labs](../.github/workflows/labs.yml) runs the
+Setright arm. For both local references, set `ANSIBLE_PLAYBOOK` to the
+absolute path to `ansible-playbook`.
 
 ```sh
 git rev-parse HEAD > .lab/revision
