@@ -264,7 +264,7 @@ priv fn system_lab_write_decl(base: str, name: str, steps: Vec<SystemStep>) -> s
 priv fn system_lab_undo(record: SystemUndoRecord) -> SystemReply
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
-    let reply = provide { SystemQuietChanges, UnitSystemLive } {
+    let reply = provide { SystemQuietChanges, UnitSystemLive, CheckAttemptLive } {
         system_undo_apply_declaration(record.declaration.clone())
     }
     if reply.result != .applied && reply.result != .current { return reply }
@@ -1971,6 +1971,16 @@ priv fn system_lab_directories(base: str)
     system_lab_expect_dir(restore_root, 448)?
 }
 
+priv fn system_lab_later_flag(flag: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "sleep 4; : > '$flag'"]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 30_000_000_000
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+}
+
 priv fn system_lab_checks(base: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -2170,6 +2180,112 @@ priv fn system_lab_checks(base: str)
     let undone = system_lab_undo(undo_record)?
     require(undone.result == .applied && !std.sys.Fs.exists(undo_target)?,
         "check undo restore")?
+
+    let wait_dir = system_lab_dir(base, "check-wait")?
+    let wait_target = "$wait_dir/10-file"
+    let wait_flag = "$wait_dir/flag"
+    let wait_decl = system_lab_write_decl(base, "check-wait", [
+        system_lab_file(wait_target.clone(), "new\n", "0644"),
+        system_test_check("answers", ["/bin/sh", "-c", "test -f '$wait_flag'"],
+            .None, .None, .None, .Some(8))
+    ])?
+    let wait_plan = system_lab_plan(wait_decl.clone())?
+    require(wait_plan.result == .change_required && wait_plan.changes[0].action == .create &&
+        wait_plan.changes[1].action == .pending && wait_plan.changes[1].wait == .Some(8) &&
+        wait_plan.changes[1].reason.contains("exit code 1"), "check wait plan")?
+    let wait_preview = system_lab_preview(wait_decl.clone())?
+    require(wait_preview.contains("answers: pending") &&
+        wait_preview.contains("waits up to 8 seconds during apply"), "check wait preview")?
+    let wait_job = system_lab_later_flag(wait_flag)?
+    defer wait_job.abort()
+    let wait_applied = system_lab_apply(wait_decl, system_lab_key(wait_plan)?)?
+    require(wait_applied.result == .applied, "check wait apply")?
+    require(wait_job.wait_within(5_000_000_000)? is .Some(.Code(0)), "check wait job")?
+    system_lab_expect_file(wait_target, "new\n", 420)?
+
+    let nowait_dir = system_lab_dir(base, "check-nowait")?
+    let nowait_target = "$nowait_dir/10-file"
+    let nowait_flag = "$nowait_dir/flag"
+    let nowait_decl = system_lab_write_decl(base, "check-nowait", [
+        system_lab_file(nowait_target.clone(), "new\n", "0644"),
+        system_test_check("answers", ["/bin/sh", "-c", "test -f '$nowait_flag'"])
+    ])?
+    let nowait_plan = system_lab_plan(nowait_decl.clone())?
+    require(nowait_plan.result == .change_required && nowait_plan.changes[1].action == .pending,
+        "check nowait plan")?
+    let nowait_job = system_lab_later_flag(nowait_flag)?
+    defer nowait_job.abort()
+    let nowait_applied = system_lab_apply(nowait_decl, system_lab_key(nowait_plan)?)?
+    require(nowait_applied.result == .incomplete && nowait_applied.reason.contains("answers") &&
+        nowait_applied.reason.contains("exit code 1") &&
+        !nowait_applied.reason.contains("tried for"), "check nowait apply")?
+    system_lab_expect_file(nowait_target, "new\n", 420)?
+    let _ = nowait_job.wait_within(5_000_000_000)?
+
+    let plan_wait_dir = system_lab_dir(base, "check-plan-nowait")?
+    let plan_wait_target = "$plan_wait_dir/10-file"
+    let plan_wait_decl = system_lab_write_decl(base, "check-plan-nowait", [
+        system_lab_file(plan_wait_target, "new\n", "0644"),
+        system_test_check("never", ["/bin/false"], .None, .None, .None, .Some(30))
+    ])?
+    let plan_wait_start = std.sys.Clock.now()
+    let plan_wait_plan = system_lab_plan(plan_wait_decl)?
+    require(plan_wait_plan.result == .change_required &&
+        plan_wait_plan.changes[1].action == .pending &&
+        std.sys.Clock.now() - plan_wait_start < 5_000_000_000, "check plan does not wait")?
+
+    let recheck_dir = system_lab_dir(base, "check-recheck-nowait")?
+    let recheck_target = "$recheck_dir/10-file"
+    let recheck_decl = system_lab_write_decl(base, "check-recheck-nowait", [
+        system_lab_file(recheck_target.clone(), "new\n", "0644"),
+        system_test_check("exists", ["/bin/sh", "-c", "test -f '$recheck_target'"],
+            .None, .None, .None, .Some(30))
+    ])?
+    let recheck_plan = system_lab_plan(recheck_decl.clone())?
+    require(recheck_plan.result == .change_required && recheck_plan.changes[1].action == .pending,
+        "check recheck plan")?
+    let recheck_start = std.sys.Clock.now()
+    let recheck_applied = system_lab_apply(recheck_decl, system_lab_key(recheck_plan)?)?
+    require(recheck_applied.result == .applied &&
+        std.sys.Clock.now() - recheck_start < 5_000_000_000, "check recheck does not wait")?
+
+    let kill_dir = system_lab_dir(base, "check-wait-kill")?
+    let kill_target = "$kill_dir/10-file"
+    let kill_flag = "$kill_dir/flag"
+    let kill_marker = "$kill_dir/attempts"
+    let kill_decl = system_lab_write_decl(base, "check-wait-kill", [
+        system_lab_file(kill_target.clone(), "new\n", "0644"),
+        system_test_check("answers", ["/bin/sh", "-c",
+            "if [ -f '$kill_target' ]; then echo x >> '$kill_marker'; fi; test -f '$kill_flag'"],
+            .None, .None, .None, .Some(30))
+    ])?
+    let kill_plan = system_lab_plan(kill_decl.clone())?
+    require(kill_plan.result == .change_required && kill_plan.changes[1].action == .pending &&
+        kill_plan.changes[1].wait == .Some(30), "check wait kill plan")?
+    let kill_cmd = std.sys.command(system_lab_sibling("system")?)
+    kill_cmd.args = ["apply", kill_decl.clone(), "--plan", system_lab_key(kill_plan)?]
+    kill_cmd.env = .Some([])
+    kill_cmd.timeout_ns = 60_000_000_000
+    let kill_child = std.sys.spawn_io(kill_cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    defer kill_child.abort()
+    let kill_deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        if std.sys.Fs.exists(kill_marker)? { break }
+        require(std.sys.Clock.now() < kill_deadline, "check wait kill: check did not start")?
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sys.Process.kill(kill_child.pid().to_u64(), 9)?
+    let kill_exit = kill_child.wait_within(5_000_000_000)?
+    require(kill_exit is .Some(.Signal(9)), "check wait kill: apply was not killed")?
+    system_lab_expect_file(kill_target.clone(), "new\n", 420)?
+    require(!std.sys.Fs.exists(system_pending_path(kill_target))?, "check wait kill pending")?
+    let kill_after = system_lab_plan(kill_decl)?
+    require(kill_after.result == .review && kill_after.fingerprint == "" &&
+        kill_after.changes[0].action == .none && kill_after.changes[1].action == .review &&
+        kill_after.reason.contains("answers") && kill_after.reason.contains("exit code 1"),
+        "check wait kill fresh plan")?
 }
 
 priv fn system_lab_program_trust(base: str)
@@ -2882,6 +2998,51 @@ priv fn system_lab_file_tests(base: str)
     require(missing_plan.result == .review &&
         missing_plan.reason.contains("test could not start: program not found"), "file test missing")?
 
+    // A test program created by an earlier step: the first plan proceeds and apply passes.
+    let ok_tool = "$dir/42-tool-ok"
+    let ok_target = "$dir/43-before-tool"
+    system_lab_install(ok_target.clone(), "old\n", 384)?
+    let ok_program_decl = system_lab_write_decl(base, "file-test-program-ok", [
+        system_lab_file(ok_tool.clone(), "#!/bin/sh\nexit 0\n", "0755"),
+        system_lab_file_test(ok_target.clone(), "good\n", "0644",
+            [ok_tool.clone(), "{}"], [digest("old\n")])
+    ])?
+    let ok_program_plan = system_lab_plan(ok_program_decl.clone())?
+    require(ok_program_plan.result == .change_required &&
+        ok_program_plan.changes[0].action == .create &&
+        ok_program_plan.changes[1].action == .replace, "earlier program plan")?
+    let ok_program_applied = system_lab_apply(ok_program_decl.clone(),
+        system_lab_key(ok_program_plan)?)?
+    require(ok_program_applied.result == .applied, "earlier program apply")?
+    system_lab_expect_file(ok_target.clone(), "good\n", 420)?
+    system_lab_expect_file(ok_tool.clone(), "#!/bin/sh\nexit 0\n", 493)?
+    require(system_lab_plan(ok_program_decl.clone())?.result == .current,
+        "earlier program current")?
+
+    // The same when the earlier program fails the test: apply is incomplete and rolls the file back.
+    let bad_tool = "$dir/44-tool-bad"
+    let bad_target = "$dir/45-before-bad-tool"
+    system_lab_install(bad_target.clone(), "old\n", 384)?
+    let bad_program_decl = system_lab_write_decl(base, "file-test-program-fail", [
+        system_lab_file(bad_tool.clone(), "#!/bin/sh\nexit 1\n", "0755"),
+        system_lab_file_test(bad_target.clone(), "good\n", "0644",
+            [bad_tool.clone()], [digest("old\n")])
+    ])?
+    let bad_program_plan = system_lab_plan(bad_program_decl.clone())?
+    require(bad_program_plan.result == .change_required &&
+        bad_program_plan.changes[0].action == .create &&
+        bad_program_plan.changes[1].action == .replace, "earlier failing program plan")?
+    let bad_program_applied = system_lab_apply(bad_program_decl,
+        system_lab_key(bad_program_plan)?)?
+    require(bad_program_applied.result == .incomplete &&
+        bad_program_applied.reason.contains("test failed: exit code 1") &&
+        bad_program_applied.reason.contains("old file restored"),
+        "earlier failing program apply")?
+    system_lab_expect_file(bad_target.clone(), "old\n", 384)?
+    require(!std.sys.Fs.exists(system_pending_path(bad_target.clone()))? &&
+        !std.sys.Fs.exists(system_file_backup_path(bad_target.clone()))?,
+        "earlier failing program residue")?
+
     // Leftover backup from a kill after a passing test is cleaned by the next apply.
     let leftover = "$dir/50-leftover"
     system_lab_install(leftover.clone(), "good\n", 420)?
@@ -2960,10 +3121,13 @@ priv fn system_lab_file_tests(base: str)
     system_lab_expect_file(cut_after.clone(), "bad\n", 420)?
     system_lab_expect_file(system_file_backup_path(cut_after.clone()), "old\n", 384)?
     let cut_after_plan = system_lab_plan(cut_after_decl)?
+    let cut_after_backup = system_file_backup_path(cut_after.clone())
     require(cut_after_plan.result == .review && cut_after_plan.fingerprint == "" &&
         cut_after_plan.changes[0].action == .review &&
         cut_after_plan.reason.contains(cut_after) &&
-        cut_after_plan.reason.contains("test failed: exit code 1"), "cut after plan")?
+        cut_after_plan.reason.contains("test failed: exit code 1") &&
+        cut_after_plan.reason.contains("old file is kept at $cut_after_backup"),
+        "cut after plan")?
 
     // Kills: whole-config create dies after publication, before the test; the next plan reviews.
     let cut_create = "$dir/63-cut-create"
@@ -3096,7 +3260,7 @@ priv fn system_lab_cut_main(args: Vec<str>)
     let decl = args[3].clone()
     let key = args[4].clone()
     let alt = if args.len() >= 6 { args[5].clone() } else { "" }
-    let reply = provide { SystemCutFs(mode, target, alt), SystemQuietChanges, UnitSystemLive, SystemUndoLive } {
+    let reply = provide { SystemCutFs(mode, target, alt), SystemQuietChanges, UnitSystemLive, SystemUndoLive, CheckAttemptLive } {
         system_command(["apply", decl, "--plan", key])
     }
     let encoded = std.json.encode(reply)

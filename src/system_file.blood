@@ -95,7 +95,8 @@ fn system_file_test_command(program: str, r#test: Vec<str>, path: str) -> CheckO
     needs { std.sys.Process, std.sys.Fs } {
     let args = system_file_test_args(r#test, path)
     let none_text: Vec<str> = []
-    system_check_command(program, args, .None, none_text.clone(), none_text)
+    system_check_command(program, args, .None, none_text.clone(), none_text,
+        system_check_timeout_ns())
 }
 
 fn system_file_test_run(r#test: Vec<str>, path: str) -> CheckOutcome
@@ -400,12 +401,27 @@ fn system_file_decide(path: str, text: str, mode: str, replaces: Vec<str>,
                 .None => return system_review(change, "$target: test was not observed")
             }
             if outcome != .Passed {
-                return system_review(change, system_file_test_reason(target, outcome))
+                let reason = system_file_test_reason(target.clone(), outcome.clone())
+                let backup_present = match observed.backup {
+                    .Some(_) => system_file_backup_valid(observed.clone()),
+                    .None => false
+                }
+                if backup_present {
+                    reason = "$reason; old file is kept at ${system_file_backup_path(target.clone())}"
+                }
+                if system_check_outcome_pending(outcome, prior) {
+                    change.action = .pending
+                    change.reason = move reason
+                } else {
+                    return system_review(change, reason)
+                }
             }
         } else {
             if observed.check is .Some(outcome) {
                 if outcome != .Passed {
-                    return system_review(change, system_file_test_reason(target, outcome))
+                    if !system_check_outcome_pending(outcome, prior) {
+                        return system_review(change, system_file_test_reason(target, outcome))
+                    }
                 }
             }
         }
@@ -414,7 +430,7 @@ fn system_file_decide(path: str, text: str, mode: str, replaces: Vec<str>,
     if backup.kind != .missing {
         let backup_path = system_file_backup_path(target.clone())
         if backup_same {
-            if change.action == .none {
+            if change.action == .none || change.action == .pending {
                 change.backup_path = backup_path
                 change.backup_removal = .Some(true)
             } else if (change.action == .replace || change.action == .correct) && needs_backup {
@@ -422,7 +438,7 @@ fn system_file_decide(path: str, text: str, mode: str, replaces: Vec<str>,
             } else {
                 return system_review(change, "$target: backup file $backup_path exists")
             }
-        } else if change.action == .none {
+        } else if change.action == .none || change.action == .pending {
             if !system_file_backup_valid(observed.clone()) {
                 return system_review(change,
                     "$target: backup file $backup_path is not a valid leftover backup")
@@ -461,6 +477,24 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
     let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
     require(dir_meta.dev == last.dev && dir_meta.inode == last.inode &&
         dir_meta.inode_hi == last.inode_hi, "parent changed")?
+    if change.action == .pending {
+        let outcome = system_file_test_run(r#test.clone(), target.clone())
+        if outcome != .Passed {
+            return .Incomplete { reason: system_file_test_reason(target.clone(), outcome) }
+        }
+        let removed = false
+        if change.pending_removal == .Some(true) {
+            system_unlink_verified(dir, pending_name, fresh.pending)?
+            removed = true
+        }
+        if change.backup_removal == .Some(true) {
+            let expected_backup = system_file_observation_backup(fresh.clone())
+            system_unlink_verified(dir, backup_name, expected_backup)?
+            removed = true
+        }
+        if removed { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))? }
+        return .Applied
+    }
     if change.action == .none {
         if change.pending_removal == .Some(true) {
             system_unlink_verified(dir, pending_name, fresh.pending)?
@@ -935,4 +969,87 @@ test "file test undo restores the old file without a test and keeps special mode
         },
         _ => assert false
     }
+}
+
+test "file test deferral, backup note and recheck keep the shared rule" {
+    let path = "/etc/example"
+    let old_text = "old\n"
+    let old_entry = system_obs_entry(.regular, 420, 0, 0, 1, digest(old_text), old_text.len())
+    let step = system_file_test_step(path, "new\n", "0644",
+        .Some(["/usr/bin/setright-missing-file-test"]), .None, [digest(old_text)])
+    let prior: Vec<SystemChange> = [SystemChange {
+        kind: "file", target: "/etc/earlier", action: .create, new_mode: "0644"
+    }]
+    let missing = SystemObservation {
+        target: path.clone(), entry: old_entry.clone(), text: .Some(old_text.clone()),
+        check: .Some(.CouldNotStart { missing: true })
+    }
+    let deferred = system_step_decide(step, missing.clone(), prior.clone())
+    assert deferred.action == .replace
+    let refused = system_step_decide(step, missing.clone())
+    assert refused.action == .review && refused.reason.contains("program not found")
+    let untrusted = SystemObservation {
+        target: path.clone(), entry: old_entry.clone(), text: .Some(old_text.clone()),
+        check: .Some(.Untrusted { reason: "program /x is writable by group or others" })
+    }
+    assert system_step_decide(step, untrusted, prior.clone()).action == .review
+
+    let correct_entry = system_obs_entry(.regular, 420, 0, 0, 1, digest("new\n"), 4)
+    let fail_obs = SystemObservation {
+        target: path.clone(), entry: correct_entry.clone(), text: .Some("new\n"),
+        check: .Some(.ExitFailed { status: "exit code 1" })
+    }
+    let pending_change = system_step_decide(step, fail_obs.clone(), prior.clone())
+    assert pending_change.action == .pending &&
+        pending_change.reason.contains("test failed: exit code 1") &&
+        system_change_pending(pending_change)
+    let pending_preview = system_preview_text(SystemReply {
+        result: .change_required, changes: [pending_change]
+    })
+    assert pending_preview.contains("$path: pending") &&
+        pending_preview.contains("fails now:") &&
+        pending_preview.contains("checked again after the changes above it")
+    assert system_step_decide(step, fail_obs.clone()).action == .review
+
+    let backup_entry = system_obs_entry(.regular, 384, 0, 0, 1, digest(old_text), old_text.len())
+    let with_backup = SystemObservation {
+        target: path.clone(), entry: correct_entry.clone(), text: .Some("new\n"),
+        check: .Some(.ExitFailed { status: "exit code 1" }),
+        backup: .Some(backup_entry.clone()), backup_text: .Some(old_text.clone())
+    }
+    let kept = system_step_decide(step, with_backup)
+    assert kept.action == .review &&
+        kept.reason.contains("old file is kept at /etc/.example.setright-backup")
+    let without = system_step_decide(step, fail_obs.clone())
+    assert !without.reason.contains("old file is kept")
+    let invalid_backup = SystemObservation {
+        target: path.clone(), entry: correct_entry.clone(), text: .Some("new\n"),
+        check: .Some(.ExitFailed { status: "exit code 1" }),
+        backup: .Some(system_obs_entry(.regular, 384, 0, 0, 2, digest(old_text), old_text.len())),
+        backup_text: .Some(old_text.clone())
+    }
+    let not_kept = system_step_decide(step, invalid_backup)
+    assert not_kept.action == .review && !not_kept.reason.contains("old file is kept")
+
+    let fresh_none = SystemObservation {
+        target: path.clone(), entry: old_entry.clone(), text: .Some(old_text.clone())
+    }
+    assert system_step_rechecked(step, missing.clone(), fresh_none.clone(), prior.clone())
+    assert !system_step_rechecked(step, missing.clone(), fresh_none.clone(), [])
+    let fresh_other = SystemObservation {
+        target: path.clone(),
+        entry: system_obs_entry(.regular, 420, 0, 0, 1, digest("different\n"), 10),
+        text: .Some("different\n")
+    }
+    assert !system_step_rechecked(step, missing.clone(), fresh_other, prior.clone())
+    let approved_pass = SystemObservation {
+        target: path.clone(), entry: correct_entry.clone(), text: .Some("new\n"),
+        check: .Some(.Passed)
+    }
+    assert !system_step_rechecked(step, approved_pass, fail_obs, prior.clone())
+    let approved_untrusted = SystemObservation {
+        target: path.clone(), entry: old_entry, text: .Some(old_text.clone()),
+        check: .Some(.Untrusted { reason: "program /x is writable by group or others" })
+    }
+    assert !system_step_rechecked(step, approved_untrusted, fresh_none, prior)
 }

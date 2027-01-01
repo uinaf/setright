@@ -22,13 +22,16 @@ as root on Linux; there is no daemon. The declaration is one JSON document:
  {"kind":"unit","name":"later.service","enabled":true},
  {"kind":"unit","name":"slow.service","enabled":true,"active":true,"wait":120},
  {"kind":"check","name":"architecture","run":["/usr/bin/dpkg","--print-architecture"],"equals":"amd64"},
+ {"kind":"check","name":"service answers","run":["/usr/bin/curl","-fsS","http://127.0.0.1:8080/health"],"wait":60},
  {"kind":"program","name":"example build","run":["/usr/local/sbin/example-build","/etc/default/example"],"after":["/etc/default/example"]}]}
 ```
 
 Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
 applied in the order written. `undo_after` is optional and sets the confirmation
 duration in seconds from 30 to 3600, counted from before the first change; it is
-part of the declaration and its fingerprint. Unknown fields, unknown kinds,
+part of the declaration and its fingerprint. All `wait` values together,
+with 20 seconds for a unit that sets `active` without one, must be less than
+`undo_after`. Unknown fields, unknown kinds,
 duplicate targets across kinds, duplicate paths including pending and backup names,
 setting names or unit names, and relative or noncanonical paths are invalid.
 `replaces` is optional.
@@ -108,7 +111,9 @@ A `check` step runs one declared command to read state and changes nothing.
 1-1024 bytes each. `equals`, each `contains` entry and each `lacks` entry are
 1-1024 bytes with no control characters; `contains` and `lacks` each have at
 most 32 entries. Give at most one of `equals` and `contains`; `lacks` may
-accompany either. There are no shell, regex, JSON, retry or exit-code fields.
+accompany either. `wait` is an optional integer from 1 to 900 seconds; without
+it a check runs once as before. There are no shell, regex, JSON, retry or
+exit-code fields.
 **Only read commands may be declared:** checks run during `plan` before
 approval and again during `apply`. The command runs with `LC_ALL=C`, `LANG=C`,
 `PATH=/usr/sbin:/usr/bin:/sbin:/bin` and `HOME=/root`, must exit 0, and is
@@ -136,8 +141,9 @@ reasons name the target; unexpected content adds its SHA-256 digest for
 `plan` and `apply` JSON omit them. Preview prints one line per declared step in
 declaration order. File and line steps show target, action, old/new mode and
 owner, and line changes; a file step with `once` also shows `once: true`, a file
-test shows `test: <command>` with escaped arguments, and a leftover backup shows
-`remove backup: <path>`. A directory step shows target, action and old/new mode
+test shows `test: <command>` with escaped arguments, a file `pending` on its
+test shows `fails now: ...` and `checked again after the changes above it`, and a
+leftover backup shows `remove backup: <path>`. A directory step shows target, action and old/new mode
 and owner without line changes. An absent step shows target, action, current mode and
 owner for an existing target, and its removed lines; a missing target shows
 only `none`. When there is no new mode or owner, preview prints just
@@ -156,9 +162,10 @@ shows `packages: install` (or `none`) followed by one line per package with
 its name, version, architecture and origin when apt gives one, for example
 `  restic 0.14.0-1+b5 amd64 Debian:12.15/oldstable`; a review shows only the
 reason. A `check` step shows its name and action, for example
-`architecture: none`, or `architecture: pending` followed by `fails now: ...`
-and `checked again after the changes above it`, or `architecture: review` with
-a reason. A check reason names the exit code or signal, `equals`, or the
+`architecture: none`, or `architecture: pending` followed by `fails now: ...`,
+`checked again after the changes above it` and, when it has a `wait`,
+`waits up to N seconds during apply`, or `architecture: review` with a reason.
+A check reason names the exit code or signal, `equals`, or the
 `contains` or `lacks` declaration text, and never includes command output. A
 `program` step shows its name and action, for example `locale: none`, or
 `locale: run` followed by the check lines, or `locale: pending` followed by
@@ -204,7 +211,8 @@ and never include `new_mode` or `new_owner`. Link and setting records put the
 previous and desired destination or value in `old` and `new`; unit records
 otherwise have only `target`, `action` and, for review, `reason`. A check
 record has `target`, `action` and, for pending or review, `reason` naming the
-failed expectation without command output. A program record has `target`,
+failed expectation without command output; a pending check with `wait` also has
+`wait`. A program record has `target`,
 `action`, `lines` with the check lines for `run`, and `reason` for pending or
 review; apply output never appears. Empty fields are omitted, and `reason`
 appears for review and for a pending check or program. `plan` has a fingerprint
@@ -214,7 +222,8 @@ for `current` and `change_required`; `review` and `invalid_input` have none.
 change, while confirmation is pending; `system --help` shows usage. Commands
 exit 0 on refusals: read `result`, stop on `review` and keep the target.
 `system undo` exits nonzero when it fails so the timer service retries. `plan`
-and `preview` never write.
+and `preview` never change targets; a `packages` step creates a temporary
+directory under `/run` for apt's answer and removes it when the simulation ends.
 
 ## Decisions
 
@@ -255,6 +264,12 @@ A file `test` command uses the same trust rule, environment (`LC_ALL=C`,
 and 64 KiB output limit as a `check` step, and its output is never shown in
 previews or replies. A missing, untrusted, timed-out, loud or non-UTF-8 test
 stops for `review` before any change, or ends `incomplete` after a change.
+A missing program or a failing test can be deferred by an earlier planned change
+the same way as a `check` step: a file that needs a change keeps its action and
+is tested at its own place during apply, while an already correct file becomes
+`pending` and is tested again there, ending `incomplete` if it still fails. An
+untrusted program always stops for `review`; without an earlier planned change a
+missing program also stops for `review`.
 
 Use the `{}` form when the tool can check one file by the path it is given, such
 as `["/usr/sbin/visudo","-cf","{}"]` for `/etc/sudoers.d` files. Setright stages
@@ -272,11 +287,14 @@ a hidden `.NAME.setright-backup` sibling right away; a file that did not exist
 before is removed again. Before replacing, Setright hard-links the old file to
 that backup and syncs the directory, so a kill leaves the old file recoverable.
 Whenever the target file is already correct, every plan and apply runs the test;
-a failing test there stops for `review` and never reports `current`. A leftover
-backup whose target is correct is removed after a passing test; a backup beside
-a target that needs replacement or has an unexpected shape stops for `review`.
-`test` output is hidden in both forms. With `undo_after`, the undo record still
-restores the old file without rerunning the test.
+a failing test there stops for `review` (or is `pending` when an earlier change
+is planned) and never reports `current`. A leftover backup whose target is
+correct is removed after a passing test; a backup beside a target that needs
+replacement or has an unexpected shape stops for `review`. When a correct file
+fails its test beside a valid leftover backup, the reason also says the old file
+is kept at the backup path. `test` output is hidden in both forms. With
+`undo_after`, the undo record still restores the old file without rerunning the
+test.
 
 | Existing directory target | Decision |
 | --- | --- |
@@ -400,27 +418,36 @@ is the run itself: a service that starts after that observation is not
 caught. When idle, the step still reloads a unit that needs it; a running
 unit with no earlier change and no reload needed is `none`.
 
-For `packages`, Setright reads the dpkg state of every name and checks the
-status of all packages plus leftover entries in `/var/lib/dpkg/updates` for
-unfinished dpkg work. When a name is missing, it runs apt's own simulation of
-installing only the missing names, without recommended packages. It reads the
-complete simulated set with name, version, architecture and origin when apt
-reports one. All names installed is `none`. Otherwise it plans `install`, and
-the preview lists every package with its version, dependencies included. It
-stops for `review` when the simulation would upgrade, downgrade or remove
-anything, including an upgrade a dependency needs, when it includes a package
-for another architecture, when a name has no candidate, when a package is not
-authenticated, when a name is held or only partly installed, or when dpkg has
-unfinished work; unfinished dpkg names `dpkg --configure -a`. The review reason
-lists removals first, then downgrades and upgrades, naming up to three in each
-group with their versions and counting the rest; apt's summary counts decide
-upgrade or downgrade, mixed cases say `change the version of`, and unreadable
-change output keeps the general reason. Installed names are not simulated, so an
-installed version with a newer candidate is left alone. The fingerprint covers the
-whole simulated set. Just before installing, Setright simulates the missing
-names again; any difference stops the run. Setright never runs `apt-get
-update`: the apt lists are part of the observed state, so refresh them before
-planning. A busy dpkg lock before any change is `review`.
+For `packages`, Setright reads all dpkg package states in one query and checks
+them plus leftover entries in `/var/lib/dpkg/updates` for unfinished dpkg work.
+When a name is missing, it runs apt's own simulation of installing only the
+missing names, without recommended packages, with the `system` binary as apt's
+JSON hook. Each simulation creates `/run/setright-apt-<pid>-<slot>` with mode
+`0700` and removes it when done. A later run removes leftover directories of
+that name only when root owns them and the pid in the name is dead, so they do
+not pile up and are never read as answers. The hook negotiates protocol 0.2,
+tolerates unknown fields, bounds messages and answers, merges repeated package
+lists and writes one answer file only after apt's bye notification. Setright
+reads the complete simulated set with name, version, architecture and origin
+when apt reports one; a missing, partial, invalid or conflicting hook answer,
+or an answer that does not list every requested missing name in `install` mode,
+stops for `review`. All names installed is `none`. Otherwise it plans `install`,
+and the preview lists every package with its version, dependencies included. It
+stops for `review` when the
+simulation would upgrade, downgrade or remove anything, including an upgrade a
+dependency needs, when it includes a package for another architecture, when a
+name has no candidate, when a package is not authenticated, when a name is held
+or only partly installed, or when dpkg has unfinished work; unfinished dpkg
+names `dpkg --configure -a`. Authentication still uses apt's
+`Checking index: ... (Trusted=0)` diagnostic from the simulation because the
+JSON protocol does not carry a trusted flag. The review reason is a plain
+bounded list of the changed packages, removals first, with versions. Installed
+names are not simulated, so an installed version with a newer candidate is left
+alone. The fingerprint covers the whole simulated set. Just before installing,
+Setright simulates the missing names again; any difference stops the run.
+Setright never runs `apt-get update`: the apt lists are part of the observed
+state, so refresh them before planning. A busy dpkg lock before any change is
+`review`.
 `daemon-reload` affects the whole manager, so Setright runs it once for each
 unit step that needs it.
 
@@ -436,9 +463,21 @@ only exception and is `pending` only when an earlier step plans a change.
 During `apply` every check runs at its own place, including checks that passed
 during planning. A passing check is not a change and does not advance undo or
 completion state; any failing or unanswered check ends `incomplete`, names the
-check and reason, and later steps do not run. After an interruption the next
-plan starts from live state; a failing check with nothing left to change stops
-for `review`, never `current`.
+check and reason, and later steps do not run. `plan` never waits: it runs the
+check once and decides as today, so a failing check with no earlier planned
+change is still `review`. The recheck under the lock before the first change
+also never waits. With `wait`, apply runs the check, and if the answer can
+change by waiting, runs it again about every 2 seconds until it passes or the
+time is over; the first pass ends the wait at once. Only a non-zero exit or
+signal, a failed `equals`, `contains` or `lacks`, and a timed-out attempt are
+tried again. An untrusted program, a missing program, too much output and
+non-UTF-8 output end `incomplete` at once, as today; the program's trust is
+checked before every attempt. One attempt runs 30 seconds at most and never
+past the end of `wait`. When the time is over, apply ends `incomplete` with
+the last reason and that it was tried for N seconds; later steps do not run.
+Killing Setright during a wait leaves nothing to clean up; the next plan starts
+from live state, and a failing check with nothing left to change is then
+`review`, never `current`.
 
 Before running a check, Setright follows the declared path through symlinks
 and requires the final file and every directory traversed on both the declared
@@ -707,7 +746,11 @@ the deadline; because the timer is enabled, a reboot while waiting starts the
 countdown again. The service runs the absolute path of the `system` program,
 which must be a root-owned regular file under safe root-owned parents; keep the
 program at that path while a change is waiting. The service retries failed undo
-attempts with no systemd start limit. A timer without a record removes itself
+attempts with no systemd start limit. If the timer fires while apply still
+holds the writer lock, undo cannot take the lock: it exits nonzero with
+`review` naming the busy lock, and the service retries every 2 seconds until
+apply releases the lock, so undo still happens then. A declaration whose
+`wait` values total `undo_after` or more is `invalid_input`. A timer without a record removes itself
 and succeeds. If the apply loop ends `review`, `stale_plan` or `current`, apply
 removes the record and timer and returns no `undo_after`; only `applied` and
 `incomplete` keep them.
@@ -772,8 +815,10 @@ text (preview lines and stopped-before-write), escaping, late target edits,
 competing creators and partial publication, file `test` in both forms including
 staged owner/mode and environment, failed rollback and created-file removal,
 plan-time test failure on a correct file, hidden output, output limit, untrusted
-and missing test programs, leftover backup cleanup, kills during staging, after
-the backup link, after rename and after create, undo restoring an old special
+and missing test programs, a test program created by an earlier step passing and
+failing, a missing program without an earlier change, leftover backup cleanup,
+kills during staging, after the backup link, after rename and after create, the
+backup path in the post-kill failure reason, undo restoring an old special
 mode without rerunning the test, `once` leaving foreign-owned files alone while
 refusing links and directories, special file and directory modes, target and
 parent symlinks,
@@ -807,7 +852,7 @@ name declared text without command output, trusted program paths including
 group-writable files, foreign owners, writable parents, symlinks into writable
 directories, `/bin` and alternatives links, untrusted apply ending `incomplete`,
 a kill between a file change and its check followed by a fresh plan and apply,
-check undo skipping, program `none` and `run` with check lines, apply output in
+check undo skipping, waiting checks that pass after a background job creates a file, a failing waiting check without wait, a kill during a check wait followed by a fresh plan, plan and the recheck before the first change never waiting, program `none` and `run` with check lines, apply output in
 the root-only log and never the reply including more than 64 KiB of output,
 pending programs after their own script is installed, replaced or changed
 through `after`, a realistic locale-gen script after a changed line, changed
@@ -850,7 +895,7 @@ current, stopping a running unit whose file is gone, a static unit, enabling
 alone without starting, a service that takes 25 seconds to start failing with
 the default wait and working with `wait` 60, undo of that restart finishing with
 its recorded wait, killing Setright between disable and stop followed by a fresh
-plan, and a real settings trial in a new network namespace:
+plan, a service that is active at once but answers about 5 seconds later with a waiting check after it, and a real settings trial in a new network namespace:
 set `net.ipv4.ip_default_ttl`, repeat current, compare the plan fingerprint
 across `drop_caches`, an unlisted value stopping a file write, a late live
 change making the plan stale, a kernel-refused value, `system-cut` after the
