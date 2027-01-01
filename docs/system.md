@@ -3,33 +3,92 @@
 The `system` binary previews, plans and applies guarded changes to root-owned
 files, system directories, live kernel settings, Debian or Ubuntu packages,
 systemd units, local accounts and groups, checks and programs. A trusted operator installs it and runs it
-as root on Linux; there is no daemon. The declaration is one JSON document:
+as root on Linux; there is no daemon. The declaration is one YAML file:
 
-```json
-{"version":2,"steps":[
- {"kind":"directory","path":"/etc/example.d","mode":"0755"},
- {"kind":"file","path":"/etc/example","text":"one\n","mode":"0644","replaces":["<sha256>"]},
- {"kind":"file","path":"/etc/example.d/10-example","text":"one\n","mode":"0440","test":["/usr/sbin/visudo","-cf","{}"]},
- {"kind":"file","path":"/etc/example.d/20-once","text":"one\n","mode":"0644","once":true},
- {"kind":"line","path":"/etc/default/example","key":"EXAMPLE_FLAG=","line":"EXAMPLE_FLAG=true","replaces":["EXAMPLE_FLAG=false"]},
- {"kind":"absent","path":"/etc/example.old","replaces":["<sha256>"]},
- {"kind":"link","path":"/etc/a","to":"/usr/share/a","replaces":["/usr/share/b"]},
- {"kind":"setting","name":"net.ipv4.tcp_congestion_control","value":"bbr","replaces":["cubic"]},
- {"kind":"packages","names":["restic","sqlite3"]},
- {"kind":"group","name":"deploy","gid":1500},
- {"kind":"user","name":"deploy","uid":1500,"group":"deploy","groups":["docker"],"home":"/home/deploy","shell":"/bin/bash"},
- {"kind":"unit","name":"example.service","idle":true},
- {"kind":"unit","name":"example.timer","enabled":true,"active":true},
- {"kind":"unit","name":"old.timer","enabled":false,"active":false},
- {"kind":"unit","name":"later.service","enabled":true},
- {"kind":"unit","name":"slow.service","enabled":true,"active":true,"wait":120},
- {"kind":"unit","name":"ssh.service","enabled":true,"active":true,"reload_on":["/etc/default/example"]},
- {"kind":"unit","name":"active.service","active":true},
- {"kind":"unit","name":"backup@home.service","enabled":true,"active":true},
- {"kind":"check","name":"architecture","run":["/usr/bin/dpkg","--print-architecture"],"equals":"amd64"},
- {"kind":"check","name":"service answers","run":["/usr/bin/curl","-fsS","http://127.0.0.1:8080/health"],"wait":60},
- {"kind":"program","name":"example build","run":["/usr/local/sbin/example-build","/etc/default/example"],"after":["/etc/default/example"],"user":"dev","wait":7200}]}
+```yaml
+# Comments are allowed.
+version: 2
+undo_after: 600
+steps:
+  - kind: directory
+    path: /etc/example.d
+    mode: "0755"
+  - kind: file
+    path: /etc/example.d/10-example
+    mode: "0644"
+    text: |
+      one
+      two
+    replaces: [ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff]
+  - kind: file
+    path: /etc/sudoers.d/10-example
+    mode: "0440"
+    text: |
+      deploy ALL=(root) NOPASSWD: /usr/bin/id
+    test: [/usr/sbin/visudo, -cf, "{}"]
+  - kind: file
+    path: /etc/example.d/20-once
+    mode: "0644"
+    text: ""
+    once: true
+  - kind: line
+    path: /etc/default/example
+    key: EXAMPLE_FLAG=
+    line: EXAMPLE_FLAG=true
+    replaces: [EXAMPLE_FLAG=false]
+  - kind: absent
+    path: /etc/example.old
+    replaces: [ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff]
+  - kind: link
+    path: /etc/localtime
+    to: /usr/share/zoneinfo/Etc/UTC
+  - kind: setting
+    name: net.ipv4.ip_forward
+    value: "1"
+    replaces: ["0"]
+  - kind: packages
+    names: [restic, sqlite3]
+  - kind: group
+    name: deploy
+    gid: 1500
+  - kind: user
+    name: deploy
+    uid: 1500
+    group: deploy
+    groups: [docker]
+    home: /home/deploy
+    shell: /bin/bash
+  - kind: unit
+    name: example.service
+    idle: true
+  - kind: unit
+    name: slow.service
+    enabled: true
+    active: true
+    wait: 120
+    restart_on: [/etc/example.d/10-example]
+    reload_on: [/etc/default/example]
+  - kind: unit
+    name: old.timer
+    enabled: false
+    active: false
+  - kind: check
+    name: service answers
+    run: [/usr/bin/curl, -fsS, "http://127.0.0.1:8080/health"]
+    contains: ["ok: true"]
+    wait: 60
+  - kind: program
+    name: example build
+    run: [/usr/local/sbin/example-build, /etc/default/example]
+    after: [/etc/default/example]
+    user: deploy
+    wait: 300
 ```
+
+The file holds one YAML 1.2 document. Comments are fine. Duplicate keys, anchors,
+aliases, tags, merge keys and JSON files are refused. YAML reads some unquoted
+text as another type, so Setright refuses `mode: 0644` and `value: 1` and asks for
+quotes. Errors name the line and column. Replies are JSON.
 
 Owner is always `root:root`; `version` is `2`; `steps` has 1-128 entries and is
 applied in the order written. `undo_after` is optional and sets the confirmation

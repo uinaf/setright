@@ -1,0 +1,283 @@
+namespace lab
+
+// People write declarations in YAML. This file only turns one strict YAML document
+// into JSON text. system_decode checks every field, kind and type.
+
+struct SystemYaml { json: str, source: str, marks: Vec<SystemYamlMark> }
+
+// Byte offset in the JSON text where a YAML node starts.
+@derive(Copy)
+struct SystemYamlMark { at: u64, node: u64 }
+
+fn system_yaml_options() -> yaml.Options {
+    yaml.Options { max_depth: 16, max_nodes: 200_000, max_input_bytes: system_declaration_limit(),
+        allow_duplicate_keys: false }
+}
+
+fn system_yaml_place(e: yaml.Error) -> str { "line ${e.line}, column ${e.col}" }
+
+// The package gives no positions for nodes. Parsing again with room for only the
+// nodes before this one fails exactly where this one starts.
+fn system_yaml_where(source: str, node: u64) -> str {
+    let options = system_yaml_options()
+    options.max_nodes = node
+    let _ = yaml.Doc.parse(std.bytes.of_str(source).view_of(), options) catch {
+        e => return system_yaml_place(e)
+    }
+    "line 1, column 1"
+}
+
+fn system_yaml_mark_where(source: str, marks: Vec<SystemYamlMark>, at: u64) -> str {
+    let node = 0u64
+    for mark in marks { if mark.at <= at { node = mark.node } }
+    system_yaml_where(source, node)
+}
+
+fn system_yaml_digits(text: str) -> bool {
+    for i in 0u64..text.len() { if text.byte(i) < 48u8 || text.byte(i) > 57u8 { return false } }
+    text.len() > 0
+}
+
+// The one spelling of numbers that YAML and JSON share. 0644, 1e3 and 1.10 are not it.
+fn system_yaml_number(text: str) -> bool {
+    system_yaml_digits(text) && (text.len() == 1 || text.byte(0) != 48u8)
+}
+
+fn system_yaml_refused(doc: yaml.Doc, id: yaml.NodeId, key: bool) -> str {
+    let kind = doc.kind(id)
+    if kind == .Alias { return "aliases are not allowed" }
+    if doc.anchor(id) is .Some(_) { return "anchors are not allowed" }
+    if doc.tag(id) is .Some(_) { return "tags are not allowed" }
+    if key && kind != .Scalar { return "a key must be a name" }
+    if kind != .Scalar || doc.scalar_style(id) != .Plain { return "" }
+    let text = doc.as_str(id) ?? ""
+    if key { return if text == "<<" { "merge keys are not allowed" } else { "" } }
+    if doc.is_null(id) { return "the value is empty" }
+    if !system_yaml_number(text) && (system_yaml_digits(text) ||
+        doc.as_i64(id) is .Some(_) || doc.as_f64(id) is .Some(_)) {
+        return "YAML reads ${system_escape(text)} as a number; put it in quotes"
+    }
+    ""
+}
+
+fn system_yaml_node(doc: yaml.Doc, id: yaml.NodeId, key: bool, mut out: SystemYaml) fails { SystemInvalid } {
+    let refused = system_yaml_refused(doc, id, key)
+    if refused != "" {
+        // An empty value starts after its key, perhaps on the next line.
+        let node = if doc.kind(id) == .Scalar && doc.as_str(id) == .Some("") { id.idx.to_u64() - 1u64 }
+            else { id.idx.to_u64() }
+        fail SystemInvalid { reason: "${system_yaml_where(out.source, node)}: $refused" }
+    }
+    out.marks.push(SystemYamlMark { at: out.json.len(), node: id.idx.to_u64() })
+    if doc.kind(id) == .Scalar {
+        let text = doc.as_str(id) ?? ""
+        let bare = !key && doc.scalar_style(id) == .Plain &&
+            (doc.as_bool(id) is .Some(_) || system_yaml_number(text))
+        out.json.push(if bare { text.lower() } else { std.json.encode(text) })
+        return
+    }
+    let map = doc.kind(id) == .Map
+    out.json.push(if map { "{" } else { "[" })
+    let count = 0u64
+    let next = doc.first_child(id)
+    while next is .Some(child) {
+        // The children of a map are its keys and values in turn.
+        let value = map && count % 2u64 == 1u64
+        if count > 0 { out.json.push(if value { ":" } else { "," }) }
+        system_yaml_node(doc, child, map && !value, mut out)?
+        count += 1u64
+        next = doc.next_child(id, child)
+    }
+    out.json.push(if map { "}" } else { "]" })
+}
+
+fn system_yaml_read(raw: str) -> SystemYaml fails { SystemInvalid } {
+    let doc = yaml.Doc.parse(std.bytes.of_str(raw).view_of(), system_yaml_options()) catch {
+        e => fail SystemInvalid { reason: "${system_yaml_place(e)}: ${e.msg}" }
+    }
+    let .Some(root) = doc.root_id() else { fail SystemInvalid { reason: "declaration is empty" } }
+    if doc.kind(root) != .Map || doc.is_flow(root) {
+        fail SystemInvalid { reason: "declaration must be YAML that starts with version: 2, not JSON" }
+    }
+    let out = SystemYaml { json: "", source: raw.clone(), marks: [] }
+    system_yaml_node(doc, root, false, mut out)?
+    move out
+}
+
+// What the typed decoder wanted, at the place in the YAML file.
+fn system_yaml_bad(source: str, marks: Vec<SystemYamlMark>, bad: std.json.Bad) -> str {
+    let found = bad.found
+    let wrong = if bad.expected == "str" && (found == .Number || found == .True || found == .False) {
+        "must be text; put the value in quotes"
+    } else if found == .Missing { "is missing" } else {
+        let want = match bad.expected {
+            "str" => "text", "bool" => "true or false", "u64" => "a whole number",
+            "SystemStep" => "a known kind", other => other.clone()
+        }
+        "expected $want"
+    }
+    let name = if bad.field is .Some(field) { "${system_escape(field)}: " } else { "" }
+    let place = if source == "" { "" } else { "${system_yaml_mark_where(source, marks, bad.at)}: " }
+    "$place$name$wrong"
+}
+
+fn system_declaration_read(raw: str) -> SystemDeclaration fails { SystemInvalid } {
+    if raw.len() == 0 || raw.len() > system_declaration_limit() {
+        fail SystemInvalid { reason: "declaration must be 1 byte to ${system_declaration_mib()} MiB" }
+    }
+    let read = system_yaml_read(raw)?
+    system_decode(read.json, raw, read.marks)?
+}
+
+// Programs that write a declaration use this, so no second writer is needed:
+// YAML accepts JSON as the value of a key.
+fn system_declaration_text(decl: SystemDeclaration) -> str {
+    let undo = if decl.undo_after is .Some(seconds) { "undo_after: $seconds\n" } else { "" }
+    "version: ${decl.version}\n${undo}steps: ${std.json.encode(decl.steps)}\n"
+}
+
+fn system_declaration_example() -> str {
+    "# Comments are allowed.
+version: 2
+undo_after: 600
+steps:
+  - kind: directory
+    path: /etc/example.d
+    mode: \"0755\"
+  - kind: file
+    path: /etc/example.d/10-example
+    mode: \"0644\"
+    text: |
+      one
+      two
+    replaces: [ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff]
+  - kind: file
+    path: /etc/sudoers.d/10-example
+    mode: \"0440\"
+    text: |
+      deploy ALL=(root) NOPASSWD: /usr/bin/id
+    test: [/usr/sbin/visudo, -cf, \"{}\"]
+  - kind: file
+    path: /etc/example.d/20-once
+    mode: \"0644\"
+    text: \"\"
+    once: true
+  - kind: line
+    path: /etc/default/example
+    key: EXAMPLE_FLAG=
+    line: EXAMPLE_FLAG=true
+    replaces: [EXAMPLE_FLAG=false]
+  - kind: absent
+    path: /etc/example.old
+    replaces: [ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff]
+  - kind: link
+    path: /etc/localtime
+    to: /usr/share/zoneinfo/Etc/UTC
+  - kind: setting
+    name: net.ipv4.ip_forward
+    value: \"1\"
+    replaces: [\"0\"]
+  - kind: packages
+    names: [restic, sqlite3]
+  - kind: group
+    name: deploy
+    gid: 1500
+  - kind: user
+    name: deploy
+    uid: 1500
+    group: deploy
+    groups: [docker]
+    home: /home/deploy
+    shell: /bin/bash
+  - kind: unit
+    name: example.service
+    idle: true
+  - kind: unit
+    name: slow.service
+    enabled: true
+    active: true
+    wait: 120
+    restart_on: [/etc/example.d/10-example]
+    reload_on: [/etc/default/example]
+  - kind: unit
+    name: old.timer
+    enabled: false
+    active: false
+  - kind: check
+    name: service answers
+    run: [/usr/bin/curl, -fsS, \"http://127.0.0.1:8080/health\"]
+    contains: [\"ok: true\"]
+    wait: 60
+  - kind: program
+    name: example build
+    run: [/usr/local/sbin/example-build, /etc/default/example]
+    after: [/etc/default/example]
+    user: deploy
+    wait: 300
+"
+}
+
+test "every kind reads the same from YAML as from the JSON that 0.1.0 read" {
+    let json = "{\"version\":2,\"undo_after\":600,\"steps\":[{\"kind\":\"directory\",\"path\":\"/etc/example.d\",\"mode\":\"0755\"},{\"kind\":\"file\",\"path\":\"/etc/example.d/10-example\",\"text\":\"one\\ntwo\\n\",\"mode\":\"0644\",\"replaces\":[\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"]},{\"kind\":\"file\",\"path\":\"/etc/sudoers.d/10-example\",\"text\":\"deploy ALL=(root) NOPASSWD: /usr/bin/id\\n\",\"mode\":\"0440\",\"test\":[\"/usr/sbin/visudo\",\"-cf\",\"{}\"]},{\"kind\":\"file\",\"path\":\"/etc/example.d/20-once\",\"text\":\"\",\"mode\":\"0644\",\"once\":true},{\"kind\":\"line\",\"path\":\"/etc/default/example\",\"key\":\"EXAMPLE_FLAG=\",\"line\":\"EXAMPLE_FLAG=true\",\"replaces\":[\"EXAMPLE_FLAG=false\"]},{\"kind\":\"absent\",\"path\":\"/etc/example.old\",\"replaces\":[\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"]},{\"kind\":\"link\",\"path\":\"/etc/localtime\",\"to\":\"/usr/share/zoneinfo/Etc/UTC\"},{\"kind\":\"setting\",\"name\":\"net.ipv4.ip_forward\",\"value\":\"1\",\"replaces\":[\"0\"]},{\"kind\":\"packages\",\"names\":[\"restic\",\"sqlite3\"]},{\"kind\":\"group\",\"name\":\"deploy\",\"gid\":1500},{\"kind\":\"user\",\"name\":\"deploy\",\"uid\":1500,\"group\":\"deploy\",\"groups\":[\"docker\"],\"home\":\"/home/deploy\",\"shell\":\"/bin/bash\"},{\"kind\":\"unit\",\"name\":\"example.service\",\"idle\":true},{\"kind\":\"unit\",\"name\":\"slow.service\",\"enabled\":true,\"active\":true,\"wait\":120,\"restart_on\":[\"/etc/example.d/10-example\"],\"reload_on\":[\"/etc/default/example\"]},{\"kind\":\"unit\",\"name\":\"old.timer\",\"enabled\":false,\"active\":false},{\"kind\":\"check\",\"name\":\"service answers\",\"run\":[\"/usr/bin/curl\",\"-fsS\",\"http://127.0.0.1:8080/health\"],\"contains\":[\"ok: true\"],\"wait\":60},{\"kind\":\"program\",\"name\":\"example build\",\"run\":[\"/usr/local/sbin/example-build\",\"/etc/default/example\"],\"after\":[\"/etc/default/example\"],\"user\":\"deploy\",\"wait\":300}]}"
+    let from_yaml = system_declaration_read(system_declaration_example())?
+    assert from_yaml == system_decode(json)?
+    assert system_declaration_read(system_declaration_text(from_yaml))? == from_yaml
+    let kinds: Vec<str> = []
+    for step in from_yaml.steps {
+        let kind = system_step_kind(step)
+        if !kinds.contains(kind) { kinds.push(kind) }
+    }
+    assert kinds == ["directory", "file", "line", "absent", "link", "setting", "packages",
+        "group", "user", "unit", "check", "program"]
+}
+
+test "text survives programs that write a declaration" {
+    let text = "\u{1}\u{8}\t\r\n\u{1b}[0m \u{7f} é 😀 \"quoted\" \\ # no comment: $$x\n\n"
+    let decl = SystemDeclaration { version: 2, steps: [system_test_file("/etc/a", text, "0644")] }
+    assert system_declaration_read(system_declaration_text(decl))? == decl
+}
+
+priv fn system_yaml_reason(raw: str) -> str {
+    let _ = system_declaration_read(raw) catch { SystemInvalid { reason } => return reason.clone() }
+    "accepted"
+}
+
+test "anything but plain YAML is refused with its place" {
+    let cases: Vec<(str, str)> = [
+        ("{\"version\":2,\"steps\":[]}", "declaration must be YAML that starts with version: 2, not JSON"),
+        ("# nothing\n", "declaration is empty"),
+        ("version: 2\nversion: 2\nsteps: []\n", "line 2, column 1: duplicate mapping key"),
+        ("version: 2\nsteps: []\n---\nversion: 2\n", "line 3, column 1: multiple YAML documents in single-document parse"),
+        ("version: 2\nsteps: &a []\n", "line 2, column 11: anchors are not allowed"),
+        ("version: 2\nsteps: *a\n", "line 2, column 8: aliases are not allowed"),
+        ("version: 2\nsteps: !!seq []\n", "line 2, column 14: tags are not allowed"),
+        ("version: 2\n<<: {steps: []}\n", "line 2, column 1: merge keys are not allowed"),
+        ("? [a]\n: b\n", "line 1, column 3: a key must be a name"),
+        ("version: 2\nsteps:\n", "line 2, column 1: the value is empty"),
+        ("version: 2\nsteps: x\n", "line 2, column 8: steps: expected a list"),
+        ("version: 2\nstep: []\n", "line 2, column 1: step: expected a known field"),
+        ("steps: []\n", "line 1, column 1: version: is missing"),
+        ("version: 1\nsteps: []\n", "version must be 2")
+    ]
+    for (raw, reason) in cases { assert system_yaml_reason(raw) == reason }
+}
+
+test "values YAML would turn into another type must be quoted" {
+    let file = "version: 2\nsteps:\n  - kind: file\n    path: /etc/a\n    text: x\n    mode: "
+    for value in ["0644", "00644", "09999999999999999999", "+644", "-1", "0o644", "0x1A4", "1.10", "1e3", ".5", ".inf", ".nan"] {
+        assert system_yaml_reason("$file$value\n") ==
+            "line 6, column 11: YAML reads $value as a number; put it in quotes"
+    }
+    for value in ["644", "true", "False"] {
+        assert system_yaml_reason("$file$value\n") ==
+            "line 6, column 11: mode: must be text; put the value in quotes"
+    }
+    for value in ["", "~", "null", "# gone"] {
+        assert system_yaml_reason("$file$value\n").ends_with("the value is empty")
+    }
+    for value in ["\"0644\"", "'0644'"] { assert system_yaml_reason("$file$value\n") == "accepted" }
+    let unit = "version: 2\nsteps:\n  - kind: unit\n    name: a.service\n    enabled: "
+    assert system_yaml_reason("$unit true\n") == "accepted"
+    assert system_yaml_reason("$unit yes\n") == "line 5, column 15: enabled: expected true or false"
+    assert system_yaml_reason("version: 2\nsteps:\n  - kind: fil\n") == "line 3, column 11: kind: expected a known kind"
+}

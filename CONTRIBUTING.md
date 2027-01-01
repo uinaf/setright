@@ -13,6 +13,7 @@ then repeat with `lint` and `test`. For `worker/`, use `../.lab/fixture-store` i
 
 To upgrade Blood, change `toolchain` in the three `package.blood` files and both digests
 and archive filenames in [`.github/blood.sha256`](.github/blood.sha256).
+Then run `blood pkg lock`; until `package.lock` matches, every build stops and says so.
 
 | Change | Additional checks |
 | --- | --- |
