@@ -32,22 +32,23 @@ priv fn role_controller() needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoEr
         std.sys.Fs.exists("/dev/kvm")?, "expected disposable role controller")?
 }
 
-priv fn role_ansible_play(label: str, extra: Vec<str>, check: bool) -> std.sys.BytesOutput
+priv fn role_ansible_play(role: str, label: str, extra: Vec<str>, check: bool) -> std.sys.BytesOutput
     needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Failed } {
+    let spec = role_require_spec(role)?
     let cmd = std.sys.command("/opt/tools/bin/ansible-playbook")
-    let args: Vec<str> = ["-i", "/vm/updates.ini"]
+    let args: Vec<str> = ["-i", spec.ansible_inventory.clone()]
     for arg in extra { args.push(arg.clone()) }
     if check {
         args.push("--check")
         args.push("--diff")
     }
-    args.push("/vm/updates.yml")
+    args.push(spec.ansible_playbook.clone())
     cmd.args = move args
     expect(std.sys.Fs.resolve(".")? == "/vm", "expected isolated role controller")?
     let mux = "/vm/mux-$label"
     expect(link_missing(mux)? || std.sys.Fs.list(mux)?.is_empty(), "prior Ansible connection still present")?
     cmd.env = .Some(["HOME=/vm", "PATH=/opt/tools/bin:/usr/bin:/bin", "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
-        "PYTHONNOUSERSITE=1", "ANSIBLE_CONFIG=/vm/updates.cfg", "ANSIBLE_NOCOLOR=1",
+        "PYTHONNOUSERSITE=1", "ANSIBLE_CONFIG=${spec.ansible_config}", "ANSIBLE_NOCOLOR=1",
         "ANSIBLE_SSH_CONTROL_PATH_DIR=$mux"])
     cmd.timeout_ns = 90_000_000_000
     std.sys.run_bytes(cmd, 131072)?
@@ -83,10 +84,10 @@ priv fn role_recap(raw: str) -> RoleRecap fails { Failed } {
     RoleRecap { ok, changed, unreachable, failed, skipped, rescued, ignored }
 }
 
-priv fn role_ansible_run(ev: str, label: str, extra: Vec<str>, check: bool) -> RoleStepMetric
+priv fn role_ansible_run(role: str, ev: str, label: str, extra: Vec<str>, check: bool) -> RoleStepMetric
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Failed } {
     let start = std.sys.Clock.now()
-    let out = role_ansible_play(label, extra, check)?
+    let out = role_ansible_play(role, label, extra, check)?
     let elapsed = std.sys.Clock.now() - start
     let stdout = std.text.from_utf8(out.stdout)?
     let stderr = std.text.from_utf8(out.stderr)?
@@ -99,122 +100,87 @@ priv fn role_ansible_run(ev: str, label: str, extra: Vec<str>, check: bool) -> R
     RoleStepMetric { step: label.clone(), elapsed_ns: elapsed, changed: .Some(recap.changed) }
 }
 
-priv fn role_expect_unit(snapshot: RoleSnapshot, index: u64, enabled: str, active: str, label: str)
-    fails { Failed } {
-    let names = role_units()
-    let unit = snapshot.units[index]
-    expect(unit.name == names[index] && unit.enabled == enabled && unit.active == active,
-        "$label: unit ${unit.name} is ${unit.enabled}/${unit.active}")?
+priv fn role_expect_file(label: str, got: RoleFile, want: RoleFile) fails { Failed } {
+    expect(got.path == want.path, "$label: unexpected file order")?
+    expect(got.kind == want.kind, "$label: ${want.path} kind ${got.kind}")?
+    expect(got.text == want.text, "$label: ${want.path} bytes differ")?
+    expect(got.uid == want.uid && got.gid == want.gid,
+        "$label: ${want.path} owner ${got.uid}:${got.gid}")?
+    expect(got.mode == want.mode, "$label: ${want.path} mode ${got.mode}")?
+    expect(got.nlink == want.nlink, "$label: ${want.path} links ${got.nlink}")?
 }
 
-priv fn role_expect_desired(snapshot: RoleSnapshot, label: str) fails { Failed } {
-    expect(snapshot.files.len() == 2 && snapshot.units.len() == 3, "$label: incomplete snapshot")?
-    expect(snapshot.files[0].path == role_auto_path() && snapshot.files[0].kind == "file" &&
-        snapshot.files[0].text == role_auto_text() && snapshot.files[0].uid == 0 &&
-        snapshot.files[0].gid == 0 && snapshot.files[0].mode == 420 && snapshot.files[0].nlink == 1,
-        "$label: wrong 20auto-upgrades")?
-    expect(snapshot.files[1].path == role_routine_path() && snapshot.files[1].kind == "file" &&
-        snapshot.files[1].text == role_routine_text() && snapshot.files[1].uid == 0 &&
-        snapshot.files[1].gid == 0 && snapshot.files[1].mode == 420 && snapshot.files[1].nlink == 1,
-        "$label: wrong 52-routine-updates")?
-    role_expect_unit(snapshot, 0, "enabled", "active", label)?
-    role_expect_unit(snapshot, 1, "enabled", "active", label)?
-    role_expect_unit(snapshot, 2, "enabled", "active", label)?
-}
-
-priv fn role_expect_empty(snapshot: RoleSnapshot, label: str) fails { Failed } {
-    expect(snapshot.files.len() == 2 && snapshot.units.len() == 3, "$label: incomplete snapshot")?
-    expect(snapshot.files[0].kind == "missing" && snapshot.files[1].kind == "missing",
-        "$label: expected both files missing")?
-    role_expect_unit(snapshot, 0, "disabled", "inactive", label)?
-    role_expect_unit(snapshot, 1, "disabled", "inactive", label)?
-    role_expect_unit(snapshot, 2, "disabled", "inactive", label)?
-}
-
-priv fn role_expect_start(state: str, snapshot: RoleSnapshot) fails { Failed } {
-    let label = "start $state"
-    if state == "fresh" {
-        expect(snapshot.files.len() == 2 && snapshot.units.len() == 3, "$label: incomplete snapshot")?
-        expect(snapshot.files[0].kind == "file" && snapshot.files[0].text == role_auto_text() &&
-            snapshot.files[0].uid == 0 && snapshot.files[0].gid == 0 && snapshot.files[0].mode == 420 &&
-            snapshot.files[0].nlink == 1, "$label: package did not leave 20auto-upgrades")?
-        expect(snapshot.files[1].kind == "missing", "$label: unexpected 52-routine-updates")?
-        role_expect_unit(snapshot, 0, "enabled", "active", label)?
-        role_expect_unit(snapshot, 1, "enabled", "active", label)?
-        role_expect_unit(snapshot, 2, "enabled", "active", label)?
-    } else if state == "fresh-empty" || state == "interrupted" {
-        role_expect_empty(snapshot, label)?
-    } else if state == "correct" {
-        role_expect_desired(snapshot, label)?
-    } else if state == "drifted" {
-        expect(snapshot.files.len() == 2 && snapshot.units.len() == 3, "$label: incomplete snapshot")?
-        expect(snapshot.files[0].kind == "file" && snapshot.files[0].text == role_old_auto_text() &&
-            snapshot.files[0].uid == 0 && snapshot.files[0].gid == 0 && snapshot.files[0].mode == 420 &&
-            snapshot.files[0].nlink == 1, "$label: wrong old 20auto-upgrades")?
-        expect(snapshot.files[1].kind == "file" && snapshot.files[1].text == role_routine_text() &&
-            snapshot.files[1].uid == 0 && snapshot.files[1].gid == 0 && snapshot.files[1].mode == 384 &&
-            snapshot.files[1].nlink == 1, "$label: wrong drifted 52-routine-updates")?
-        role_expect_unit(snapshot, 0, "enabled", "active", label)?
-        role_expect_unit(snapshot, 1, "enabled", "active", label)?
-        role_expect_unit(snapshot, 2, "disabled", "inactive", label)?
-    } else if state == "unexpected" {
-        expect(snapshot.files.len() == 2 && snapshot.units.len() == 3, "$label: incomplete snapshot")?
-        expect(snapshot.files[0].kind == "file" && snapshot.files[0].text == role_auto_text() &&
-            snapshot.files[0].uid == 0 && snapshot.files[0].gid == 0 && snapshot.files[0].mode == 420 &&
-            snapshot.files[0].nlink == 1, "$label: wrong 20auto-upgrades")?
-        expect(snapshot.files[1].kind == "file" && snapshot.files[1].text == role_operator_text() &&
-            snapshot.files[1].uid == 0 && snapshot.files[1].gid == 0 && snapshot.files[1].mode == 420 &&
-            snapshot.files[1].nlink == 1, "$label: wrong operator 52-routine-updates")?
-        role_expect_unit(snapshot, 0, "enabled", "active", label)?
-        role_expect_unit(snapshot, 1, "enabled", "active", label)?
-        role_expect_unit(snapshot, 2, "enabled", "active", label)?
-    } else {
-        fail Failed { reason: "$label: unknown starting state" }
+priv fn role_expect_state(label: str, snapshot: RoleSnapshot, expected: RoleExpect) fails { Failed } {
+    expect(snapshot.files.len() == expected.files.len(),
+        "$label: expected ${expected.files.len()} files")?
+    for i in 0u64..expected.files.len() {
+        role_expect_file(label, snapshot.files[i].clone(), expected.files[i].clone())?
+    }
+    expect(snapshot.links.len() == expected.links.len(),
+        "$label: expected ${expected.links.len()} links")?
+    for i in 0u64..expected.links.len() {
+        role_expect_file(label, snapshot.links[i].clone(), expected.links[i].clone())?
+    }
+    expect(snapshot.units.len() == expected.units.len(),
+        "$label: expected ${expected.units.len()} units")?
+    for i in 0u64..expected.units.len() {
+        let got = snapshot.units[i].clone()
+        let want = expected.units[i].clone()
+        expect(got.name == want.name && got.enabled == want.enabled && got.active == want.active,
+            "$label: unit ${want.name} is ${got.enabled}/${got.active}")?
     }
 }
 
-priv fn role_expect_mid(snapshot: RoleSnapshot) fails { Failed } {
-    let label = "interrupted mid-run"
-    expect(snapshot.files.len() == 2 && snapshot.units.len() == 3, "$label: incomplete snapshot")?
-    expect(snapshot.files[0].kind == "file" && snapshot.files[0].text == role_auto_text() &&
-        snapshot.files[0].uid == 0 && snapshot.files[0].gid == 0 && snapshot.files[0].mode == 420 &&
-        snapshot.files[0].nlink == 1, "$label: first change missing")?
-    expect(snapshot.files[1].kind == "missing", "$label: second file written before interruption")?
-    role_expect_unit(snapshot, 0, "disabled", "inactive", label)?
-    role_expect_unit(snapshot, 1, "disabled", "inactive", label)?
-    role_expect_unit(snapshot, 2, "disabled", "inactive", label)?
+priv fn role_expect_desired(role: str, snapshot: RoleSnapshot, label: str) fails { Failed } {
+    let expected = role_desired_expect(role)
+    let .Some(expected) = move expected else { fail Failed { reason: "$label: unknown role $role" } }
+    role_expect_state(label, snapshot, expected)?
 }
 
-priv fn role_prepare_for_state(state: str)
+priv fn role_expect_start(role: str, state: str, snapshot: RoleSnapshot) fails { Failed } {
+    let expected = role_start_expect(role, state)
+    let .Some(expected) = move expected else {
+        fail Failed { reason: "start $state: unknown starting state" }
+    }
+    role_expect_state("start $state", snapshot, expected)?
+}
+
+priv fn role_expect_mid(role: str, snapshot: RoleSnapshot) fails { Failed } {
+    let expected = role_mid_expect(role)
+    let .Some(expected) = move expected else {
+        fail Failed { reason: "interrupted mid-run: unknown role $role" }
+    }
+    role_expect_state("interrupted mid-run", snapshot, expected)?
+}
+
+priv fn role_prepare_for_state(role: str, state: str)
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
-    if state == "fresh-empty" || state == "interrupted" {
-        role_prepare("prepare-empty")?
-    } else if state == "correct" {
-        role_prepare("prepare-correct")?
-    } else if state == "drifted" {
-        role_prepare("prepare-drifted")?
-    } else if state == "unexpected" {
-        role_prepare("prepare-unexpected")?
+    let prep = role_prep(role, state)
+    match prep {
+        .Some(ops) => {
+            if ops.len() > 0 { role_prepare(role, state)? }
+        },
+        .None => {}
     }
 }
 
-priv fn role_stop_and_disk(ev: str, state: str, disk: str, mut guest: std.sys.IoChild)
+priv fn role_stop_and_disk(ev: str, state: str, disk: str, mut guest: std.sys.IoChild, role: str)
     needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, Failed } {
-    let timers = role_timers()?
+    let timers = role_timers(role)?
     std.sys.write_text("$ev/timers.log", timers)?
-    let reply = role_guest_call("finish")?
+    let reply = role_guest_call(role, "finish")?
     expect(reply == "finished\n", "shutdown was not scheduled")?
     expect(guest.wait_within(30_000_000_000)? == .Some(.Code(0)), "guest shutdown failed: $state")?
     let fsck = role_command("/usr/sbin/e2fsck", ["-fn", disk.clone()], 8192)?
     std.sys.write_text("$ev/fsck.txt", std.text.from_utf8(fsck.stdout)?)?
-    let disk_observation = role_disk(disk)?
+    let disk_observation = role_disk(role, disk)?
     std.sys.write_text("$ev/disk.json", "${std.json.encode(disk_observation)}\n")?
     std.sys.Fs.remove(disk)?
     expect(link_missing(disk)?, "$disk still present")?
 }
 
-priv fn role_state(root: str, state: str)
+priv fn role_state(role: str, root: str, state: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.Malformed, Failed } {
     let ev = "$root/$state"
@@ -224,31 +190,32 @@ priv fn role_state(root: str, state: str)
     let guest = role_boot(ev, state, disk)?
     defer guest.abort()
     role_ready(mut guest, "$ev/$state.serial")?
-    role_prepare_for_state(state)?
-    let initial = role_observe()?
+    role_prepare_for_state(role, state)?
+    let initial = role_observe(role)?
     std.sys.write_text("$ev/initial.json", "${std.json.encode(initial)}\n")?
-    role_expect_start(state, initial)?
-    let steps: Vec<RoleStepMetric> = [role_ansible_run(ev, "check", [], true)?]
+    role_expect_start(role, state, initial)?
+    let steps: Vec<RoleStepMetric> = [role_ansible_run(role, ev, "check", [], true)?]
     if state == "interrupted" {
-        steps.push(role_ansible_run(ev, "interrupt", ["--extra-vars", "interrupt=true"], false)?)
-        let mid = role_observe()?
+        steps.push(role_ansible_run(role, ev, "interrupt", ["--extra-vars", "interrupt=true"], false)?)
+        let mid = role_observe(role)?
         std.sys.write_text("$ev/mid.json", "${std.json.encode(mid)}\n")?
-        role_expect_mid(mid)?
-        steps.push(role_ansible_run(ev, "rerun-check", [], true)?)
-        steps.push(role_ansible_run(ev, "rerun", [], false)?)
+        role_expect_mid(role, mid)?
+        steps.push(role_ansible_run(role, ev, "rerun-check", [], true)?)
+        steps.push(role_ansible_run(role, ev, "rerun", [], false)?)
     } else {
-        steps.push(role_ansible_run(ev, "play", [], false)?)
+        steps.push(role_ansible_run(role, ev, "play", [], false)?)
     }
-    let live = role_observe()?
+    let live = role_observe(role)?
     std.sys.write_text("$ev/live.json", "${std.json.encode(live)}\n")?
     role_write_metrics(ev, "ansible", state, move steps)?
-    role_stop_and_disk(ev, state, disk, mut guest)?
+    role_stop_and_disk(ev, state, disk, mut guest, role)?
     std.sys.Stdio.write_out("$state: recorded\n")?
 }
 
-priv fn role_study_run(tool: str)
+priv fn role_study_run(role: str, tool: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(role_known(role), "unsupported role: $role")?
     expect(tool == "ansible" || tool == "setright", "unsupported role tool: $tool")?
     if link_missing("evidence")? {
         std.sys.Fs.create_dir_mode("evidence", 448)?
@@ -265,10 +232,10 @@ priv fn role_study_run(tool: str)
     role_private_dir(root)?
     if tool == "ansible" {
         for state in role_states() {
-            role_state(root, state)?
+            role_state(role, root, state)?
         }
     } else {
-        role_setright_run(root)?
+        role_setright_run(role, root)?
     }
     std.sys.Stdio.write_out("role study complete: $tool\n")?
 }
@@ -277,9 +244,9 @@ pub fn role_study.main() fails { std.sys.IoError, std.Malformed, Failed } {
     provide { std.sys.Host, std.os.Libc } {
         try {
             let args = std.os.args()
-            expect(args.len() == 1, "usage: role-study TOOL")?
+            expect(args.len() == 2, "usage: role-study ROLE TOOL")?
             role_controller()?
-            role_study_run(args[0].clone())?
+            role_study_run(args[0].clone(), args[1].clone())?
         } catch {
             Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
             std.sys.IoError { kind, path } => {

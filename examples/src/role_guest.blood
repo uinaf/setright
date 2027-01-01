@@ -11,39 +11,14 @@ struct RoleUnit { name: str, enabled: str, active: str, invocation: str = "" }
 
 @derive(std.Json)
 struct RoleSnapshot {
-    boot: str, files: Vec<RoleFile>, listing: Vec<str>, apt_config: Vec<str>, units: Vec<RoleUnit>
+    boot: str, files: Vec<RoleFile>, links: Vec<RoleFile> = [],
+    listing: Option<Vec<str>>, values: Vec<str>, units: Vec<RoleUnit>
 }
 
 @derive(std.Json)
-struct RoleDisk { files: Vec<RoleFile> }
+struct RoleDisk { files: Vec<RoleFile>, links: Vec<RoleFile> = [] }
 
-fn role_auto_path() -> str { "/etc/apt/apt.conf.d/20auto-upgrades" }
-fn role_routine_path() -> str { "/etc/apt/apt.conf.d/52-routine-updates" }
 fn role_declaration_path() -> str { "/root/setright-role.json" }
-
-fn role_auto_text() -> str {
-    "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n"
-}
-
-fn role_old_auto_text() -> str {
-    "APT::Periodic::Update-Package-Lists \"0\";\nAPT::Periodic::Unattended-Upgrade \"0\";\n"
-}
-
-fn role_routine_text() -> str {
-    "// Keep the distribution's security origins and add reviewed routine sources.\nUnattended-Upgrade::Origins-Pattern {\n    \"origin=Debian,codename=$${distro_codename}-updates,label=Debian\";\n    \"origin=Example Vendor,codename=$${distro_codename},site=packages.example.com\";\n};\n\nUnattended-Upgrade::Automatic-Reboot \"false\";\n"
-}
-
-fn role_operator_text() -> str {
-    "// Operator's reviewed routine updates.\nUnattended-Upgrade::Origins-Pattern {\n    \"origin=Debian,codename=$${distro_codename}-security,label=Debian-Security\";\n};\nUnattended-Upgrade::Automatic-Reboot-Time \"02:00\";\n"
-}
-
-fn role_operator_second_text() -> str {
-    "// Operator's second reviewed routine updates.\nUnattended-Upgrade::Origins-Pattern {\n    \"origin=Debian,codename=$${distro_codename}-security,label=Debian-Security\";\n};\nUnattended-Upgrade::Automatic-Reboot-Time \"03:00\";\n"
-}
-
-fn role_units() -> Vec<str> {
-    ["unattended-upgrades.service", "apt-daily.timer", "apt-daily-upgrade.timer"]
-}
 
 priv fn role_guest_run(program: str, args: Vec<str>, limit: u64 = 65536) -> std.sys.BytesOutput
     needs { std.sys.Process } fails { std.sys.IoError } {
@@ -90,43 +65,32 @@ priv fn role_guest_chmod(path: str, mode: u16)
     std.sys.set_file_mode(fd, mode.to_u32())?
 }
 
-priv fn role_guest_prepare_empty()
+priv fn role_guest_prepare(role: str, state: str)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, Failed } {
-    role_guest_remove(role_auto_path())?
-    role_guest_remove(role_routine_path())?
-    for unit in role_units() {
-        let _ = role_guest_systemctl(["disable", unit.clone()])?
-        let _ = role_guest_systemctl(["stop", unit.clone()])?
+    let prep = role_prep(role, state)
+    let .Some(ops) = move prep else {
+        fail Failed { reason: "unknown role preparation: $role $state" }
     }
-}
-
-priv fn role_guest_prepare_correct()
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, Failed } {
-    role_guest_write(role_auto_path(), role_auto_text(), 420)?
-    role_guest_write(role_routine_path(), role_routine_text(), 420)?
-    for unit in role_units() {
-        let _ = role_guest_systemctl(["enable", "--now", unit.clone()])?
+    for op in ops {
+        match op {
+            .Remove(path) => role_guest_remove(path)?,
+            .Write(path, text, mode) => role_guest_write(path, text, mode)?,
+            .Symlink(target, path) => {
+                role_guest_remove(path)?
+                std.sys.Fs.symlink(target, path)?
+            },
+            .Chmod(path, mode) => role_guest_chmod(path, mode)?,
+            .EnableNow(unit) => {
+                let _ = role_guest_systemctl(["enable", "--now", unit.clone()])?
+            },
+            .Disable(unit) => {
+                let _ = role_guest_systemctl(["disable", unit.clone()])?
+            },
+            .Stop(unit) => {
+                let _ = role_guest_systemctl(["stop", unit.clone()])?
+            }
+        }
     }
-}
-
-priv fn role_guest_prepare_drifted()
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, Failed } {
-    role_guest_prepare_correct()?
-    role_guest_write(role_auto_path(), role_old_auto_text(), 420)?
-    role_guest_chmod(role_routine_path(), 384)?
-    let _ = role_guest_systemctl(["disable", "apt-daily-upgrade.timer"])?
-    let _ = role_guest_systemctl(["stop", "apt-daily-upgrade.timer"])?
-}
-
-priv fn role_guest_prepare_unexpected()
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, Failed } {
-    role_guest_prepare_correct()?
-    role_guest_write(role_routine_path(), role_operator_text(), 420)?
-}
-
-priv fn role_guest_prepare_operator_second()
-    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    role_guest_write(role_routine_path(), role_operator_second_text(), 420)?
 }
 
 priv fn role_guest_owner(path: str) -> (u64, u64)
@@ -156,6 +120,8 @@ priv fn role_guest_file(path: str) -> RoleFile
     let text = ""
     if kind == "file" {
         text = std.sys.Fs.read_regular_bounded_nofollow(path, 4096)?.to_str()?
+    } else if kind == "symlink" {
+        text = std.sys.Fs.read_link(path)?
     }
     let (uid, gid) = role_guest_owner(path)?
     RoleFile { path: path.clone(), kind: move kind, text: move text, uid, gid,
@@ -164,34 +130,51 @@ priv fn role_guest_file(path: str) -> RoleFile
         modified_ns: stat.modified.ns, changed_ns: stat.changed.ns }
 }
 
-priv fn role_guest_listing() -> Vec<str>
+priv fn role_guest_listing(listing_dir: Option<str>) -> Option<Vec<str>>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let entries = std.sys.Fs.list("/etc/apt/apt.conf.d")?
+    let dir = match listing_dir {
+        .Some(value) => value,
+        .None => return .None
+    }
+    let entries = std.sys.Fs.list(dir)?
     let names: Vec<str> = []
     for entry in entries { names.push(entry.name.clone()) }
     names.sort()
-    move names
+    .Some(move names)
 }
 
-priv fn role_guest_apt_config() -> Vec<str>
+priv fn role_guest_values(observation: RoleObservation) -> Vec<str>
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
-    let raw = role_guest_ok("/usr/bin/apt-config", ["dump"], 131072)?
-    let lines: Vec<str> = []
-    for line in raw.lines() {
-        let wanted = line.starts_with("APT::Periodic::Update-Package-Lists ") ||
-            line.starts_with("APT::Periodic::Unattended-Upgrade ") ||
-            line.starts_with("Unattended-Upgrade::Origins-Pattern ") ||
-            line.starts_with("Unattended-Upgrade::Origins-Pattern:: ") ||
-            line.starts_with("Unattended-Upgrade::Automatic-Reboot ")
-        if wanted { lines.push(line.clone()) }
+    match observation {
+        .NoValues => [],
+        .AptConfig => {
+            let raw = role_guest_ok("/usr/bin/apt-config", ["dump"], 131072)?
+            let lines: Vec<str> = []
+            for line in raw.lines() {
+                let wanted = line.starts_with("APT::Periodic::Update-Package-Lists ") ||
+                    line.starts_with("APT::Periodic::Unattended-Upgrade ") ||
+                    line.starts_with("Unattended-Upgrade::Origins-Pattern ") ||
+                    line.starts_with("Unattended-Upgrade::Origins-Pattern:: ") ||
+                    line.starts_with("Unattended-Upgrade::Automatic-Reboot ")
+                if wanted { lines.push(line.clone()) }
+            }
+            move lines
+        },
+        .Zone => {
+            let raw = role_guest_ok("/usr/bin/date", ["--date=@0", "+%Z|%z"], 128)?
+            let parts = std.text.split(raw.trim(), "|")
+            expect(parts.len() == 2 && parts[1].len() == 5 &&
+                (parts[1].starts_with("+") || parts[1].starts_with("-")),
+                "invalid effective zone observation")?
+            [parts[0].clone(), parts[1].clone()]
+        }
     }
-    move lines
 }
 
-priv fn role_guest_units() -> Vec<RoleUnit>
+priv fn role_guest_units(names: Vec<str>) -> Vec<RoleUnit>
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let units: Vec<RoleUnit> = []
-    for name in role_units() {
+    for name in names {
         let raw = role_guest_systemctl(["show", "--property=UnitFileState", "--property=ActiveState",
             "--property=InvocationID", name.clone()])?
         let enabled = ""
@@ -212,20 +195,30 @@ priv fn role_guest_units() -> Vec<RoleUnit>
     move units
 }
 
-priv fn role_guest_observe() -> RoleSnapshot
+priv fn role_guest_observe(role: str) -> RoleSnapshot
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
-    let files: Vec<RoleFile> = [role_guest_file(role_auto_path())?, role_guest_file(role_routine_path())?]
-    RoleSnapshot { boot: kernel_boot_id()?, files, listing: role_guest_listing()?,
-        apt_config: role_guest_apt_config()?, units: role_guest_units()? }
+    let spec = role_require_spec(role)?
+    let files: Vec<RoleFile> = []
+    for path in spec.files { files.push(role_guest_file(path)?) }
+    let links: Vec<RoleFile> = []
+    for path in spec.links { links.push(role_guest_file(path)?) }
+    RoleSnapshot { boot: kernel_boot_id()?, files, links,
+        listing: role_guest_listing(spec.listing_dir)?,
+        values: role_guest_values(spec.observation)?,
+        units: role_guest_units(spec.units)? }
 }
 
-priv fn role_guest_timers() -> str
-    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn role_guest_timers(role: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
+    let spec = role_require_spec(role)?
     let timers = role_guest_run("/usr/bin/systemctl", ["list-timers", "--all", "--no-pager"], 32768)?
-    let journal = role_guest_run("/usr/bin/journalctl", ["-b", "--no-pager", "-o", "short-iso",
-        "-u", "apt-daily.timer", "-u", "apt-daily.service",
-        "-u", "apt-daily-upgrade.timer", "-u", "apt-daily-upgrade.service",
-        "-u", "unattended-upgrades.service", "--lines=200"], 65536)?
+    let journal_args: Vec<str> = ["-b", "--no-pager", "-o", "short-iso"]
+    for unit in spec.timer_units {
+        journal_args.push("-u")
+        journal_args.push(unit.clone())
+    }
+    journal_args.push("--lines=200")
+    let journal = role_guest_run("/usr/bin/journalctl", journal_args, 65536)?
     let text = "=== timers ===\n"
     text.push(std.text.from_utf8(timers.stdout)?)
     if timers.stderr.len() > 0 { text.push(std.text.from_utf8(timers.stderr)?) }
@@ -273,46 +266,27 @@ priv fn role_guest_guard()
     expect(cmdline.contains("setright.role=disposable"), "missing role guest marker")?
 }
 
-priv fn role_guest_request(request: str)
+priv fn role_guest_request(role: str, request: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.Malformed, Failed } {
-    match request {
-        "observe" => {
-            let snapshot = role_guest_observe()?
-            std.sys.Stdio.write_out("${std.json.encode(snapshot)}\n")?
-        }
-        "prepare-empty" => {
-            role_guest_prepare_empty()?
-            std.sys.Stdio.write_out("ok\n")?
-        }
-        "prepare-correct" => {
-            role_guest_prepare_correct()?
-            std.sys.Stdio.write_out("ok\n")?
-        }
-        "prepare-drifted" => {
-            role_guest_prepare_drifted()?
-            std.sys.Stdio.write_out("ok\n")?
-        }
-        "prepare-unexpected" => {
-            role_guest_prepare_unexpected()?
-            std.sys.Stdio.write_out("ok\n")?
-        }
-        "prepare-operator-second" => {
-            role_guest_prepare_operator_second()?
-            std.sys.Stdio.write_out("ok\n")?
-        }
-        "write-declaration" => {
-            role_guest_write_declaration()?
-        }
-        "timers" => {
-            let text = role_guest_timers()?
-            std.sys.Stdio.write_out(text)?
-        }
-        "finish" => {
-            role_guest_finish()?
-            std.sys.Stdio.write_out("finished\n")?
-        }
-        _ => fail Failed { reason: "invalid role guest request" }
+    expect(role_known(role), "unknown role")?
+    if request == "observe" {
+        let snapshot = role_guest_observe(role)?
+        std.sys.Stdio.write_out("${std.json.encode(snapshot)}\n")?
+    } else if request == "write-declaration" {
+        role_guest_write_declaration()?
+    } else if request == "timers" {
+        let text = role_guest_timers(role)?
+        std.sys.Stdio.write_out(text)?
+    } else if request == "finish" {
+        role_guest_finish()?
+        std.sys.Stdio.write_out("finished\n")?
+    } else if request.starts_with("prepare-") {
+        let state = request.replace("prepare-", "")
+        role_guest_prepare(role, state)?
+        std.sys.Stdio.write_out("ok\n")?
+    } else {
+        fail Failed { reason: "invalid role guest request" }
     }
 }
 
@@ -321,8 +295,8 @@ pub fn role_guest.main() fails { std.sys.IoError, std.Malformed, Failed } {
         try {
             role_guest_guard()?
             let args = std.os.args()
-            expect(args.len() == 1, "expected one role guest request")?
-            role_guest_request(args[0].clone())?
+            expect(args.len() == 2, "expected role and guest request")?
+            role_guest_request(args[0].clone(), args[1].clone())?
         } catch {
             Failed { reason } => { std.sys.Stdio.eprintln(reason); fail Failed { reason } }
             std.sys.IoError { kind, path } => {
@@ -332,14 +306,4 @@ pub fn role_guest.main() fails { std.sys.IoError, std.Malformed, Failed } {
             _ => ?
         }
     }
-}
-
-test "role guest texts match the role and end with one newline" {
-    assert role_auto_text() == "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n"
-    assert role_auto_text().ends_with(";\n") && !role_auto_text().ends_with("\n\n")
-    assert role_routine_text().contains("\"origin=Debian,codename=$${distro_codename}-updates,label=Debian\";")
-    assert role_routine_text().ends_with("\"false\";\n") && !role_routine_text().ends_with("\n\n")
-    assert role_old_auto_text() != role_auto_text()
-    assert role_operator_text() != role_routine_text()
-    assert role_units().len() == 3
 }
