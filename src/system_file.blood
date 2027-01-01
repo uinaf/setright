@@ -1,6 +1,69 @@
 namespace lab
 
-fn system_file_valid(path: str, text: str, mode: str, replaces: Option<Vec<str>>) fails { SystemInvalid } {
+fn system_digit(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    digits[n..n + 1u64].clone()
+}
+
+fn system_octal4(mode: u64) -> str {
+    let m = mode & 4095u64
+    "${system_digit((m / 512u64) % 8u64)}${system_digit((m / 64u64) % 8u64)}${system_digit((m / 8u64) % 8u64)}${system_digit(m % 8u64)}"
+}
+
+fn system_mode_bits(mode: str) -> Option<u64> {
+    if mode.len() != 4 || mode.byte(0) != 48u8 { return .None }
+    let group = mode.byte(2)
+    let other = mode.byte(3)
+    if (group & 2u8) != 0u8 || (other & 2u8) != 0u8 { return .None }
+    let bits = 0u64
+    for i in 1u64..4u64 {
+        let c = mode.byte(i)
+        if c < 48u8 || c > 55u8 { return .None }
+        bits = bits * 8u64 + (c - 48u8).to_u64()
+    }
+    .Some(bits)
+}
+
+fn system_owner(uid: u64, gid: u64) -> str {
+    if uid == 0 && gid == 0 { return "root:root" }
+    "$uid:$gid"
+}
+
+fn system_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if text.len() == 0 { return lines }
+    let parts = std.text.split(text, "\n")
+    for i in 0u64..parts.len() {
+        if i + 1u64 == parts.len() && parts[i].len() == 0 { break }
+        lines.push(parts[i].clone())
+    }
+    move lines
+}
+
+fn system_no_newline(text: str) -> bool {
+    text.len() > 0 && !text.ends_with("\n")
+}
+
+fn system_diff(old: str, new: str) -> (Vec<str>, Vec<str>, bool, bool) {
+    let a = system_lines(old)
+    let b = system_lines(new)
+    let prefix = 0u64
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] { prefix += 1u64 }
+    let suffix = 0u64
+    if system_no_newline(old) == system_no_newline(new) {
+        while suffix < a.len() - prefix && suffix < b.len() - prefix &&
+            a[a.len() - 1u64 - suffix] == b[b.len() - 1u64 - suffix] { suffix += 1u64 }
+    }
+    let removed: Vec<str> = []
+    let added: Vec<str> = []
+    for i in prefix..a.len() - suffix { removed.push(a[i].clone()) }
+    for i in prefix..b.len() - suffix { added.push(b[i].clone()) }
+    let removed_no_newline = system_no_newline(old) && suffix == 0
+    let added_no_newline = system_no_newline(new) && suffix == 0
+    (move removed, move added, removed_no_newline, added_no_newline)
+}
+
+fn system_file_valid(path: str, text: str, mode: str, replaces: Vec<str>) fails { SystemInvalid } {
     if !system_canonical_path(path) {
         fail SystemInvalid { reason: "invalid file path: $path" }
     }
@@ -10,15 +73,11 @@ fn system_file_valid(path: str, text: str, mode: str, replaces: Option<Vec<str>>
     if text.len() > 65536 {
         fail SystemInvalid { reason: "file text exceeds 64 KiB: $path" }
     }
-    for d in system_replaces(replaces) {
+    for d in replaces {
         if !hex64(d) {
             fail SystemInvalid { reason: "invalid replaces digest for $path" }
         }
     }
-}
-
-fn system_file_observe(path: str) -> SystemObserveStep needs { std.sys.Fs, std.os.Libc } {
-    system_observe_path_step(path)
 }
 
 fn system_file_change(target: str) -> SystemChange {
@@ -30,13 +89,11 @@ fn system_file_change(target: str) -> SystemChange {
 
 fn system_file_review(target: str, entry: SystemEntry, reason: str) -> SystemChange {
     let change = system_file_change(target)
-    change.action = .review
     if entry.kind != .missing {
         change.old_mode = system_octal4(entry.mode)
         change.old_owner = system_owner(entry.uid, entry.gid)
     }
-    change.reason = reason.clone()
-    change
+    system_review(change, reason)
 }
 
 fn system_file_link_window(text: str, mode: str, observed: SystemObservation) -> bool {
@@ -54,7 +111,7 @@ fn system_file_link_window(text: str, mode: str, observed: SystemObservation) ->
     target_text == text && pending_text == text
 }
 
-fn system_file_decide(path: str, text: str, mode: str, replaces: Option<Vec<str>>,
+fn system_file_decide(path: str, text: str, mode: str, replaces: Vec<str>,
     observed: SystemObservation) -> SystemChange {
     let target = path.clone()
     let new_mode = mode.clone()
@@ -97,7 +154,7 @@ fn system_file_decide(path: str, text: str, mode: str, replaces: Option<Vec<str>
                 change.new_mode = new_mode.clone()
                 change.old_owner = old_owner
                 change.new_owner = new_owner.clone()
-            } else if system_replaces(replaces).contains(entry.digest) {
+            } else if replaces.contains(entry.digest) {
                 change.action = .replace
                 change.old_mode = old_mode
                 change.new_mode = new_mode.clone()
@@ -132,48 +189,34 @@ fn system_file_decide(path: str, text: str, mode: str, replaces: Option<Vec<str>
             return change
         }
         if pending_entry.kind == .symlink {
-            change.action = .review
-            change.reason = "$target: pending file $pending_path is a symlink"
-            return change
+            return system_review(change, "$target: pending file $pending_path is a symlink")
         }
         if pending_entry.kind != .regular {
-            change.action = .review
-            change.reason = "$target: pending file $pending_path is not a regular file"
-            return change
+            return system_review(change, "$target: pending file $pending_path is not a regular file")
         }
         if pending_entry.uid != 0 || pending_entry.gid != 0 {
-            change.action = .review
-            change.reason = "$target: pending file $pending_path is not owned by root:root"
-            return change
+            return system_review(change, "$target: pending file $pending_path is not owned by root:root")
         }
         if pending_entry.nlink != 1 {
-            change.action = .review
-            change.reason = "$target: pending file $pending_path has multiple hard links"
-            return change
+            return system_review(change, "$target: pending file $pending_path has multiple hard links")
         }
         let wanted_mode = system_mode_bits(mode) ?? 0u64
         let pending_mode = pending_entry.mode & 4095u64
         if pending_mode != 384u64 && pending_mode != wanted_mode {
-            change.action = .review
-            change.reason = "$target: pending file $pending_path has mode ${system_octal4(pending_mode)}, expected 0600 or $mode"
-            return change
+            return system_review(change,
+                "$target: pending file $pending_path has mode ${system_octal4(pending_mode)}, expected 0600 or $mode")
         }
         if pending_entry.len > 65536 {
-            change.action = .review
-            change.reason = "$target: pending file $pending_path exceeds 64 KiB"
-            return change
+            return system_review(change, "$target: pending file $pending_path exceeds 64 KiB")
         }
         let .Some(pending_text) = observed.pending_text else {
-            change.action = .review
-            change.reason = "$target: pending file $pending_path is not valid UTF-8"
-            return change
+            return system_review(change, "$target: pending file $pending_path is not valid UTF-8")
         }
         let private_prefix = pending_mode == 384u64 && text.starts_with(pending_text)
         let declared_copy = pending_mode == wanted_mode && pending_text == text
         if !private_prefix && !declared_copy {
-            change.action = .review
-            change.reason = "$target: pending file $pending_path does not hold a private prefix or the exact declared copy"
-            return change
+            return system_review(change,
+                "$target: pending file $pending_path does not hold a private prefix or the exact declared copy")
         }
         change.pending_path = pending_path
         change.pending_removal = .Some(true)

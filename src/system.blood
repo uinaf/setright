@@ -11,15 +11,15 @@ struct SystemObserveError { target: str, reason: str }
 @std.Json(deny_unknown_fields)
 struct SystemDeclaration {
     version: u64,
-    steps: Vec<Step>
+    steps: Vec<SystemStep>
 }
 
 @derive(Eq, std.Json)
 @std.Json(tag: "kind", deny_unknown_fields)
-enum Step {
-    file { path: str, text: str, mode: str, @std.Json(omit_empty) replaces: Option<Vec<str>> = .None },
-    link { path: str, to: str, @std.Json(omit_empty) replaces: Option<Vec<str>> = .None },
-    setting { name: str, value: str, @std.Json(omit_empty) replaces: Option<Vec<str>> = .None },
+enum SystemStep {
+    file { path: str, text: str, mode: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
+    link { path: str, to: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
+    setting { name: str, value: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
     unit { name: str, enabled: bool, active: bool }
 }
 
@@ -117,33 +117,11 @@ struct SystemReply {
     @std.Json(omit_empty) reason: str = ""
 }
 
-fn system_digit(n: u64) -> str {
-    let digits = "0123456789abcdef"
-    digits[n..n + 1u64].clone()
-}
-
-fn system_octal4(mode: u64) -> str {
-    let m = mode & 4095u64
-    "${system_digit((m / 512u64) % 8u64)}${system_digit((m / 64u64) % 8u64)}${system_digit((m / 8u64) % 8u64)}${system_digit(m % 8u64)}"
-}
-
-fn system_mode_bits(mode: str) -> Option<u64> {
-    if mode.len() != 4 || mode.byte(0) != 48u8 { return .None }
-    let group = mode.byte(2)
-    let other = mode.byte(3)
-    if (group & 2u8) != 0u8 || (other & 2u8) != 0u8 { return .None }
-    let bits = 0u64
-    for i in 1u64..4u64 {
-        let c = mode.byte(i)
-        if c < 48u8 || c > 55u8 { return .None }
-        bits = bits * 8u64 + (c - 48u8).to_u64()
-    }
-    .Some(bits)
-}
-
-fn system_owner(uid: u64, gid: u64) -> str {
-    if uid == 0 && gid == 0 { return "root:root" }
-    "$uid:$gid"
+fn system_review(change: SystemChange, reason: str) -> SystemChange {
+    let review = change.clone()
+    review.action = .review
+    review.reason = reason.clone()
+    move review
 }
 
 fn system_canonical_path(path: str, file: bool = true) -> bool {
@@ -206,39 +184,7 @@ fn system_parents(path: str) -> Vec<str> {
     parents
 }
 
-fn system_setting_name_valid(name: str) -> bool {
-    if name.len() > 128u64 { return false }
-    let parts = std.text.split(name, ".")
-    if parts.len() < 2 || parts.len() > 8 { return false }
-    for part in parts {
-        if part.len() == 0 { return false }
-        for j in 0u64..part.len() {
-            let c = part.byte(j)
-            if !((c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8) { return false }
-        }
-    }
-    true
-}
-
-fn system_setting_value_valid(value: str) -> bool {
-    if value.len() == 0 || value.len() > 128u64 { return false }
-    for i in 0u64..value.len() {
-        let c = value.byte(i)
-        if c < 32u8 || c > 126u8 || ((i == 0 || i + 1 == value.len()) && c == 32u8) { return false }
-    }
-    true
-}
-
-fn system_replaces(value: Option<Vec<str>>) -> Vec<str> {
-    let items: Vec<str> = []
-    match value {
-        .Some(values) => { for value in values { items.push(value.clone()) } }
-        .None => {}
-    }
-    move items
-}
-
-fn system_step_kind(step: Step) -> str {
+fn system_step_kind(step: SystemStep) -> str {
     match step {
         .file { .. } => "file",
         .link { .. } => "link",
@@ -247,7 +193,7 @@ fn system_step_kind(step: Step) -> str {
     }
 }
 
-fn system_step_target(step: Step) -> str {
+fn system_step_target(step: SystemStep) -> str {
     match step {
         .file { path, .. } => path.clone(),
         .link { path, .. } => path.clone(),
@@ -256,16 +202,16 @@ fn system_step_target(step: Step) -> str {
     }
 }
 
-fn system_step_stale(step: Step) -> str {
+fn system_step_stale(step: SystemStep) -> str {
     match step {
         .file { .. } => "target changed before its change",
         .link { .. } => "target changed before its change",
         .setting { .. } => "setting changed before its change",
-        .unit { .. } => "unit state changed before apply"
+        .unit { .. } => system_unit_stale()
     }
 }
 
-fn system_step_valid(step: Step) fails { SystemInvalid } {
+fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
     match step {
         .file { path, text, mode, replaces } => system_file_valid(path, text, mode, replaces)?,
         .link { path, to, replaces } => system_link_valid(path, to, replaces)?,
@@ -274,7 +220,7 @@ fn system_step_valid(step: Step) fails { SystemInvalid } {
     }
 }
 
-fn system_step_decide(step: Step, observed: SystemObservation) -> SystemChange {
+fn system_step_decide(step: SystemStep, observed: SystemObservation) -> SystemChange {
     match step {
         .file { path, text, mode, replaces } => system_file_decide(path, text, mode, replaces, observed),
         .link { path, to, replaces } => system_link_decide(path, to, replaces, observed),
@@ -369,40 +315,6 @@ fn system_escape(text: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "?" }
 }
 
-fn system_lines(text: str) -> Vec<str> {
-    let lines: Vec<str> = []
-    if text.len() == 0 { return lines }
-    let parts = std.text.split(text, "\n")
-    for i in 0u64..parts.len() {
-        if i + 1u64 == parts.len() && parts[i].len() == 0 { break }
-        lines.push(parts[i].clone())
-    }
-    move lines
-}
-
-fn system_no_newline(text: str) -> bool {
-    text.len() > 0 && !text.ends_with("\n")
-}
-
-fn system_diff(old: str, new: str) -> (Vec<str>, Vec<str>, bool, bool) {
-    let a = system_lines(old)
-    let b = system_lines(new)
-    let prefix = 0u64
-    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] { prefix += 1u64 }
-    let suffix = 0u64
-    if system_no_newline(old) == system_no_newline(new) {
-        while suffix < a.len() - prefix && suffix < b.len() - prefix &&
-            a[a.len() - 1u64 - suffix] == b[b.len() - 1u64 - suffix] { suffix += 1u64 }
-    }
-    let removed: Vec<str> = []
-    let added: Vec<str> = []
-    for i in prefix..a.len() - suffix { removed.push(a[i].clone()) }
-    for i in prefix..b.len() - suffix { added.push(b[i].clone()) }
-    let removed_no_newline = system_no_newline(old) && suffix == 0
-    let added_no_newline = system_no_newline(new) && suffix == 0
-    (move removed, move added, removed_no_newline, added_no_newline)
-}
-
 fn system_action_name(action: SystemAction) -> str {
     match action {
         .none => "none",
@@ -414,28 +326,6 @@ fn system_action_name(action: SystemAction) -> str {
         .start => "start",
         .enable_and_start => "enable_and_start",
         .review => "review"
-    }
-}
-
-fn system_unit_reason_text(reason: UnitReason) -> str {
-    match reason {
-        .none => "",
-        .invalid_name => "invalid unit name",
-        .invalid_want => "unit must be enabled and active",
-        .invalid_state => "systemctl reported an invalid unit state",
-        .missing => "unit is missing",
-        .masked => "unit is masked",
-        .static => "unit is static",
-        .failed => "unit is failed",
-        .changing => "unit is changing state",
-        .daemon_reload => "daemon reload is required",
-        .load_state => "unit load state is not loaded",
-        .unit_file_state => "unit file state is not enabled or disabled",
-        .active_state => "unit active state is not active or inactive",
-        .unproven_invocation => "running unit has no valid invocation id",
-        .state_changed => "unit state changed before apply",
-        .command_failed => "systemctl command failed",
-        .verification_failed => "unit verification failed"
     }
 }
 
@@ -489,20 +379,12 @@ fn system_preview_text(reply: SystemReply) -> str {
             if change.pending_removal == .Some(true) {
                 out.push("  remove pending: ${system_escape(change.pending_path)}\n")
             }
-        } else if change.kind == "link" {
+        } else if change.kind == "link" || change.kind == "setting" {
             out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
             if change.action == .review { out.push("  reason: ${system_escape(change.reason)}\n") }
             if change.action == .none {
-                out.push("  to: ${system_escape(change.new)}\n")
-            } else {
-                if change.old.len() > 0 { out.push("  - ${system_escape(change.old)}\n") }
-                if change.new.len() > 0 { out.push("  + ${system_escape(change.new)}\n") }
-            }
-        } else if change.kind == "setting" {
-            out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
-            if change.action == .review { out.push("  reason: ${system_escape(change.reason)}\n") }
-            if change.action == .none {
-                out.push("  value: ${system_escape(change.new)}\n")
+                let label = if change.kind == "link" { "to" } else { "value" }
+                out.push("  $label: ${system_escape(change.new)}\n")
             } else {
                 if change.old.len() > 0 { out.push("  - ${system_escape(change.old)}\n") }
                 if change.new.len() > 0 { out.push("  + ${system_escape(change.new)}\n") }
@@ -607,6 +489,7 @@ test "rejects invalid declarations at each boundary" {
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"064a\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\",\"replaces\":[\"bad\"]}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\",\"extra\":1}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\",\"replaces\":null}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"unit\",\"name\":\"../a.timer\",\"enabled\":true,\"active\":true}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"unit\",\"name\":\"a.timer\",\"enabled\":true,\"active\":true},{\"kind\":\"unit\",\"name\":\"a.timer\",\"enabled\":false,\"active\":false}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"unit\",\"name\":\"a.timer\",\"enabled\":\"yes\",\"active\":true}]}",
@@ -624,13 +507,13 @@ test "rejects invalid declarations at each boundary" {
     }
     let v1 = try { let _ = system_decode(bad[3])?; "" } catch { SystemInvalid { reason } => reason.clone() }
     assert v1.contains("version")
-    let many: Vec<Step> = []
+    let many: Vec<SystemStep> = []
     for i in 0u64..33 {
         many.push(system_test_file("/etc/f$i", "x", "0644"))
     }
     let too_many = std.json.encode(SystemDeclaration { version: 2, steps: move many })
     assert (try system_decode(too_many)) is .Err(_)
-    let limit: Vec<Step> = []
+    let limit: Vec<SystemStep> = []
     for i in 0u64..32 {
         limit.push(system_test_file("/etc/f$i", "x", "0644"))
     }
@@ -679,7 +562,7 @@ priv fn system_obs_entry(kind: EntryKind, mode: u64, uid: u64, gid: u64, nlink: 
     SystemEntry { kind: kind, mode: mode, uid: uid, gid: gid, nlink: nlink, digest: digest.clone(), len: len }
 }
 
-priv fn system_obs_file(step: Step, entry: SystemEntry, text: Option<str>,
+priv fn system_obs_file(step: SystemStep, entry: SystemEntry, text: Option<str>,
     pending: SystemEntry = SystemEntry {}, pending_text: Option<str> = .None,
     parents: Vec<ParentObservation> = []) -> SystemObservation {
     SystemObservation {
@@ -1104,17 +987,18 @@ test "links decode with bounded canonical paths and refuse invalid link steps" {
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"link\",\"path\":\"/etc/l\",\"to\":\"/usr/share/a\",\"replaces\":[\"/usr/share/../old\"]}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"link\",\"path\":\"/etc/l\",\"to\":\"/usr/share/a\",\"replaces\":[\"/usr/share/a\"]}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"link\",\"path\":\"/etc/l\",\"to\":\"/usr/share/a\",\"extra\":true}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"link\",\"path\":\"/etc/l\",\"to\":\"/usr/share/a\",\"replaces\":null}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"link\",\"path\":\"/etc/l\"}]}"
     ]
     for text in bad {
         let accepted = try { let _ = system_decode(text)?; true } catch { SystemInvalid { .. } => false }
         assert !accepted
     }
-    let many: Vec<Step> = []
+    let many: Vec<SystemStep> = []
     for i in 0u64..33 { many.push(system_test_link("/etc/l$i", "/usr/share/a")) }
     let too_many = std.json.encode(SystemDeclaration { version: 2, steps: move many })
     assert (try system_decode(too_many)) is .Err(_)
-    let limit: Vec<Step> = []
+    let limit: Vec<SystemStep> = []
     for i in 0u64..32 { limit.push(system_test_link("/etc/l$i", "/usr/share/a")) }
     let at_limit = std.json.encode(SystemDeclaration { version: 2, steps: move limit })
     assert system_decode(at_limit)?.steps.len() == 32
@@ -1356,17 +1240,18 @@ test "settings decode with bounded names, values and replacement lists" {
         "${base}\"name\":\"a.b\",\"value\":\"1\",\"replaces\":[\"\"]}${suffix}",
         "${base}\"name\":\"a.b\",\"value\":\"1\",\"replaces\":[\" 2\"]}${suffix}",
         "${base}\"name\":\"a.b\",\"value\":\"1\",\"extra\":true}${suffix}",
+        "${base}\"name\":\"a.b\",\"value\":\"1\",\"replaces\":null}${suffix}",
         "${base}\"name\":\"a.b\"}${suffix}"
     ]
     for text in bad {
         let accepted = try { let _ = system_decode(text)?; true } catch { SystemInvalid { .. } => false }
         assert !accepted
     }
-    let many: Vec<Step> = []
+    let many: Vec<SystemStep> = []
     for i in 0u64..33 { many.push(system_test_setting("a.b$i", "1")) }
     let too_many = std.json.encode(SystemDeclaration { version: 2, steps: move many })
     assert (try system_decode(too_many)) is .Err(_)
-    let limit: Vec<Step> = []
+    let limit: Vec<SystemStep> = []
     for i in 0u64..32 { limit.push(system_test_setting("a.b$i", "1")) }
     let ok_many = std.json.encode(SystemDeclaration { version: 2, steps: move limit })
     assert system_decode(ok_many)?.steps.len() == 32
@@ -1559,40 +1444,56 @@ test "duplicate targets across kinds and reserved paths are refused" {
     assert (try system_decode(reserved)) is .Err(_)
 }
 
-priv fn system_test_file(path: str, text: str, mode: str, replaces: Vec<str> = []) -> Step {
-    .file { path: path.clone(), text: text.clone(), mode: mode.clone(),
-        replaces: if replaces.is_empty() { .None } else { .Some(replaces.clone()) } }
+test "a unit changed before its turn stays stale and named even for a review state" {
+    let unit = system_test_unit("example.timer", true, true)
+    let state = system_test_unit_state("disabled", "inactive", "")
+    state.need_reload = true
+    let fresh_change = system_step_decide(unit, SystemObservation {
+        target: "example.timer", unit: .Some(state)
+    })
+    assert fresh_change.action == .review && fresh_change.reason == "daemon reload is required"
+    let planned = SystemReply { changes: [fresh_change.clone()] }
+    let before = system_changed_stop(false, "example.timer", fresh_change.action,
+        fresh_change.reason.clone(), system_step_stale(unit), planned.clone())
+    assert before.result == .stale_plan &&
+        before.reason == "example.timer: unit state changed before apply"
+    let after = system_changed_stop(true, "example.timer", fresh_change.action,
+        fresh_change.reason.clone(), system_step_stale(unit), planned)
+    assert after.result == .incomplete &&
+        after.reason == "example.timer: unit state changed before apply"
 }
 
-priv fn system_test_link(path: str, to: str, replaces: Vec<str> = []) -> Step {
-    .link { path: path.clone(), to: to.clone(),
-        replaces: if replaces.is_empty() { .None } else { .Some(replaces.clone()) } }
+priv fn system_test_file(path: str, text: str, mode: str, replaces: Vec<str> = []) -> SystemStep {
+    .file { path: path.clone(), text: text.clone(), mode: mode.clone(), replaces: replaces.clone() }
 }
 
-priv fn system_test_setting(name: str, value: str, replaces: Vec<str> = []) -> Step {
-    .setting { name: name.clone(), value: value.clone(),
-        replaces: if replaces.is_empty() { .None } else { .Some(replaces.clone()) } }
+priv fn system_test_link(path: str, to: str, replaces: Vec<str> = []) -> SystemStep {
+    .link { path: path.clone(), to: to.clone(), replaces: replaces.clone() }
 }
 
-priv fn system_test_unit(name: str, enabled: bool, active: bool) -> Step {
+priv fn system_test_setting(name: str, value: str, replaces: Vec<str> = []) -> SystemStep {
+    .setting { name: name.clone(), value: value.clone(), replaces: replaces.clone() }
+}
+
+priv fn system_test_unit(name: str, enabled: bool, active: bool) -> SystemStep {
     .unit { name: name.clone(), enabled, active }
 }
 
-priv fn system_test_file_decide(step: Step, observed: SystemObservation) -> SystemChange {
+priv fn system_test_file_decide(step: SystemStep, observed: SystemObservation) -> SystemChange {
     match step {
         .file { path, text, mode, replaces } => system_file_decide(path, text, mode, replaces, observed),
         _ => SystemChange { kind: "file", target: "", action: .review, reason: "wrong step kind" }
     }
 }
 
-priv fn system_test_link_decide(step: Step, observed: SystemObservation) -> SystemChange {
+priv fn system_test_link_decide(step: SystemStep, observed: SystemObservation) -> SystemChange {
     match step {
         .link { path, to, replaces } => system_link_decide(path, to, replaces, observed),
         _ => SystemChange { kind: "link", target: "", action: .review, reason: "wrong step kind" }
     }
 }
 
-priv fn system_test_setting_decide(step: Step, observed: SystemObservation) -> SystemChange {
+priv fn system_test_setting_decide(step: SystemStep, observed: SystemObservation) -> SystemChange {
     match step {
         .setting { name, value, replaces } => system_setting_decide(name, value, replaces, observed),
         _ => SystemChange { kind: "setting", target: "", action: .review, reason: "wrong step kind" }
