@@ -608,7 +608,9 @@ because the kernel allocates procfs inodes lazily; and each unit's complete
 reload flag, invocation ID, main process start time, `CanReload`,
 `StateChangeTimestamp`, `InactiveEnterTimestamp` and `ReloadResult`) together
 with its watched file paths, presence and change times and its unit-file change
-times; each check's outcome (passed or
+times. The reload fields count only with `reload_on`, and the failure time and
+unit-file times only for a failed unit, so a timer that fires keeps an approval
+valid; each check's outcome (passed or
 which expectation failed), never its command output; and each program's script
 SHA-256, check outcome and shown lines. Changing the declaration, boot identity
 or any bound observation field changes the fingerprint.
