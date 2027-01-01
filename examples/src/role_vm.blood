@@ -218,33 +218,20 @@ priv fn role_system_call(program: str, args: Vec<str>) -> std.sys.BytesOutput
 
 @derive(std.Json)
 struct RoleSystemChange {
+    kind: str,
     target: str,
     action: str,
     old_mode: str = "", new_mode: str = "", old_owner: str = "", new_owner: str = "",
+    old: str = "", new: str = "",
     pending_path: str = "", pending_removal: bool = false,
     removed_lines: Vec<str> = [], added_lines: Vec<str> = [],
     removed_no_newline: bool = false, added_no_newline: bool = false, reason: str = ""
 }
 
 @derive(std.Json)
-struct RoleSystemLinkChange {
-    target: str, action: str, old_to: str = "", new_to: str = "", reason: str = ""
-}
-
-@derive(std.Json)
-struct RoleSystemSettingChange {
-    name: str, action: str, old_value: str = "", new_value: str = "", reason: str = ""
-}
-
-@derive(std.Json)
-struct RoleSystemUnitChange { name: str, action: str, reason: str = "" }
-
-@derive(std.Json)
 struct RoleSystemReply {
-    version: u64 = 1, result: str, fingerprint: str = "",
-    changes: Vec<RoleSystemChange> = [], links: Vec<RoleSystemLinkChange> = [],
-    settings: Vec<RoleSystemSettingChange> = [],
-    units: Vec<RoleSystemUnitChange> = [], reason: str = ""
+    version: u64 = 2, result: str, fingerprint: str = "",
+    changes: Vec<RoleSystemChange> = [], reason: str = ""
 }
 
 priv fn role_system_reply(label: str, raw: str) -> RoleSystemReply
@@ -253,25 +240,26 @@ priv fn role_system_reply(label: str, raw: str) -> RoleSystemReply
         "$label: reply is not one line")?
     let decoded: Option<RoleSystemReply> = try std.json.decode(raw)
     let .Some(reply) = move decoded else { fail Failed { reason: "$label: invalid JSON reply" } }
-    expect(reply.version == 1, "$label: invalid reply version")?
+    expect(reply.version == 2, "$label: invalid reply version")?
     for change in reply.changes {
-        let ok = change.action == "none" || change.action == "create" || change.action == "replace" ||
-            change.action == "correct" || change.action == "review"
-        expect(ok, "$label: invalid file action ${change.action}")?
-    }
-    for link in reply.links {
-        let ok = link.action == "none" || link.action == "create" || link.action == "replace" ||
-            link.action == "review"
-        expect(ok, "$label: invalid link action ${link.action}")?
-    }
-    for setting in reply.settings {
-        let ok = setting.action == "none" || setting.action == "set" || setting.action == "review"
-        expect(ok, "$label: invalid setting action ${setting.action}")?
-    }
-    for unit in reply.units {
-        let ok = unit.action == "none" || unit.action == "enable" || unit.action == "start" ||
-            unit.action == "enable_and_start" || unit.action == "review"
-        expect(ok, "$label: invalid unit action ${unit.action}")?
+        if change.kind == "file" {
+            let ok = change.action == "none" || change.action == "create" || change.action == "replace" ||
+                change.action == "correct" || change.action == "review"
+            expect(ok, "$label: invalid file action ${change.action}")?
+        } else if change.kind == "link" {
+            let ok = change.action == "none" || change.action == "create" || change.action == "replace" ||
+                change.action == "review"
+            expect(ok, "$label: invalid link action ${change.action}")?
+        } else if change.kind == "setting" {
+            let ok = change.action == "none" || change.action == "set" || change.action == "review"
+            expect(ok, "$label: invalid setting action ${change.action}")?
+        } else if change.kind == "unit" {
+            let ok = change.action == "none" || change.action == "enable" || change.action == "start" ||
+                change.action == "enable_and_start" || change.action == "review"
+            expect(ok, "$label: invalid unit action ${change.action}")?
+        } else {
+            fail Failed { reason: "$label: invalid change kind ${change.kind}" }
+        }
     }
     move reply
 }
@@ -279,9 +267,6 @@ priv fn role_system_reply(label: str, raw: str) -> RoleSystemReply
 priv fn role_reply_changed(reply: RoleSystemReply) -> u64 {
     let count = 0u64
     for change in reply.changes { if change.action != "none" { count += 1u64 } }
-    for link in reply.links { if link.action != "none" { count += 1u64 } }
-    for setting in reply.settings { if setting.action != "none" { count += 1u64 } }
-    for unit in reply.units { if unit.action != "none" { count += 1u64 } }
     count
 }
 
@@ -452,9 +437,11 @@ priv fn role_disk(role: str, disk: str) -> RoleDisk
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let spec = role_require_spec(role)?
     let files: Vec<RoleFile> = []
-    for path in spec.files { files.push(role_debugfs_file(disk, path)?) }
     let links: Vec<RoleFile> = []
-    for path in spec.links { links.push(role_debugfs_file(disk, path)?) }
+    for item in spec.targets {
+        if item.kind == "file" { files.push(role_debugfs_file(disk, item.target)?) }
+        else if item.kind == "link" { links.push(role_debugfs_file(disk, item.target)?) }
+    }
     RoleDisk { files, links }
 }
 
@@ -546,4 +533,26 @@ test "role system transport accepts only pinned commands and fingerprints" {
     let put = role_guest_ssh_args("updates", "write-declaration", false)?
     assert !put.contains("-n") &&
         put[put.len() - 1] == "sudo -n /trial/role-guest updates write-declaration"
+}
+
+test "role system reply decodes version 2 shared changes and refuses version 1" {
+    let raw = "{\"version\":2,\"result\":\"change_required\",\"fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"changes\":[{\"kind\":\"file\",\"target\":\"/etc/example\",\"action\":\"create\",\"new_mode\":\"0644\",\"new_owner\":\"root:root\",\"pending_removal\":false,\"added_lines\":[\"one\"]},{\"kind\":\"link\",\"target\":\"/etc/a\",\"action\":\"replace\",\"old\":\"/usr/share/b\",\"new\":\"/usr/share/a\"},{\"kind\":\"setting\",\"target\":\"net.ipv4.tcp_congestion_control\",\"action\":\"set\",\"old\":\"cubic\",\"new\":\"bbr\"},{\"kind\":\"unit\",\"target\":\"example.timer\",\"action\":\"enable_and_start\"}]}\n"
+    let reply = role_system_reply("test", raw)?
+    assert reply.version == 2 && reply.result == "change_required" && reply.changes.len() == 4
+    assert reply.changes[0].kind == "file" && reply.changes[0].target == "/etc/example" &&
+        reply.changes[0].action == "create" && !reply.changes[0].pending_removal &&
+        reply.changes[0].added_lines[0] == "one"
+    assert reply.changes[1].kind == "link" && reply.changes[1].old == "/usr/share/b" &&
+        reply.changes[1].new == "/usr/share/a"
+    assert reply.changes[2].kind == "setting" &&
+        reply.changes[2].target == "net.ipv4.tcp_congestion_control" &&
+        reply.changes[2].old == "cubic" && reply.changes[2].new == "bbr"
+    assert reply.changes[3].kind == "unit" && reply.changes[3].target == "example.timer" &&
+        reply.changes[3].action == "enable_and_start"
+    assert role_reply_changed(reply) == 4
+    let old_raw = "{\"version\":1,\"result\":\"current\"}\n"
+    let reason = try { role_system_reply("test", old_raw)?; "" } catch {
+        Failed { reason } => reason.clone()
+    }
+    assert reason.contains("invalid reply version")
 }
