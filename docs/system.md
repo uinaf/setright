@@ -183,7 +183,8 @@ SHA-256 digest: the archive or direct file for `url`, the source file for
 `from`. With `url`, `member` takes one regular file out of a `.tar.gz`,
 `.tar.xz` or `.zip` archive and requires `file_sha256`, the member's SHA-256;
 `file_sha256` without `member` is invalid. A direct URL omits both. `from` is a
-basename with no slash, resolved beside the declaration, and must be a
+basename with no slash, resolved beside the declaration, also when the
+declaration's own path is relative, and must be a
 root-owned regular file not writable by group or others under safe parents.
 `replaces` lists lowercase SHA-256 digests of old installed files that may be
 replaced. URLs are 9-2048 printable ASCII bytes starting with `https://`.
