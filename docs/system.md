@@ -9,6 +9,8 @@ as root on Linux; there is no daemon. The declaration is one JSON document:
 {"version":2,"steps":[
  {"kind":"directory","path":"/etc/example.d","mode":"0755"},
  {"kind":"file","path":"/etc/example","text":"one\n","mode":"0644","replaces":["<sha256>"]},
+ {"kind":"file","path":"/etc/example.d/10-example","text":"one\n","mode":"0440","test":["/usr/sbin/visudo","-cf","{}"]},
+ {"kind":"file","path":"/etc/example.d/20-once","text":"one\n","mode":"0644","once":true},
  {"kind":"line","path":"/etc/default/example","key":"EXAMPLE_FLAG=","line":"EXAMPLE_FLAG=true","replaces":["EXAMPLE_FLAG=false"]},
  {"kind":"absent","path":"/etc/example.old","replaces":["<sha256>"]},
  {"kind":"link","path":"/etc/a","to":"/usr/share/a","replaces":["/usr/share/b"]},
@@ -21,26 +23,33 @@ as root on Linux; there is no daemon. The declaration is one JSON document:
  {"kind":"unit","name":"old.timer","enabled":false,"active":false},
  {"kind":"unit","name":"later.service","enabled":true},
  {"kind":"unit","name":"slow.service","enabled":true,"active":true,"wait":120},
+ {"kind":"unit","name":"ssh.service","enabled":true,"active":true,"reload_on":["/etc/default/example"]},
+ {"kind":"unit","name":"active.service","active":true},
+ {"kind":"unit","name":"backup@home.service","enabled":true,"active":true},
  {"kind":"check","name":"architecture","run":["/usr/bin/dpkg","--print-architecture"],"equals":"amd64"},
  {"kind":"check","name":"service answers","run":["/usr/bin/curl","-fsS","http://127.0.0.1:8080/health"],"wait":60},
  {"kind":"program","name":"example build","run":["/usr/local/sbin/example-build","/etc/default/example"],"after":["/etc/default/example"]}]}
 ```
 
-Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
+Owner is always `root:root`; `version` is `2`; `steps` has 1-128 entries and is
 applied in the order written. `undo_after` is optional and sets the confirmation
 duration in seconds from 30 to 3600, counted from before the first change; it is
 part of the declaration and its fingerprint. All `wait` values together,
 with 20 seconds for a unit that sets `active` without one, must be less than
 `undo_after`. Unknown fields, unknown kinds,
-duplicate targets across kinds, duplicate paths including pending names,
+duplicate targets across kinds, duplicate paths including pending and backup names,
 setting names or unit names, and relative or noncanonical paths are invalid.
 `replaces` is optional.
 For file and `absent` steps it lists lowercase SHA-256 digests of older text
 that may be overwritten or removed. Each file has UTF-8 `text` of at most
-64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid, sticky
-and group/other write bits are invalid. The basename is at most 230 bytes so
-its hidden pending sibling fits a Linux name. The declaration path is read
-without following symlinks, bounded to 4 MiB, and must stay an unchanged regular
+64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid and
+sticky bits such as `"2755"` and `"4750"` are allowed when declared, while
+group/other write bits are invalid. The basename is at most 230 bytes so its
+hidden pending and backup siblings fit a Linux name. A file step may set
+`"once":true` and may declare `test` as 1-64 entries: an absolute canonical
+program path and arguments of 1-1024 printable bytes. At most one argument may
+be `{}`, and it must be the whole argument. The declaration path is read
+without following symlinks, bounded to 16 MiB, and must stay an unchanged regular
 file; otherwise it is `invalid_input`.
 
 Each `directory` step has a unique `path` that follows the file path rules and a
@@ -76,21 +85,28 @@ settings with dotted interface names such as `eth0.100` are unsupported. Its
 leading or trailing space, and `replaces` must not contain `value`.
 
 Each unit step has a bounded lowercase `.service` or `.timer` name without a
-path or template instance. Without `enabled` and `active`, the step only makes
-sure systemd has loaded the current unit file. Give both `true`, both `false`,
-or `enabled: true` alone: both true manages enablement and activity; both false
-disables and then stops; `enabled: true` alone enables without starting and
-leaves a running or stopped unit as it is. Mixed true and false, `active` alone,
-`enabled: false` alone and other combinations are invalid. `wait` is an integer
-from 1 to 900 seconds, default 20, allowed only when `enabled` and `active` are
-both given; it limits start, restart and stop of that step, not enable, disable
-or daemon-reload. Unknown fields, non-boolean `enabled` or `active`,
-non-integer `wait`, bad names and duplicate names are `invalid_input`.
-`restart_on` is an optional list of unique canonical paths naming targets of
-earlier `file` or `line` steps; it requires `enabled` and `active` both true, is
-invalid on a timer (timers have no main process), and when a target is not an
-earlier file or line step. `idle` may be `true` only on a load-only `.service`
-unit; it is invalid with `enabled` or `active`, on a timer, and when `false`.
+path. An instance name such as `backup@home.service` has a nonempty instance of
+lowercase letters, digits, `_`, `.` or `-`, without `..`, and the whole name is
+at most 64 bytes. The template file `/etc/systemd/system/name@.service` and its
+drop-ins count as the unit's own files. Without `enabled` and `active`, the step
+only makes sure systemd has loaded the current unit file. Give both `true`, both
+`false`, `enabled: true` alone, `active: true` alone or `active: false` alone:
+both true manages enablement and activity; both false disables and then stops;
+`enabled: true` alone enables without starting and leaves a running or stopped
+unit as it is; `active: true` starts without changing enablement and accepts
+static units; `active: false` stops without changing enablement and accepts
+static units. Mixed true and false, `enabled: false` alone and other combinations
+are invalid. `wait` is an integer from 1 to 900 seconds, default 20, allowed when
+`active` is given; it limits start, restart, service reload and stop of that
+step, not enable, disable or daemon-reload. Unknown fields, non-boolean `enabled`
+or `active`, non-integer `wait`, bad names and duplicate names are
+`invalid_input`. `restart_on` and `reload_on` are optional lists of unique
+canonical paths naming targets of earlier `file`, `line` or `link` steps; both
+require `enabled` and `active` both true, are invalid on a timer, are at most 128
+entries each, and a path may not appear in both. They may not name an `absent`
+step because a removed watched path stays missing and would fire on every run.
+`idle` may be `true` only on a load-only `.service` unit; it is invalid with
+`enabled` or `active`, on a timer, and when `false`.
 
 A `packages` step installs named Debian or Ubuntu packages. A declaration may
 have at most one `packages` step. `names` has 1-64 unique Debian package names
@@ -169,7 +185,10 @@ reasons name the target; unexpected content adds its SHA-256 digest for
 `replaces`. For unexpected UTF-8 content, `preview` shows removed/added lines;
 `plan` and `apply` JSON omit them. Preview prints one line per declared step in
 declaration order. File and line steps show target, action, old/new mode and
-owner, and line changes; a directory step shows target, action and old/new mode
+owner, and line changes; a file step with `once` also shows `once: true`, a file
+test shows `test: <command>` with escaped arguments, a file `pending` on its
+test shows `fails now: ...` and `checked again after the changes above it`, and a
+leftover backup shows `remove backup: <path>`. A directory step shows target, action and old/new mode
 and owner without line changes. An absent step shows target, action, current mode and
 owner for an existing target, and its removed lines; a missing target shows
 only `none`. When there is no new mode or owner, preview prints just
@@ -181,8 +200,9 @@ escaping. A setting step shows target and action, such as
 example `apt-daily.timer: enable_and_start` or `old.timer: disable_and_stop`,
 with a plain-English reason for review. When a unit reloads first, preview puts
 `reload, ` before its action,
-for example `example.timer: reload, enable_and_start`; a reload alone shows
-`reload`. A missing unit allowed by an earlier `packages` step adds
+for example `example.timer: reload, enable_and_start`; a daemon reload alone
+shows `reload`, and a service reload shows `reload_service` or
+`enable_and_reload_service`. A missing unit allowed by an earlier `packages` step adds
 ` (provided by earlier packages step)` after the action. A `packages` step
 shows `packages: install` (or `none`) followed by one line per package with
 its name, version, architecture and origin when apt gives one, for example
@@ -220,8 +240,9 @@ are `none`, `create`, `replace`, `correct` or `review`; directory actions are
 `review`; absent actions are `none`, `remove` or `review`; link actions are
 `none`, `create`, `replace` or `review`; setting actions are `none`, `set` or
 `review`; `packages` actions are `none`, `install` or `review`; unit actions
-are `none`, `reload`, `enable`, `disable`, `stop`, `disable_and_stop`, `start`,
-`restart`, `enable_and_start`, `enable_and_restart` or `review`; check actions
+are `none`, `reload`, `reload_service`, `enable`, `disable`, `stop`,
+`disable_and_stop`, `start`, `restart`, `enable_and_start`,
+`enable_and_restart`, `enable_and_reload_service` or `review`; check actions
 are `none`, `pending` or `review`; program actions are `none`, `run`, `pending`
 or `review`. A `packages` record has target `packages`
 and a `packages` array of `name`, `version`, `architecture` and, when apt
@@ -238,7 +259,9 @@ records include `old_mode`, `new_mode`, `old_owner`, `new_owner`,
 `removed_lines`, `added_lines`, `removed_no_newline`, `added_no_newline`,
 `pending_path` and `pending_removal`. File and line changes always include
 `pending_removal`, true when a pending file is removed and false otherwise;
-other kinds omit it. Directory records include `old_mode`, `new_mode`,
+other kinds omit it. A file record with a test includes `test`, one with `once`
+includes `"once":true`, and leftover backup records include `backup_path`, plus `backup_removal`
+when only removing it. Directory records include `old_mode`, `new_mode`,
 `old_owner` and `new_owner` and omit line and pending fields. Absent records include `old_mode`,
 `old_owner`, `removed_lines` and `removed_no_newline` for an existing target
 and never include `new_mode` or `new_owner`. Link and setting records put the
@@ -288,6 +311,47 @@ must match. One shared path helper checks this for all path kinds.
 | Text listed in `replaces` | `replace` atomically, showing line differences |
 | Other text | `review` with the content digest |
 | Symlink, hard link, directory, other type | `review` |
+
+With `once: true`, an existing root-owned or foreign-owned regular file with one
+link is `none` whatever its text, mode or owner; a symlink, hard link, directory
+or other type still stops for `review`. A missing file is still created.
+
+A file `test` command uses the same trust rule, environment (`LC_ALL=C`,
+`LANG=C`, `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `HOME=/root`), 30-second timeout
+and 64 KiB output limit as a `check` step, and its output is never shown in
+previews or replies. A missing, untrusted, timed-out, loud or non-UTF-8 test
+stops for `review` before any change, or ends `incomplete` after a change.
+A missing program or a failing test can be deferred by an earlier planned change
+the same way as a `check` step: a file that needs a change keeps its action and
+is tested at its own place during apply, while an already correct file becomes
+`pending` and is tested again there, ending `incomplete` if it still fails. An
+untrusted program always stops for `review`; without an earlier planned change a
+missing program also stops for `review`.
+
+Use the `{}` form when the tool can check one file by the path it is given, such
+as `["/usr/sbin/visudo","-cf","{}"]` for `/etc/sudoers.d` files. Setright stages
+the candidate as `.NAME.setright-pending` in the target directory with its final
+owner and mode, never with broader access than the final file, and runs the test
+with the staged path before publication. If it fails, the old file is never
+touched and the pending file is removed. Tools that judge a file by its folder
+or name (for example `sudoers.d` ignores names containing a dot) need a tool
+that checks the explicit path, as `visudo -cf` does.
+
+Use the form without `{}` when the program can only judge the whole
+configuration, such as `["/usr/sbin/sshd","-t"]`. Setright publishes the new
+file, runs the test, and on failure restores the old bytes, mode and owner from
+a hidden `.NAME.setright-backup` sibling right away; a file that did not exist
+before is removed again. Before replacing, Setright hard-links the old file to
+that backup and syncs the directory, so a kill leaves the old file recoverable.
+Whenever the target file is already correct, every plan and apply runs the test;
+a failing test there stops for `review` (or is `pending` when an earlier change
+is planned) and never reports `current`. A leftover backup whose target is
+correct is removed after a passing test; a backup beside a target that needs
+replacement or has an unexpected shape stops for `review`. When a correct file
+fails its test beside a valid leftover backup, the reason also says the old file
+is kept at the backup path. `test` output is hidden in both forms. With
+`undo_after`, the undo record still restores the old file without rerunning the
+test.
 
 | Existing directory target | Decision |
 | --- | --- |
@@ -364,12 +428,21 @@ first write if any step is unsafe, even when the approval is also stale.
 A load-only unit that systemd has loaded without a pending reload is `none`;
 otherwise it plans `reload`. A unit with both `enabled` and `active` true that
 is already enabled and active is `none`; otherwise Setright asks to `enable`,
-`start`, `enable_and_start` or `enable_and_restart`. An active unit restarts
-when `restart_on` watches a file that changed; an inactive unit with a changed
-watched file is started instead. An `enabled: true` step without `active` is
+`start`, `enable_and_start`, `restart`, `enable_and_restart`, `reload_service`
+or `enable_and_reload_service`. An active unit restarts when `restart_on`
+watches a file that changed; it reloads its service when `reload_on` watches a
+file that changed; if both would fire, restart wins. An inactive unit with a
+changed watched file is started instead. A unit without `CanReload=yes` is
+`review` when `reload_on` is given. An `enabled: true` step without `active` is
 `enable` when the unit is not enabled and `none` when it is; it reloads when an
 owned reload is needed, does not start a stopped unit and leaves a running or
-stopped unit as it is. `inactive` and `failed` both count as stopped there.
+stopped unit as it is. An `active: true` step without `enabled` starts or
+reloads a running unit without changing enablement and accepts static units; an
+`active: false` step stops a running unit without changing enablement and
+accepts static units. `inactive` and `failed` both count as stopped there.
+A failed unit is started again only when its unit file, a drop-in or a watched
+file changed after `InactiveEnterTimestamp`, using the same 10 ms tolerance as
+`restart_on`; otherwise it stays `review` as before.
 
 A both-false unit asks to `disable_and_stop` when it is enabled and running,
 `stop` when it runs without being enabled, `disable` when it is enabled but not
@@ -385,22 +458,24 @@ them if they run and otherwise returns `none`. A unit that is linked,
 `activating`, `deactivating`, `reloading`, `maintenance` and `refreshing` stay
 `review` as today. Stopping a timer does not stop its service, and a timer or
 socket may start a stopped service again. Missing, masked, static, failed,
-changing, reload-needed, malformed or otherwise unsafe unit states for the
-other wants are `review` with a plain-English reason.
+changing, reload-needed, malformed or otherwise unsafe unit states outside the
+cases above are `review` with a plain-English reason.
 
 A unit owns its reload only when the same declaration has an earlier step
-targeting `/etc/systemd/system/NAME` or `/etc/systemd/system/NAME.d/*.conf`.
-Only then may a needed reload be planned instead of reviewed; removing such a
-drop-in with `absent` also plans a reload. A missing unit is planned when
-an earlier step provides `/etc/systemd/system/NAME` itself or an earlier
-`packages` step will install something; a drop-in alone, or an `absent` step
-for that file, stays `review`. The preview says when a packages step provides
-the unit. The plan is made from one observation, before the earlier file or
-package exists: when an earlier step will create or change the unit's file,
-or a packages step will install, the plan says `reload` before the enable,
-start or restart that will follow. Reloading a changed unit file only reloads
-its definition: a running service keeps its old definition until the file is
-also listed in `restart_on`.
+targeting `/etc/systemd/system/NAME` or `/etc/systemd/system/NAME.d/*.conf`;
+for an instance, the template file `/etc/systemd/system/NAME@.service` and its
+drop-ins count as the unit's own files. Only then may a needed reload be
+planned instead of reviewed; removing such a drop-in with `absent` also plans a
+reload. A missing unit is planned when an earlier step provides
+`/etc/systemd/system/NAME` (or its template) itself or an earlier `packages`
+step will install something; a drop-in alone, or an `absent` step for that
+file, stays `review`. The preview says when a packages step provides the unit.
+The plan is made from one observation, before the earlier file or package
+exists: when an earlier step will create or change the unit's file, or a
+packages step will install, the plan says `reload` before the enable, start,
+restart or service reload that will follow. Reloading a changed unit file only
+reloads its definition: a running service keeps its old definition until the
+file is also listed in `restart_on`.
 
 An `idle` unit is a load-only service guard. It stops for `review` while the
 unit is running (`active`, `activating`, `reloading` or `deactivating`) and an
@@ -484,7 +559,7 @@ checked link or target.
 A `program` step runs a one-off job only when its own check asks. `name` is
 1-128 bytes with no control characters and unique across targets. `run` has
 1-64 entries: an absolute canonical script path and arguments of 1-1024 bytes
-each. `after` is an optional list of up to 32 unique targets of earlier steps
+each. `after` is an optional list of up to 128 unique targets of earlier steps
 the script depends on. The script's own path counts as named when an earlier
 step writes it. A program has no shell, regex, JSON, retry or exit-code fields.
 
@@ -533,17 +608,25 @@ with umask 022.
 Setright never shows apply output. With `undo_after`, a program that would run
 or is pending stops for `review` before any change, like packages.
 
-`restart_on` names targets of earlier file or line steps on a service unit. The
-unit restarts when one of them changes in this run, or when one changed after
-the running unit's main process started. Setright compares the file's inode
-change time (ctime) with the main process start time from systemd in
+`restart_on` and `reload_on` name targets of earlier file, line or link steps
+on a service unit. The unit restarts, or reloads its service process, when one
+of them changes in this run, or when one changed after the running unit's main
+process started (for `restart_on`) or after its last finished reload (for
+`reload_on`). Setright compares the file's inode change time (ctime) with the
+main process start time or the unit's `StateChangeTimestamp` from systemd in
 microseconds; because file change times come from a coarser clock, a change
-within 10 ms before the start counts as after it. The inode change time
-advances when a file is renamed into place, corrected or copied with preserved
-times, unlike its modification time. Touching a watched file, even without
-changing its bytes, also causes a restart. A clock set back between the start
-and the change can hide a restart after an interrupted run. A running unit with
-watched files but no main process start time is `review`.
+within 10 ms before the start or reload counts as after it. `StateChangeTimestamp`
+moves when systemd enters and leaves `reloading` for Type=simple, notify and
+notify-reload units, and survives `daemon-reload`; a failed reload is refused
+by `ReloadResult`, and an unknown or zero timestamp reloads once more rather
+than never. The inode change time advances when a file is renamed into place,
+corrected or copied with preserved times, unlike its modification time.
+Touching a watched file, even without changing its bytes, also causes a restart
+or service reload. A clock set back between the start or reload and the change
+can hide a restart or reload after an interrupted run. A running unit with
+`restart_on` files but no main process start time is `review`. A service reload
+keeps the main process and invocation ID; a unit without `CanReload=yes` is
+refused with `review` in any plan that uses `reload_on`.
 
 ## Publication and pending files
 
@@ -553,6 +636,15 @@ dot files. Setright creates it with no-replace semantics as a root-owned `0600`
 file with one hard link, writes and syncs the declared text, sets the target
 mode (the declared mode for a file, the existing mode for a line edit) and syncs
 again before publication, so the target never appears with the staging mode.
+For a file test with `{}`, the test runs on that staged path after the final
+mode and owner are set and before link or rename. For a test without `{}`,
+Setright first hard-links the old target to `.NAME.setright-backup` and syncs
+the directory, publishes the new target, runs the test, removes the backup on
+success, or renames the backup over the target on failure; a created target is
+unlinked on failure. If a kill leaves the backup, the next plan accepts a
+two-link target and backup of the same inode for replacement, or a valid
+root-owned regular backup beside a correct target for cleanup; anything else
+stops for `review`.
 
 Creation hard-links the pending file to the target without replacing an
 existing file, verifies the link and removes the pending name. A competing
@@ -610,14 +702,20 @@ A plan fingerprint is SHA-256 over the exact declaration bytes, the Linux boot
 identity (`/proc/sys/kernel/random/boot_id`) and the complete observation: every
 parent's kind, owner, mode and identity; every target's kind, owner, mode, link
 count, identity, length and content digest, with an absent directory recording
-whether it is occupied; every file and line pending entry; every link's kind,
-owner, identity and exact link text (bound as a digest) including its pending
-entry; each setting's path, parent safety and metadata, entry kind, owner, mode
-and raw content digest and stripped value, with procfs inode identity zeroed
-because the kernel allocates procfs inodes lazily; and each unit's complete
+whether it is occupied; every file and line pending entry and any file backup entry and text; every
+file test outcome when it runs (passed or which failure), never its command
+output; every link's kind, owner, identity and exact link text (bound as a
+digest) including its pending entry; each setting's path, parent safety and
+metadata, entry kind, owner, mode and raw content digest and stripped value,
+with procfs inode identity zeroed because the kernel allocates procfs inodes
+lazily; and each unit's complete
 `UnitState` (load state, unit-file state, active state, fragment, drop-ins,
-reload flag, invocation ID and main process start time) together with its
-watched file paths, presence and change times; each check's outcome (passed or
+reload flag, invocation ID, main process start time, `CanReload`,
+`StateChangeTimestamp`, `InactiveEnterTimestamp` and `ReloadResult`) together
+with its watched file paths, presence and change times and its unit-file change
+times. The reload fields count only with `reload_on`, and the failure time and
+unit-file times only for a failed unit, so a timer that fires keeps an approval
+valid; each check's outcome (passed or
 which expectation failed), never its command output; and each program's script
 SHA-256, check outcome and shown lines. Changing the declaration, boot identity
 or any bound observation field changes the fingerprint.
@@ -635,7 +733,10 @@ its first write, and re-observes each step immediately before acting. A fresh
 observation must equal the approved observation, except for the parent recheck
 allowances described in [Decisions](#decisions); checks and programs are
 instead read and checked again at their own place. A passing check is no
-change; a failing or unanswered check ends `incomplete`. A program runs its
+change; a failing or unanswered check ends `incomplete`. A file test runs
+again when the file is already correct, before publication on the staged path
+for `{}`, and after publication for the whole-config form with rollback on
+failure; a failing verification ends `incomplete`. A program runs its
 check again and applies only if it asks; another script or other check lines
 stop before apply, except for a pending program whose script or dependency was
 replaced by an earlier step. An earlier unnamed step that changes a program's
@@ -643,14 +744,16 @@ answer ends `incomplete` and names `after`. After a program applies, its check
 must exit 0 or apply ends `incomplete`. Otherwise apply stops. Just
 before a unit acts, it may differ only in the reload flag, when this run changed
 its file or a drop-in; in the load state becoming `loaded`, the fragment becoming
-`/etc/systemd/system/NAME` and an empty unit-file state becoming disabled or
-static, when this run changed that file itself; in drop-in paths
-that this run's earlier steps changed, and nothing else; and in the presence
-and change time of watched files this run changed. When a unit was `not-found`
-at plan time and an earlier `packages` step installs, it may also become
-`loaded` with a fragment in `/usr/lib/systemd/system/NAME` or
-`/lib/systemd/system/NAME` and an empty unit-file state becoming `enabled` or
-`disabled`; it must still be inactive. A unit that was already loaded gets no
+`/etc/systemd/system/NAME` (or its template) and an empty unit-file state
+becoming disabled or static, when this run changed that file itself; in
+`CanReload` and drop-in paths that this run's earlier steps changed; in the
+presence and change time of watched files and unit files this run changed; and
+nothing else. When a unit was `not-found` at plan time and an earlier `packages`
+step installs, it may also become `loaded` with a fragment in
+`/usr/lib/systemd/system/NAME` or `/lib/systemd/system/NAME` and an empty
+unit-file state becoming `enabled` or `disabled`; it must still be inactive.
+When an earlier step provides the missing unit, its unit-file, state-change and
+inactive-enter observations may appear. A unit that was already loaded gets no
 new allowance. This works with a drop-in for that unit from an earlier `file`
 step. If the unit is still missing after the package install and reload, apply
 ends `incomplete`. Anything else, including a new invocation ID, stops as
@@ -662,23 +765,26 @@ error name. A refused write whose read-back still shows the old value returns
 `review` with the kernel error name if no earlier change was made, and
 `incomplete` otherwise; any other read-back returns `incomplete`. A unit runs
 its planned actions in order: `reload` first when set, then `enable` or
-`disable`, then `start` or `restart`, and `stop` last. Disabling therefore
-happens before stopping in `disable_and_stop`, so a crash between them cannot
-bring the unit back at boot. Start, restart and stop use the step's `wait`
-timeout; enable, disable and daemon-reload keep the 20-second short timeout.
-When a timeout expires, apply ends `incomplete` with a reason that the unit did
-not settle in N seconds and that systemd may still be working on it; the next
-plan says `review` while the unit is changing, as today. When the unit has
-watched files, Setright waits 20 ms before `start` or `restart` so a process
-started within the 10 ms allowance is not taken for an old process. After a
-restart the unit must be active with a new invocation ID, every watched file
-must exist, and its main process must have started after every watched file's
-change, using the same 10 ms allowance. After a start or enable without
-restart, an already active unit keeps its invocation ID. After a both-false
-action the unit must be not running and not enabled; an enabled-only action
-must leave a running unit running with the same invocation ID and a stopped
-unit stopped. If reading the unit back after an action fails, apply stops as
-`incomplete`. An already correct
+`disable`, then `start`, `restart` or service reload, and `stop` last.
+Disabling therefore happens before stopping in `disable_and_stop`, so a crash
+between them cannot bring the unit back at boot. Start, restart, service reload
+and stop use the step's `wait` timeout; enable, disable and daemon-reload keep
+the 20-second short timeout. When a timeout expires, apply ends `incomplete`
+with a reason that the unit did not settle in N seconds and that systemd may
+still be working on it; the next plan says `review` while the unit is changing,
+as today. When the unit has watched files, Setright waits 20 ms before `start`,
+`restart` or service reload so a process started or reload finished within the
+10 ms allowance is not taken for an old one. After a restart the unit must be
+active with a new invocation ID, every watched file must exist, and its main
+process must have started after every watched file's change, using the same
+10 ms allowance. After a service reload the unit must be active with the same
+invocation ID, `ReloadResult=success`, and a state-change time after every
+watched file's change. After a start or enable without restart, an already
+active unit keeps its invocation ID. After a both-false action the unit must be
+not running and not enabled; an enabled-only action must leave a running unit
+running with the same invocation ID and a stopped unit stopped; an active-only
+action must leave enablement unchanged. If reading the unit back after an
+action fails, apply stops as `incomplete`. An already correct
 system returns `current`, writes nothing and runs no `systemctl` command other
 than `show`. Before any change it reports `review` or `stale_plan`; once any
 step has changed, any later stop reports `incomplete`.
@@ -765,11 +871,13 @@ kinds and plan checks:
 | --- | --- |
 | `file` or `line`: replace or correct | `file` with the old text and mode, `replaces` = new digest |
 | `file`: create | `absent`, `replaces` = new digest |
+| `file` with a `test`: replace, correct or create | same restore step, without `test` or `once`; undo restores the old file even if the old file would fail the test |
 | `directory`: create | not a restore step: the path is removed after units recover, only when it is a root-owned empty directory |
 | `directory`: correct | `directory` with the old mode when that mode is allowed |
 | `link`: replace | `link` to the old destination |
 | `setting`: set | `setting` with the old value |
 | `unit`: reload or restart, already enabled and active | unit name to restart with the step's `wait`, default 20 |
+| `unit`: service reload, already enabled and active | unit name to reload with the step's `wait`, default 20; the restored file is reloaded again |
 | `check`: pass or pending | not a restore step: skipped in the undo record; a failing check keeps apply `incomplete` and a fresh plan not `current`, so `confirm` refuses |
 | `program`: none | not a change: skipped in the undo record |
 | `program`: run or pending | not undoable: `review` before any change |
@@ -786,10 +894,10 @@ stopping for `review` if one is foreign. It then plans and applies the restore s
 already restored is fine. If another change touched a file since approval
 (`review`), it stops before touching any service, keeps the record and fails
 loudly. When the record names any unit, undo runs `daemon-reload` once. It then
-runs `reset-failed` and restarts every recorded unit, even after one fails, and
-verifies that each is active and needs no reload. Units that recovered leave the
-record, so a retry restarts only the failed ones and doesn't cut connections
-again. After all units recover, undo removes the directories the run created,
+runs `reset-failed` and restarts or reloads every recorded unit, even after one
+fails, and verifies that each is active, needs no reload and, for a reload,
+keeps its invocation ID. Units that recovered leave the record, so a retry
+restarts or reloads only the failed ones and doesn't cut connections again. After all units recover, undo removes the directories the run created,
 deepest first, each only when it is still a root-owned empty directory through a
 safe parent. A missing directory is fine; a non-empty one stays and undo
 succeeds. Any other cleanup failure keeps the record and timer. Finally undo
@@ -812,7 +920,16 @@ The file lab runs as root in a disposable Linux container with no network and
 writes only beneath `/root/setright-system-lab-<pid>` in that container. It
 covers creation, repeat, wrong mode and owner, listed older text, unexpected
 text (preview lines and stopped-before-write), escaping, late target edits,
-competing creators and partial publication, target and parent symlinks,
+competing creators and partial publication, file `test` in both forms including
+staged owner/mode and environment, failed rollback and created-file removal,
+plan-time test failure on a correct file, hidden output, output limit, untrusted
+and missing test programs, a test program created by an earlier step passing and
+failing, a missing program without an earlier change, leftover backup cleanup,
+kills during staging, after the backup link, after rename and after create, the
+backup path in the post-kill failure reason, undo restoring an old special
+mode without rerunning the test, `once` leaving foreign-owned files alone while
+refusing links and directories, special file and directory modes, target and
+parent symlinks,
 writable and foreign parents, hard links, stale approval for declaration,
 observation and boot changes, termination between files, partial, declared-mode
 and two-link pending recovery, unsafe pending files, the writer lock, line
@@ -883,7 +1000,13 @@ restart ending incomplete, an incomplete stop after a
 partial change, stopping and disabling a running service and timer with repeat
 current, stopping a unit then removing its file in one declaration and repeating
 current, stopping a running unit whose file is gone, a static unit, enabling
-alone without starting, a service that takes 25 seconds to start failing with
+alone without starting, active alone starting and stopping without changing
+enablement and on a static unit, a service reload keeping its main process
+number and invocation ID, a reload after daemon-reload, a touched watched file
+reloading again, a kill after a file change before reload found by the next
+plan, a service without `CanReload=yes` refused in the plan, a failed unit
+started after its unit file changed, an instance unit owning its template file,
+a service that takes 25 seconds to start failing with
 the default wait and working with `wait` 60, undo of that restart finishing with
 its recorded wait, killing Setright between disable and stop followed by a fresh
 plan, a service that is active at once but answers about 5 seconds later with a waiting check after it, and a real settings trial in a new network namespace:
