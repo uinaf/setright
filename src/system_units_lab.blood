@@ -1956,6 +1956,7 @@ struct LabPackages {
     service_pkg: str, service_unit: str, service_script: str,
     dep_pkg: str, dependent_pkg: str, candidate_pkg: str,
     base_pkg: str, removal_pkg: str, failing_pkg: str,
+    cycle_a: str, cycle_b: str,
     config: str, dropin_dir: str, dropin_path: str
 }
 
@@ -1974,6 +1975,8 @@ priv fn lab_packages(token: str, base: str) -> LabPackages {
         base_pkg: "$prefix-base",
         removal_pkg: "$prefix-removal",
         failing_pkg: "$prefix-fail",
+        cycle_a: "$prefix-cycle-a",
+        cycle_b: "$prefix-cycle-b",
         config: "/etc/apt/apt.conf.d/99-$prefix",
         dropin_dir: "/etc/systemd/system/$unit.d",
         dropin_path: "/etc/systemd/system/$unit.d/10-lab.conf"
@@ -1999,6 +2002,9 @@ priv fn lab_packages_cleanup(pkgs: LabPackages) needs { std.sys.Fs, std.sys.Proc
     let _ = lab_ctl(["reset-failed", pkgs.service_unit.clone()])
     lab_remove_tree(pkgs.dropin_dir.clone())
     lab_remove(pkgs.config.clone())
+    lab_try_run("/usr/bin/dpkg", ["--remove", "--force-remove-reinstreq",
+        pkgs.cycle_a.clone(), pkgs.cycle_b.clone()])
+    lab_try_run("/usr/bin/dpkg", ["--purge", pkgs.cycle_a.clone(), pkgs.cycle_b.clone()])
     let names = [pkgs.service_pkg.clone(), pkgs.dependent_pkg.clone(), pkgs.dep_pkg.clone(),
         pkgs.candidate_pkg.clone(), pkgs.base_pkg.clone(), pkgs.removal_pkg.clone(),
         pkgs.failing_pkg.clone()]
@@ -2101,7 +2107,9 @@ priv fn lab_packages_repo_write(base: str, pkgs: LabPackages, candidate_version:
         lab_repo_deb(pkgs.candidate_pkg.clone(), candidate_version.clone(), "", ""),
         lab_repo_deb(pkgs.base_pkg.clone(), "1.0", "", ""),
         lab_repo_deb(pkgs.removal_pkg.clone(), "1.0", "", pkgs.base_pkg.clone()),
-        lab_repo_deb(pkgs.failing_pkg.clone(), "1.0", "", "")
+        lab_repo_deb(pkgs.failing_pkg.clone(), "1.0", "", ""),
+        lab_repo_deb(pkgs.cycle_a.clone(), "1.0", "${pkgs.cycle_b} (= 1.0)", ""),
+        lab_repo_deb(pkgs.cycle_b.clone(), "1.0", "${pkgs.cycle_a} (= 1.0)", "")
     ].to_vec()
     lab_repo_write(base, debs)?
 }
@@ -2141,6 +2149,10 @@ priv fn lab_packages_setup(pkgs: LabPackages, base: str)
     let _ = lab_package_simple(base.clone(), pkgs.removal_pkg.clone(), "1.0", "",
         pkgs.base_pkg.clone())?
     let _ = lab_package_failing(base.clone(), pkgs.failing_pkg.clone(), "1.0")?
+    let _ = lab_package_simple(base.clone(), pkgs.cycle_a.clone(), "1.0",
+        "${pkgs.cycle_b} (= 1.0)", "")?
+    let _ = lab_package_simple(base.clone(), pkgs.cycle_b.clone(), "1.0",
+        "${pkgs.cycle_a} (= 1.0)", "")?
     lab_packages_repo_write(base, pkgs, "1.0")?
     lab_packages_update()?
 }
@@ -2271,6 +2283,28 @@ priv fn lab_packages_exercise(pkgs: LabPackages, base: str)
     require(dep_repeat.result == .current && dep_repeat.changes[0].action == .none,
         "package dependency repeat: expected current")?
 
+    // Mutually dependent packages produce a ShortBreaks list in raw simulation.
+    let cycle_path = "$base/pkg-cycle.json"
+    lab_decl(cycle_path.clone(), SystemDeclaration { version: 2, steps: [
+        .packages { names: [pkgs.cycle_a.clone()] }
+    ]})?
+    let raw = lab_run("/usr/bin/apt-get", ["-o", "Debug::pkgAcquire::Auth=1",
+        "--no-install-recommends", "--simulate", "install", pkgs.cycle_a.clone()], lab_packages_env())?
+    require(raw.status == .Code(0) && !raw.timed_out && !raw.truncated,
+        "package cycle raw simulation failed")?
+    let raw_text = std.text.from_utf8(raw.stdout)?
+    require(raw_text.contains("localhost [all]) []\n"),
+        "package cycle raw simulation has no ShortBreaks list")?
+    let cycle_plan = lab_cli(["plan", cycle_path.clone()], [])?
+    require(cycle_plan.result == .change_required && cycle_plan.changes[0].action == .install &&
+        cycle_plan.changes[0].packages.len() == 2,
+        "package cycle plan: got ${lab_unit_reply_text(cycle_plan)}")?
+    let cycle_applied = lab_cli(["apply", cycle_path.clone(), "--plan", lab_key(cycle_plan)?], [])?
+    require(cycle_applied.result == .applied, "package cycle apply: expected applied")?
+    let cycle_repeat = lab_cli(["plan", cycle_path.clone()], [])?
+    require(cycle_repeat.result == .current && cycle_repeat.changes[0].action == .none,
+        "package cycle repeat: expected current")?
+
     // Candidate changed between plan and apply.
     let cand_path = "$base/pkg-candidate.json"
     lab_decl(cand_path.clone(), SystemDeclaration { version: 2, steps: [
@@ -2348,7 +2382,7 @@ priv fn lab_packages_exercise(pkgs: LabPackages, base: str)
     require(lab_absent(pkgs.service_script.clone()), "package lab service script remains")?
     for name in [pkgs.service_pkg.clone(), pkgs.dep_pkg.clone(), pkgs.dependent_pkg.clone(),
         pkgs.candidate_pkg.clone(), pkgs.base_pkg.clone(), pkgs.removal_pkg.clone(),
-        pkgs.failing_pkg.clone()] {
+        pkgs.failing_pkg.clone(), pkgs.cycle_a.clone(), pkgs.cycle_b.clone()] {
         require(lab_package_version(name.clone()) == "", "package lab package remains: $name")?
     }
     let updates: Vec<std.sys.DirEntry> = std.os.list_dir("/var/lib/dpkg/updates") catch {
