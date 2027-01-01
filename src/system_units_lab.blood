@@ -1907,6 +1907,50 @@ priv fn lab_timed_undo_exercise(units: LabUnits, base: str)
     lab_timed_reset(units, base, baseline)?
 }
 
+priv fn lab_timed_created_directory(units: LabUnits, base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let sshd = units.sshd.clone()
+    let config = "$base/sshd.conf"
+    let baseline = lab_sshd_config(units, base)
+    let client_key = "$base/sshd/client_key"
+    let dropin_dir = "/etc/systemd/system/${sshd}.d"
+    require(lab_absent(dropin_dir.clone()), "created-dir lab drop-in dir exists")?
+    let dropin_path = "$dropin_dir/10-lab.conf"
+    let dropin_text = "[Service]\nEnvironment=SETRIGHT_LAB_DROPIN=1\n"
+    let foreign_path = "$dropin_dir/setright-lab-foreign.conf"
+    let decl = "$base/created-dir.json"
+    lab_decl(decl.clone(), SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [
+        system_lab_directory(dropin_dir.clone(), "0755"),
+        system_lab_file(dropin_path.clone(), dropin_text.clone(), "0644"),
+        system_lab_line(config.clone(), "AllowUsers ", .Some("AllowUsers nobody"), ["AllowUsers root"]),
+        .unit { name: sshd.clone(), enabled: .Some(true), active: .Some(true),
+            restart_on: [config.clone(), dropin_path.clone()] }
+    ]})?
+    let key = lab_timed_plan(base, decl.clone(), "created-dir")?
+    let before = observe_unit(sshd.clone())?
+    lab_timed_apply_ssh(base, decl, key, client_key)?
+    lab_timed_wait_record("created-dir apply")?
+    lab_timed_wait_restart(sshd.clone(), before.invocation.clone(), "created-dir sshd")?
+    lab_wait_ssh(client_key, false, "created-dir login refused")?
+    lab_timed_expect_file(dropin_path.clone(), dropin_text, 420, "created-dir drop-in")?
+    let dropin_state = observe_unit(sshd.clone())?
+    require(dropin_state.dropins.contains(dropin_path.clone()),
+        "created-dir apply: expected drop-in '$dropin_path', got '${std.text.join(dropin_state.dropins.clone(), " ")}'")?
+    lab_write(foreign_path.clone(), "[Service]\nEnvironment=SETRIGHT_LAB_FOREIGN=1\n", 420)?
+    std.sys.Clock.sleep(std.time.millis(31_000))
+    lab_timed_wait_undo_clean("created-dir undo")?
+    lab_timed_expect_file(config.clone(), baseline, 420, "created-dir restored")?
+    require(lab_absent(dropin_path.clone()), "created-dir drop-in remains")?
+    require(std.sys.Fs.exists(foreign_path.clone())?, "created-dir foreign file missing")?
+    require(std.sys.Fs.lstat(dropin_dir.clone())?.kind == .Dir, "created-dir directory removed")?
+    lab_timed_wait_unit(sshd.clone(), "active", "created-dir undo sshd")?
+    lab_wait_ssh(client_key, true, "created-dir restored login")?
+    lab_remove(foreign_path)
+    lab_remove_tree(dropin_dir.clone())
+    lab_timed_reset(units, base, baseline)?
+}
+
 pub fn system_units_lab.main()
     fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected, std.os.Errno } {
     provide { std.sys.Host, std.os.Libc } {
@@ -1976,6 +2020,18 @@ pub fn system_units_lab.main()
                 std.sys.Stdio.eprintln("timed undo lab failed with an unexpected error")
                 lab_timed_journal(units)
                 fail Rejected { reason: "timed undo lab failed with an unexpected error" }
+            }
+        }
+        lab_timed_created_directory(units, base.clone()) catch {
+            Rejected { reason } => {
+                std.sys.Stdio.eprintln(reason)
+                lab_timed_journal(units)
+                fail Rejected { reason: reason }
+            }
+            _ => {
+                std.sys.Stdio.eprintln("timed undo created directory lab failed with an unexpected error")
+                lab_timed_journal(units)
+                fail Rejected { reason: "timed undo created directory lab failed with an unexpected error" }
             }
         }
         std.sys.Stdio.write_out("system units lab: disabled+stopped, enabled+stopped, disabled+running, current, stale plan, masked, missing, failed, static, CLI file+link+unit order, owned reloads, restarts, network-namespace settings and timed undo lock-out/recovery verified\n")?

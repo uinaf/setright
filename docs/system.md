@@ -7,6 +7,7 @@ declaration is one JSON document:
 
 ```json
 {"version":2,"steps":[
+ {"kind":"directory","path":"/etc/example.d","mode":"0755"},
  {"kind":"file","path":"/etc/example","text":"one\n","mode":"0644","replaces":["<sha256>"]},
  {"kind":"line","path":"/etc/default/example","key":"EXAMPLE_FLAG=","line":"EXAMPLE_FLAG=true","replaces":["EXAMPLE_FLAG=false"]},
  {"kind":"absent","path":"/etc/example.old","replaces":["<sha256>"]},
@@ -29,6 +30,11 @@ and group/other write bits are invalid. The basename is at most 230 bytes so
 its hidden pending sibling fits a Linux name. The declaration path is read
 without following symlinks, bounded to 4 MiB, and must stay an unchanged regular
 file; otherwise it is `invalid_input`.
+
+Each `directory` step has a unique `path` that follows the file path rules and a
+four-digit octal `mode` with the same restrictions as files. It creates only the
+last path component; the parent must already exist or be created by an earlier
+`directory` step.
 
 A `line` step has a `path` that follows the file path rules and is unique across
 steps. `key` is a literal prefix and `line` must start with it; both are single
@@ -85,7 +91,8 @@ reasons name the target; unexpected content adds its SHA-256 digest for
 `replaces`. For unexpected UTF-8 content, `preview` shows removed/added lines;
 `plan` and `apply` JSON omit them. Preview prints one line per declared step in
 declaration order. File and line steps show target, action, old/new mode and
-owner, and line changes. An absent step shows target, action, current mode and
+owner, and line changes; a directory step shows target, action and old/new mode
+and owner without line changes. An absent step shows target, action, current mode and
 owner for an existing target, and its removed lines; a missing target shows
 only `none`. When there is no new mode or owner, preview prints just
 `mode: 0644` and `owner: root:root`. A link step shows target and action, such
@@ -101,14 +108,15 @@ for example `example.timer: reload, enable_and_start`; a reload alone shows
 `plan` prints one JSON line with every change in step order and a fingerprint:
 
 ```json
-{"version":2,"result":"change_required","fingerprint":"<sha256>","changes":[{"kind":"file","target":"/etc/example","action":"create","new_mode":"0644","new_owner":"root:root","pending_removal":false,"added_lines":["one"]},{"kind":"line","target":"/etc/default/example","action":"replace","old_mode":"0644","new_mode":"0644","old_owner":"root:root","new_owner":"root:root","pending_removal":false,"removed_lines":["EXAMPLE_FLAG=false"],"added_lines":["EXAMPLE_FLAG=true"]},{"kind":"absent","target":"/etc/example.old","action":"remove","old_mode":"0644","old_owner":"root:root","removed_lines":["old"]},{"kind":"link","target":"/etc/a","action":"replace","old":"/usr/share/b","new":"/usr/share/a"},{"kind":"setting","target":"net.ipv4.tcp_congestion_control","action":"set","old":"cubic","new":"bbr"},{"kind":"unit","target":"example.timer","action":"enable_and_start"}]}
+{"version":2,"result":"change_required","fingerprint":"<sha256>","changes":[{"kind":"directory","target":"/etc/example.d","action":"create","new_mode":"0755","new_owner":"root:root"},{"kind":"file","target":"/etc/example","action":"create","new_mode":"0644","new_owner":"root:root","pending_removal":false,"added_lines":["one"]},{"kind":"line","target":"/etc/default/example","action":"replace","old_mode":"0644","new_mode":"0644","old_owner":"root:root","new_owner":"root:root","pending_removal":false,"removed_lines":["EXAMPLE_FLAG=false"],"added_lines":["EXAMPLE_FLAG=true"]},{"kind":"absent","target":"/etc/example.old","action":"remove","old_mode":"0644","old_owner":"root:root","removed_lines":["old"]},{"kind":"link","target":"/etc/a","action":"replace","old":"/usr/share/b","new":"/usr/share/a"},{"kind":"setting","target":"net.ipv4.tcp_congestion_control","action":"set","old":"cubic","new":"bbr"},{"kind":"unit","target":"example.timer","action":"enable_and_start"}]}
 ```
 
 Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
 `incomplete` and `invalid_input`. `changes` has one record per declared step in
-order, with `kind` (`file`, `line`, `absent`, `link`, `setting` or `unit`),
-`target` and `action`. File actions are `none`, `create`, `replace`, `correct`
-or `review`; line actions are `none`, `replace` or `review`; absent actions are
+order, with `kind` (`directory`, `file`, `line`, `absent`, `link`, `setting` or
+`unit`), `target` and `action`. File actions are `none`, `create`, `replace`,
+`correct` or `review`; directory actions are `none`, `create`, `correct` or
+`review`; line actions are `none`, `replace` or `review`; absent actions are
 `none`, `remove` or `review`; link actions are `none`, `create`, `replace` or
 `review`; setting actions are `none`, `set` or `review`; unit actions are
 `none`, `reload`, `enable`, `start`, `restart`, `enable_and_start`,
@@ -118,7 +126,8 @@ records include `old_mode`, `new_mode`, `old_owner`, `new_owner`,
 `removed_lines`, `added_lines`, `removed_no_newline`, `added_no_newline`,
 `pending_path` and `pending_removal`. File and line changes always include
 `pending_removal`, true when a pending file is removed and false otherwise;
-other kinds omit it. Absent records include `old_mode`,
+other kinds omit it. Directory records include `old_mode`, `new_mode`,
+`old_owner` and `new_owner` and omit line and pending fields. Absent records include `old_mode`,
 `old_owner`, `removed_lines` and `removed_no_newline` for an existing target
 and never include `new_mode` or `new_owner`. Link and setting records put the
 previous and desired destination or value in `old` and `new`; unit records
@@ -136,7 +145,20 @@ and `preview` never write.
 
 Setright checks every parent directory of each target path, including `/`: it
 must be a root-owned directory, not a symlink and not writable by group or
-others. Any unsafe parent stops for `review` naming the target and parent.
+others. Any unsafe parent stops for `review` naming the target and parent. A
+missing parent also stops for `review`, except for a `file`, `link` or
+`directory` step when an earlier `directory` step in the same declaration
+creates it; nothing else may be missing, and `line` still needs its file to
+exist. The plan allows this ahead of time from one observation. At the apply
+recheck, a parent may differ from the approved observation only in two ways: a
+parent that was missing may now be the root-owned directory the earlier step
+declared, with its declared mode and safe, with a new device and inode, and the
+target must still be missing; or a parent that was a root-owned safe directory
+may now have the declared mode of an earlier `directory` step in the same
+declaration that corrects it from the approved old mode to its new mode, with
+the same device and inode. The corrected-parent allowance applies to every path
+kind. An unsafe parent at plan time still stops for `review`. Everything else
+must match. One shared path helper checks this for all path kinds.
 
 | Existing file target | Decision |
 | --- | --- |
@@ -146,6 +168,14 @@ others. Any unsafe parent stops for `review` naming the target and parent.
 | Text listed in `replaces` | `replace` atomically, showing line differences |
 | Other text | `review` with the content digest |
 | Symlink, hard link, directory, other type | `review` |
+
+| Existing directory target | Decision |
+| --- | --- |
+| Missing with a safe or earlier-created parent | `create` root-owned with exactly the declared mode, whatever the umask |
+| Root-owned directory with the declared mode | `none` |
+| Root-owned directory with another mode | `correct` the mode |
+| Other owner, symlink, regular file, other type | `review` |
+| Unsafe parent, or missing parent without an earlier directory step | `review` |
 
 For a `line` step, the target must already exist as a root-owned regular file
 with one link, at most 64 KiB, valid UTF-8 and an accepted mode; otherwise
@@ -292,6 +322,18 @@ accepts a root-owned pending link whose text equals `to` and apply finishes by
 renaming it over the target. Every other pending entry is `review`. Never
 delete pending links by pattern.
 
+Directory creation opens the verified parent directory without following
+symlinks, checks its identity against the approved observation and creates only
+the last component with `mkdirat`. The declared mode never grants group or other
+write, so a restrictive umask can only make the new directory more restrictive
+until Setright opens it without following symlinks, sets the exact declared mode
+with `fchmod`, syncs the directory and parent, and reads the entry back to
+require kind, owner, mode and identity. `EEXIST` means a competing writer and
+stops with `review` before changing anything. Mode correction re-observes the
+target through the parent handle, requires equality with the approved
+observation, opens it without following symlinks, verifies its metadata, sets
+the mode, syncs and reads back. Directories have no pending file.
+
 ## Approval, locking and order
 
 A plan fingerprint is SHA-256 over the exact declaration bytes, the Linux boot
@@ -318,7 +360,8 @@ Under the lock `apply` loads the declaration once and uses those bytes
 throughout; it does not re-read the declaration during or after publication.
 It observes every step, refuses a mismatched fingerprint as `stale_plan` before
 its first write, and re-observes each step immediately before acting. A fresh
-observation must equal the approved observation; otherwise apply stops. Just
+observation must equal the approved observation, except for the parent recheck
+allowances described in [Decisions](#decisions); otherwise apply stops. Just
 before a unit acts, it may differ only in the reload flag, when this run changed
 its file or a drop-in; in the load state becoming `loaded`, the fragment becoming
 `/etc/systemd/system/NAME` and an empty unit-file state becoming disabled or
@@ -370,31 +413,39 @@ and succeeds. If the apply loop ends `review`, `stale_plan` or `current`, apply
 removes the record and timer and returns no `undo_after`; only `applied` and
 `incomplete` keep them.
 
-The record holds the plan key, restore steps in reverse order and unit names.
-It holds old file contents, so keep the directory and file private. Undo reuses
-the ordinary kinds and plan checks:
+The record holds the plan key, restore steps in reverse order, unit names and
+the paths of directories the run created. It holds old file contents, so keep
+the directory and file private. Undo reuses the ordinary kinds and plan checks:
 
 | Change | Undo |
 | --- | --- |
 | `file` or `line`: replace or correct | `file` with the old text and mode, `replaces` = new digest |
 | `file`: create | `absent`, `replaces` = new digest |
+| `directory`: create | not a restore step: the path is removed after units recover, only when it is a root-owned empty directory |
+| `directory`: correct | `directory` with the old mode when that mode is allowed |
 | `link`: replace | `link` to the old destination |
 | `setting`: set | `setting` with the old value |
 | `unit`: reload or restart, already enabled and active | unit name to restart |
-| anything else: removed file or directory, created link, newly enabled or started unit, old file not root-owned or not UTF-8, or old mode refused by `file` | not undoable: `review` before any change |
+| anything else: removed file or directory, created link, newly enabled or started unit, old file not root-owned or not UTF-8, or old mode refused by `file` or `directory` | not undoable: `review` before any change |
+
+Undo steps are in reverse order, so files created by the run are removed before
+the directories that contain them.
 
 Under the writer lock `undo` removes the timer when no record exists. Otherwise
-it first removes pending siblings of recorded file and link targets through
-their verified parent when they are root-owned with at most two links, stopping
-for `review` if one is foreign. It then plans and applies the restore steps;
+it first removes pending siblings of recorded path targets except directories
+through their verified parent when they are root-owned with at most two links,
+stopping for `review` if one is foreign. It then plans and applies the restore steps;
 already restored is fine. If another change touched a file since approval
 (`review`), it stops before touching any service, keeps the record and fails
 loudly. When the record names any unit, undo runs `daemon-reload` once. It then
 runs `reset-failed` and restarts every recorded unit, even after one fails, and
 verifies that each is active and needs no reload. Units that recovered leave the
 record, so a retry restarts only the failed ones and doesn't cut connections
-again. A failure keeps the record and timer. Finally undo deletes the record
-and then removes the timer. Undo is safe to kill and retry.
+again. After all units recover, undo removes the directories the run created,
+deepest first, each only when it is still a root-owned empty directory through a
+safe parent. A missing directory is fine; a non-empty one stays and undo
+succeeds. Any other cleanup failure keeps the record and timer. Finally undo
+deletes the record and then removes the timer. Undo is safe to kill and retry.
 
 `confirm` under the lock requires a waiting record with the given key, the same
 declaration bytes that were applied, and a fresh plan that is `current`. It deletes the record and then
@@ -423,7 +474,13 @@ line recovery, line late edit and kill
 between a line edit and an absent removal, absent listed file and empty
 directory removal, unlisted digest review, absent missing parent as `none`,
 unsafe parent, symlink, leftover pending sibling and non-empty directory
-review, absent late rechecks, link create and repeat, listed replace, unlisted
+review, absent late rechecks, nested directories with files in one plan, repeat
+current, exact directory mode under a restrictive umask, a kill between
+directory and file, competing directory creator, wrong directory mode corrected,
+foreign-owned, symlinked, regular-file, unsafe-parent and missing-parent
+directory review, plan-ahead for file, link and directory, path recheck
+allowances, absent directory occupied by earlier removals, undo of a created
+directory with a file inside and of a corrected directory mode, link create and repeat, listed replace, unlisted
 link, regular file and directory at a link target, foreign-owned link, unsafe
 parent, competing link creator, late link target change, pending link recovery,
 unsafe pending link, a bad link blocking a file write, mixed step order in
