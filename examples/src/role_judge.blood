@@ -7,13 +7,16 @@ struct RoleJudgeExpect {
     values: Vec<str>,
     units: Vec<RoleUnit>,
     cuts: u64,
+    skip: Vec<str> = [],
+    reboot: bool = false,
     setright_extra: Vec<str> = []
 }
 
-priv fn role_judge_expected(role: str, state: str) -> Option<RoleJudgeExpect> {
+priv fn role_judge_expected(role: str, tool: str, state: str) -> Option<RoleJudgeExpect> {
     match role {
         "updates" => .Some(role_judge_updates_expect()),
         "timezone" => .Some(role_judge_timezone_expect(state)),
+        "congestion" => .Some(role_judge_congestion_expect(tool, state)),
         _ => .None
     }
 }
@@ -50,11 +53,11 @@ priv fn role_judge_units_match(actual: Vec<RoleUnit>, expected: Vec<RoleUnit>) -
     true
 }
 
-priv fn role_judge_state(role: str, tool: str, state: str, live: RoleSnapshot, disk: RoleDisk)
-    fails { Failed } {
-    let label = "$tool $state"
+priv fn role_judge_state(role: str, tool: str, state: str, live: RoleSnapshot, disk: RoleDisk,
+    suffix: str = "") fails { Failed } {
+    let label = "$tool $state$suffix"
     expect(boot_uuid(live.boot), "$label: invalid boot id")?
-    let expected = role_judge_expected(role, state)
+    let expected = role_judge_expected(role, tool, state)
     let .Some(expected) = move expected else {
         fail Failed { reason: "$label: unknown role $role" }
     }
@@ -72,6 +75,10 @@ priv fn role_judge_state(role: str, tool: str, state: str, live: RoleSnapshot, d
 priv fn role_judge_accepts(role: str, tool: str, state: str, live: RoleSnapshot, disk: RoleDisk) -> bool {
     let judged: Option<bool> = try { role_judge_state(role, tool, state, live, disk)?; true }
     judged == .Some(true)
+}
+
+priv fn role_judge_boot_changed(label: str, before: str, after: str) fails { Failed } {
+    expect(before != after, "$label: reboot did not change boot id")?
 }
 
 priv fn role_judge_name_ok(name: str) -> bool {
@@ -100,9 +107,17 @@ priv fn role_judge_states() -> Vec<str> {
 }
 
 priv fn role_judge_states_for(role: str, tool: str) -> Vec<str> {
-    let states = role_judge_states()
+    let states: Vec<str> = []
+    let fresh = role_judge_expected(role, tool, "fresh")
+    let skip: Vec<str> = match fresh {
+        .Some(value) => value.skip,
+        .None => []
+    }
+    for state in role_judge_states() {
+        if !skip.contains(state) { states.push(state.clone()) }
+    }
     if tool == "setright" {
-        let expected = role_judge_expected(role, "fresh")
+        let expected = role_judge_expected(role, tool, "fresh")
         match expected {
             .Some(value) => {
                 for state in value.setright_extra {
@@ -117,7 +132,7 @@ priv fn role_judge_states_for(role: str, tool: str) -> Vec<str> {
 
 priv fn role_judge_state_dirs(key: RoleKey, tool: str, base: str) -> Vec<str> {
     if tool == "setright" && key.state == "interrupted" {
-        let expected = role_judge_expected(key.role, key.state)
+        let expected = role_judge_expected(key.role, tool, key.state)
         let cuts = match expected {
             .Some(value) => value.cuts,
             .None => 0
@@ -147,7 +162,20 @@ priv fn role_judge_all(role: str, tool: str, root: str)
             let .Some(disk) = move disk_decoded else {
                 fail Failed { reason: "$tool $label: invalid disk observation" }
             }
+            let live_boot = live.boot.clone()
             role_judge_state(role, tool, label, live, disk)?
+            let expected = role_judge_expected(role, tool, state)
+            let reboot = match expected {
+                .Some(value) => value.reboot,
+                .None => false
+            }
+            if reboot {
+                let reboot_raw = std.sys.Fs.read_text("$dir/reboot.json")?
+                let reboot_decoded: Option<RoleSnapshot> = try std.json.decode(reboot_raw)
+                let .Some(reboot) = move reboot_decoded else { fail Failed { reason: "$tool $label: invalid reboot observation" } }
+                role_judge_boot_changed("$tool $label", live_boot, reboot.boot)?
+                role_judge_state(role, tool, state, reboot, disk, " reboot")?
+            }
             std.sys.Stdio.write_out("$tool $label: accepted\n")?
         }
     }

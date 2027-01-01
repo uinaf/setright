@@ -180,6 +180,17 @@ priv fn role_stop_and_disk(ev: str, state: str, disk: str, mut guest: std.sys.Io
     expect(link_missing(disk)?, "$disk still present")?
 }
 
+priv fn role_reboot_stop(ev: str, key: RoleKey, disk: str, mut guest: std.sys.IoChild)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Failed } {
+    expect(role_guest_call(key.role, "finish")? == "finished\n", "reboot shutdown was not scheduled")?
+    expect(guest.wait_within(30_000_000_000)? == .Some(.Code(0)), "reboot guest shutdown failed")?
+    let next = role_boot(ev, "fresh-reboot", disk)?
+    defer next.abort()
+    role_ready(mut next, "$ev/fresh-reboot.serial")?
+    std.sys.write_text("$ev/reboot.json", "${std.json.encode(role_observe(key.role)?)}\n")?
+    role_stop_and_disk(ev, key.state, disk, mut next, key.role)?
+}
+
 priv fn role_state(role: str, root: str, state: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.Malformed, Failed } {
@@ -208,7 +219,11 @@ priv fn role_state(role: str, root: str, state: str)
     let live = role_observe(role)?
     std.sys.write_text("$ev/live.json", "${std.json.encode(live)}\n")?
     role_write_metrics(ev, "ansible", state, move steps)?
-    role_stop_and_disk(ev, state, disk, mut guest, role)?
+    if role_fresh_reboot(role, state) {
+        role_reboot_stop(ev, RoleKey { role: role.clone(), state: state.clone() }, disk, mut guest)?
+    } else {
+        role_stop_and_disk(ev, state, disk, mut guest, role)?
+    }
     std.sys.Stdio.write_out("$state: recorded\n")?
 }
 
@@ -232,7 +247,12 @@ priv fn role_study_run(role: str, tool: str)
     role_private_dir(root)?
     if tool == "ansible" {
         for state in role_states() {
-            role_state(role, root, state)?
+            let skip = role_skip_reason(role, state)
+            if skip is .Some(reason) {
+                std.sys.Stdio.write_out("ansible $state: skipped ($reason)\n")?
+            } else {
+                role_state(role, root, state)?
+            }
         }
     } else {
         role_setright_run(role, root)?

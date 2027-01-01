@@ -1,0 +1,100 @@
+namespace example
+
+// Expected end states come from the role text and the recorded Debian 12
+// guest facts. Drifted is the exception: Ansible preserves the existing 0600
+// sysctl file mode while Setright corrects it to 0644.
+fn role_judge_congestion_module() -> RoleFile {
+    RoleFile { path: "/etc/modules-load.d/tcp_bbr.conf", kind: "file", text: "tcp_bbr\n",
+        uid: 0, gid: 0, mode: 420, nlink: 1 }
+}
+
+fn role_judge_congestion_sysctl(mode: u64) -> RoleFile {
+    RoleFile { path: "/etc/sysctl.d/99-congestion.conf", kind: "file",
+        text: "net.ipv4.tcp_congestion_control=bbr\n", uid: 0, gid: 0, mode, nlink: 1 }
+}
+
+fn role_judge_congestion_expect(tool: str, state: str) -> RoleJudgeExpect {
+    let mode = if tool == "ansible" && state == "drifted" { 384u64 } else { 420u64 }
+    RoleJudgeExpect { files: [role_judge_congestion_module(), role_judge_congestion_sysctl(mode)],
+        links: [], listing: .None, values: ["bbr", "present", "bbr"], units: [], cuts: 3,
+        skip: ["fresh-empty"], reboot: state == "fresh" }
+}
+
+priv fn role_judge_congestion_live(mode: u64) -> RoleSnapshot {
+    RoleSnapshot { boot: "01234567-89ab-4cde-8f01-23456789abcd",
+        files: [role_judge_congestion_module(), role_judge_congestion_sysctl(mode)],
+        links: [], listing: .None, values: ["bbr", "present", "bbr"], units: [] }
+}
+
+priv fn role_judge_congestion_disk(mode: u64) -> RoleDisk {
+    RoleDisk { files: [role_judge_congestion_module(), role_judge_congestion_sysctl(mode)] }
+}
+
+test "congestion judge rejects a wrong live value with correct files" {
+    assert role_judge_accepts("congestion", "ansible", "fresh",
+        role_judge_congestion_live(420), role_judge_congestion_disk(420))
+    let wrong = role_judge_congestion_live(420)
+    wrong.values = ["cubic", "absent", "cubic"]
+    let reason = try {
+        role_judge_state("congestion", "ansible", "fresh", wrong, role_judge_congestion_disk(420))?
+        ""
+    } catch {
+        Failed { reason } => reason.clone()
+    }
+    assert reason.contains("effective values differ")
+}
+
+test "congestion judge reboot check rejects a missing boot file" {
+    role_judge_state("congestion", "ansible", "fresh", role_judge_congestion_live(420),
+        role_judge_congestion_disk(420), " reboot")?
+    let missing = role_judge_congestion_live(420)
+    missing.files[0] = RoleFile { path: "/etc/modules-load.d/tcp_bbr.conf", kind: "missing",
+        text: "", uid: 0, gid: 0, mode: 0, nlink: 0 }
+    let reason = try {
+        role_judge_state("congestion", "ansible", "fresh", missing,
+            role_judge_congestion_disk(420), " reboot")?
+        ""
+    } catch {
+        Failed { reason } => reason.clone()
+    }
+    assert reason.contains("reboot") && reason.contains("missing")
+}
+
+test "congestion judge reboot check rejects an unchanged boot id" {
+    let before = "01234567-89ab-4cde-8f01-23456789abcd"
+    let reason = try {
+        role_judge_boot_changed("ansible fresh reboot", before, before)?
+        ""
+    } catch {
+        Failed { reason } => reason.clone()
+    }
+    assert reason.contains("reboot did not change boot id")
+    role_judge_boot_changed("ansible fresh reboot", before, "89abcdef-0123-4cde-8f01-0123456789ab")?
+}
+
+test "congestion judge keeps drifted mode tool-specific" {
+    assert role_judge_accepts("congestion", "ansible", "drifted",
+        role_judge_congestion_live(384), role_judge_congestion_disk(384))
+    assert role_judge_accepts("congestion", "setright", "drifted",
+        role_judge_congestion_live(420), role_judge_congestion_disk(420))
+    let ansible_for_setright = try {
+        role_judge_state("congestion", "setright", "drifted",
+            role_judge_congestion_live(384), role_judge_congestion_disk(384))?; ""
+    } catch {
+        Failed { reason } => reason.clone()
+    }
+    assert ansible_for_setright.contains("mode 384")
+    let setright_for_ansible = try {
+        role_judge_state("congestion", "ansible", "drifted",
+            role_judge_congestion_live(420), role_judge_congestion_disk(420))?; ""
+    } catch {
+        Failed { reason } => reason.clone()
+    }
+    assert setright_for_ansible.contains("mode 420")
+}
+
+test "congestion judge skips fresh-empty from its own literal" {
+    let states = role_judge_states_for("congestion", "ansible")
+    assert !states.contains("fresh-empty") && states.contains("fresh") && states.contains("interrupted")
+    assert role_judge_states_for("updates", "ansible").contains("fresh-empty")
+}
