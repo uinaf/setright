@@ -24,7 +24,7 @@ as root on Linux; there is no daemon. The declaration is one JSON document:
  {"kind":"program","name":"example build","run":["/usr/local/sbin/example-build","/etc/default/example"],"after":["/etc/default/example"]}]}
 ```
 
-Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
+Owner is always `root:root`; `version` is `2`; `steps` has 1-128 entries and is
 applied in the order written. `undo_after` is optional and sets the confirmation
 duration in seconds from 30 to 3600, counted from before the first change; it is
 part of the declaration and its fingerprint. All `wait` values together,
@@ -38,7 +38,7 @@ that may be overwritten or removed. Each file has UTF-8 `text` of at most
 64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid, sticky
 and group/other write bits are invalid. The basename is at most 230 bytes so
 its hidden pending sibling fits a Linux name. The declaration path is read
-without following symlinks, bounded to 4 MiB, and must stay an unchanged regular
+without following symlinks, bounded to 16 MiB, and must stay an unchanged regular
 file; otherwise it is `invalid_input`.
 
 Each `directory` step has a unique `path` that follows the file path rules and a
@@ -442,7 +442,7 @@ checked link or target.
 A `program` step runs a one-off job only when its own check asks. `name` is
 1-128 bytes with no control characters and unique across targets. `run` has
 1-64 entries: an absolute canonical script path and arguments of 1-1024 bytes
-each. `after` is an optional list of up to 32 unique targets of earlier steps
+each. `after` is an optional list of up to 128 unique targets of earlier steps
 the script depends on. The script's own path counts as named when an earlier
 step writes it. A program has no shell, regex, JSON, retry or exit-code fields.
 
