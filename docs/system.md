@@ -191,11 +191,12 @@ identity (`/proc/sys/kernel/random/boot_id`) and the complete observation: every
 parent's kind, owner, mode and identity; every target's kind, owner, mode, link
 count, identity, length and content digest; every link's kind, owner, identity
 and exact link text (bound as a digest) including its pending entry; each
-setting's path, parent observations, entry metadata, raw content digest and
-stripped value; and each unit's complete `UnitState` (load state, unit-file
-state, active state, fragment, drop-ins, reload flag and invocation ID).
-Changing the declaration, boot identity or any observed field changes the
-fingerprint.
+setting's path, parent safety and metadata, entry kind, owner, mode and raw
+content digest, procfs magic and stripped value, with procfs inode identity
+zeroed because the kernel allocates procfs inodes lazily; and each unit's
+complete `UnitState` (load state, unit-file state, active state, fragment,
+drop-ins, reload flag and invocation ID). Changing the declaration, boot
+identity or any bound observation field changes the fingerprint.
 
 `apply` opens `/run/setright-system.lock` without following symlinks, checks
 that it is a root-owned regular file with mode `0600` and one hard link, takes a
@@ -210,9 +211,11 @@ immediately before acting. A fresh observation must equal the approved
 observation; otherwise apply stops. Files are applied in declaration order,
 then links, then settings, then units. A setting write happens once in a single
 write call and is read back and compared; Setright never retries, rolls back or
-runs `sysctl` or `modprobe`. A refused write whose read-back still shows the
-old value returns `review` with the kernel error name if no earlier change was
-made, and `incomplete` otherwise; any other read-back returns `incomplete`. If a
+runs `sysctl` or `modprobe`. A setting that cannot be opened for writing
+returns `review` with the kernel error name. A refused write whose read-back
+still shows the old value returns `review` with the kernel error name if no
+earlier change was made, and `incomplete` otherwise; any other read-back
+returns `incomplete`. If a
 file change alters a unit's state or `NeedDaemonReload`, the unit step stops as
 `incomplete` instead of guessing. An already correct system returns `current`,
 writes nothing and runs no `systemctl` command other than `show`. Before any
@@ -246,10 +249,11 @@ in one plan, repeat current without changing an invocation ID or link identity,
 stopped and disabled timers, a review unit stopping the file write, a kill after
 the link change followed by a plan listing only units, an incomplete stop
 after a partial change, and a real settings trial in a new network namespace:
-set `net.ipv4.ip_default_ttl`, repeat current, an unlisted value stopping a file
-write, a late live change making the plan stale, a kernel-refused value,
-`system-cut` after the setting change leaving only the unit, and a host value
-check after deleting the namespace. The disposable trial helper
+set `net.ipv4.ip_default_ttl`, repeat current, compare the plan fingerprint
+across `drop_caches`, an unlisted value stopping a file write, a late live
+change making the plan stale, a kernel-refused value, `system-cut` after the
+setting change leaving only the unit, and a host value check after deleting the
+namespace. The disposable trial helper
 `system-cut N FILE --plan FINGERPRINT` runs the real apply path and SIGKILLs
 after the Nth completed file, link, setting or unit change before printing a
 reply; it refuses unless `/proc/cmdline` marks the system disposable or it runs
