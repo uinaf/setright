@@ -1,9 +1,9 @@
 # Guarded system steps
 
 The `system` binary previews, plans and applies guarded changes to root-owned
-files, system directories, live kernel settings, Debian or Ubuntu packages and
-systemd units. A trusted operator installs it and runs it as root on Linux;
-there is no daemon. The declaration is one JSON document:
+files, system directories, live kernel settings, Debian or Ubuntu packages,
+systemd units and checks. A trusted operator installs it and runs it as root on
+Linux; there is no daemon. The declaration is one JSON document:
 
 ```json
 {"version":2,"steps":[
@@ -15,7 +15,8 @@ there is no daemon. The declaration is one JSON document:
  {"kind":"setting","name":"net.ipv4.tcp_congestion_control","value":"bbr","replaces":["cubic"]},
  {"kind":"packages","names":["restic","sqlite3"]},
  {"kind":"unit","name":"example.service","idle":true},
- {"kind":"unit","name":"example.timer","enabled":true,"active":true}]}
+ {"kind":"unit","name":"example.timer","enabled":true,"active":true},
+ {"kind":"check","name":"architecture","run":["/usr/bin/dpkg","--print-architecture"],"equals":"amd64"}]}
 ```
 
 Owner is always `root:root`; `version` is `2`; `steps` has 1-32 entries and is
@@ -85,6 +86,21 @@ architectures do not satisfy it. Every named package must end up installed;
 any installed version is accepted, and this kind never upgrades, downgrades or
 removes a package.
 
+A `check` step runs one declared command to read state and changes nothing.
+`name` is 1-128 bytes, unique across targets, with no control characters.
+`run` has 1-64 entries: an absolute canonical program path and arguments of
+1-1024 bytes each. `equals`, each `contains` entry and each `lacks` entry are
+1-1024 bytes with no control characters; `contains` and `lacks` each have at
+most 32 entries. Give at most one of `equals` and `contains`; `lacks` may
+accompany either. There are no shell, regex, JSON, retry or exit-code fields.
+**Only read commands may be declared:** checks run during `plan` before
+approval and again during `apply`. The command runs with `LC_ALL=C`, `LANG=C`,
+`PATH=/usr/sbin:/usr/bin:/sbin:/bin` and `HOME=/root`, must exit 0, and is
+stopped after 30 seconds or 64 KiB of output. `equals` compares stdout with
+trailing newlines removed; `contains` requires every declared text literally
+in stdout and `lacks` requires none of them. Command output is never shown in
+replies or previews.
+
 ## Commands
 
 ```sh
@@ -120,7 +136,11 @@ for example `example.timer: reload, enable_and_start`; a reload alone shows
 shows `packages: install` (or `none`) followed by one line per package with
 its name, version, architecture and origin when apt gives one, for example
 `  restic 0.14.0-1+b5 amd64 Debian:12.15/oldstable`; a review shows only the
-reason.
+reason. A `check` step shows its name and action, for example
+`architecture: none`, or `architecture: pending` followed by `fails now: ...`
+and `checked again after the changes above it`, or `architecture: review` with
+a reason. A check reason names the exit code or signal, `equals`, or the
+`contains` or `lacks` declaration text, and never includes command output.
 
 `plan` prints one JSON line with every change in step order and a fingerprint:
 
@@ -131,14 +151,15 @@ reason.
 Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
 `incomplete` and `invalid_input`. `changes` has one record per declared step in
 order, with `kind` (`directory`, `file`, `line`, `absent`, `link`, `setting`,
-`packages` or `unit`), `target` and `action`. File actions are `none`, `create`,
-`replace`, `correct` or `review`; directory actions are `none`, `create`,
-`correct` or `review`; line actions are `none`, `replace` or `review`; absent
-actions are `none`, `remove` or `review`; link actions are `none`, `create`,
-`replace` or `review`; setting actions are `none`, `set` or `review`;
-`packages` actions are `none`, `install` or `review`; unit actions are `none`,
-`reload`, `enable`, `start`, `restart`, `enable_and_start`,
-`enable_and_restart` or `review`. A `packages` record has target `packages`
+`packages`, `unit` or `check`), `target` and `action`. File actions are `none`,
+`create`, `replace`, `correct` or `review`; directory actions are `none`,
+`create`, `correct` or `review`; line actions are `none`, `replace` or
+`review`; absent actions are `none`, `remove` or `review`; link actions are
+`none`, `create`, `replace` or `review`; setting actions are `none`, `set` or
+`review`; `packages` actions are `none`, `install` or `review`; unit actions
+are `none`, `reload`, `enable`, `start`, `restart`, `enable_and_start`,
+`enable_and_restart` or `review`; check actions are `none`, `pending` or
+`review`. A `packages` record has target `packages`
 and a `packages` array of `name`, `version`, `architecture` and, when apt
 reports one, `origin`; it lists the installed packages for `none` and the
 complete simulated install set, dependencies included, for `install`. Unit
@@ -154,10 +175,12 @@ other kinds omit it. Directory records include `old_mode`, `new_mode`,
 `old_owner`, `removed_lines` and `removed_no_newline` for an existing target
 and never include `new_mode` or `new_owner`. Link and setting records put the
 previous and desired destination or value in `old` and `new`; unit records
-otherwise have only `target`, `action` and, for review, `reason`.
-Empty fields are omitted, and `reason` appears only for review. `plan` has a
-fingerprint for `current` and `change_required`; `review` and `invalid_input`
-have none. `apply` prints the same shape without a fingerprint and includes
+otherwise have only `target`, `action` and, for review, `reason`. A check
+record has `target`, `action` and, for pending or review, `reason` naming the
+failed expectation without command output. Empty fields are omitted, and
+`reason` appears for review and for a pending check. `plan` has a fingerprint
+for `current` and `change_required`; `review` and `invalid_input` have none.
+`apply` prints the same shape without a fingerprint and includes
 `"undo_after":SECONDS`, the configured duration counted from before the first
 change, while confirmation is pending; `system --help` shows usage. Commands
 exit 0 on refusals: read `result`, stop on `review` and keep the target.
@@ -322,6 +345,22 @@ planning. A busy dpkg lock before any change is `review`.
 `daemon-reload` affects the whole manager, so Setright runs it once for each
 unit step that needs it.
 
+A check passes only when the command exits 0 and every declared expectation
+holds. A passing check is never a change; a declaration with only passing
+checks is `current`. A failing check with no earlier planned change stops the
+whole plan for `review` before any write. A failing check with an earlier
+planned change is `pending`: preview says it fails now and is checked again
+after earlier changes, and the fingerprint binds that outcome. A command that
+cannot start, times out, exceeds 64 KiB or is not UTF-8 stops for `review` with
+its own reason and never passes or becomes pending; a missing program is the
+only exception and is `pending` only when an earlier step plans a change.
+During `apply` every check runs at its own place, including checks that passed
+during planning. A passing check is not a change and does not advance undo or
+completion state; any failing or unanswered check ends `incomplete`, names the
+check and reason, and later steps do not run. After an interruption the next
+plan starts from live state; a failing check with nothing left to change stops
+for `review`, never `current`.
+
 `restart_on` names targets of earlier file or line steps on a service unit. The
 unit restarts when one of them changes in this run, or when one changed after
 the running unit's main process started. Setright compares the file's inode
@@ -406,8 +445,10 @@ and raw content digest and stripped value, with procfs inode identity zeroed
 because the kernel allocates procfs inodes lazily; and each unit's complete
 `UnitState` (load state, unit-file state, active state, fragment, drop-ins,
 reload flag, invocation ID and main process start time) together with its
-watched file paths, presence and change times. Changing the declaration, boot
-identity or any bound observation field changes the fingerprint.
+watched file paths, presence and change times; and each check's outcome
+(passed or which expectation failed), never its command output. Changing the
+declaration, boot identity or any bound observation field changes the
+fingerprint.
 
 `apply` opens `/run/setright-system.lock` without following symlinks, checks
 that it is a root-owned regular file with mode `0600` and one hard link, takes a
@@ -420,7 +461,9 @@ throughout; it does not re-read the declaration during or after publication.
 It observes every step, refuses a mismatched fingerprint as `stale_plan` before
 its first write, and re-observes each step immediately before acting. A fresh
 observation must equal the approved observation, except for the parent recheck
-allowances described in [Decisions](#decisions); otherwise apply stops. Just
+allowances described in [Decisions](#decisions); checks are instead run again
+at their own place, where a pass is no change and a failure or unanswered
+check ends `incomplete`. Otherwise apply stops. Just
 before a unit acts, it may differ only in the reload flag, when this run changed
 its file or a drop-in; in the load state becoming `loaded`, the fragment becoming
 `/etc/systemd/system/NAME` and an empty unit-file state becoming disabled or
@@ -514,6 +557,7 @@ the directory and file private. Undo reuses the ordinary kinds and plan checks:
 | `link`: replace | `link` to the old destination |
 | `setting`: set | `setting` with the old value |
 | `unit`: reload or restart, already enabled and active | unit name to restart |
+| `check`: pass or pending | not a restore step: skipped in the undo record; a failing check keeps apply `incomplete` and a fresh plan not `current`, so `confirm` refuses |
 | `packages`: install | not undoable: `review` before any change |
 | anything else: removed file or directory, created link, newly enabled or started unit, old file not root-owned or not UTF-8, or old mode refused by `file` or `directory` | not undoable: `review` before any change |
 
@@ -574,7 +618,15 @@ link, regular file and directory at a link target, foreign-owned link, unsafe
 parent, competing link creator, late link target change, pending link recovery,
 unsafe pending link, a bad link blocking a file write, mixed step order in
 preview, plan and apply, read-only setting plan, preview, current, stale and
-review checks including missing settings, and an invalid unit step. The
+review checks including missing settings, check steps whose precondition fails
+before any write, pending checks that pass, pending checks that fail after an
+earlier change with later steps left undone, a check that passed in the plan
+but fails at its own place during apply, a missing check program pending only
+after an earlier change and ending `incomplete` during apply, too much check
+output and invalid UTF-8 check output, `contains` and `lacks` reasons that
+name declared text without command output, a kill between a file change and
+its check followed by a fresh plan and apply, check undo skipping, and an
+invalid unit step. The
 [labs workflow](../.github/workflows/labs.yml) builds `system.main` and
 `system_lab.main` and runs the lab in a disposable root container, never as
 root on the runner's `/etc` and without writing settings.

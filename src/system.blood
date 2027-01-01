@@ -31,7 +31,14 @@ enum SystemStep {
         @std.Json(omit_empty) restart_on: Vec<str> = [],
         @std.Json(omit_empty) idle: Option<bool> = .None
     },
-    packages { names: Vec<str> }
+    packages { names: Vec<str> },
+    check {
+        name: str,
+        run: Vec<str>,
+        @std.Json(omit_empty) equals: Option<str> = .None,
+        @std.Json(omit_empty) contains: Option<Vec<str>> = .None,
+        @std.Json(omit_empty) lacks: Option<Vec<str>> = .None
+    }
 }
 
 @derive(std.Json)
@@ -41,7 +48,7 @@ struct SystemVersion { version: u64 }
 enum SystemResult { current, change_required, applied, stale_plan, review, incomplete, invalid_input }
 
 @derive(Copy, Eq, std.Json)
-enum SystemAction { none, create, replace, correct, remove, set, enable, start, enable_and_start, reload, restart, enable_and_restart, install, review }
+enum SystemAction { none, create, replace, correct, remove, set, enable, start, enable_and_start, reload, restart, enable_and_restart, install, pending, review }
 
 @derive(Copy, Eq, std.Json)
 enum EntryKind { missing, regular, directory, symlink, other }
@@ -91,7 +98,8 @@ struct SystemObservation {
     pending_text: Option<str> = .None,
     unit: Option<UnitState> = .None,
     @std.Json(omit_empty) watched: Vec<UnitWatch> = [],
-    package: Option<PackageObservation> = .None
+    package: Option<PackageObservation> = .None,
+    @std.Json(omit_empty) check: Option<CheckOutcome> = .None
 }
 
 @derive(Eq, std.Json)
@@ -221,7 +229,8 @@ fn system_step_kind(step: SystemStep) -> str {
         .link { .. } => "link",
         .setting { .. } => "setting",
         .unit { .. } => "unit",
-        .packages { .. } => "packages"
+        .packages { .. } => "packages",
+        .check { .. } => "check"
     }
 }
 
@@ -231,7 +240,8 @@ fn system_step_target(step: SystemStep) -> str {
             .line { path, .. } | .absent { path, .. } => path.clone(),
         .setting { name, .. } => name.clone(),
         .unit { name, .. } => name.clone(),
-        .packages { .. } => "packages"
+        .packages { .. } => "packages",
+        .check { name, .. } => name.clone()
     }
 }
 
@@ -241,7 +251,8 @@ fn system_step_stale(step: SystemStep) -> str {
             "target changed before its change",
         .setting { .. } => "setting changed before its change",
         .unit { .. } => "unit state changed before apply",
-        .packages { .. } => "package state changed before install"
+        .packages { .. } => "package state changed before install",
+        .check { .. } => "check outcome changed before apply"
     }
 }
 
@@ -254,7 +265,9 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
         .link { path, to, replaces } => system_link_valid(path, to, replaces)?,
         .setting { name, value, replaces } => system_setting_valid(name, value, replaces)?,
         .unit { name, enabled, active, restart_on, idle } => system_unit_valid(name, enabled, active, restart_on, idle)?,
-        .packages { names } => system_packages_valid(names)?
+        .packages { names } => system_packages_valid(names)?,
+        .check { name, run, equals, contains, lacks } =>
+            system_check_valid(name, run, equals, contains, lacks)?
     }
 }
 
@@ -269,7 +282,8 @@ fn system_step_decide(step: SystemStep, observed: SystemObservation,
         .link { path, to, replaces } => system_link_decide(path, to, replaces, observed, prior),
         .setting { name, value, replaces } => system_setting_decide(name, value, replaces, observed),
         .unit { name, enabled, active, idle, .. } => system_unit_decide(name, enabled, active, idle == .Some(true), observed, prior),
-        .packages { .. } => system_packages_decide(observed)
+        .packages { .. } => system_packages_decide(observed),
+        .check { name, .. } => system_check_decide(name, observed, prior)
     }
     let group_reason = system_parent_group_review(change, observed.parents)
     if group_reason is .Some(reason) { return system_review(change, reason) }
@@ -383,6 +397,7 @@ fn system_action_name(action: SystemAction) -> str {
         .restart => "restart",
         .enable_and_restart => "enable_and_restart",
         .install => "install",
+        .pending => "pending",
         .review => "review"
     }
 }
@@ -450,6 +465,14 @@ fn system_preview_text(reply: SystemReply) -> str {
             }
         } else if change.kind == "packages" {
             out.push(system_packages_preview(change))
+        } else if change.kind == "check" {
+            out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
+            if change.action == .pending {
+                out.push("  fails now: ${system_escape(change.reason)}\n")
+                out.push("  checked again after the changes above it\n")
+            } else if change.action == .review {
+                out.push("  reason: ${system_escape(change.reason)}\n")
+            }
         } else {
             out.push("${system_escape(change.target)}: ")
             if change.reload == .Some(true) { out.push("reload, ") }
@@ -462,6 +485,12 @@ fn system_preview_text(reply: SystemReply) -> str {
         }
     }
     move out
+}
+
+fn system_change_pending(change: SystemChange) -> bool {
+    change.kind != "check" &&
+        ((change.action != .none && change.action != .review) ||
+         change.pending_removal == .Some(true))
 }
 
 fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observations: Vec<SystemObservation>) -> SystemReply {
@@ -478,7 +507,7 @@ fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observations: Vec<S
                 review_reason.push(change.reason.clone())
             }
         }
-        if change.action != .none || change.pending_removal == .Some(true) { pending = true }
+        if system_change_pending(change) { pending = true }
         changes.push(move change)
     }
     if review_reason.len() > 0 {
