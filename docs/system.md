@@ -16,6 +16,9 @@ as root on Linux; there is no daemon. The declaration is one JSON document:
  {"kind":"packages","names":["restic","sqlite3"]},
  {"kind":"unit","name":"example.service","idle":true},
  {"kind":"unit","name":"example.timer","enabled":true,"active":true},
+ {"kind":"unit","name":"old.timer","enabled":false,"active":false},
+ {"kind":"unit","name":"later.service","enabled":true},
+ {"kind":"unit","name":"slow.service","enabled":true,"active":true,"wait":120},
  {"kind":"check","name":"architecture","run":["/usr/bin/dpkg","--print-architecture"],"equals":"amd64"},
  {"kind":"program","name":"example build","run":["/usr/local/sbin/example-build","/etc/default/example"],"after":["/etc/default/example"]}]}
 ```
@@ -69,12 +72,18 @@ leading or trailing space, and `replaces` must not contain `value`.
 
 Each unit step has a bounded lowercase `.service` or `.timer` name without a
 path or template instance. Without `enabled` and `active`, the step only makes
-sure systemd has loaded the current unit file; with both, it manages enablement
-and activity. Give both `true` or neither. Unknown fields, false or non-boolean
-`enabled` or `active`, giving only one, bad names and duplicate names are
-`invalid_input`. `restart_on` is an optional list of unique canonical paths
-naming targets of earlier `file` or `line` steps; it is invalid on a load-only
-unit, on a timer (timers have no main process), and when a target is not an
+sure systemd has loaded the current unit file. Give both `true`, both `false`,
+or `enabled: true` alone: both true manages enablement and activity; both false
+disables and then stops; `enabled: true` alone enables without starting and
+leaves a running or stopped unit as it is. Mixed true and false, `active` alone,
+`enabled: false` alone and other combinations are invalid. `wait` is an integer
+from 1 to 900 seconds, default 20, allowed only when `enabled` and `active` are
+both given; it limits start, restart and stop of that step, not enable, disable
+or daemon-reload. Unknown fields, non-boolean `enabled` or `active`,
+non-integer `wait`, bad names and duplicate names are `invalid_input`.
+`restart_on` is an optional list of unique canonical paths naming targets of
+earlier `file` or `line` steps; it requires `enabled` and `active` both true, is
+invalid on a timer (timers have no main process), and when a target is not an
 earlier file or line step. `idle` may be `true` only on a load-only `.service`
 unit; it is invalid with `enabled` or `active`, on a timer, and when `false`.
 
@@ -129,8 +138,9 @@ as `/etc/example: replace` followed by `  - old` and `  + new` with the same
 escaping. A setting step shows target and action, such as
 `net.ipv4.tcp_congestion_control: set` followed by `  - cubic` and `  + bbr`
 (or `  value: bbr` for `none`). A unit step shows target and action, for
-example `apt-daily.timer: enable_and_start`, with a plain-English reason for
-review. When a unit reloads first, preview puts `reload, ` before its action,
+example `apt-daily.timer: enable_and_start` or `old.timer: disable_and_stop`,
+with a plain-English reason for review. When a unit reloads first, preview puts
+`reload, ` before its action,
 for example `example.timer: reload, enable_and_start`; a reload alone shows
 `reload`. A missing unit allowed by an earlier `packages` step adds
 ` (provided by earlier packages step)` after the action. A `packages` step
@@ -163,10 +173,10 @@ are `none`, `create`, `replace`, `correct` or `review`; directory actions are
 `review`; absent actions are `none`, `remove` or `review`; link actions are
 `none`, `create`, `replace` or `review`; setting actions are `none`, `set` or
 `review`; `packages` actions are `none`, `install` or `review`; unit actions
-are `none`, `reload`, `enable`, `start`, `restart`, `enable_and_start`,
-`enable_and_restart` or `review`; check actions are `none`, `pending` or
-`review`; program actions are `none`, `run`, `pending` or `review`. A
-`packages` record has target `packages`
+are `none`, `reload`, `enable`, `disable`, `stop`, `disable_and_stop`, `start`,
+`restart`, `enable_and_start`, `enable_and_restart` or `review`; check actions
+are `none`, `pending` or `review`; program actions are `none`, `run`, `pending`
+or `review`. A `packages` record has target `packages`
 and a `packages` array of `name`, `version`, `architecture` and, when apt
 reports one, `origin`; it lists the installed packages for `none` and the
 complete simulated install set, dependencies included, for `install`. Unit
@@ -303,9 +313,24 @@ otherwise it plans `reload`. A unit with both `enabled` and `active` true that
 is already enabled and active is `none`; otherwise Setright asks to `enable`,
 `start`, `enable_and_start` or `enable_and_restart`. An active unit restarts
 when `restart_on` watches a file that changed; an inactive unit with a changed
-watched file is started instead. Missing, masked, static, failed, changing,
-reload-needed, malformed or otherwise unsafe unit states are `review` with a
-plain-English reason.
+watched file is started instead. An `enabled: true` step without `active` is
+`enable` when the unit is not enabled and `none` when it is; it reloads when an
+owned reload is needed, does not start a stopped unit and leaves a running or
+stopped unit as it is. `inactive` and `failed` both count as stopped there.
+
+A both-false unit asks to `disable_and_stop` when it is enabled and running,
+`stop` when it runs without being enabled, `disable` when it is enabled but not
+running, and `none` otherwise. A unit that does not exist is `none`; systemd can
+still know a running unit whose file is gone, and Setright stops it too.
+`inactive` and `failed` both count as not running, and a masked unit that does
+not run is `none`. Static or generated units cannot be disabled: Setright stops
+them if they run and otherwise returns `none`. A unit that is linked,
+`enabled-runtime` or in another unusual enable state is `review`.
+`activating`, `deactivating`, `reloading`, `maintenance` and `refreshing` stay
+`review` as today. Stopping a timer does not stop its service, and a timer or
+socket may start a stopped service again. Missing, masked, static, failed,
+changing, reload-needed, malformed or otherwise unsafe unit states for the
+other wants are `review` with a plain-English reason.
 
 A unit owns its reload only when the same declaration has an earlier step
 targeting `/etc/systemd/system/NAME` or `/etc/systemd/system/NAME.d/*.conf`.
@@ -556,15 +581,24 @@ setting that cannot be opened for writing returns `review` with the kernel
 error name. A refused write whose read-back still shows the old value returns
 `review` with the kernel error name if no earlier change was made, and
 `incomplete` otherwise; any other read-back returns `incomplete`. A unit runs
-its planned actions in order: `reload` first when set, then `enable` when the
-action includes it, then `start` or `restart` after the wait. When the unit has
+its planned actions in order: `reload` first when set, then `enable` or
+`disable`, then `start` or `restart`, and `stop` last. Disabling therefore
+happens before stopping in `disable_and_stop`, so a crash between them cannot
+bring the unit back at boot. Start, restart and stop use the step's `wait`
+timeout; enable, disable and daemon-reload keep the 20-second short timeout.
+When a timeout expires, apply ends `incomplete` with a reason that the unit did
+not settle in N seconds and that systemd may still be working on it; the next
+plan says `review` while the unit is changing, as today. When the unit has
 watched files, Setright waits 20 ms before `start` or `restart` so a process
 started within the 10 ms allowance is not taken for an old process. After a
 restart the unit must be active with a new invocation ID, every watched file
 must exist, and its main process must have started after every watched file's
 change, using the same 10 ms allowance. After a start or enable without
-restart, an already active unit keeps its invocation ID. If reading the unit
-back after an action fails, apply stops as `incomplete`. An already correct
+restart, an already active unit keeps its invocation ID. After a both-false
+action the unit must be not running and not enabled; an enabled-only action
+must leave a running unit running with the same invocation ID and a stopped
+unit stopped. If reading the unit back after an action fails, apply stops as
+`incomplete`. An already correct
 system returns `current`, writes nothing and runs no `systemctl` command other
 than `show`. Before any change it reports `review` or `stale_plan`; once any
 step has changed, any later stop reports `incomplete`.
@@ -616,9 +650,10 @@ and succeeds. If the apply loop ends `review`, `stale_plan` or `current`, apply
 removes the record and timer and returns no `undo_after`; only `applied` and
 `incomplete` keep them.
 
-The record holds the plan key, restore steps in reverse order, unit names and
-the paths of directories the run created. It holds old file contents, so keep
-the directory and file private. Undo reuses the ordinary kinds and plan checks:
+The record holds the plan key, restore steps in reverse order, unit names with
+their restart wait and the paths of directories the run created. It holds old
+file contents, so keep the directory and file private. Undo reuses the ordinary
+kinds and plan checks:
 
 | Change | Undo |
 | --- | --- |
@@ -628,12 +663,12 @@ the directory and file private. Undo reuses the ordinary kinds and plan checks:
 | `directory`: correct | `directory` with the old mode when that mode is allowed |
 | `link`: replace | `link` to the old destination |
 | `setting`: set | `setting` with the old value |
-| `unit`: reload or restart, already enabled and active | unit name to restart |
+| `unit`: reload or restart, already enabled and active | unit name to restart with the step's `wait`, default 20 |
 | `check`: pass or pending | not a restore step: skipped in the undo record; a failing check keeps apply `incomplete` and a fresh plan not `current`, so `confirm` refuses |
 | `program`: none | not a change: skipped in the undo record |
 | `program`: run or pending | not undoable: `review` before any change |
 | `packages`: install | not undoable: `review` before any change |
-| anything else: removed file or directory, created link, newly enabled or started unit, old file not root-owned or not UTF-8, or old mode refused by `file` or `directory` | not undoable: `review` before any change |
+| anything else: removed file or directory, created link, newly enabled, started, stopped or disabled unit, old file not root-owned or not UTF-8, or old mode refused by `file` or `directory` | not undoable: `review` before any change |
 
 Undo steps are in reverse order, so files created by the run are removed before
 the directories that contain them.
@@ -739,7 +774,13 @@ after a watched file change before restart with its modification time set back
 and its change time new, a unit changed by someone else between plan and apply,
 a reload needed for an unowned unit, a service that fails to start after a
 restart ending incomplete, an incomplete stop after a
-partial change, and a real settings trial in a new network namespace:
+partial change, stopping and disabling a running service and timer with repeat
+current, stopping a unit then removing its file in one declaration and repeating
+current, stopping a running unit whose file is gone, a static unit, enabling
+alone without starting, a service that takes 25 seconds to start failing with
+the default wait and working with `wait` 60, undo of that restart finishing with
+its recorded wait, killing Setright between disable and stop followed by a fresh
+plan, and a real settings trial in a new network namespace:
 set `net.ipv4.ip_default_ttl`, repeat current, compare the plan fingerprint
 across `drop_caches`, an unlisted value stopping a file write, a late live
 change making the plan stale, a kernel-refused value, `system-cut` after the

@@ -3,16 +3,19 @@ namespace lab
 struct SystemUndoError { reason: str, result: SystemResult = .review }
 
 @derive(Eq, std.Json)
+struct SystemUndoUnit { name: str, wait: u64 }
+
+@derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
 struct SystemUndoRecord {
-    plan: str, declaration_digest: str, declaration: SystemDeclaration, units: Vec<str>,
+    plan: str, declaration_digest: str, declaration: SystemDeclaration, units: Vec<SystemUndoUnit>,
     created_dirs: Vec<str> = []
 }
 
 struct SystemUndoPlan { reply: SystemReply, digest: str }
 
 @derive(Eq)
-enum SystemUndoPiece { Step { step: SystemStep }, Unit { name: str }, Directory { path: str }, Skip }
+enum SystemUndoPiece { Step { step: SystemStep }, Unit { name: str, wait: u64 }, Directory { path: str }, Skip }
 
 service SystemUndo {
     fn timer_install(seconds: u64) fails { SystemUndoError }
@@ -27,7 +30,7 @@ service SystemUndo {
     fn pending_cleanup(declaration: SystemDeclaration) fails { SystemUndoError }
     fn remove_directories(directories: Vec<str>) fails { SystemUndoError }
     fn unit_action(verb: str, name: str) -> bool
-    fn unit_restart(name: str) fails { SystemUndoError }
+    fn unit_restart(name: str, wait: u64) fails { SystemUndoError }
 }
 
 fn system_undo_record_path() -> str { "/var/lib/setright/undo.json" }
@@ -70,9 +73,10 @@ fn system_undo_record_ok(record: SystemUndoRecord) fails { Rejected } {
         }
     }
     let seen: Vec<str> = []
-    for name in record.units {
-        require(unit_name_valid(name) && !seen.contains(name), "undo record unit is invalid: $name")?
-        seen.push(name.clone())
+    for unit in record.units {
+        require(unit_name_valid(unit.name) && unit_wait_valid(unit.wait) && !seen.contains(unit.name),
+            "undo record unit is invalid: ${unit.name}")?
+        seen.push(unit.name.clone())
     }
     let dirs_seen: Vec<str> = []
     for path in record.created_dirs {
@@ -139,12 +143,12 @@ fn system_undo_build_step(step: SystemStep, change: SystemChange, observed: Syst
             require(system_setting_value_valid(old) && old != value, "$name: old setting value is not allowed")?
             return .Step { step: .setting { name: name.clone(), value: old.clone(), replaces: [value.clone()] } }
         },
-        .unit { name, .. } => {
+        .unit { name, wait, .. } => {
             require(action == .reload || action == .restart, "$name: unit change cannot be undone")?
             let .Some(state) = observed.unit else { fail Rejected { reason: "$name: unit state is missing" } }
             require(state.unit_file == "enabled" && state.active == "active",
                 "$name: unit was not already enabled and active")?
-            return .Unit { name: name.clone() }
+            return .Unit { name: name.clone(), wait: unit_wait_seconds(wait) }
         },
         .packages { .. } => fail Rejected { reason: "packages: install cannot be undone" },
         .check { .. } => .Skip,
@@ -162,13 +166,13 @@ fn system_undo_build(declaration: SystemDeclaration, declaration_digest: str,
         }
     }
     let steps: Vec<SystemStep> = []
-    let units: Vec<str> = []
+    let units: Vec<SystemUndoUnit> = []
     let created_dirs: Vec<str> = []
     for k in 0u64..declaration.steps.len() {
         let i = declaration.steps.len() - 1u64 - k
         match system_undo_build_step(declaration.steps[i], planned.changes[i], observations[i])? {
             .Step { step } => steps.push(step),
-            .Unit { name } => units.push(name),
+            .Unit { name, wait } => units.push(SystemUndoUnit { name: name, wait: wait }),
             .Directory { path } => created_dirs.push(path),
             .Skip => {}
         }
@@ -306,14 +310,14 @@ fn system_undo_locked() -> SystemReply needs { SystemUndo } {
         }
     }
     if !record.units.is_empty() { let _ = SystemUndo.unit_action("daemon-reload", "") }
-    let failed: Vec<str> = []
+    let failed: Vec<SystemUndoUnit> = []
     let failure = ""
-    for name in record.units {
-        let _ = SystemUndo.unit_action("reset-failed", name.clone())
-        SystemUndo.unit_restart(name.clone()) catch {
+    for unit in record.units {
+        let _ = SystemUndo.unit_action("reset-failed", unit.name.clone())
+        SystemUndo.unit_restart(unit.name.clone(), unit.wait) catch {
             e => {
                 if failure == "" { failure = e.reason.clone() }
-                failed.push(name.clone())
+                failed.push(SystemUndoUnit { name: unit.name.clone(), wait: unit.wait })
             }
         }
     }
@@ -383,6 +387,15 @@ priv fn undo_test_add(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, line: str)
     std.sync.Shared.with_mutex(log, |mut v: Vec<str>| -> () { v.push(line.clone()) })
 }
 
+priv fn undo_test_unit_names(units: Vec<SystemUndoUnit>) -> str {
+    let out = ""
+    for unit in units {
+        if out.len() > 0 { out.push(" ") }
+        out.push(unit.name.clone())
+    }
+    move out
+}
+
 priv fn undo_test_log(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
     let seen = std.sync.Shared.with_mutex(log, |mut v: Vec<str>| -> Vec<str> { v.clone() })
     std.sync.Shared.release_mutex_with(move log, |move v: Vec<str>| -> () { let _ = v })
@@ -400,7 +413,7 @@ priv layer UndoFake(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cfg: UndoFak
             reason: "${system_undo_timer_name()}: cannot remove timer" } }
     }
     fn record_write(record: SystemUndoRecord) fails { SystemUndoError } {
-        undo_test_add(log, std.text.trim("record_write ${record.plan} ${std.text.join(record.units.clone(), " ")}").clone())
+        undo_test_add(log, std.text.trim("record_write ${record.plan} ${undo_test_unit_names(record.units.clone())}").clone())
         if !cfg.record_ok { fail SystemUndoError { result: .review,
             reason: "${system_undo_record_path()}: cannot write undo record" } }
     }
@@ -445,8 +458,8 @@ priv layer UndoFake(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cfg: UndoFak
         undo_test_add(log, "unit $verb $name")
         if verb == "daemon-reload" { cfg.reload_ok } else { cfg.unit_ok }
     }
-    fn unit_restart(name: str) fails { SystemUndoError } {
-        undo_test_add(log, "restart $name")
+    fn unit_restart(name: str, wait: u64) fails { SystemUndoError } {
+        undo_test_add(log, "restart $name $wait")
         if cfg.broken_units.contains(name) { fail SystemUndoError { reason: "$name: restart failed", result: .incomplete } }
     }
 }
@@ -508,9 +521,11 @@ priv fn undo_test_key() -> str {
 }
 
 priv fn undo_test_record(declaration: SystemDeclaration, units: Vec<str>,
-    created_dirs: Vec<str> = []) -> SystemUndoRecord {
+    created_dirs: Vec<str> = [], wait: u64 = 20) -> SystemUndoRecord {
+    let records: Vec<SystemUndoUnit> = []
+    for name in units { records.push(SystemUndoUnit { name: name.clone(), wait: wait }) }
     SystemUndoRecord { plan: undo_test_key(), declaration_digest: undo_test_digest(),
-        declaration: declaration.clone(), units: units.clone(), created_dirs: created_dirs.clone() }
+        declaration: declaration.clone(), units: move records, created_dirs: created_dirs.clone() }
 }
 
 priv fn undo_test_step_reason(step: SystemStep, change: SystemChange,
@@ -562,7 +577,7 @@ test "undo record table restores files, links, settings and units in reverse ord
     let decl = SystemDeclaration {
         version: 2,
         steps: [
-            system_test_file("/etc/a", file_new.clone(), "0644", [digest(file_old.clone())]),
+            system_test_file("/etc/a", file_new, "0644", [digest(file_old.clone())]),
             system_test_file("/etc/b", "made\n", "0600"),
             system_test_line("/etc/c", "KEY=", .Some("KEY=new"), ["KEY=old"]),
             system_test_link("/etc/l", "/new", ["/old"]),
@@ -592,7 +607,7 @@ test "undo record table restores files, links, settings and units in reverse ord
             watched: [UnitWatch { path: "/etc/a", present: true, changed_ns: 900_000_000i64 }] }
     ]
     let record = undo_test_build(decl, observations)?
-    assert record.plan == undo_test_key() && record.units == ["example.service"]
+    assert record.plan == undo_test_key() && record.units == [SystemUndoUnit { name: "example.service", wait: 20 }]
     assert record.declaration.steps.len() == 5
     assert record.declaration.steps[0] ==
         system_test_setting("net.ipv4.tcp_congestion_control", "cubic", ["bbr"])
@@ -710,7 +725,7 @@ test "undo record table refuses changes that cannot be undone" {
     let skip = system_undo_build_step(system_test_file("/etc/a", "x\n", "0644"),
         SystemChange { kind: "file", target: "/etc/a", action: .none },
         system_obs_file(system_test_file("/etc/a", "x\n", "0644"), SystemEntry {}, .None)) catch {
-        Rejected { .. } => .Unit { name: "review" }
+        Rejected { .. } => .Unit { name: "review", wait: 20 }
     }
     assert skip == .Skip
 }
@@ -1075,7 +1090,7 @@ test "undo cleans pending files restores files reloads once restarts units and k
     assert done.result == .applied
     assert log == [
         "record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
-        "unit reset-failed example.service", "restart example.service", "record_delete", "timer_remove"
+        "unit reset-failed example.service", "restart example.service 20", "record_delete", "timer_remove"
     ]
 
     let ignored = undo_test_config()
@@ -1083,7 +1098,7 @@ test "undo cleans pending files restores files reloads once restarts units and k
     ignored.unit_ok = false
     let (ignored_reply, log) = undo_test_locked(ignored)
     assert ignored_reply.result == .applied
-    assert log.contains("unit reset-failed example.service") && log.contains("restart example.service")
+    assert log.contains("unit reset-failed example.service") && log.contains("restart example.service 20")
 
     let pending_review = undo_test_config()
     pending_review.read = .Found { record: record.clone() }
@@ -1098,14 +1113,14 @@ test "undo cleans pending files restores files reloads once restarts units and k
     let (pending_applied, log) = undo_test_locked(pending_done)
     assert pending_applied.result == .applied
     assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
-        "unit reset-failed example.service", "restart example.service", "record_delete", "timer_remove"]
+        "unit reset-failed example.service", "restart example.service 20", "record_delete", "timer_remove"]
 
     let reload_fails = undo_test_config()
     reload_fails.read = .Found { record: record.clone() }
     reload_fails.reload_ok = false
     let (reload_reply, log) = undo_test_locked(reload_fails)
     assert reload_reply.result == .applied
-    assert log.contains("unit daemon-reload ") && log.contains("restart example.service")
+    assert log.contains("unit daemon-reload ") && log.contains("restart example.service 20")
 
     let restart_fails = undo_test_config()
     restart_fails.read = .Found { record: record.clone() }
@@ -1113,7 +1128,7 @@ test "undo cleans pending files restores files reloads once restarts units and k
     let (restart_reply, log) = undo_test_locked(restart_fails)
     assert restart_reply.result == .incomplete && restart_reply.reason == "example.service: restart failed"
     assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
-        "unit reset-failed example.service", "restart example.service"]
+        "unit reset-failed example.service", "restart example.service 20"]
 
     let edited = undo_test_config()
     edited.read = .Found { record: record.clone() }
@@ -1135,7 +1150,7 @@ test "undo cleans pending files restores files reloads once restarts units and k
     let (current_reply, log) = undo_test_locked(already)
     assert current_reply.result == .applied
     assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
-        "unit reset-failed example.service", "restart example.service", "record_delete", "timer_remove"]
+        "unit reset-failed example.service", "restart example.service 20", "record_delete", "timer_remove"]
 
     let no_units = undo_test_record(SystemDeclaration { version: 2, steps: [] }, [])
     let no_unit_config = undo_test_config()
@@ -1151,7 +1166,7 @@ test "undo cleans pending files restores files reloads once restarts units and k
     let (ordered_reply, log) = undo_test_locked(ordered)
     assert ordered_reply.result == .applied
     assert log == ["record_read", "unit daemon-reload ", "unit reset-failed a.service",
-        "restart a.service", "unit reset-failed b.service", "restart b.service",
+        "restart a.service 20", "unit reset-failed b.service", "restart b.service 20",
         "record_delete", "timer_remove"]
 
     let one_broken = undo_test_config()
@@ -1160,7 +1175,7 @@ test "undo cleans pending files restores files reloads once restarts units and k
     let (broken_reply, log) = undo_test_locked(one_broken)
     assert broken_reply.result == .incomplete && broken_reply.reason == "a.service: restart failed"
     assert log == ["record_read", "unit daemon-reload ", "unit reset-failed a.service",
-        "restart a.service", "unit reset-failed b.service", "restart b.service",
+        "restart a.service 20", "unit reset-failed b.service", "restart b.service 20",
         "record_write ${undo_test_key()} a.service"]
 
     let invalid = undo_test_config()
@@ -1193,7 +1208,7 @@ test "undo removes created directories after unit recovery and keeps retry safe"
     let (done, log) = undo_test_locked(config)
     assert done.result == .applied
     assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
-        "unit reset-failed example.service", "restart example.service",
+        "unit reset-failed example.service", "restart example.service 20",
         "remove_directories /etc/created/inner /etc/created", "record_delete", "timer_remove"]
 
     let broken = undo_test_config()
@@ -1202,7 +1217,7 @@ test "undo removes created directories after unit recovery and keeps retry safe"
     let (broken_reply, log) = undo_test_locked(broken)
     assert broken_reply.result == .incomplete && broken_reply.reason == "example.service: restart failed"
     assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
-        "unit reset-failed example.service", "restart example.service"]
+        "unit reset-failed example.service", "restart example.service 20"]
 
     let failed = undo_test_config()
     failed.read = .Found { record: record.clone() }
@@ -1210,7 +1225,7 @@ test "undo removes created directories after unit recovery and keeps retry safe"
     let (failed_reply, log) = undo_test_locked(failed)
     assert failed_reply.result == .incomplete && failed_reply.reason == "created directory cleanup failed"
     assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
-        "unit reset-failed example.service", "restart example.service",
+        "unit reset-failed example.service", "restart example.service 20",
         "remove_directories /etc/created/inner /etc/created",
         "record_write ${undo_test_key()}"]
 
@@ -1300,6 +1315,126 @@ test "declarations validate undo_after and replies carry pending confirmation du
     assert std.json.encode(system_public_reply(reply)).contains("\"undo_after\":120")
     let none = SystemReply { result: .applied }
     assert !std.json.encode(system_public_reply(none)).contains("undo_after")
+}
+
+test "undo record table carries restart wait and refuses stop and disable" {
+    let state = unit_test_state()
+    state.unit_file = "enabled"
+    state.active = "active"
+    state.invocation = "0123456789abcdef0123456789abcdef"
+    state.main_start = 1_000_000i64
+    let observed = SystemObservation { target: "example.service", unit: .Some(state.clone()),
+        watched: [UnitWatch { path: "/etc/a", present: true, changed_ns: 900_000_000i64 }] }
+
+    let restart_step: SystemStep = .unit { name: "example.service", enabled: .Some(true),
+        active: .Some(true), restart_on: ["/etc/a"], wait: .Some(120) }
+    let restart_change = SystemChange { kind: "unit", target: "example.service", action: .restart }
+    let restart_piece = system_undo_build_step(restart_step, restart_change, observed.clone())?
+    assert restart_piece == .Unit { name: "example.service", wait: 120 }
+    let load_step: SystemStep = .unit { name: "example.service" }
+    let load_change = SystemChange { kind: "unit", target: "example.service", action: .reload }
+    let load_obs = SystemObservation { target: "example.service", unit: .Some(state.clone()) }
+    let load_piece = system_undo_build_step(load_step, load_change, load_obs)?
+    assert load_piece == .Unit { name: "example.service", wait: 20 }
+
+    let file_old = "old\n"
+    let file_new = "new\n"
+    let decl = SystemDeclaration { version: 2, steps: [
+        system_test_file("/etc/a", file_new, "0644", [digest(file_old.clone())]),
+        .unit { name: "example.service", enabled: .Some(true), active: .Some(true),
+            restart_on: ["/etc/a"], wait: .Some(120) }
+    ] }
+    let observations: Vec<SystemObservation> = [
+        system_obs_file(decl.steps[0],
+            system_obs_entry(.regular, 420, 0, 0, 1, digest(file_old.clone()), file_old.len()),
+            .Some(file_old.clone())),
+        observed
+    ]
+    let record = undo_test_build(decl, observations)?
+    assert record.units == [SystemUndoUnit { name: "example.service", wait: 120 }]
+
+    let off_step: SystemStep = .unit { name: "example.service", enabled: .Some(false),
+        active: .Some(false) }
+    for action in [SystemAction.stop, .disable, .disable_and_stop] {
+        let change = SystemChange { kind: "unit", target: "example.service", action: action }
+        let reason = undo_test_step_reason(off_step, change, SystemObservation {
+            target: "example.service", unit: .Some(state.clone())
+        })
+        assert reason.contains("example.service") && reason.contains("cannot be undone")
+    }
+    let enable_step: SystemStep = .unit { name: "example.service", enabled: .Some(true) }
+    let enable_change = SystemChange { kind: "unit", target: "example.service", action: .enable }
+    let enable_reason = undo_test_step_reason(enable_step, enable_change, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    })
+    assert enable_reason.contains("example.service") && enable_reason.contains("cannot be undone")
+
+    let off_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64),
+        steps: [off_step.clone()] }
+    let off_obs: Vec<SystemObservation> = [SystemObservation { target: "example.service",
+        unit: .Some(state.clone()) }]
+    let off_planned = system_plan(off_decl, std.json.encode(off_decl), "boot-a", off_obs)
+    assert off_planned.result == .change_required && off_planned.changes[0].action == .disable_and_stop
+    let (off_failure, log) = undo_test_arm(undo_test_config(), off_decl, off_obs,
+        off_planned, undo_test_key())
+    assert off_failure is .Some(_) && log.is_empty()
+    match off_failure {
+        .Some(error) => assert error.reason.contains("example.service") &&
+            error.reason.contains("cannot be undone"),
+        .None => assert false
+    }
+
+    let record120 = undo_test_record(SystemDeclaration { version: 2, steps: [] },
+        ["example.service"], [], 120)
+    assert system_undo_decode(std.json.encode(record120))?.units ==
+        [SystemUndoUnit { name: "example.service", wait: 120 }]
+    for wait in [0u64, 901u64] {
+        let bad = undo_test_record(SystemDeclaration { version: 2, steps: [] },
+            ["example.service"], [], wait)
+        let rejected = try { let _ = system_undo_decode(std.json.encode(bad))?; false } catch {
+            Rejected { .. } => true
+        }
+        assert rejected
+    }
+    let old_record = "{\"plan\":\"${undo_test_key()}\",\"declaration_digest\":\"${undo_test_digest()}\",\"declaration\":{\"version\":2,\"steps\":[]},\"units\":[\"example.service\"]}"
+    let old_rejected = try { let _ = system_undo_decode(old_record)?; false } catch {
+        Rejected { .. } => true
+    }
+    assert old_rejected
+
+    let config = undo_test_config()
+    config.read = .Found { record: record120.clone() }
+    let (reply, log) = undo_test_locked(config)
+    assert reply.result == .applied
+    assert log == ["record_read", "unit daemon-reload ",
+        "unit reset-failed example.service", "restart example.service 120",
+        "record_delete", "timer_remove"]
+
+    let restart_log = std.sync.Shared.new_mutex(Vec.new<str>())
+    let ready = unit_test_state()
+    ready.unit_file = "enabled"
+    ready.active = "active"
+    ready.invocation = "0123456789abcdef0123456789abcdef"
+    let ready_obs = SystemObservation { target: "example.service", unit: .Some(ready) }
+    let failure: Option<SystemUndoError> = provide { UnitRecordFake(restart_log, ready_obs.clone(), .Done) } {
+        try { system_undo_unit_restart("example.service", 120)?; Option<SystemUndoError>.None }
+        catch { e => .Some(e) }
+    }
+    assert failure is .None
+    assert unit_record_log(move restart_log) == ["restart example.service 120000000000"]
+
+    let timeout_log = std.sync.Shared.new_mutex(Vec.new<str>())
+    let timed: Option<SystemUndoError> = provide { UnitRecordFake(timeout_log, ready_obs, .TimedOut) } {
+        try { system_undo_unit_restart("example.service", 120)?; Option<SystemUndoError>.None }
+        catch { e => .Some(e) }
+    }
+    match timed {
+        .Some(error) => assert error.reason ==
+            "example.service: unit did not settle in 120 seconds; systemd may still be working on it" &&
+            error.result == .incomplete,
+        .None => assert false
+    }
+    assert unit_record_log(move timeout_log) == ["restart example.service 120000000000"]
 }
 
 test "undo refuses package installs before arming anything" {
