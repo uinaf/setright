@@ -523,7 +523,8 @@ test.
 For a `file` or `directory` step with `owner` or `group`, the first parent
 owned by the declared owner is the boundary. Every parent above it must pass
 the root safety rule, and every parent below it must be a real directory of the
-same owner; anything else stops for `review`. A root-owned target in the
+same owner that not everybody may write to, unless it is sticky; anything else
+stops for `review`. A root-owned target in the
 owner's folder, a third user's file or folder, a folder with setgid whose group
 is not root, and a symlink among the parents also stop for `review`.
 
@@ -531,7 +532,8 @@ is not root, and a symlink among the parents also stop for `review`.
 | --- | --- |
 | Missing | `create` with the declared owner and group |
 | Declared content with right owner, group and mode | `none` |
-| Declared or listed content with right owner but another mode or group | `correct` |
+| Declared content with right owner but another mode or group | `correct` |
+| Listed content with right owner | `replace` by rename |
 | Root-owned file with declared or listed content in root's place | `replace` by rename with the new owner |
 | Root-owned empty directory in root's place | `correct` owner, group and mode |
 | Root-owned directory with entries | `review` |
