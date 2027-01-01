@@ -55,9 +55,14 @@ settings with dotted interface names such as `eth0.100` are unsupported. Its
 leading or trailing space, and `replaces` must not contain `value`.
 
 Each unit step has a bounded lowercase `.service` or `.timer` name without a
-path or template instance, with both `enabled` and `active` true. Unknown
-fields, missing booleans, false `enabled` or `active`, bad names and duplicate
-names are `invalid_input`.
+path or template instance. Without `enabled` and `active`, the step only makes
+sure systemd has loaded the current unit file; with both, it manages enablement
+and activity. Give both `true` or neither. Unknown fields, false or non-boolean
+`enabled` or `active`, giving only one, bad names and duplicate names are
+`invalid_input`. `restart_on` is an optional list of unique canonical paths
+naming targets of earlier `file` or `line` steps; it is invalid on a load-only
+unit, on a timer (timers have no main process), and when a target is not an
+earlier file or line step.
 
 ## Commands
 
@@ -84,7 +89,9 @@ escaping. A setting step shows target and action, such as
 `net.ipv4.tcp_congestion_control: set` followed by `  - cubic` and `  + bbr`
 (or `  value: bbr` for `none`). A unit step shows target and action, for
 example `apt-daily.timer: enable_and_start`, with a plain-English reason for
-review.
+review. When a unit reloads first, preview puts `reload, ` before its action,
+for example `example.timer: reload, enable_and_start`; a reload alone shows
+`reload`.
 
 `plan` prints one JSON line with every change in step order and a fingerprint:
 
@@ -99,7 +106,9 @@ order, with `kind` (`file`, `line`, `absent`, `link`, `setting` or `unit`),
 or `review`; line actions are `none`, `replace` or `review`; absent actions are
 `none`, `remove` or `review`; link actions are `none`, `create`, `replace` or
 `review`; setting actions are `none`, `set` or `review`; unit actions are
-`none`, `enable`, `start`, `enable_and_start` or `review`. File and line
+`none`, `reload`, `enable`, `start`, `restart`, `enable_and_start`,
+`enable_and_restart` or `review`. Unit records also include `"reload":true`
+when the step reloads before its action; it is omitted otherwise. File and line
 records include `old_mode`, `new_mode`, `old_owner`, `new_owner`,
 `removed_lines`, `added_lines`, `removed_no_newline`, `added_no_newline`,
 `pending_path` and `pending_removal`. File and line changes always include
@@ -107,8 +116,8 @@ records include `old_mode`, `new_mode`, `old_owner`, `new_owner`,
 other kinds omit it. Absent records include `old_mode`,
 `old_owner`, `removed_lines` and `removed_no_newline` for an existing target
 and never include `new_mode` or `new_owner`. Link and setting records put the
-previous and desired destination or value in `old` and `new`; unit records have
-only `target`, `action` and, for review, `reason`.
+previous and desired destination or value in `old` and `new`; unit records
+otherwise have only `target`, `action` and, for review, `reason`.
 Empty fields are omitted, and `reason` appears only for review. `plan` has a
 fingerprint for `current` and `change_required`; `review` and `invalid_input`
 have none. `apply` prints the same shape without a fingerprint; `system --help`
@@ -194,11 +203,39 @@ One `review` anywhere stops the whole plan before any write. `apply` observes
 the whole declaration under the writer lock and returns `review` before its
 first write if any step is unsafe, even when the approval is also stale.
 
-A unit that is already enabled and active is `none`; otherwise Setright asks
-to `enable`, `start` or `enable_and_start`. Missing, masked, static, failed,
-changing, reload-needed, malformed or otherwise unsafe unit states are
-`review` with a plain-English reason. Setright never runs `daemon-reload` or
-restarts a unit.
+A load-only unit that systemd has loaded without a pending reload is `none`;
+otherwise it plans `reload`. A unit with both `enabled` and `active` true that
+is already enabled and active is `none`; otherwise Setright asks to `enable`,
+`start`, `enable_and_start` or `enable_and_restart`. An active unit restarts
+when `restart_on` watches a file that changed; an inactive unit with a changed
+watched file is started instead. Missing, masked, static, failed, changing,
+reload-needed, malformed or otherwise unsafe unit states are `review` with a
+plain-English reason.
+
+A unit owns its reload only when the same declaration has an earlier step
+targeting `/etc/systemd/system/NAME` or `/etc/systemd/system/NAME.d/*.conf`.
+Only then may a needed reload be planned instead of reviewed; removing such a
+drop-in with `absent` also plans a reload. A missing unit is planned only when
+an earlier step provides `/etc/systemd/system/NAME` itself; a drop-in alone, or
+an `absent` step for that file, stays `review`. The plan is made from one observation, before the
+earlier file exists: when an earlier step will create or change the unit's
+file, the plan says `reload` before the enable, start or restart that will
+follow. Reloading a changed unit file only reloads its definition: a running
+service keeps its old definition until the file is also listed in `restart_on`.
+`daemon-reload` affects the whole manager, so Setright runs it once for each
+unit step that needs it.
+
+`restart_on` names targets of earlier file or line steps on a service unit. The
+unit restarts when one of them changes in this run, or when one changed after
+the running unit's main process started. Setright compares the file's inode
+change time (ctime) with the main process start time from systemd in
+microseconds; because file change times come from a coarser clock, a change
+within 10 ms before the start counts as after it. The inode change time
+advances when a file is renamed into place, corrected or copied with preserved
+times, unlike its modification time. Touching a watched file, even without
+changing its bytes, also causes a restart. A clock set back between the start
+and the change can hide a restart after an interrupted run. A running unit with
+watched files but no main process start time is `review`.
 
 ## Publication and pending files
 
@@ -259,8 +296,9 @@ entry; each setting's path, parent safety and metadata, entry kind, owner, mode
 and raw content digest and stripped value, with procfs inode identity zeroed
 because the kernel allocates procfs inodes lazily; and each unit's complete
 `UnitState` (load state, unit-file state, active state, fragment, drop-ins,
-reload flag and invocation ID). Changing the declaration, boot identity or any
-bound observation field changes the fingerprint.
+reload flag, invocation ID and main process start time) together with its
+watched file paths, presence and change times. Changing the declaration, boot
+identity or any bound observation field changes the fingerprint.
 
 `apply` opens `/run/setright-system.lock` without following symlinks, checks
 that it is a root-owned regular file with mode `0600` and one hard link, takes a
@@ -270,19 +308,32 @@ Under the lock `apply` loads the declaration once and uses those bytes
 throughout; it does not re-read the declaration during or after publication.
 It observes every step, refuses a mismatched fingerprint as `stale_plan` before
 its first write, and re-observes each step immediately before acting. A fresh
-observation must equal the approved observation; otherwise apply stops. Steps
-are applied in declaration order. A setting write happens once in a single
-write call and is read back and compared; Setright never retries, rolls back or
-runs `sysctl` or `modprobe`. A setting that cannot be opened for writing
-returns `review` with the kernel error name. A refused write whose read-back
-still shows the old value returns `review` with the kernel error name if no
-earlier change was made, and `incomplete` otherwise; any other read-back
-returns `incomplete`. If a
-file or line change alters a unit's state or `NeedDaemonReload`, the unit step
-stops as `incomplete` instead of guessing. An already correct system returns
-`current`, writes nothing and runs no `systemctl` command other than `show`.
-Before any change it reports `review` or `stale_plan`; once any step has
-changed, any later stop reports `incomplete`.
+observation must equal the approved observation; otherwise apply stops. Just
+before a unit acts, it may differ only in the reload flag, when this run changed
+its file or a drop-in; in the load state becoming `loaded`, the fragment becoming
+`/etc/systemd/system/NAME` and an empty unit-file state becoming disabled or
+static, when this run changed that file itself; in drop-in paths
+that this run's earlier steps changed, and nothing else; and in the presence
+and change time of watched files this run changed. Anything else, including a
+new invocation ID, stops as before. Steps are applied in declaration order. A
+setting write happens once in a single write call and is read back and
+compared; Setright never retries, rolls back or runs `sysctl` or `modprobe`. A
+setting that cannot be opened for writing returns `review` with the kernel
+error name. A refused write whose read-back still shows the old value returns
+`review` with the kernel error name if no earlier change was made, and
+`incomplete` otherwise; any other read-back returns `incomplete`. A unit runs
+its planned actions in order: `reload` first when set, then `enable` when the
+action includes it, then `start` or `restart` after the wait. When the unit has
+watched files, Setright waits 20 ms before `start` or `restart` so a process
+started within the 10 ms allowance is not taken for an old process. After a
+restart the unit must be active with a new invocation ID, every watched file
+must exist, and its main process must have started after every watched file's
+change, using the same 10 ms allowance. After a start or enable without
+restart, an already active unit keeps its invocation ID. If reading the unit
+back after an action fails, apply stops as `incomplete`. An already correct
+system returns `current`, writes nothing and runs no `systemctl` command other
+than `show`. Before any change it reports `review` or `stale_plan`; once any
+step has changed, any later stop reports `incomplete`.
 Plan again to see only the remaining work.
 
 ## Lab
@@ -315,9 +366,16 @@ The hosted unit lab in [units.yml](../.github/workflows/units.yml) runs the real
 `system` binary against disposable `setright-lab-*` systemd units, a file and a
 link in a root-owned disposable directory: fresh apply of a file, link and unit
 in one plan, repeat current without changing an invocation ID or link identity,
-stopped and disabled timers, a review unit stopping the file write, a kill after
-the link change followed by a plan listing only the remaining unit changes, an incomplete stop
-after a partial change, and a real settings trial in a new network namespace:
+new service and timer in one plan, repeat current with the same invocation ID,
+changed unit file, a line edit restarting a watched service, a removed drop-in
+reloading its unit, stopped and disabled timers, a review unit stopping the file
+write, a kill after the link change followed by a plan listing only the
+remaining unit changes, a kill after a unit file change before reload, a kill
+after a watched file change before restart with its modification time set back
+and its change time new, a unit changed by someone else between plan and apply,
+a reload needed for an unowned unit, a service that fails to start after a
+restart ending incomplete, an incomplete stop after a
+partial change, and a real settings trial in a new network namespace:
 set `net.ipv4.ip_default_ttl`, repeat current, compare the plan fingerprint
 across `drop_caches`, an unlisted value stopping a file write, a late live
 change making the plan stale, a kernel-refused value, `system-cut` after the

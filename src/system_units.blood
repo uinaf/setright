@@ -8,51 +8,18 @@ pub struct UnitState {
     fragment: str,
     dropins: Vec<str>,
     need_reload: bool,
-    invocation: str
+    invocation: str,
+    main_start: i64 = 0
 }
-
-@derive(Copy, Eq, std.Json)
-pub enum UnitReason {
-    none, invalid_name, invalid_want, invalid_state, missing, masked, static, failed,
-    changing, daemon_reload, load_state, unit_file_state, active_state,
-    unproven_invocation, state_changed, command_failed, verification_failed
-}
-
-@derive(Copy, Eq, std.Json)
-pub struct UnitDecision { action: SystemAction, reason: UnitReason }
-
-@derive(Copy, Eq, std.Json)
-pub enum UnitResult { current, applied, stale_plan, review, incomplete }
 
 @derive(Eq, std.Json)
-pub struct UnitApply {
-    result: UnitResult,
-    reason: UnitReason,
-    decision: UnitDecision,
-    state: Option<UnitState>
+pub struct UnitWatch {
+    path: str,
+    present: bool,
+    changed_ns: i64
 }
 
-fn system_unit_reason_text(reason: UnitReason) -> str {
-    match reason {
-        .none => "",
-        .invalid_name => "invalid unit name",
-        .invalid_want => "unit must be enabled and active",
-        .invalid_state => "systemctl reported an invalid unit state",
-        .missing => "unit is missing",
-        .masked => "unit is masked",
-        .static => "unit is static",
-        .failed => "unit is failed",
-        .changing => "unit is changing state",
-        .daemon_reload => "daemon reload is required",
-        .load_state => "unit load state is not loaded",
-        .unit_file_state => "unit file state is not enabled or disabled",
-        .active_state => "unit active state is not active or inactive",
-        .unproven_invocation => "running unit has no valid invocation id",
-        .state_changed => "unit state changed before apply",
-        .command_failed => "systemctl command failed",
-        .verification_failed => "unit verification failed"
-    }
-}
+struct UnitShowInvalid { reason: str }
 
 fn unit_show_limit() -> u64 { 8192 }
 
@@ -61,6 +28,10 @@ fn unit_command_limit() -> u64 { 4096 }
 fn unit_timeout_ns() -> u64 { 8_000_000_000 }
 
 fn unit_action_timeout_ns() -> u64 { 20_000_000_000 }
+
+fn unit_tolerance_us() -> i64 { 10_000 }
+
+fn unit_watch_delay_ms() -> i64 { 20 }
 
 fn unit_env() -> Vec<str> {
     ["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C", "SYSTEMD_COLORS=0"]
@@ -83,26 +54,27 @@ pub fn unit_name_valid(name: str) -> bool {
     !name.contains("..")
 }
 
-pub fn unit_want_valid(name: str, enabled: bool, active: bool) -> bool {
-    unit_name_valid(name) && enabled && active
+pub fn unit_want_valid(name: str, enabled: Option<bool>, active: Option<bool>) -> bool {
+    if !unit_name_valid(name) { return false }
+    (enabled == .Some(true) && active == .Some(true)) ||
+        (enabled == .None && active == .None)
 }
 
-fn unit_word(text: str) -> bool {
+fn unit_chars(text: str, low: u8) -> bool {
     if text.len() == 0 { return false }
     for i in 0u64..text.len() {
         let c = text.byte(i)
-        if c < 33 || c > 126 { return false }
+        if c < low || c > 126 { return false }
     }
     true
 }
 
+fn unit_word(text: str) -> bool { unit_chars(text, 33) }
+
+fn unit_printable(text: str) -> bool { unit_chars(text, 32) }
+
 fn unit_path_valid(path: str) -> bool {
-    if path.len() == 0 || path.len() > 1024 || path.byte(0) != 47 { return false }
-    for i in 0u64..path.len() {
-        let c = path.byte(i)
-        if c < 33 || c > 126 { return false }
-    }
-    true
+    path.len() > 0 && path.len() <= 1024 && path.byte(0) == 47 && unit_word(path)
 }
 
 fn unit_invocation_valid(text: str) -> bool {
@@ -118,126 +90,224 @@ fn unit_dropins(value: str) -> Option<Vec<str>> {
     let paths: Vec<str> = []
     if value == "" { return .Some(move paths) }
     for part in std.text.split(value, " ") {
-        if !unit_path_valid(part) { return .None }
-        for prior in paths {
-            if prior == part { return .None }
-        }
+        if !unit_path_valid(part) || paths.contains(part) { return .None }
         paths.push(part.clone())
     }
     .Some(move paths)
 }
 
-fn unit_split_line(line: str) -> Option<(str, str)> {
-    for i in 0u64..line.len() {
-        if line.byte(i) == 61u8 {
-            return .Some((line[0..i].clone(), line[i + 1..line.len()].clone()))
+fn unit_timestamp_us(text: str) -> Option<i64> {
+    if text == "" { return .Some(0) }
+    if text.len() != 34 || text.byte(3) != 32 || text.byte(14) != 32 ||
+        text.byte(23) != 46 || text.byte(30) != 32 || text[31..34] != "UTC" {
+        return .None
+    }
+    if !unit_printable(text) { return .None }
+    let parsed = std.time.parse_rfc3339("${text[4..14]}T${text[15..23]}.${text[24..30]}Z") catch {
+        std.Malformed { .. } => return .None
+    }
+    if parsed.ns < 0 { return .None }
+    .Some(parsed.ns / 1000i64)
+}
+
+fn unit_properties(name: str) -> Vec<str> {
+    let properties = ["LoadState", "UnitFileState", "ActiveState", "FragmentPath",
+        "DropInPaths", "NeedDaemonReload", "InvocationID"]
+    if name.ends_with(".service") { properties.push("ExecMainStartTimestamp") }
+    properties
+}
+
+fn unit_show_bad(property: str, line: u64, value: str) -> str {
+    if unit_printable(value) { return "invalid $property on line ${line + 1}: $value" }
+    "invalid $property on line ${line + 1}"
+}
+
+fn unit_show_check(ok: bool, property: str, line: u64, value: str) fails { UnitShowInvalid } {
+    if !ok { fail UnitShowInvalid { reason: unit_show_bad(property, line, value) } }
+}
+
+fn unit_show_unknown(key: str, line: u64) -> str {
+    if unit_printable(key) { return "unknown property $key on line ${line + 1}" }
+    "unknown property on line ${line + 1}"
+}
+
+pub fn parse_unit_show(name: str, text: str) -> UnitState fails { UnitShowInvalid } {
+    if text.len() == 0 { fail UnitShowInvalid { reason: "systemctl show output is empty" } }
+    if text.len() > unit_show_limit() { fail UnitShowInvalid { reason: "systemctl show output exceeds ${unit_show_limit()} bytes" } }
+    let properties = unit_properties(name)
+    let lines = std.text.split(text, "\n")
+    if !(lines.len() > 0 && lines[lines.len() - 1] == "") { fail UnitShowInvalid { reason: "systemctl show output must end with a newline" } }
+    let count = lines.len() - 1
+    if count > properties.len() {
+        fail UnitShowInvalid { reason: "expected at most ${properties.len()} property lines, got $count" }
+    }
+    let seen: Vec<str> = []
+    let load = ""
+    let unit_file = ""
+    let active = ""
+    let fragment = ""
+    let dropins: Vec<str> = []
+    let need_reload = false
+    let invocation = ""
+    let main_start = 0i64
+    for i in 0u64..count {
+        let pair = std.text.split_once(lines[i], "=") catch {
+            std.NotFound { .. } => fail UnitShowInvalid { reason: "malformed line ${i + 1}: missing '='" }
+        }
+        let key = pair.before
+        let value = pair.after
+        if !properties.contains(key) { fail UnitShowInvalid { reason: unit_show_unknown(key, i) } }
+        if seen.contains(key) { fail UnitShowInvalid { reason: "duplicate property $key on line ${i + 1}" } }
+        seen.push(key.clone())
+        match key {
+            "LoadState" => {
+                unit_show_check(unit_word(value), "LoadState", i, value)?
+                load = value.clone()
+            },
+            "UnitFileState" => {
+                unit_show_check(value == "" || unit_word(value), "UnitFileState", i, value)?
+                unit_file = value.clone()
+            },
+            "ActiveState" => {
+                unit_show_check(unit_word(value), "ActiveState", i, value)?
+                active = value.clone()
+            },
+            "FragmentPath" => {
+                unit_show_check(value == "" || unit_path_valid(value), "FragmentPath", i, value)?
+                fragment = value.clone()
+            },
+            "DropInPaths" => {
+                let .Some(paths) = move unit_dropins(value) else {
+                    fail UnitShowInvalid { reason: unit_show_bad("DropInPaths", i, value) }
+                }
+                dropins = move paths
+            },
+            "NeedDaemonReload" => {
+                unit_show_check(value == "yes" || value == "no", "NeedDaemonReload", i, value)?
+                need_reload = value == "yes"
+            },
+            "InvocationID" => {
+                unit_show_check(value == "" || unit_invocation_valid(value), "InvocationID", i, value)?
+                invocation = value.clone()
+            },
+            "ExecMainStartTimestamp" => {
+                let .Some(start) = move unit_timestamp_us(value) else {
+                    fail UnitShowInvalid { reason: unit_show_bad("ExecMainStartTimestamp", i, value) }
+                }
+                main_start = move start
+            },
+            _ => {}
         }
     }
-    .None
+    for property in properties {
+        if !seen.contains(property) { fail UnitShowInvalid { reason: "missing property $property" } }
+    }
+    UnitState { load: move load, unit_file: move unit_file, active: move active,
+        fragment: move fragment, dropins: move dropins, need_reload: move need_reload,
+        invocation: move invocation, main_start: move main_start }
 }
 
-pub fn parse_unit_show(text: str) -> Option<UnitState> {
-    if text.len() == 0 || text.len() > unit_show_limit() { return .None }
-    let lines = std.text.split(text, "\n")
-    if lines.len() != 8 || lines[7] != "" { return .None }
-    let load: Option<str> = .None
-    let unit_file: Option<str> = .None
-    let active: Option<str> = .None
-    let fragment: Option<str> = .None
-    let dropins: Option<Vec<str>> = .None
-    let need_reload: Option<bool> = .None
-    let invocation: Option<str> = .None
-    for i in 0u64..7 {
-        let parts = unit_split_line(lines[i])
-        let .Some((key, value)) = move parts else { return .None }
-        if key == "LoadState" {
-            if load is .Some(_) || !unit_word(value) { return .None }
-            load = .Some(value.clone())
-        } else if key == "UnitFileState" {
-            if unit_file is .Some(_) || (value != "" && !unit_word(value)) { return .None }
-            unit_file = .Some(value.clone())
-        } else if key == "ActiveState" {
-            if active is .Some(_) || !unit_word(value) { return .None }
-            active = .Some(value.clone())
-        } else if key == "FragmentPath" {
-            if fragment is .Some(_) || (value != "" && !unit_path_valid(value)) { return .None }
-            fragment = .Some(value.clone())
-        } else if key == "DropInPaths" {
-            if dropins is .Some(_) { return .None }
-            let parsed = unit_dropins(value)
-            let .Some(paths) = move parsed else { return .None }
-            dropins = .Some(move paths)
-        } else if key == "NeedDaemonReload" {
-            if need_reload is .Some(_) || (value != "yes" && value != "no") { return .None }
-            need_reload = .Some(value == "yes")
-        } else if key == "InvocationID" {
-            if invocation is .Some(_) || (value != "" && !unit_invocation_valid(value)) { return .None }
-            invocation = .Some(value.clone())
-        } else { return .None }
-    }
-    let .Some(load) = move load else { return .None }
-    let .Some(unit_file) = move unit_file else { return .None }
-    let .Some(active) = move active else { return .None }
-    let .Some(fragment) = move fragment else { return .None }
-    let .Some(dropins) = move dropins else { return .None }
-    let .Some(need_reload) = move need_reload else { return .None }
-    let .Some(invocation) = move invocation else { return .None }
-    .Some(UnitState { load, unit_file, active, fragment, dropins, need_reload, invocation })
+fn unit_file_path(name: str, path: str) -> bool {
+    let base = "/etc/systemd/system/$name"
+    if path == base { return true }
+    let dir = "$base.d/"
+    if !path.starts_with(dir) { return false }
+    let rest = path[dir.len()..path.len()]
+    rest.len() > 5 && rest.ends_with(".conf") && !rest.contains("/")
 }
 
-fn unit_state_valid(state: UnitState) -> bool {
-    if !unit_word(state.load) || !unit_word(state.active) { return false }
-    if state.unit_file != "" && !unit_word(state.unit_file) { return false }
-    if state.fragment != "" && !unit_path_valid(state.fragment) { return false }
-    for path in state.dropins {
-        if !unit_path_valid(path) { return false }
-    }
-    if state.invocation != "" && !unit_invocation_valid(state.invocation) { return false }
-    true
+fn unit_prior_mentions_unit(prior: Vec<SystemChange>, name: str) -> bool {
+    for change in prior { if unit_file_path(name, change.target) { return true } }
+    false
 }
 
-fn unit_review(reason: UnitReason) -> UnitDecision {
-    UnitDecision { action: .review, reason }
+fn unit_prior_provides_unit(prior: Vec<SystemChange>, name: str) -> bool {
+    for change in prior {
+        if change.target == "/etc/systemd/system/$name" && change.kind != "absent" { return true }
+    }
+    false
 }
 
-pub fn unit_decision(name: str, enabled: bool, want_active: bool, state: UnitState) -> UnitDecision {
-    if !unit_name_valid(name) { return unit_review(.invalid_name) }
-    if !unit_want_valid(name, enabled, want_active) { return unit_review(.invalid_want) }
-    if !unit_state_valid(state) { return unit_review(.invalid_state) }
-    if state.load == "not-found" { return unit_review(.missing) }
-    if state.load == "masked" || state.unit_file == "masked" { return unit_review(.masked) }
-    if state.load != "loaded" { return unit_review(.load_state) }
-    if state.active == "failed" { return unit_review(.failed) }
-    if state.active != "active" && state.active != "inactive" {
-        if state.active == "activating" || state.active == "deactivating" ||
-            state.active == "reloading" || state.active == "maintenance" ||
-            state.active == "refreshing" { return unit_review(.changing) }
-        return unit_review(.active_state)
+fn unit_prior_changes_unit(prior: Vec<SystemChange>, name: str) -> bool {
+    for change in prior {
+        if unit_file_path(name, change.target) &&
+            change.action != .none && change.action != .review { return true }
     }
-    if state.unit_file == "static" { return unit_review(.static) }
-    if state.unit_file != "enabled" && state.unit_file != "disabled" {
-        return unit_review(.unit_file_state)
+    false
+}
+
+fn unit_prior_changes_path(prior: Vec<SystemChange>, path: str) -> bool {
+    for change in prior {
+        if change.target == path &&
+            change.action != .none && change.action != .review { return true }
     }
-    if state.need_reload { return unit_review(.daemon_reload) }
-    if state.fragment == "" { return unit_review(.invalid_state) }
-    if state.active == "active" && !unit_invocation_valid(state.invocation) {
-        return unit_review(.unproven_invocation)
+    false
+}
+
+fn unit_file_after_start(changed_ns: i64, start_us: i64) -> bool {
+    changed_ns / 1000i64 + unit_tolerance_us() >= start_us
+}
+
+pub fn unit_decision(name: str, enabled: Option<bool>, active: Option<bool>, state: UnitState,
+    watched: Vec<UnitWatch>, prior: Vec<SystemChange>) -> SystemChange {
+    let change = SystemChange { kind: "unit", target: name.clone() }
+    let load_only = enabled == .None
+    let owned = unit_prior_mentions_unit(prior, name)
+    let reload = state.load == "not-found" || state.need_reload ||
+        unit_prior_changes_unit(prior, name)
+    let reason = if state.load == "masked" || state.unit_file == "masked" { "unit is masked" }
+        else if state.load != "loaded" && state.load != "not-found" { "unit load state is not loaded" }
+        else if state.load == "not-found" &&
+            !unit_prior_provides_unit(prior, name) { "unit is missing" }
+        else if state.load == "loaded" && state.need_reload && !owned { "daemon reload is required" }
+        else if state.load == "loaded" && state.fragment == "" { "systemctl reported an invalid unit state" }
+        else if !load_only && state.active == "failed" { "unit is failed" }
+        else if !load_only && state.active != "active" && state.active != "inactive" {
+            if state.active == "activating" || state.active == "deactivating" ||
+                state.active == "reloading" || state.active == "maintenance" ||
+                state.active == "refreshing" { "unit is changing state" }
+            else { "unit active state is not active or inactive" }
+        } else if !load_only && state.load == "loaded" && state.unit_file == "static" { "unit is static" }
+        else if !load_only && (state.load == "loaded" || state.unit_file != "") &&
+            state.unit_file != "enabled" && state.unit_file != "disabled" {
+            "unit file state is not enabled or disabled"
+        } else if !load_only && state.active == "active" && !unit_invocation_valid(state.invocation) {
+            "running unit has no valid invocation id"
+        } else if !load_only && !watched.is_empty() && state.active == "active" &&
+            state.main_start <= 0 { "running unit has no main process start time" }
+        else { "" }
+    if reason != "" { return system_review(change, reason) }
+    if load_only {
+        if reload { change.action = .reload }
+        return change
     }
-    let enable = enabled && state.unit_file != "enabled"
-    let start = want_active && state.active != "active"
-    if enable && start { return UnitDecision { action: .enable_and_start, reason: .none } }
-    if enable { return UnitDecision { action: .enable, reason: .none } }
-    if start { return UnitDecision { action: .start, reason: .none } }
-    UnitDecision { action: .none, reason: .none }
+    let restart_required = false
+    if state.active == "active" {
+        for watch in watched {
+            if unit_prior_changes_path(prior, watch.path) || !watch.present ||
+                unit_file_after_start(watch.changed_ns, state.main_start) {
+                restart_required = true
+            }
+        }
+    }
+    let enable = state.unit_file != "enabled"
+    let start = state.active != "active"
+    if restart_required { change.action = if enable { .enable_and_restart } else { .restart } }
+    else {
+        change.action = if enable && start { .enable_and_start } else if enable { .enable }
+            else if start { .start } else if reload { .reload } else { .none }
+    }
+    if reload && change.action != .reload && change.action != .none { change.reload = .Some(true) }
+    change
 }
 
 fn unit_show(name: str) -> str needs { std.sys.Process }
     fails { std.sys.IoError, std.Malformed, Rejected } {
     let cmd = std.sys.command("/usr/bin/systemctl")
-    cmd.args = ["--no-pager", "--no-ask-password", "show",
-        "--property=LoadState", "--property=UnitFileState", "--property=ActiveState",
-        "--property=FragmentPath", "--property=DropInPaths", "--property=NeedDaemonReload",
-        "--property=InvocationID", name.clone()]
+    let args: Vec<str> = ["--no-pager", "--no-ask-password", "--timestamp=us+utc", "show"]
+    for property in unit_properties(name) { args.push("--property=$property") }
+    args.push(name.clone())
+    cmd.args = move args
     cmd.env = .Some(unit_env())
     cmd.cwd = "/"
     cmd.timeout_ns = unit_timeout_ns()
@@ -251,14 +321,43 @@ pub fn observe_unit(name: str) -> UnitState
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
     require(unit_name_valid(name), "invalid unit name")?
     let raw = unit_show(name)?
-    let parsed = parse_unit_show(raw)
-    let .Some(state) = move parsed else { fail Rejected { reason: "malformed systemctl show output" } }
-    move state
+    parse_unit_show(name, raw) catch {
+        UnitShowInvalid { reason } => fail Rejected { reason: reason.clone() }
+    }
+}
+
+fn unit_watch(path: str) -> UnitWatch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return UnitWatch { path: path.clone(), present: false, changed_ns: 0 } }
+            fail std.sys.IoError { kind: kind, path: path.clone() }
+        }
+    }
+    UnitWatch { path: path.clone(), present: true, changed_ns: stat.changed.ns }
+}
+
+fn observe_unit_watched(name: str, restart_on: Vec<str>) -> SystemObservation
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let state = observe_unit(name)?
+    let watches: Vec<UnitWatch> = []
+    for path in restart_on {
+        let watch = unit_watch(path) catch {
+            std.sys.IoError { kind, .. } => fail Rejected {
+                reason: "cannot observe watched file $path: ${system_io_message(kind)}"
+            }
+        }
+        watches.push(move watch)
+    }
+    SystemObservation { target: name.clone(), unit: .Some(state), watched: move watches }
 }
 
 fn unit_action(verb: str, name: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/systemctl")
-    cmd.args = ["--no-ask-password", verb.clone(), name.clone()]
+    if verb == "daemon-reload" {
+        cmd.args = ["--no-ask-password", "daemon-reload"]
+    } else {
+        cmd.args = ["--no-ask-password", verb.clone(), name.clone()]
+    }
     cmd.env = .Some(unit_env())
     cmd.cwd = "/"
     cmd.timeout_ns = unit_action_timeout_ns()
@@ -268,107 +367,156 @@ fn unit_action(verb: str, name: str) -> bool needs { std.sys.Process } {
     out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Code(0)
 }
 
-pub fn apply_unit(name: str, enabled: bool, want_active: bool, planned: UnitState) -> UnitApply
-    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
-    let current = observe_unit(name)?
-    if current != planned {
-        let decision = unit_decision(name, enabled, want_active, current)
-        return UnitApply { result: .stale_plan, reason: .state_changed, decision,
-            state: .Some(move current) }
+fn system_unit_valid(name: str, enabled: Option<bool>, active: Option<bool>,
+    restart_on: Vec<str>) fails { SystemInvalid } {
+    if !unit_want_valid(name, enabled, active) { fail SystemInvalid { reason: "invalid unit want: $name" } }
+    if enabled == .None && !restart_on.is_empty() { fail SystemInvalid { reason: "restart_on requires enabled and active: $name" } }
+    if name.ends_with(".timer") && !restart_on.is_empty() { fail SystemInvalid { reason: "restart_on is not supported for timers: $name" } }
+    if restart_on.len() > 32 { fail SystemInvalid { reason: "restart_on is too long: $name" } }
+    let seen: Vec<str> = []
+    for path in restart_on {
+        if !system_canonical_path(path) { fail SystemInvalid { reason: "invalid restart_on path for $name: $path" } }
+        if seen.contains(path) { fail SystemInvalid { reason: "duplicate restart_on path for $name: $path" } }
+        seen.push(path.clone())
     }
-    let decision = unit_decision(name, enabled, want_active, current)
-    if decision.action == .review {
-        return UnitApply { result: .review, reason: decision.reason, decision,
-            state: .Some(move current) }
-    }
-    if decision.action == .none {
-        return UnitApply { result: .current, reason: .none, decision,
-            state: .Some(move current) }
-    }
-    let prior = current.clone()
-    if decision.action == .enable || decision.action == .enable_and_start {
-        if !unit_action("enable", name) {
-            let after: Option<UnitState> = try observe_unit(name)
-            return UnitApply { result: .incomplete, reason: .command_failed, decision, state: move after }
+}
+
+fn system_units_check(steps: Vec<SystemStep>) fails { SystemInvalid } {
+    for i in 0u64..steps.len() {
+        let .unit { name, restart_on, .. } = steps[i] else { continue }
+        for path in restart_on {
+            let found = false
+            for j in 0u64..i {
+                let kind = system_step_kind(steps[j])
+                if (kind == "file" || kind == "line") &&
+                    system_step_target(steps[j]) == path { found = true }
+            }
+            if !found { fail SystemInvalid { reason: "restart_on must name an earlier file or line step: $path for $name" } }
         }
     }
-    if decision.action == .start || decision.action == .enable_and_start {
-        if !unit_action("start", name) {
-            let after: Option<UnitState> = try observe_unit(name)
-            return UnitApply { result: .incomplete, reason: .command_failed, decision, state: move after }
+}
+
+fn system_unit_recheck(approved: SystemObservation, fresh: SystemObservation, name: str,
+    prior: Vec<SystemChange>) -> bool {
+    let expected = approved.clone()
+    let .Some(planned) = approved.unit else { return false }
+    let .Some(actual) = fresh.unit else { return false }
+    let state = planned.clone()
+    if unit_prior_changes_unit(prior, name) {
+        state.need_reload = actual.need_reload
+    }
+    let unit_path = "/etc/systemd/system/$name"
+    if unit_prior_changes_path(prior, unit_path) {
+        if actual.load == "loaded" { state.load = actual.load.clone() }
+        if actual.fragment == unit_path { state.fragment = actual.fragment.clone() }
+        if planned.unit_file == "" &&
+            (actual.unit_file == "disabled" || actual.unit_file == "static") {
+            state.unit_file = actual.unit_file.clone()
         }
     }
-    let final: Option<UnitState> = try observe_unit(name)
-    unit_apply_outcome(name, enabled, want_active, prior, decision, move final)
+    if actual.dropins != planned.dropins {
+        for path in actual.dropins {
+            if !planned.dropins.contains(path) && !unit_prior_changes_path(prior, path) { return false }
+        }
+        for path in planned.dropins {
+            if !actual.dropins.contains(path) && !unit_prior_changes_path(prior, path) { return false }
+        }
+        state.dropins = actual.dropins.clone()
+    }
+    expected.unit = .Some(state)
+    if expected.watched.len() != fresh.watched.len() { return false }
+    for i in 0u64..expected.watched.len() {
+        let left = expected.watched[i]
+        let right = fresh.watched[i]
+        if left.path != right.path { return false }
+        if unit_prior_changes_path(prior, left.path) {
+            expected.watched[i] = right.clone()
+        }
+    }
+    expected == fresh
 }
 
-fn unit_apply_outcome(name: str, enabled: bool, want_active: bool, prior: UnitState,
-    decision: UnitDecision, move final: Option<UnitState>) -> UnitApply {
-    let .Some(state) = final else {
-        return UnitApply { result: .incomplete, reason: .verification_failed, decision, state: .None }
-    }
-    let verified = unit_decision(name, enabled, want_active, state)
-    let preserved = if prior.active == "active" {
-        state.active == "active" && state.invocation == prior.invocation
-    } else { true }
-    if verified.action != .none || !preserved {
-        return UnitApply { result: .incomplete, reason: .verification_failed, decision,
-            state: .Some(move state) }
-    }
-    UnitApply { result: .applied, reason: .none, decision, state: .Some(move state) }
-}
-
-fn system_unit_valid(name: str, enabled: bool, active: bool) fails { SystemInvalid } {
-    if !unit_want_valid(name, enabled, active) {
-        fail SystemInvalid { reason: "invalid unit want: $name" }
+fn system_step_unchanged(step: SystemStep, approved: SystemObservation, fresh: SystemObservation,
+    prior: Vec<SystemChange>) -> bool {
+    match step {
+        .unit { name, .. } => system_unit_recheck(approved, fresh, name, prior),
+        _ => approved == fresh
     }
 }
 
-fn system_unit_observe(name: str) -> SystemObserveStep needs { std.sys.Process } {
-    let state = observe_unit(name) catch {
+fn system_unit_observe(name: str, restart_on: Vec<str>) -> SystemObserveStep
+    needs { std.sys.Process, std.sys.Fs } {
+    let observation = observe_unit_watched(name, restart_on) catch {
         std.sys.IoError { kind, .. } => return .Failed {
             reason: "cannot observe unit: ${system_io_message(kind)}"
         },
         std.Malformed { .. } => return .Failed { reason: "unit observation is not UTF-8" },
         Rejected { reason } => return .Failed { reason: reason.clone() }
     }
-    .Observed { observation: SystemObservation { target: name.clone(), unit: .Some(move state) } }
+    .Observed { observation: move observation }
 }
 
-fn system_unit_decide(name: str, enabled: bool, active: bool, observed: SystemObservation) -> SystemChange {
+fn system_unit_decide(name: str, enabled: Option<bool>, active: Option<bool>,
+    observed: SystemObservation, prior: Vec<SystemChange>) -> SystemChange {
     let change = SystemChange { kind: "unit", target: name.clone() }
     let .Some(state) = observed.unit else {
         return system_review(change, "systemctl reported an invalid unit state")
     }
-    let decision = unit_decision(name, enabled, active, state)
-    change.action = decision.action
-    if decision.action == .review {
-        return system_review(change, system_unit_reason_text(decision.reason))
-    }
-    change
+    unit_decision(name, enabled, active, state, observed.watched, prior)
 }
 
-fn system_unit_apply(name: str, enabled: bool, active: bool, fresh: SystemObservation)
-    -> SystemPublishOutcome needs { std.sys.Process } {
-    let .Some(planned) = fresh.unit else {
+service UnitSystem default UnitSystemLive {
+    fn action(verb: str, name: str) -> bool
+    fn observe(name: str, restart_on: Vec<str>) -> SystemObservation fails { std.sys.IoError, std.Malformed, Rejected }
+}
+
+layer UnitSystemLive: UnitSystem needs { std.sys.Process, std.sys.Fs } {
+    fn action(verb: str, name: str) -> bool { unit_action(verb, name) }
+    fn observe(name: str, restart_on: Vec<str>) -> SystemObservation fails { std.sys.IoError, std.Malformed, Rejected } { observe_unit_watched(name, restart_on)? }
+}
+
+fn system_unit_apply(name: str, enabled: Option<bool>, active: Option<bool>,
+    restart_on: Vec<str>, change: SystemChange, fresh: SystemObservation)
+    -> SystemPublishOutcome needs { UnitSystem, std.sys.Clock } {
+    let .Some(before) = fresh.unit else {
         return .Review { reason: "$name: systemctl reported an invalid unit state" }
     }
-    let outcome = apply_unit(name, enabled, active, planned) catch {
-        std.sys.IoError { kind, .. } => return .Review {
-            reason: "$name: unit apply failed: ${system_io_message(kind)}"
-        },
-        std.Malformed { .. } => return .Review { reason: "$name: unit observation is not UTF-8" },
-        Rejected { reason } => return .Review { reason: "$name: $reason" }
+    let action = change.action
+    let reload = change.reload == .Some(true) || action == .reload
+    let enable = action == .enable || action == .enable_and_start || action == .enable_and_restart
+    let start = action == .start || action == .enable_and_start
+    let restart = action == .restart || action == .enable_and_restart
+    let ok = true
+    if reload { ok = UnitSystem.action("daemon-reload", "") }
+    if ok && enable { ok = UnitSystem.action("enable", name) }
+    if ok && (start || restart) {
+        if !fresh.watched.is_empty() {
+            std.sys.Clock.sleep(std.time.millis(unit_watch_delay_ms()))
+        }
+        ok = UnitSystem.action(if start { "start" } else { "restart" }, name)
     }
-    let reason = system_unit_reason_text(outcome.reason)
-    match outcome.result {
-        .applied => .Applied,
-        .current => .Incomplete { reason: "$name: unit verification failed" },
-        .stale_plan => .Stale { reason: "$name: $reason" },
-        .review => .Review { reason: "$name: $reason" },
-        .incomplete => .Incomplete { reason: "$name: $reason" }
+    let after = UnitSystem.observe(name, restart_on) catch {
+        std.sys.IoError { kind, .. } => return .Incomplete { reason: "$name: unit observation failed after apply: ${system_io_message(kind)}" },
+        std.Malformed { .. } => return .Incomplete { reason: "$name: unit observation after apply is not UTF-8" },
+        Rejected { reason } => return .Incomplete { reason: "$name: $reason" }
     }
+    if !ok { return .Incomplete { reason: "$name: systemctl command failed" } }
+    let .Some(after_state) = after.unit else {
+        return .Incomplete { reason: "$name: systemctl reported an invalid unit state" }
+    }
+    let verified = unit_decision(name, enabled, active, after_state, after.watched, [])
+    let preserved = before.active != "active" || restart ||
+        (after_state.active == "active" && after_state.invocation == before.invocation)
+    let new_invocation = !restart || (after_state.active == "active" &&
+        unit_invocation_valid(after_state.invocation) &&
+        after_state.invocation != before.invocation)
+    if verified.action != .none || verified.reload == .Some(true) || verified.reason != "" ||
+        !preserved || !new_invocation {
+        return .Incomplete { reason: "$name: unit verification failed" }
+    }
+    .Applied
 }
+
 test "unit names are bounded safe service or timer names" {
     for good in ["example.service", "example.timer", "a.timer", "a-b_c.1.service", "0.timer",
         "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwx.service"] {
@@ -385,17 +533,24 @@ test "unit names are bounded safe service or timer names" {
     }
 }
 
-test "wanted units require both booleans true and exactly the declared fields" {
-    let good = r#"{"kind":"unit","name":"example.timer","enabled":true,"active":true}"#
-    let parsed: Option<SystemStep> = try std.json.decode(good)
-    assert parsed == .Some(system_test_unit("example.timer", true, true))
-    assert unit_want_valid("example.timer", true, true)
+test "unit wants are load-only or enabled and active with valid restart_on" {
+    let load: Option<SystemStep> = try std.json.decode(r#"{"kind":"unit","name":"example.timer"}"#)
+    assert load == .Some(.unit { name: "example.timer" })
+    let want: Option<SystemStep> = try std.json.decode(
+        r#"{"kind":"unit","name":"example.timer","enabled":true,"active":true}"#)
+    assert want == .Some(.unit { name: "example.timer", enabled: .Some(true), active: .Some(true) })
+    let restart: Option<SystemStep> = try std.json.decode(
+        r#"{"kind":"unit","name":"example.service","enabled":true,"active":true,"restart_on":["/etc/default/example"]}"#)
+    assert restart == .Some(.unit { name: "example.service", enabled: .Some(true),
+        active: .Some(true), restart_on: ["/etc/default/example"] })
+    assert unit_want_valid("example.timer", .None, .None)
+    assert unit_want_valid("example.timer", .Some(true), .Some(true))
     for bad in [
-        "", "{", "$good{}", r#"{"kind":"unit","name":"example.timer","enabled":false,"active":true}"#,
+        r#"{"kind":"unit","name":"example.timer","enabled":false,"active":true}"#,
         r#"{"kind":"unit","name":"example.timer","enabled":true,"active":false}"#,
         r#"{"kind":"unit","name":"example.timer","enabled":false,"active":false}"#,
-        r#"{"kind":"unit","name":"example.timer","enabled":true}"#, r#"{"kind":"unit","name":"example.timer","active":true}"#,
-        r#"{"kind":"unit","name":"example.timer"}"#,
+        r#"{"kind":"unit","name":"example.timer","enabled":true}"#,
+        r#"{"kind":"unit","name":"example.timer","active":true}"#,
         r#"{"kind":"unit","name":"example.timer","enabled":"true","active":true}"#,
         r#"{"kind":"unit","name":"example.timer","enabled":1,"active":true}"#,
         r#"{"kind":"unit","name":"example.timer","enabled":true,"active":true,"extra":true}"#,
@@ -407,78 +562,524 @@ test "wanted units require both booleans true and exactly the declared fields" {
         let invalid: Option<SystemStep> = try std.json.decode(bad)
         if invalid is .Some(step) {
             match step {
-                .unit { name, enabled, active } => assert !unit_want_valid(name, enabled, active),
+                .unit { name, enabled, active, .. } =>
+                    assert !unit_want_valid(name, enabled, active),
                 _ => {}
             }
         }
     }
+    let load_restart = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/default/example\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"unit\",\"name\":\"example.timer\",\"restart_on\":[\"/etc/default/example\"]}]}"
+    assert (try system_decode(load_restart)) is .Err(_)
+    let timer_restart = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/default/example\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"unit\",\"name\":\"example.timer\",\"enabled\":true,\"active\":true,\"restart_on\":[\"/etc/default/example\"]}]}"
+    assert (try system_decode(timer_restart)) is .Err(_)
+    let service_restart = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/default/example\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"unit\",\"name\":\"example.service\",\"enabled\":true,\"active\":true,\"restart_on\":[\"/etc/default/example\"]}]}"
+    assert system_decode(service_restart)?.steps.len() == 2
+    let later = "{\"version\":2,\"steps\":[{\"kind\":\"unit\",\"name\":\"example.service\",\"enabled\":true,\"active\":true,\"restart_on\":[\"/etc/default/example\"]},{\"kind\":\"file\",\"path\":\"/etc/default/example\",\"text\":\"x\",\"mode\":\"0644\"}]}"
+    assert (try system_decode(later)) is .Err(_)
+    let duplicate = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/default/example\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"unit\",\"name\":\"example.service\",\"enabled\":true,\"active\":true,\"restart_on\":[\"/etc/default/example\",\"/etc/default/example\"]}]}"
+    assert (try system_decode(duplicate)) is .Err(_)
+    let noncanonical = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/default/example\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"unit\",\"name\":\"example.service\",\"enabled\":true,\"active\":true,\"restart_on\":[\"/etc/../default/example\"]}]}"
+    assert (try system_decode(noncanonical)) is .Err(_)
 }
 
-test "unit decisions plan each accepted state and refuse unsafe states" {
-    let want = unit_test_want()
-    let state = unit_test_state()
+test "unit decisions cover load-only, owned reloads, plan-ahead and unsafe states" {
     let id = "0123456789abcdef0123456789abcdef"
-
-    let missing = unit_decision(want, true, true, state)
-    assert missing.action == .enable_and_start && missing.reason == .none
-    state.unit_file = "enabled"
-    assert unit_decision(want, true, true, state).action == .start
-    state.unit_file = "disabled"
-    state.active = "active"
-    state.invocation = id.clone()
-    assert unit_decision(want, true, true, state).action == .enable
-    state.unit_file = "enabled"
-    let current = unit_decision(want, true, true, state)
-    assert current.action == .none && current.reason == .none
-
-    state.invocation = ""
-    assert unit_decision(want, true, true, state).reason == .unproven_invocation
-    state.invocation = "xyz"
-    assert unit_decision(want, true, true, state).reason == .invalid_state
-    state.invocation = "00000000000000000000000000000000"
-    assert unit_decision(want, true, true, state).reason == .invalid_state
-    state.invocation = id.clone()
+    let load: SystemStep = .unit { name: "example.service" }
+    let want = system_test_unit("example.service", true, true)
+    let state = unit_test_state()
+    let prior: Vec<SystemChange> = []
 
     state.load = "not-found"
-    assert unit_decision(want, true, true, state).reason == .missing
+    state.unit_file = ""
+    state.fragment = ""
+    let missing = system_step_decide(load, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior)
+    assert missing.action == .review && missing.reason == "unit is missing"
+    let dropin_only = system_step_decide(load, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, [SystemChange { kind: "file",
+        target: "/etc/systemd/system/example.service.d/10-site.conf", action: .create }])
+    assert dropin_only.action == .review && dropin_only.reason == "unit is missing"
+    let owned_missing = system_step_decide(load, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, [SystemChange { kind: "file", target: "/etc/systemd/system/example.service",
+        action: .create }])
+    assert owned_missing.action == .reload && owned_missing.reload is .None && owned_missing.reason == ""
+    let absent_missing = system_step_decide(load, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, [SystemChange { kind: "absent", target: "/etc/systemd/system/example.service",
+        action: .none }])
+    assert absent_missing.action == .review && absent_missing.reason == "unit is missing"
+    let want_missing = system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, [SystemChange { kind: "file", target: "/etc/systemd/system/example.service",
+        action: .create }])
+    assert want_missing.action == .enable_and_start && want_missing.reload == .Some(true)
+    state.load = "loaded"
+    state.fragment = "/etc/systemd/system/example.service"
+    state.active = "inactive"
+    state.unit_file = "disabled"
+    state.need_reload = true
+    let unowned_reload = system_step_decide(load, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior)
+    assert unowned_reload.action == .review && unowned_reload.reason == "daemon reload is required"
+    let owned_reload = system_step_decide(load, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, [SystemChange { kind: "file", target: "/etc/systemd/system/example.service",
+        action: .replace }])
+    assert owned_reload.action == .reload && owned_reload.reload is .None
+    state.need_reload = false
+    let absent_dropin = system_step_decide(load, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, [SystemChange { kind: "absent",
+        target: "/etc/systemd/system/example.service.d/10-site.conf", action: .remove }])
+    assert absent_dropin.action == .reload && absent_dropin.reload is .None
+    let current_load = system_step_decide(load, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior)
+    assert current_load.action == .none
+    state.active = "failed"
+    let failed_load = system_step_decide(load, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior)
+    assert failed_load.action == .none
+    state.active = "inactive"
+    state.unit_file = "enabled"
+    state.active = "active"
+    state.invocation = id
+    let current = system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior)
+    assert current.action == .none && current.reason == ""
+    let owned_plan = system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, [SystemChange { kind: "file", target: "/etc/systemd/system/example.service",
+        action: .replace }])
+    assert owned_plan.action == .reload && owned_plan.reload is .None
+    let dropin_plan = system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, [SystemChange { kind: "file",
+        target: "/etc/systemd/system/example.service.d/10-site.conf", action: .create }])
+    assert dropin_plan.action == .reload && dropin_plan.reload is .None
+    let unrelated = system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, [SystemChange { kind: "file", target: "/etc/default/example", action: .replace }])
+    assert unrelated.action == .none
+
+    state.invocation = ""
+    assert system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior).reason == "running unit has no valid invocation id"
     state.load = "masked"
-    assert unit_decision(want, true, true, state).reason == .masked
+    assert system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior).reason == "unit is masked"
     state.load = "loaded"
     state.unit_file = "masked"
-    assert unit_decision(want, true, true, state).reason == .masked
+    assert system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior).reason == "unit is masked"
     state.unit_file = "static"
-    assert unit_decision(want, true, true, state).reason == .static
+    assert system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior).reason == "unit is static"
     state.unit_file = "indirect"
-    assert unit_decision(want, true, true, state).reason == .unit_file_state
+    assert system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior).reason == "unit file state is not enabled or disabled"
     state.unit_file = ""
-    assert unit_decision(want, true, true, state).reason == .unit_file_state
+    assert system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior).reason == "unit file state is not enabled or disabled"
     state.unit_file = "enabled"
     state.load = "error"
-    assert unit_decision(want, true, true, state).reason == .load_state
+    assert system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior).reason == "unit load state is not loaded"
     state.load = "loaded"
     state.active = "failed"
-    assert unit_decision(want, true, true, state).reason == .failed
+    assert system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior).reason == "unit is failed"
     for changing in ["activating", "deactivating", "reloading", "maintenance", "refreshing"] {
         state.active = changing.clone()
-        assert unit_decision(want, true, true, state).reason == .changing
+        assert system_step_decide(want, SystemObservation {
+            target: "example.service", unit: .Some(state.clone())
+        }, prior).reason == "unit is changing state"
     }
     state.active = "unknown"
-    assert unit_decision(want, true, true, state).reason == .active_state
+    assert system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior).reason == "unit active state is not active or inactive"
     state.active = "active"
-    state.need_reload = true
-    assert unit_decision(want, true, true, state).reason == .daemon_reload
-    state.need_reload = false
     state.fragment = ""
-    assert unit_decision(want, true, true, state).reason == .invalid_state
-    state.fragment = "relative.service"
-    assert unit_decision(want, true, true, state).reason == .invalid_state
+    assert system_step_decide(want, SystemObservation {
+        target: "example.service", unit: .Some(state.clone())
+    }, prior).reason == "systemctl reported an invalid unit state"
     state.fragment = "/etc/systemd/system/example.service"
-    state.dropins = ["relative.conf"]
-    assert unit_decision(want, true, true, state).reason == .invalid_state
-    state.dropins = []
+}
 
-    assert unit_decision("example.timer", false, true, state).reason == .invalid_want
-    assert unit_decision("/example.timer", true, true, state).reason == .invalid_name
+test "plan ahead shows reload before enable and start in preview and reply" {
+    let service_path = "/etc/systemd/system/example.service"
+    let timer_path = "/etc/systemd/system/example.timer"
+    let decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_test_file(service_path, "x\n", "0644"),
+            system_test_file(timer_path, "y\n", "0644"),
+            .unit { name: "example.service" },
+            .unit { name: "example.timer", enabled: .Some(true), active: .Some(true) }
+        ]
+    }
+    let raw = std.json.encode(decl)
+    let not_found = UnitState { load: "not-found", unit_file: "", active: "inactive",
+        fragment: "", dropins: [], need_reload: false, invocation: "" }
+    let observations: Vec<SystemObservation> = [
+        SystemObservation { target: service_path.clone() },
+        SystemObservation { target: timer_path.clone() },
+        SystemObservation { target: "example.service", unit: .Some(not_found.clone()) },
+        SystemObservation { target: "example.timer", unit: .Some(not_found) }
+    ]
+    let reply = system_plan(decl, raw, "boot-a", observations)
+    assert reply.result == .change_required && reply.changes.len() == 4
+    assert reply.changes[2].action == .reload && reply.changes[2].reload is .None
+    assert reply.changes[3].action == .enable_and_start && reply.changes[3].reload == .Some(true)
+    let preview = system_preview_text(reply)
+    assert preview.contains("example.service: reload\n") &&
+        preview.contains("example.timer: reload, enable_and_start\n")
+    let encoded = std.json.encode(system_public_reply(reply))
+    assert encoded.contains("\"action\":\"enable_and_start\",\"reload\":true")
+}
+
+test "restart_on changes this run or after the running process started" {
+    let step: SystemStep = .unit { name: "example.service", enabled: .Some(true),
+        active: .Some(true), restart_on: ["/etc/default/example"] }
+    let state = unit_test_state()
+    state.unit_file = "enabled"
+    state.active = "active"
+    state.invocation = "0123456789abcdef0123456789abcdef"
+    state.main_start = 1_000_000i64
+    let before = UnitWatch { path: "/etc/default/example", present: true,
+        changed_ns: 900_000_000i64 }
+    let changed: Vec<SystemChange> = [SystemChange { kind: "file", target: "/etc/default/example",
+        action: .replace }]
+    let same: Vec<SystemChange> = [SystemChange { kind: "file", target: "/etc/default/example",
+        action: .none }]
+    let obs = SystemObservation { target: "example.service", unit: .Some(state.clone()),
+        watched: [before.clone()] }
+    let planned = system_step_decide(step, obs, changed)
+    assert planned.action == .restart && planned.reload is .None && planned.reason == ""
+    let touched = system_step_decide(step, obs, same)
+    assert touched.action == .none
+    let reload_step: SystemStep = .unit { name: "example.service", enabled: .Some(true),
+        active: .Some(true), restart_on: ["/etc/systemd/system/example.service"] }
+    let reload_plan = system_step_decide(reload_step, SystemObservation {
+        target: "example.service", unit: .Some(state.clone()),
+        watched: [UnitWatch { path: "/etc/systemd/system/example.service", present: true,
+            changed_ns: 900_000_000i64 }]
+    }, [SystemChange { kind: "file", target: "/etc/systemd/system/example.service",
+        action: .replace }])
+    assert reload_plan.action == .restart && reload_plan.reload == .Some(true)
+
+    let near = UnitWatch { path: "/etc/default/example", present: true,
+        changed_ns: 995_000_000i64 }
+    let near_obs = SystemObservation { target: "example.service", unit: .Some(state.clone()),
+        watched: [near] }
+    let near_plan = system_step_decide(step, near_obs, same)
+    assert near_plan.action == .restart
+    let far = UnitWatch { path: "/etc/default/example", present: true,
+        changed_ns: 989_999_000i64 }
+    let far_obs = SystemObservation { target: "example.service", unit: .Some(state.clone()),
+        watched: [far] }
+    assert system_step_decide(step, far_obs, same).action == .none
+    let after = UnitWatch { path: "/etc/default/example", present: true,
+        changed_ns: 1_000_001_000i64 }
+    let after_obs = SystemObservation { target: "example.service", unit: .Some(state.clone()),
+        watched: [after] }
+    assert system_step_decide(step, after_obs, same).action == .restart
+    let gone = UnitWatch { path: "/etc/default/example", present: false, changed_ns: 0 }
+    assert system_step_decide(step, SystemObservation { target: "example.service",
+        unit: .Some(state.clone()), watched: [gone] }, same).action == .restart
+
+    state.main_start = 0
+    let unknown = system_step_decide(step, SystemObservation {
+        target: "example.service", unit: .Some(state.clone()), watched: [before.clone()]
+    }, same)
+    assert unknown.action == .review && unknown.reason == "running unit has no main process start time"
+
+    state.main_start = 1_000_000i64
+    state.unit_file = "disabled"
+    state.active = "inactive"
+    state.invocation = ""
+    let inactive = system_step_decide(step, SystemObservation {
+        target: "example.service", unit: .Some(state.clone()), watched: [before.clone()]
+    }, changed)
+    assert inactive.action == .enable_and_start && inactive.reload is .None
+    state.unit_file = "enabled"
+    let enabled_inactive = system_step_decide(step, SystemObservation {
+        target: "example.service", unit: .Some(state.clone()), watched: [before.clone()]
+    }, same)
+    assert enabled_inactive.action == .start
+}
+
+test "line changes restart a watched service" {
+    let path = "/etc/default/example"
+    let raw = "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/default/example\",\"key\":\"KEY=\",\"line\":\"KEY=new\",\"replaces\":[\"KEY=old\"]},{\"kind\":\"unit\",\"name\":\"example.service\",\"enabled\":true,\"active\":true,\"restart_on\":[\"/etc/default/example\"]}]}"
+    let decl = system_decode(raw)?
+    assert decl.steps.len() == 2 &&
+        decl.steps[0] == system_test_line(path, "KEY=", .Some("KEY=new"), ["KEY=old"])
+    let state = unit_test_state()
+    state.unit_file = "enabled"
+    state.active = "active"
+    state.invocation = "0123456789abcdef0123456789abcdef"
+    state.main_start = 2_000_000i64
+    let watch = UnitWatch { path: path.clone(), present: true, changed_ns: 900_000_000i64 }
+    let before = SystemObservation { target: "example.service", unit: .Some(state.clone()),
+        watched: [watch] }
+    let prior: Vec<SystemChange> = [SystemChange { kind: "line", target: path.clone(),
+        action: .replace }]
+    let change = system_step_decide(decl.steps[1], before.clone(), prior.clone())
+    assert change.action == .restart && change.reload is .None
+    let after = SystemObservation { target: "example.service", unit: .Some(state),
+        watched: [UnitWatch { path: path.clone(), present: true, changed_ns: 1_900_000_000i64 }] }
+    assert system_step_unchanged(decl.steps[1], before.clone(), after.clone(), prior)
+    assert !system_step_unchanged(decl.steps[1], before, after, [])
+}
+
+test "absent drop-in removal plans a reload" {
+    let dropin = "/etc/systemd/system/example.service.d/10-site.conf"
+    let decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_test_absent(dropin.clone(), [digest("old\n")]),
+            .unit { name: "example.service" }
+        ]
+    }
+    let decoded = system_decode(std.json.encode(decl))?
+    let state = unit_test_state()
+    state.unit_file = "enabled"
+    state.active = "active"
+    state.invocation = "0123456789abcdef0123456789abcdef"
+    state.dropins = [dropin.clone()]
+    let prior: Vec<SystemChange> = [SystemChange { kind: "absent", target: dropin.clone(),
+        action: .remove }]
+    let change = system_step_decide(decoded.steps[1], SystemObservation {
+        target: "example.service", unit: .Some(state)
+    }, prior)
+    assert change.action == .reload && change.reload is .None && change.reason == ""
+}
+
+test "unit recheck allows only planned effects and stops on other changes" {
+    let name = "example.service"
+    let state = unit_test_state()
+    state.load = "loaded"
+    state.unit_file = "enabled"
+    state.active = "active"
+    state.fragment = "/etc/systemd/system/example.service"
+    state.invocation = "0123456789abcdef0123456789abcdef"
+    state.main_start = 1_000_000i64
+    let watch = UnitWatch { path: "/etc/default/example", present: true,
+        changed_ns: 900_000_000i64 }
+    let approved = SystemObservation { target: name.clone(), unit: .Some(state.clone()),
+        watched: [watch.clone()] }
+    let step: SystemStep = .unit { name: name.clone(), enabled: .Some(true), active: .Some(true),
+        restart_on: ["/etc/default/example"] }
+    let file_changed: Vec<SystemChange> = [SystemChange { kind: "file",
+        target: "/etc/systemd/system/example.service", action: .replace }]
+    let watch_changed: Vec<SystemChange> = [SystemChange { kind: "file",
+        target: "/etc/default/example", action: .replace }]
+    let no_change: Vec<SystemChange> = [SystemChange { kind: "file",
+        target: "/etc/systemd/system/example.service", action: .none }]
+
+    assert system_step_unchanged(step, approved, approved, [])
+    let reloaded = state.clone()
+    reloaded.need_reload = true
+    let fresh = SystemObservation { target: name.clone(), unit: .Some(reloaded),
+        watched: [watch.clone()] }
+    assert system_step_unchanged(step, approved, fresh, file_changed)
+    assert !system_step_unchanged(step, approved, fresh, no_change)
+    let other_fragment = state.clone()
+    other_fragment.fragment = "/etc/systemd/system/other.service"
+    assert !system_step_unchanged(step, approved, SystemObservation {
+        target: name.clone(), unit: .Some(other_fragment), watched: [watch.clone()]
+    }, file_changed)
+    let blank_fragment = state.clone()
+    blank_fragment.fragment = ""
+    assert !system_step_unchanged(step, approved, SystemObservation {
+        target: name.clone(), unit: .Some(blank_fragment), watched: [watch.clone()]
+    }, file_changed)
+    let bad_load = state.clone()
+    bad_load.load = "error"
+    assert !system_step_unchanged(step, approved, SystemObservation {
+        target: name.clone(), unit: .Some(bad_load), watched: [watch.clone()]
+    }, file_changed)
+    let watched_fresh = SystemObservation { target: name.clone(), unit: .Some(state.clone()),
+        watched: [UnitWatch { path: "/etc/default/example", present: true,
+            changed_ns: 950_000_000i64 }] }
+    assert system_step_unchanged(step, approved, watched_fresh, watch_changed)
+    assert !system_step_unchanged(step, approved, watched_fresh, no_change)
+    let invoked = state.clone()
+    invoked.invocation = "fedcba9876543210fedcba9876543210"
+    let invoked_obs = SystemObservation { target: name.clone(), unit: .Some(invoked),
+        watched: [watch.clone()] }
+    assert !system_step_unchanged(step, approved, invoked_obs, file_changed)
+    let moved = state.clone()
+    moved.main_start = 2_000_000i64
+    assert !system_step_unchanged(step, approved, SystemObservation {
+        target: name.clone(), unit: .Some(moved), watched: [watch.clone()]
+    }, file_changed)
+    let other_file = state.clone()
+    other_file.unit_file = "disabled"
+    assert !system_step_unchanged(step, approved, SystemObservation {
+        target: name.clone(), unit: .Some(other_file), watched: [watch.clone()]
+    }, file_changed)
+    let inactive = state.clone()
+    inactive.active = "inactive"
+    assert !system_step_unchanged(step, approved, SystemObservation {
+        target: name.clone(), unit: .Some(inactive), watched: [watch.clone()]
+    }, file_changed)
+
+    let dropin_path = "/etc/systemd/system/example.service.d/10.conf"
+    let dropped = state.clone()
+    dropped.dropins = [dropin_path.clone()]
+    let dropped_obs = SystemObservation { target: name.clone(), unit: .Some(dropped),
+        watched: [watch.clone()] }
+    let dropin_changed: Vec<SystemChange> = [SystemChange { kind: "file",
+        target: dropin_path.clone(), action: .create }]
+    let dropin_none: Vec<SystemChange> = [SystemChange { kind: "file",
+        target: dropin_path.clone(), action: .none }]
+    assert system_step_unchanged(step, approved, dropped_obs, dropin_changed)
+    assert !system_step_unchanged(step, approved, dropped_obs, file_changed)
+    assert !system_step_unchanged(step, approved, dropped_obs, dropin_none)
+    let vendor = state.clone()
+    vendor.fragment = "/usr/lib/systemd/system/example.service"
+    let vendor_obs = SystemObservation { target: name.clone(), unit: .Some(vendor),
+        watched: [watch.clone()] }
+    assert system_step_unchanged(step, vendor_obs, approved, file_changed)
+    assert !system_step_unchanged(step, vendor_obs, approved, dropin_changed)
+    let with_dropin = state.clone()
+    with_dropin.dropins = [dropin_path.clone()]
+    let approved_dropin = SystemObservation { target: name.clone(), unit: .Some(with_dropin),
+        watched: [watch.clone()] }
+    let dropin_removed: Vec<SystemChange> = [SystemChange { kind: "absent",
+        target: dropin_path, action: .remove }]
+    assert system_step_unchanged(step, approved_dropin, SystemObservation {
+        target: name.clone(), unit: .Some(state.clone()), watched: [watch.clone()]
+    }, dropin_removed)
+    assert !system_step_unchanged(step, approved_dropin, SystemObservation {
+        target: name.clone(), unit: .Some(state.clone()), watched: [watch]
+    }, no_change)
+
+    let missing = unit_test_state()
+    missing.load = "not-found"
+    missing.unit_file = ""
+    missing.fragment = ""
+    let loaded = unit_test_state()
+    loaded.unit_file = "disabled"
+    let created: Vec<SystemChange> = [SystemChange { kind: "file",
+        target: "/etc/systemd/system/example.service", action: .create }]
+    let missing_obs = SystemObservation { target: name.clone(), unit: .Some(missing),
+        watched: [] }
+    let loaded_obs = SystemObservation { target: name.clone(), unit: .Some(loaded.clone()),
+        watched: [] }
+    assert system_step_unchanged(step, missing_obs, loaded_obs, created)
+    assert !system_step_unchanged(step, loaded_obs, missing_obs, created)
+    let enabled_loaded = loaded.clone()
+    enabled_loaded.unit_file = "enabled"
+    assert !system_step_unchanged(step, missing_obs, SystemObservation {
+        target: name.clone(), unit: .Some(enabled_loaded), watched: []
+    }, created)
+}
+
+test "apply outcome verifies restarts, watched files and preserved invocations" {
+    provide { std.sys.Clock.Live } {
+        let name = "example.service"
+        let before = unit_test_state()
+        before.unit_file = "enabled"
+        before.active = "active"
+        before.invocation = "0123456789abcdef0123456789abcdef"
+        before.main_start = 1_000_000i64
+        let watch = UnitWatch { path: "/etc/default/example", present: true,
+            changed_ns: 900_000_000i64 }
+        let before_obs = SystemObservation { target: name.clone(), unit: .Some(before.clone()),
+            watched: [watch.clone()] }
+        let restart = SystemChange { kind: "unit", target: name.clone(), action: .restart }
+        let after = before.clone()
+        after.invocation = "fedcba9876543210fedcba9876543210"
+        after.main_start = 2_000_000i64
+        let after_obs = SystemObservation { target: name.clone(), unit: .Some(after.clone()),
+            watched: [watch.clone()] }
+        assert unit_test_apply(name.clone(), .Some(true), .Some(true), before_obs.clone(), restart.clone(), after_obs.clone()) == .Applied
+        let same_obs = SystemObservation { target: name.clone(), unit: .Some(before.clone()),
+            watched: [watch.clone()] }
+        assert unit_test_apply(name.clone(), .Some(true), .Some(true), before_obs.clone(), restart.clone(), same_obs) == .Incomplete { reason: "$name: unit verification failed" }
+        let late_obs = SystemObservation { target: name.clone(), unit: .Some(after.clone()),
+            watched: [UnitWatch { path: "/etc/default/example", present: true,
+                changed_ns: 1_999_999_000i64 }] }
+        assert unit_test_apply(name.clone(), .Some(true), .Some(true), before_obs.clone(), restart.clone(), late_obs) == .Incomplete { reason: "$name: unit verification failed" }
+        let missing_obs = SystemObservation { target: name.clone(), unit: .Some(after.clone()),
+            watched: [UnitWatch { path: "/etc/default/example", present: false, changed_ns: 0 }] }
+        assert unit_test_apply(name.clone(), .Some(true), .Some(true), before_obs.clone(), restart, missing_obs) == .Incomplete { reason: "$name: unit verification failed" }
+
+        let disabled_before = before.clone()
+        disabled_before.unit_file = "disabled"
+        let disabled_obs = SystemObservation { target: name.clone(), unit: .Some(disabled_before),
+            watched: [watch.clone()] }
+        let enable = SystemChange { kind: "unit", target: name.clone(), action: .enable }
+        let enabled_obs = SystemObservation { target: name.clone(), unit: .Some(before.clone()),
+            watched: [watch.clone()] }
+        assert unit_test_apply(name.clone(), .Some(true), .Some(true), disabled_obs.clone(), enable.clone(), enabled_obs) == .Applied
+        let moved = before.clone()
+        moved.invocation = "fedcba9876543210fedcba9876543210"
+        let moved_obs = SystemObservation { target: name.clone(), unit: .Some(moved),
+            watched: [watch.clone()] }
+        assert unit_test_apply(name.clone(), .Some(true), .Some(true), disabled_obs.clone(), enable, moved_obs) == .Incomplete { reason: "$name: unit verification failed" }
+        let enable_restart = SystemChange { kind: "unit", target: name.clone(), action: .enable_and_restart }
+        assert unit_test_apply(name.clone(), .Some(true), .Some(true), disabled_obs, enable_restart, after_obs) == .Applied
+
+        let load = SystemChange { kind: "unit", target: name.clone(), action: .reload }
+        let load_obs = SystemObservation { target: name.clone(), unit: .Some(before.clone()), watched: [] }
+        let loaded = before.clone()
+        loaded.need_reload = false
+        let loaded_obs = SystemObservation { target: name.clone(), unit: .Some(loaded), watched: [] }
+        assert unit_test_apply(name.clone(), .None, .None, load_obs.clone(), load.clone(), loaded_obs) == .Applied
+        let still = before.clone()
+        still.need_reload = true
+        let still_obs = SystemObservation { target: name.clone(), unit: .Some(still), watched: [] }
+        assert unit_test_apply(name, .None, .None, load_obs, load, still_obs) == .Incomplete { reason: "example.service: unit verification failed" }
+    }
+}
+
+test "failed observation after a unit action ends incomplete" {
+    let before = unit_test_state()
+    before.unit_file = "enabled"
+    before.active = "active"
+    before.invocation = "0123456789abcdef0123456789abcdef"
+    let change = SystemChange { kind: "unit", target: "example.service", action: .restart }
+    let fresh = SystemObservation { target: "example.service", unit: .Some(before), watched: [] }
+    provide { UnitObserveFails, std.sys.Clock.Live } {
+        let outcome = system_unit_apply("example.service", .Some(true), .Some(true), [], change, fresh)
+        assert outcome == .Incomplete { reason: "example.service: unit observation failed after apply: permission denied" }
+    }
+}
+
+test "watched files use inode change time" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = ".lab/unit-watch-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer std.sys.Fs.remove_tree(dir)?
+        let path = "$dir/watched.conf"
+        std.sys.write_text(path, "one\n")?
+        let old = std.time.Timestamp { ns: 946684800000000000 }
+        std.sys.Fs.set_times(path, .Omit, .At(old))?
+        let stat = std.sys.Fs.lstat(path)?
+        assert stat.modified.ns == old.ns
+        let watch = unit_watch(path)?
+        assert watch.present && watch.changed_ns == stat.changed.ns &&
+            watch.changed_ns != old.ns
+    }
 }
 
 test "systemctl show parsing accepts exact bounded properties in any order" {
@@ -487,84 +1088,160 @@ test "systemctl show parsing accepts exact bounded properties in any order" {
     state.active = "active"
     state.invocation = "0123456789abcdef0123456789abcdef"
     state.need_reload = true
+    state.main_start = 1_000_000i64
     state.dropins = ["/etc/systemd/system/example.service.d/10.conf",
         "/etc/systemd/system/example.service.d/20.conf"]
-    let raw = unit_test_show(state)
-    let parsed = parse_unit_show(raw)
-    assert parsed is .Some(observed) && observed == state
+    let raw = unit_test_show("example.service", state)
+    let observed = parse_unit_show("example.service", raw)?
+    assert observed == state
     let encoded = std.json.encode(state)
     let decoded: Option<UnitState> = try std.json.decode(encoded)
     assert decoded is .Some(roundtrip) && roundtrip == state
 
-    let reordered = "InvocationID=0123456789abcdef0123456789abcdef\nNeedDaemonReload=no\nDropInPaths=\nFragmentPath=/etc/systemd/system/example.service\nActiveState=inactive\nUnitFileState=disabled\nLoadState=loaded\n"
-    let shuffled = parse_unit_show(reordered)
-    assert shuffled is .Some(other) && other.active == "inactive" && other.dropins.is_empty() &&
-        other.need_reload == false && other.invocation.len() == 32
+    let reordered = "InvocationID=0123456789abcdef0123456789abcdef\nNeedDaemonReload=no\nDropInPaths=\nFragmentPath=/etc/systemd/system/example.service\nActiveState=inactive\nUnitFileState=disabled\nLoadState=loaded\nExecMainStartTimestamp=Thu 1970-01-01 00:00:01.000000 UTC\n"
+    let other = parse_unit_show("example.service", reordered)?
+    assert other.active == "inactive" && other.dropins.is_empty() &&
+        other.need_reload == false && other.invocation.len() == 32 && other.main_start == 1_000_000i64
 
-    let missing = "LoadState=not-found\nUnitFileState=\nActiveState=inactive\nFragmentPath=\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\n"
-    let absent = parse_unit_show(missing)
-    assert absent is .Some(none) && none.load == "not-found" && none.unit_file == "" &&
-        none.fragment == "" && none.invocation == ""
+    let missing = "LoadState=not-found\nUnitFileState=\nActiveState=inactive\nFragmentPath=\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\nExecMainStartTimestamp=\n"
+    let none = parse_unit_show("example.service", missing)?
+    assert none.load == "not-found" && none.unit_file == "" &&
+        none.fragment == "" && none.invocation == "" && none.main_start == 0
 
-    let equal = "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nFragmentPath=/etc/a=b.service\nDropInPaths=/etc/systemd/system/example.service.d/10-site=prod.conf\nNeedDaemonReload=no\nInvocationID=0123456789abcdef0123456789abcdef\n"
-    let parsed_equal = parse_unit_show(equal)
-    assert parsed_equal is .Some(with_equal) && with_equal.fragment == "/etc/a=b.service" &&
+    let equal = "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nFragmentPath=/etc/a=b.service\nDropInPaths=/etc/systemd/system/example.service.d/10-site=prod.conf\nNeedDaemonReload=no\nInvocationID=0123456789abcdef0123456789abcdef\nExecMainStartTimestamp=\n"
+    let with_equal = parse_unit_show("example.service", equal)?
+    assert with_equal.fragment == "/etc/a=b.service" &&
         with_equal.dropins.len() == 1 &&
         with_equal.dropins[0] == "/etc/systemd/system/example.service.d/10-site=prod.conf"
-}
 
-test "apply outcome treats a missing final observation as incomplete verification" {
-    let want = unit_test_want()
-    let prior = unit_test_state()
-    let decision = unit_decision(want, true, true, prior)
-    let missing: Option<UnitState> = .None
-    let outcome = unit_apply_outcome(want, true, true, prior, decision, move missing)
-    assert outcome.result == .incomplete && outcome.reason == .verification_failed &&
-        outcome.decision == decision && outcome.state is .None
-
-    let active = unit_test_state()
-    active.unit_file = "enabled"
-    active.active = "active"
-    active.invocation = "0123456789abcdef0123456789abcdef"
-    let observed: Option<UnitState> = .Some(active.clone())
-    let applied = unit_apply_outcome(want, true, true, prior, decision, move observed)
-    assert applied.result == .applied && applied.reason == .none &&
-        applied.decision == decision && applied.state is .Some(done) && done == active
+    let timer = unit_test_state()
+    timer.fragment = "/etc/systemd/system/example.timer"
+    timer.active = "active"
+    timer.invocation = "0123456789abcdef0123456789abcdef"
+    let timer_raw = unit_test_show("example.timer", timer)
+    assert !timer_raw.contains("ExecMainStartTimestamp")
+    let parsed_timer = parse_unit_show("example.timer", timer_raw)?
+    assert parsed_timer == timer && parsed_timer.main_start == 0
 }
 
 test "malformed systemctl show output is refused" {
-    let state = unit_test_state()
-    let raw = unit_test_show(state)
-    for bad in [
-        "", "$raw$raw", "${raw}Extra=1\n", "LoadState=loaded\n",
-        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\n",
+    let raw = unit_test_show("example.service", unit_test_state())
+    let bad: Vec<str> = [
+        "",
+        std.text.repeat("x", 8193u64),
+        "LoadState=loaded",
+        "${raw}Extra=1\n",
+        "LoadState=loaded\nbroken\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nExecMainStartTimestamp=\n",
         "LoadState=loaded\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\n",
-        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=maybe\nInvocationID=\n",
-        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=relative.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\n",
-        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=relative.conf\nNeedDaemonReload=no\nInvocationID=\n",
-        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=/a  /b\nNeedDaemonReload=no\nInvocationID=\n",
-        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=/a /a\nNeedDaemonReload=no\nInvocationID=\n",
-        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=xyz\n",
-        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=00000000000000000000000000000000\n",
+        "LoadState=bad value\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\nExecMainStartTimestamp=\n",
+        "LoadState=\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\nExecMainStartTimestamp=\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=maybe\nInvocationID=\nExecMainStartTimestamp=\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=relative.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\nExecMainStartTimestamp=\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=/a  /b\nNeedDaemonReload=no\nInvocationID=\nExecMainStartTimestamp=\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=/a /a\nNeedDaemonReload=no\nInvocationID=\nExecMainStartTimestamp=\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=xyz\nExecMainStartTimestamp=\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=00000000000000000000000000000000\nExecMainStartTimestamp=\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\nExecMainStartTimestamp=Thu 2026-01-01 12:34:56 UTC\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\nExecMainStartTimestamp=Thu 2026-99-01 12:34:56.000000 UTC\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\nExecMainStartTimestamp=Thu 2026-01-01 12:34:56.000000 CET\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\nExecMainStartTimestamp=Thu 1969-12-31 23:59:59.000000 UTC\n",
         "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\nUnknown=1\n",
-        "LoadState=\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\n",
-        "LoadState=loaded\nUnitFileState=disabled\nActiveState=in active\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\n"
-    ] {
-        assert parse_unit_show(bad) is .None
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\n",
+        "LoadState=loaded\nUnitFileState=bad value\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=bad value\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=relative.conf\nNeedDaemonReload=no\nInvocationID=\n",
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nExecMainStartTimestamp=\nExecMainStartTimestamp=\n"
+    ]
+    let want: Vec<str> = [
+        "systemctl show output is empty",
+        "systemctl show output exceeds 8192 bytes",
+        "systemctl show output must end with a newline",
+        "expected at most 8 property lines, got 9",
+        "malformed line 2: missing '='",
+        "duplicate property LoadState on line 2",
+        "invalid LoadState on line 1: bad value",
+        "invalid LoadState on line 1",
+        "invalid NeedDaemonReload on line 6: maybe",
+        "invalid FragmentPath on line 4: relative.service",
+        "invalid DropInPaths on line 5: /a  /b",
+        "invalid DropInPaths on line 5: /a /a",
+        "invalid InvocationID on line 7: xyz",
+        "invalid InvocationID on line 7: 00000000000000000000000000000000",
+        "invalid ExecMainStartTimestamp on line 8: Thu 2026-01-01 12:34:56 UTC",
+        "invalid ExecMainStartTimestamp on line 8: Thu 2026-99-01 12:34:56.000000 UTC",
+        "invalid ExecMainStartTimestamp on line 8: Thu 2026-01-01 12:34:56.000000 CET",
+        "invalid ExecMainStartTimestamp on line 8: Thu 1969-12-31 23:59:59.000000 UTC",
+        "unknown property Unknown on line 8",
+        "missing property ExecMainStartTimestamp",
+        "invalid UnitFileState on line 2: bad value",
+        "invalid ActiveState on line 3: bad value",
+        "invalid DropInPaths on line 5: relative.conf",
+        "duplicate property ExecMainStartTimestamp on line 8"
+    ]
+    assert bad.len() == want.len()
+    for i in 0u64..bad.len() {
+        assert unit_show_reason("example.service", bad[i]) == want[i]
+    }
+    let control = "LoadState=bad\x01\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\nExecMainStartTimestamp=\n"
+    let control_reason = unit_show_reason("example.service", control)
+    assert control_reason == "invalid LoadState on line 1" &&
+        !control_reason.contains("bad")
+    let bad_key = "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.service\nDropInPaths=\nNeedDaemonReload=no\nInvocationID=\nBad\x01=1\n"
+    let key_reason = unit_show_reason("example.service", bad_key)
+    assert key_reason == "unknown property on line 8" &&
+        !key_reason.contains("\x01")
+    let timer_bad = "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.timer\nDropInPaths=\nNeedDaemonReload=no\nExecMainStartTimestamp=\n"
+    assert unit_show_reason("example.timer", timer_bad) ==
+        "unknown property ExecMainStartTimestamp on line 7"
+    let timer_missing = "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nFragmentPath=/etc/a.timer\nDropInPaths=\nNeedDaemonReload=no\n"
+    assert unit_show_reason("example.timer", timer_missing) ==
+        "missing property InvocationID"
+}
+
+priv layer UnitAfterFake(after: SystemObservation): UnitSystem {
+    fn action(_verb: str, _name: str) -> bool { true }
+    fn observe(_name: str, _restart_on: Vec<str>) -> SystemObservation { after.clone() }
+}
+
+priv layer UnitObserveFails: UnitSystem fails { std.sys.IoError } {
+    fn action(_verb: str, _name: str) -> bool { true }
+    fn observe(_name: str, _restart_on: Vec<str>) -> SystemObservation fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+}
+
+priv fn unit_test_apply(name: str, enabled: Option<bool>, active: Option<bool>,
+    before: SystemObservation, change: SystemChange, after: SystemObservation)
+    -> SystemPublishOutcome needs { std.sys.Clock } {
+    provide { UnitAfterFake(after) } {
+        system_unit_apply(name, enabled, active, [], change, before)
     }
 }
 
 priv fn unit_test_state() -> UnitState {
     UnitState { load: "loaded", unit_file: "disabled", active: "inactive",
-        fragment: "/etc/systemd/system/example.service", dropins: [], need_reload: false, invocation: "" }
+        fragment: "/etc/systemd/system/example.service", dropins: [], need_reload: false,
+        invocation: "" }
 }
 
 priv fn unit_test_want() -> str {
     "example.service"
 }
 
-priv fn unit_test_show(state: UnitState) -> str {
+priv fn unit_show_reason(name: str, text: str) -> str {
+    let _ = parse_unit_show(name, text) catch {
+        UnitShowInvalid { reason } => return reason.clone()
+    }
+    ""
+}
+
+priv fn unit_test_show(name: str, state: UnitState) -> str {
     let dropins = std.text.join(state.dropins, " ")
     let reload = if state.need_reload { "yes" } else { "no" }
-    "LoadState=${state.load}\nUnitFileState=${state.unit_file}\nActiveState=${state.active}\nFragmentPath=${state.fragment}\nDropInPaths=$dropins\nNeedDaemonReload=$reload\nInvocationID=${state.invocation}\n"
+    let base = "LoadState=${state.load}\nUnitFileState=${state.unit_file}\nActiveState=${state.active}\nFragmentPath=${state.fragment}\nDropInPaths=$dropins\nNeedDaemonReload=$reload\nInvocationID=${state.invocation}\n"
+    if name.ends_with(".service") {
+        let start = if state.main_start == 0 { "" } else { "Thu 1970-01-01 00:00:01.000000 UTC" }
+        return "${base}ExecMainStartTimestamp=$start\n"
+    }
+    base
 }

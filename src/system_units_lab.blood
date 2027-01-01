@@ -2,7 +2,10 @@ namespace lab
 
 struct LabUnits {
     service: str, timer_one: str, timer_two: str, failed: str, static: str, masked: str, missing: str,
-    cli_service: str, cli_timer: str, cli_kill_service: str, cli_kill_timer: str
+    cli_service: str, cli_timer: str, cli_kill_service: str, cli_kill_timer: str,
+    owned_service: str, owned_timer: str, kill_reload_service: str, restart_service: str,
+    line_service: str, dropin_service: str,
+    unowned_reload: str, restart_failed: str
 }
 
 priv fn lab_installed(units: LabUnits) -> Vec<str> {
@@ -10,13 +13,18 @@ priv fn lab_installed(units: LabUnits) -> Vec<str> {
         units.service.clone(), units.timer_one.clone(), units.timer_two.clone(),
         units.failed.clone(), units.static.clone(), units.masked.clone(),
         units.cli_service.clone(), units.cli_timer.clone(),
-        units.cli_kill_service.clone(), units.cli_kill_timer.clone()
+        units.cli_kill_service.clone(), units.cli_kill_timer.clone(),
+        units.kill_reload_service.clone(), units.restart_service.clone(),
+        units.line_service.clone(), units.dropin_service.clone(),
+        units.unowned_reload.clone(), units.restart_failed.clone()
     ]
 }
 
 priv fn lab_all_names(units: LabUnits) -> Vec<str> {
     let names = lab_installed(units)
     names.push(units.missing.clone())
+    names.push(units.owned_service.clone())
+    names.push(units.owned_timer.clone())
     move names
 }
 
@@ -39,6 +47,16 @@ fn lab_remove(path: str) needs { std.sys.Fs } {
     }
 }
 
+fn lab_remove_tree(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(path) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+fn lab_dropin_text() -> str {
+    "[Service]\nEnvironment=SETRIGHT_LAB=1\n"
+}
+
 fn lab_ctl(args: Vec<str>) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/systemctl")
     cmd.args = args.clone()
@@ -55,6 +73,14 @@ fn lab_service_text(units: LabUnits) -> str {
     "[Unit]\nDescription=Setright lab ${units.service}\n\n[Service]\nExecStart=/usr/bin/sleep 300\nRestart=no\n\n[Install]\nWantedBy=multi-user.target\n"
 }
 
+fn lab_service_named(name: str, note: str) -> str {
+    "[Unit]\nDescription=Setright lab $name $note\n\n[Service]\nExecStart=/usr/bin/sleep 300\nRestart=no\n\n[Install]\nWantedBy=multi-user.target\n"
+}
+
+fn lab_failed_named(name: str) -> str {
+    "[Unit]\nDescription=Setright lab $name\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/false\n\n[Install]\nWantedBy=multi-user.target\n"
+}
+
 fn lab_timer_text(units: LabUnits, name: str, service: str) -> str {
     "[Unit]\nDescription=Setright lab $name\n\n[Timer]\nOnActiveSec=1h\nAccuracySec=1s\nUnit=$service\n\n[Install]\nWantedBy=timers.target\n"
 }
@@ -68,9 +94,9 @@ fn lab_static_text(units: LabUnits) -> str {
 }
 
 fn lab_setup(units: LabUnits)
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Rejected } {
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, Rejected } {
     let root = "/etc/systemd/system"
-    for name in lab_installed(units) {
+    for name in lab_all_names(units) {
         let path = "$root/$name"
         require(lab_absent(path), "disposable unit path in use: $path")?
     }
@@ -84,6 +110,25 @@ fn lab_setup(units: LabUnits)
     std.sys.write_text("$root/${units.cli_kill_service}", lab_failed_text(units))?
     std.sys.write_text("$root/${units.cli_kill_timer}",
         lab_timer_text(units, units.cli_kill_timer, units.cli_kill_service))?
+    std.sys.write_text("$root/${units.kill_reload_service}",
+        lab_service_named(units.kill_reload_service, "old"))?
+    std.sys.write_text("$root/${units.restart_service}",
+        lab_service_named(units.restart_service, "restart"))?
+    std.sys.write_text("$root/${units.unowned_reload}",
+        lab_service_named(units.unowned_reload, "reload"))?
+    std.sys.write_text("$root/${units.restart_failed}",
+        lab_service_named(units.restart_failed, "ok"))?
+    let old_mtime = std.time.Timestamp { ns: 946684800000000000 }
+    std.sys.Fs.set_times("$root/${units.kill_reload_service}", .Omit, .At(old_mtime))?
+    std.sys.Fs.set_times("$root/${units.unowned_reload}", .Omit, .At(old_mtime))?
+    std.sys.write_text("$root/${units.line_service}",
+        lab_service_named(units.line_service, "line"))?
+    std.sys.write_text("$root/${units.dropin_service}",
+        lab_service_named(units.dropin_service, "dropin"))?
+    let dropin_dir = "$root/${units.dropin_service}.d"
+    require(lab_absent(dropin_dir.clone()), "disposable unit drop-in in use: $dropin_dir")?
+    std.sys.Fs.create_dir_mode(dropin_dir.clone(), 493)?
+    std.sys.write_text("$dropin_dir/${units.dropin_service}.conf", lab_dropin_text())?
     std.sys.Fs.symlink("/dev/null", "$root/${units.masked}")?
     require(lab_ctl(["daemon-reload"]), "systemd reload failed")?
 }
@@ -100,6 +145,7 @@ fn lab_cleanup(units: LabUnits)
     }
     let root = "/etc/systemd/system"
     for name in lab_all_names(units) { lab_remove("$root/$name") }
+    lab_remove_tree("$root/${units.dropin_service}.d")
     let _ = lab_ctl(["daemon-reload"])
     let deadline = std.sys.Clock.now() + 5_000_000_000
     loop {
@@ -115,7 +161,7 @@ fn lab_cleanup(units: LabUnits)
 }
 
 fn lab_want(name: str) -> SystemStep {
-    .unit { name: name.clone(), enabled: true, active: true }
+    .unit { name: name.clone(), enabled: .Some(true), active: .Some(true) }
 }
 
 fn lab_want_name(want: SystemStep) -> str {
@@ -125,69 +171,96 @@ fn lab_want_name(want: SystemStep) -> str {
     }
 }
 
-fn lab_decision(want: SystemStep, state: UnitState) -> UnitDecision {
-    match want {
-        .unit { name, enabled, active } => unit_decision(name, enabled, active, state),
-        _ => unit_decision("", false, false, state)
+fn lab_result_name(result: SystemResult) -> str {
+    match result {
+        .current => "current",
+        .change_required => "change_required",
+        .applied => "applied",
+        .stale_plan => "stale_plan",
+        .review => "review",
+        .incomplete => "incomplete",
+        .invalid_input => "invalid_input"
     }
 }
 
-fn lab_apply(want: SystemStep, planned: UnitState) -> UnitApply
-    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
-    match want {
-        .unit { name, enabled, active } => apply_unit(name, enabled, active, planned)?,
-        _ => apply_unit("", false, false, planned)?
+fn lab_unit_reply_text(reply: SystemReply) -> str {
+    let result = lab_result_name(reply.result)
+    if reply.changes.is_empty() {
+        return "result=$result action=none reload=false change_reason='' reply_reason='${reply.reason}'"
     }
+    let action = system_action_name(reply.changes[0].action)
+    let reload = if reply.changes[0].reload == .Some(true) { "true" } else { "false" }
+    let change_reason = reply.changes[0].reason.clone()
+    "result=$result action=$action reload=$reload change_reason='$change_reason' reply_reason='${reply.reason}'"
 }
 
-fn lab_expect_applied(want: SystemStep, planned: UnitState, action: SystemAction) -> UnitState
-    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
-    let decision = lab_decision(want, planned)
-    require(decision.action == action && decision.reason == .none, "wrong plan for ${lab_want_name(want)}")?
-    let outcome = lab_apply(want, planned)?
-    require(outcome.result == .applied && outcome.reason == .none && outcome.decision == decision,
-        "expected applied for ${lab_want_name(want)}")?
-    let .Some(state) = outcome.state else { fail Rejected { reason: "missing applied state" } }
-    let after = lab_decision(want, state)
-    require(after.action == .none && after.reason == .none, "applied state not current for ${lab_want_name(want)}")?
-    move state
+fn lab_unit_cli(base: str, label: str, want: SystemStep,
+    plan_action: SystemAction, plan_result: SystemResult,
+    apply_action: SystemAction, apply_result: SystemResult,
+    reason: str = "", mutate: str = "") -> SystemReply
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    let name = lab_want_name(want)
+    let path = "$base/$label.json"
+    lab_decl(path.clone(), SystemDeclaration { version: 2, steps: [want.clone()] })?
+    let plan = lab_cli(["plan", path.clone()], [])?
+    let plan_reason = if plan_result == .review { reason.clone() } else { "" }
+    let plan_ok = plan.result == plan_result && plan.changes.len() == 1 &&
+        plan.changes[0].target == name && plan.changes[0].action == plan_action &&
+        plan.changes[0].reload is .None && plan.changes[0].reason == plan_reason
+    let plan_reply_ok = if plan_result == .review {
+        plan.reason.contains("$name: $reason")
+    } else { plan.reason == "" }
+    if !plan_ok || !plan_reply_ok {
+        fail Rejected { reason: "unit plan $label: expected result ${lab_result_name(plan_result)} action ${system_action_name(plan_action)} reload=false reason '$reason'; got ${lab_unit_reply_text(plan)}" }
+    }
+    let key = if plan_result == .change_required { lab_key(plan)? }
+        else if plan_result == .review {
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        } else { lab_fingerprint(plan)? }
+    if mutate.len() > 0 {
+        require(lab_ctl([mutate.clone(), name.clone()]), "external $mutate failed")?
+    }
+    let before = observe_unit(name.clone())?
+    let applied = lab_cli(["apply", path, "--plan", key], [])?
+    let apply_change_reason = if apply_result == .review { reason.clone() } else { "" }
+    let apply_reply_reason = if apply_result == .review { "$name: $reason" }
+        else if apply_result == .stale_plan {
+            "declaration, boot or observed state changed since approval"
+        } else { "" }
+    let apply_ok = applied.result == apply_result && applied.changes.len() == 1 &&
+        applied.changes[0].target == name && applied.changes[0].action == apply_action &&
+        applied.changes[0].reload is .None &&
+        applied.changes[0].reason == apply_change_reason
+    let apply_reply_ok = if apply_result == .review {
+        applied.reason.contains(apply_reply_reason)
+    } else { applied.reason == apply_reply_reason }
+    if !apply_ok || !apply_reply_ok {
+        fail Rejected { reason: "unit apply $label: expected result ${lab_result_name(apply_result)} action ${system_action_name(apply_action)} reload=false change_reason '$apply_change_reason' reply_reason '$apply_reply_reason'; got ${lab_unit_reply_text(applied)}" }
+    }
+    if apply_result != .applied {
+        require(observe_unit(name)? == before, "unit apply changed $label")?
+    }
+    move applied
 }
 
-fn lab_expect_current(want: SystemStep, planned: UnitState, invocation: str)
-    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
-    let decision = lab_decision(want, planned)
-    require(decision.action == .none && decision.reason == .none, "expected current plan for ${lab_want_name(want)}")?
-    let outcome = lab_apply(want, planned)?
-    require(outcome.result == .current && outcome.reason == .none && outcome.decision.action == .none,
-        "expected current apply for ${lab_want_name(want)}")?
-    let .Some(state) = outcome.state else { fail Rejected { reason: "missing current state" } }
-    require(state == planned && state.invocation == invocation, "current apply changed ${lab_want_name(want)}")?
-}
-
-fn lab_expect_review(want: SystemStep, planned: UnitState, reason: UnitReason)
-    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
-    let decision = lab_decision(want, planned)
-    require(decision.action == .review && decision.reason == reason, "wrong review plan for ${lab_want_name(want)}")?
-    let outcome = lab_apply(want, planned)?
-    require(outcome.result == .review && outcome.reason == reason && outcome.decision == decision,
-        "expected review for ${lab_want_name(want)}")?
-    let .Some(state) = outcome.state else { fail Rejected { reason: "missing review state" } }
-    require(state == planned, "review changed ${lab_want_name(want)}")?
-}
-
-fn lab_exercise(units: LabUnits)
-    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+fn lab_exercise(units: LabUnits, base: str)
+    needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
     let service_want = lab_want(units.service)
     let planned = observe_unit(units.service)?
     require(planned.load == "loaded" && planned.unit_file == "disabled" &&
         planned.active == "inactive" && !planned.need_reload &&
         planned.fragment == "/etc/systemd/system/${units.service}" && planned.dropins.is_empty(),
         "unexpected fresh service state")?
-    let after = lab_expect_applied(service_want, planned, .enable_and_start)?
+    let _ = lab_unit_cli(base.clone(), "service", service_want.clone(), .enable_and_start,
+        .change_required, .enable_and_start, .applied)?
+    let after = observe_unit(units.service)?
     require(after.unit_file == "enabled" && after.active == "active" &&
         unit_invocation_valid(after.invocation), "service not enabled and active")?
     let first_id = after.invocation.clone()
-    lab_expect_current(service_want, after, first_id)?
+    let _ = lab_unit_cli(base.clone(), "service", service_want.clone(), .none, .current,
+        .none, .current)?
     let repeated = observe_unit(units.service)?
     require(repeated.invocation == first_id, "repeat restarted service")?
 
@@ -195,7 +268,9 @@ fn lab_exercise(units: LabUnits)
     let stopped = observe_unit(units.service)?
     require(stopped.unit_file == "enabled" && stopped.active == "inactive",
         "expected enabled stopped service")?
-    let started = lab_expect_applied(service_want, stopped, .start)?
+    let _ = lab_unit_cli(base.clone(), "service", service_want.clone(), .start,
+        .change_required, .start, .applied)?
+    let started = observe_unit(units.service)?
     require(started.invocation != first_id && unit_invocation_valid(started.invocation),
         "start did not create a new invocation")?
 
@@ -204,7 +279,9 @@ fn lab_exercise(units: LabUnits)
     require(running.unit_file == "disabled" && running.active == "active",
         "expected disabled running service")?
     let running_id = running.invocation.clone()
-    let enabled = lab_expect_applied(service_want, running, .enable)?
+    let _ = lab_unit_cli(base.clone(), "service", service_want, .enable,
+        .change_required, .enable, .applied)?
+    let enabled = observe_unit(units.service)?
     require(enabled.unit_file == "enabled" && enabled.active == "active" &&
         enabled.invocation == running_id, "enable restarted running service")?
 
@@ -212,16 +289,23 @@ fn lab_exercise(units: LabUnits)
     let one_planned = observe_unit(units.timer_one)?
     require(one_planned.load == "loaded" && one_planned.unit_file == "disabled" &&
         one_planned.active == "inactive", "unexpected fresh timer state")?
-    let one_active = lab_expect_applied(one_want, one_planned, .enable_and_start)?
+    let _ = lab_unit_cli(base.clone(), "timer-one", one_want.clone(), .enable_and_start,
+        .change_required, .enable_and_start, .applied)?
+    let one_active = observe_unit(units.timer_one)?
     require(one_active.unit_file == "enabled" && one_active.active == "active" &&
         unit_invocation_valid(one_active.invocation), "timer one not enabled and active")?
     let one_id = one_active.invocation.clone()
-    lab_expect_current(one_want, one_active, one_id)?
+    let _ = lab_unit_cli(base.clone(), "timer-one", one_want.clone(), .none, .current,
+        .none, .current)?
+    require(observe_unit(units.timer_one)?.invocation == one_id,
+        "timer one repeat changed invocation")?
     require(lab_ctl(["stop", units.timer_one.clone()]), "stop timer one failed")?
     let one_stopped = observe_unit(units.timer_one)?
     require(one_stopped.unit_file == "enabled" && one_stopped.active == "inactive",
         "expected enabled stopped timer")?
-    let one_restarted = lab_expect_applied(one_want, one_stopped, .start)?
+    let _ = lab_unit_cli(base.clone(), "timer-one", one_want, .start,
+        .change_required, .start, .applied)?
+    let one_restarted = observe_unit(units.timer_one)?
     require(one_restarted.invocation != one_id && unit_invocation_valid(one_restarted.invocation),
         "timer start did not create a new invocation")?
 
@@ -229,48 +313,41 @@ fn lab_exercise(units: LabUnits)
     let two_planned = observe_unit(units.timer_two)?
     require(two_planned.load == "loaded" && two_planned.unit_file == "disabled" &&
         two_planned.active == "inactive", "unexpected fresh timer two state")?
-    let two_plan = lab_decision(two_want, two_planned)
-    require(two_plan.action == .enable_and_start && two_plan.reason == .none,
-        "timer two plan should enable and start")?
-    require(lab_ctl(["start", units.timer_two.clone()]), "external timer start failed")?
+    let _ = lab_unit_cli(base.clone(), "timer-two", two_want.clone(), .enable_and_start,
+        .change_required, .enable, .stale_plan, "", "start")?
     let changed = observe_unit(units.timer_two)?
-    require(changed.unit_file == "disabled" && changed.active == "active" && changed != two_planned,
-        "timer two did not change after planning")?
+    require(changed.unit_file == "disabled" && changed.active == "active" &&
+        changed != two_planned, "timer two did not change after planning")?
     let changed_id = changed.invocation.clone()
-    let stale = lab_apply(two_want, two_planned)?
-    require(stale.result == .stale_plan && stale.reason == .state_changed &&
-        stale.decision.action == .enable, "expected stale plan for timer two")?
-    let .Some(stale_state) = stale.state else { fail Rejected { reason: "missing stale state" } }
-    require(stale_state == changed && stale_state.unit_file == "disabled" &&
-        stale_state.active == "active" && stale_state.invocation == changed_id,
-        "stale plan changed timer two")?
-    let two_enabled = lab_expect_applied(two_want, changed, .enable)?
+    let _ = lab_unit_cli(base.clone(), "timer-two", two_want, .enable,
+        .change_required, .enable, .applied)?
+    let two_enabled = observe_unit(units.timer_two)?
     require(two_enabled.unit_file == "enabled" && two_enabled.active == "active" &&
         two_enabled.invocation == changed_id, "timer enable restarted running timer")?
 
-    let masked_want = lab_want(units.masked)
     let masked_state = observe_unit(units.masked)?
     require(masked_state.load == "masked" && masked_state.unit_file == "masked",
         "expected masked state")?
-    lab_expect_review(masked_want, masked_state, .masked)?
+    let _ = lab_unit_cli(base.clone(), "masked", lab_want(units.masked), .review, .review,
+        .review, .review, "unit is masked")?
 
-    let missing_want = lab_want(units.missing)
     let missing_state = observe_unit(units.missing)?
     require(missing_state.load == "not-found", "expected missing state")?
-    lab_expect_review(missing_want, missing_state, .missing)?
+    let _ = lab_unit_cli(base.clone(), "missing", lab_want(units.missing), .review, .review,
+        .review, .review, "unit is missing")?
 
-    let failed_want = lab_want(units.failed)
     require(!lab_ctl(["start", units.failed.clone()]), "failed fixture unexpectedly started")?
     let failed_state = observe_unit(units.failed)?
     require(failed_state.load == "loaded" && failed_state.active == "failed",
         "expected failed state")?
-    lab_expect_review(failed_want, failed_state, .failed)?
+    let _ = lab_unit_cli(base.clone(), "failed", lab_want(units.failed), .review, .review,
+        .review, .review, "unit is failed")?
 
-    let static_want = lab_want(units.static)
     let static_state = observe_unit(units.static)?
     require(static_state.load == "loaded" && static_state.unit_file == "static" &&
         static_state.active == "inactive", "expected static state")?
-    lab_expect_review(static_want, static_state, .static)?
+    let _ = lab_unit_cli(base, "static", lab_want(units.static), .review, .review,
+        .review, .review, "unit is static")?
 }
 
 priv fn lab_self() -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -300,12 +377,12 @@ priv fn lab_run(program: str, args: Vec<str>, env: Vec<str>, prefix: Vec<str> = 
     std.sys.run_bytes(cmd, 2_097_152)?
 }
 
-priv fn lab_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, 384)?
+priv fn lab_write(path: str, text: str, mode: u32 = 384) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, mode)?
     defer std.sys.close_quiet(move fd)
     let payload = std.bytes.of_str(text)
     std.sys.Fs.write_all(fd, payload.view_of())?
-    std.sys.set_file_mode(fd, 384)?
+    std.sys.set_file_mode(fd, mode)?
     std.sys.Fs.sync(fd, .Stable)?
 }
 
@@ -543,8 +620,9 @@ priv fn lab_cli_exercise(units: LabUnits, base: str)
         partial_plan.changes[1].action == .enable_and_start, "cli partial plan")?
     let partial_key = lab_key(partial_plan)?
     let partial = lab_cli(["apply", partial_path.clone(), "--plan", partial_key], [])?
-    require(partial.result == .incomplete && partial.reason.contains(units.cli_kill_service) &&
-        partial.reason.contains("command failed"), "cli partial apply")?
+    require(partial.result == .incomplete &&
+        partial.reason == "${units.cli_kill_service}: systemctl command failed",
+        "cli partial apply")?
     lab_expect_file(partial_target, "partial\n", 420)?
     let partial_unit = observe_unit(units.cli_kill_service)?
     require(partial_unit.unit_file == "enabled" && partial_unit.active == "failed",
@@ -588,6 +666,419 @@ priv fn lab_drop_caches()
     let out = lab_run("/bin/sh",
         ["-c", "/bin/sync; echo 2 > /proc/sys/vm/drop_caches"], [])?
     require(!out.timed_out && !out.truncated && out.status == .Code(0), "drop caches failed")?
+}
+
+priv fn lab_unit_lifecycle(units: LabUnits, base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let owned_service_path = "/etc/systemd/system/${units.owned_service}"
+    let owned_timer_path = "/etc/systemd/system/${units.owned_timer}"
+    let service_text = lab_service_named(units.owned_service, "owned")
+    let changed_service_text = lab_service_named(units.owned_service, "changed")
+    let timer_text = lab_timer_text(units, units.owned_timer, units.owned_service)
+    let owned_path = "$base/owned.json"
+    let owned_decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_lab_file(owned_service_path.clone(), service_text.clone(), "0644"),
+            system_lab_file(owned_timer_path.clone(), timer_text.clone(), "0644"),
+            .unit { name: units.owned_service.clone() },
+            lab_want(units.owned_timer)
+        ]
+    }
+    lab_decl(owned_path.clone(), owned_decl)?
+    let owned_plan = lab_cli(["plan", owned_path.clone()], [])?
+    require(owned_plan.result == .change_required && owned_plan.changes.len() == 4 &&
+        owned_plan.changes[0].action == .create && owned_plan.changes[1].action == .create &&
+        owned_plan.changes[2].action == .reload && owned_plan.changes[2].reload is .None &&
+        owned_plan.changes[3].action == .enable_and_start && owned_plan.changes[3].reload == .Some(true),
+        "owned plan")?
+    let owned_preview = lab_cli_text(["preview", owned_path.clone()], [])?
+    require(owned_preview.contains("${units.owned_service}: reload\n") &&
+        owned_preview.contains("${units.owned_timer}: reload, enable_and_start\n"),
+        "owned preview")?
+    let owned_applied = lab_cli(["apply", owned_path.clone(), "--plan", lab_key(owned_plan)?], [])?
+    require(owned_applied.result == .applied && owned_applied.changes.len() == 4 &&
+        owned_applied.changes[2].action == .reload && owned_applied.changes[2].reload is .None &&
+        owned_applied.changes[3].action == .enable_and_start &&
+        owned_applied.changes[3].reload == .Some(true), "owned apply")?
+    lab_expect_file(owned_service_path.clone(), service_text.clone(), 420)?
+    lab_expect_file(owned_timer_path.clone(), timer_text.clone(), 420)?
+    let owned_service_state = observe_unit(units.owned_service)?
+    require(owned_service_state.load == "loaded" && !owned_service_state.need_reload &&
+        owned_service_state.unit_file == "disabled" &&
+        owned_service_state.active == "inactive", "owned service state")?
+    let owned_timer_state = observe_unit(units.owned_timer)?
+    require(owned_timer_state.load == "loaded" && owned_timer_state.unit_file == "enabled" &&
+        owned_timer_state.active == "active" &&
+        unit_invocation_valid(owned_timer_state.invocation), "owned timer state")?
+    let owned_timer_id = owned_timer_state.invocation.clone()
+    let owned_repeat_plan = lab_cli(["plan", owned_path.clone()], [])?
+    require(owned_repeat_plan.result == .current && owned_repeat_plan.changes.len() == 4 &&
+        owned_repeat_plan.changes[0].action == .none &&
+        owned_repeat_plan.changes[1].action == .none &&
+        owned_repeat_plan.changes[2].action == .none &&
+        owned_repeat_plan.changes[3].action == .none, "owned repeat plan")?
+    let owned_repeat = lab_cli(["apply", owned_path.clone(),
+        "--plan", lab_fingerprint(owned_repeat_plan)?], [])?
+    require(owned_repeat.result == .current, "owned repeat apply")?
+    require(observe_unit(units.owned_timer)?.invocation == owned_timer_id,
+        "owned repeat invocation")?
+
+    let changed_path = "$base/owned-changed.json"
+    let changed_decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_lab_file(owned_service_path.clone(), changed_service_text.clone(), "0644",
+                [digest(service_text.clone())]),
+            .unit { name: units.owned_service.clone() }
+        ]
+    }
+    lab_decl(changed_path.clone(), changed_decl)?
+    let changed_plan = lab_cli(["plan", changed_path.clone()], [])?
+    require(changed_plan.result == .change_required && changed_plan.changes.len() == 2 &&
+        changed_plan.changes[0].action == .replace &&
+        changed_plan.changes[1].action == .reload, "owned changed plan")?
+    let changed_applied = lab_cli(["apply", changed_path.clone(),
+        "--plan", lab_key(changed_plan)?], [])?
+    require(changed_applied.result == .applied && changed_applied.changes[1].action == .reload,
+        "owned changed apply")?
+    lab_expect_file(owned_service_path.clone(), changed_service_text.clone(), 420)?
+    let changed_state = observe_unit(units.owned_service)?
+    require(changed_state.load == "loaded" && !changed_state.need_reload, "owned changed state")?
+    let changed_current = lab_cli(["plan", changed_path.clone()], [])?
+    require(changed_current.result == .current, "owned changed current")?
+
+    // systemd forgets an idle unit and reads its file afresh, so only a running one needs a reload.
+    require(lab_ctl(["start", units.kill_reload_service.clone()]), "kill reload start failed")?
+    let kill_reload_path = "/etc/systemd/system/${units.kill_reload_service}"
+    let kill_old = lab_service_named(units.kill_reload_service, "old")
+    let kill_new = lab_service_named(units.kill_reload_service, "new")
+    let kill_decl_path = "$base/kill-reload.json"
+    let kill_decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_lab_file(kill_reload_path.clone(), kill_new.clone(), "0644",
+                [digest(kill_old.clone())]),
+            .unit { name: units.kill_reload_service.clone() }
+        ]
+    }
+    lab_decl(kill_decl_path.clone(), kill_decl)?
+    let kill_plan = lab_cli(["plan", kill_decl_path.clone()], [])?
+    require(kill_plan.result == .change_required && kill_plan.changes.len() == 2 &&
+        kill_plan.changes[0].action == .replace &&
+        kill_plan.changes[1].action == .reload, "kill reload plan")?
+    let kill_cut = lab_run(lab_sibling("system-cut")?,
+        ["1", kill_decl_path.clone(), "--plan", lab_key(kill_plan)?],
+        ["SETRIGHT_SYSTEM_LAB=1"])?
+    require(kill_cut.status == .Signal(9) && kill_cut.stdout.is_empty() &&
+        !kill_cut.timed_out && !kill_cut.truncated, "kill reload cut")?
+    lab_expect_file(kill_reload_path.clone(), kill_new.clone(), 420)?
+    let kill_after = lab_cli(["plan", kill_decl_path.clone()], [])?
+    require(kill_after.result == .change_required && kill_after.changes.len() == 2 &&
+        kill_after.changes[0].action == .none &&
+        kill_after.changes[1].action == .reload, "kill reload remaining plan")?
+    let kill_resumed = lab_cli(["apply", kill_decl_path.clone(),
+        "--plan", lab_key(kill_after)?], [])?
+    require(kill_resumed.result == .applied && kill_resumed.changes[1].action == .reload,
+        "kill reload resume")?
+    let kill_state = observe_unit(units.kill_reload_service)?
+    require(kill_state.load == "loaded" && !kill_state.need_reload, "kill reload state")?
+
+    let watched = "$base/restart.conf"
+    let watched_create_path = "$base/restart-create.json"
+    let watched_create = SystemDeclaration {
+        version: 2, steps: [system_lab_file(watched.clone(), "one\n", "0644")]
+    }
+    lab_decl(watched_create_path.clone(), watched_create)?
+    let watched_create_plan = lab_cli(["plan", watched_create_path.clone()], [])?
+    require(watched_create_plan.result == .change_required &&
+        watched_create_plan.changes[0].action == .create, "watch create plan")?
+    let watched_create_apply = lab_cli(["apply", watched_create_path.clone(),
+        "--plan", lab_key(watched_create_plan)?], [])?
+    require(watched_create_apply.result == .applied, "watch create apply")?
+    lab_expect_file(watched.clone(), "one\n", 420)?
+    std.sys.Clock.sleep(std.time.millis(50))
+
+    let restart_start_path = "$base/restart-start.json"
+    let restart_start_decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_lab_file(watched.clone(), "one\n", "0644"),
+            .unit { name: units.restart_service.clone(), enabled: .Some(true),
+                active: .Some(true), restart_on: [watched.clone()] }
+        ]
+    }
+    lab_decl(restart_start_path.clone(), restart_start_decl)?
+    let restart_start_plan = lab_cli(["plan", restart_start_path.clone()], [])?
+    require(restart_start_plan.result == .change_required &&
+        restart_start_plan.changes[0].action == .none &&
+        restart_start_plan.changes[1].action == .enable_and_start, "restart start plan")?
+    let restart_start_applied = lab_cli(["apply", restart_start_path.clone(),
+        "--plan", lab_key(restart_start_plan)?], [])?
+    require(restart_start_applied.result == .applied &&
+        restart_start_applied.changes[1].action == .enable_and_start, "restart start apply")?
+    let restart_state = observe_unit(units.restart_service)?
+    require(restart_state.unit_file == "enabled" && restart_state.active == "active" &&
+        unit_invocation_valid(restart_state.invocation) && restart_state.main_start > 0,
+        "restart service state")?
+    let restart_id = restart_state.invocation.clone()
+    let restart_repeat_plan = lab_cli(["plan", restart_start_path.clone()], [])?
+    require(restart_repeat_plan.result == .current &&
+        restart_repeat_plan.changes[1].action == .none, "restart repeat plan")?
+    let restart_repeat = lab_cli(["apply", restart_start_path.clone(),
+        "--plan", lab_fingerprint(restart_repeat_plan)?], [])?
+    require(restart_repeat.result == .current, "restart repeat apply")?
+    require(observe_unit(units.restart_service)?.invocation == restart_id,
+        "restart repeat invocation")?
+
+    let restart_change_path = "$base/restart-change.json"
+    let restart_change_decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_lab_file(watched.clone(), "two\n", "0644", [digest("one\n")]),
+            .unit { name: units.restart_service.clone(), enabled: .Some(true),
+                active: .Some(true), restart_on: [watched.clone()] }
+        ]
+    }
+    lab_decl(restart_change_path.clone(), restart_change_decl)?
+    let restart_change_plan = lab_cli(["plan", restart_change_path.clone()], [])?
+    require(restart_change_plan.result == .change_required &&
+        restart_change_plan.changes[0].action == .replace &&
+        restart_change_plan.changes[1].action == .restart &&
+        restart_change_plan.changes[1].reload is .None, "restart change plan")?
+    let restart_change_applied = lab_cli(["apply", restart_change_path.clone(),
+        "--plan", lab_key(restart_change_plan)?], [])?
+    require(restart_change_applied.result == .applied &&
+        restart_change_applied.changes[1].action == .restart, "restart change apply")?
+    let restarted_state = observe_unit(units.restart_service)?
+    require(restarted_state.active == "active" &&
+        unit_invocation_valid(restarted_state.invocation) &&
+        restarted_state.invocation != restart_id && restarted_state.main_start > 0,
+        "restart change state")?
+    let restarted_id = restarted_state.invocation.clone()
+
+    let restart_kill_path = "$base/restart-kill.json"
+    let restart_kill_decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_lab_file(watched.clone(), "three\n", "0644", [digest("two\n")]),
+            .unit { name: units.restart_service.clone(), enabled: .Some(true),
+                active: .Some(true), restart_on: [watched.clone()] }
+        ]
+    }
+    lab_decl(restart_kill_path.clone(), restart_kill_decl)?
+    let restart_kill_plan = lab_cli(["plan", restart_kill_path.clone()], [])?
+    require(restart_kill_plan.result == .change_required &&
+        restart_kill_plan.changes[0].action == .replace &&
+        restart_kill_plan.changes[1].action == .restart, "restart kill plan")?
+    let restart_kill_cut = lab_run(lab_sibling("system-cut")?,
+        ["1", restart_kill_path.clone(), "--plan", lab_key(restart_kill_plan)?],
+        ["SETRIGHT_SYSTEM_LAB=1"])?
+    require(restart_kill_cut.status == .Signal(9) && restart_kill_cut.stdout.is_empty() &&
+        !restart_kill_cut.timed_out && !restart_kill_cut.truncated, "restart kill cut")?
+    lab_expect_file(watched.clone(), "three\n", 420)?
+    let old_time = std.time.Timestamp { ns: 946684800000000000 }
+    std.sys.Fs.set_times(watched.clone(), .Omit, .At(old_time))?
+    let old_stat = std.sys.Fs.lstat(watched.clone())?
+    require(old_stat.modified.ns == old_time.ns && old_stat.changed.ns != old_time.ns,
+        "watched change-time fixture")?
+    let restart_after_kill = lab_cli(["plan", restart_kill_path.clone()], [])?
+    require(restart_after_kill.result == .change_required &&
+        restart_after_kill.changes[0].action == .none &&
+        restart_after_kill.changes[1].action == .restart, "restart kill remaining plan")?
+    let restart_resumed = lab_cli(["apply", restart_kill_path.clone(),
+        "--plan", lab_key(restart_after_kill)?], [])?
+    require(restart_resumed.result == .applied &&
+        restart_resumed.changes[1].action == .restart, "restart kill resume")?
+    let resumed_state = observe_unit(units.restart_service)?
+    require(resumed_state.active == "active" &&
+        unit_invocation_valid(resumed_state.invocation) &&
+        resumed_state.invocation != restarted_id, "restart kill state")?
+
+    let external_decl_path = "$base/restart-external.json"
+    let external_decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_lab_file(watched.clone(), "three\n", "0644"),
+            .unit { name: units.restart_service.clone(), enabled: .Some(true),
+                active: .Some(true), restart_on: [watched.clone()] }
+        ]
+    }
+    lab_decl(external_decl_path.clone(), external_decl)?
+    let external_plan = lab_cli(["plan", external_decl_path.clone()], [])?
+    require(external_plan.result == .current, "restart external current plan")?
+    lab_write(watched.clone(), "three\n", 420)?
+    let touched_plan = lab_cli(["plan", external_decl_path.clone()], [])?
+    require(touched_plan.result == .change_required &&
+        touched_plan.changes[0].action == .none &&
+        touched_plan.changes[1].action == .restart, "touched watched file plan")?
+    require(lab_ctl(["restart", units.restart_service.clone()]), "external restart failed")?
+    let external_id = observe_unit(units.restart_service)?.invocation.clone()
+    let stale = lab_cli(["apply", external_decl_path.clone(),
+        "--plan", lab_key(touched_plan)?], [])?
+    require(stale.result == .stale_plan && stale.reason.contains("changed since approval") &&
+        observe_unit(units.restart_service)?.invocation == external_id, "external restart stale")?
+
+    let unowned_path = "/etc/systemd/system/${units.unowned_reload}"
+    let unowned_original = lab_service_named(units.unowned_reload, "reload")
+    let unowned_changed = lab_service_named(units.unowned_reload, "changed")
+    require(lab_ctl(["start", units.unowned_reload.clone()]), "unowned reload start failed")?
+    lab_write(unowned_path.clone(), unowned_changed, 420)?
+    let unowned_state = observe_unit(units.unowned_reload)?
+    require(unowned_state.need_reload, "unowned reload fixture")?
+    let unowned_decl_path = "$base/unowned-reload.json"
+    let unowned_decl = SystemDeclaration {
+        version: 2, steps: [.unit { name: units.unowned_reload.clone() }]
+    }
+    lab_decl(unowned_decl_path.clone(), unowned_decl)?
+    let unowned_plan = lab_cli(["plan", unowned_decl_path.clone()], [])?
+    require(unowned_plan.result == .review && unowned_plan.changes.len() == 1 &&
+        unowned_plan.changes[0].action == .review &&
+        unowned_plan.changes[0].reason == "daemon reload is required" &&
+        unowned_plan.reason.contains(units.unowned_reload), "unowned reload plan")?
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let unowned_apply = lab_cli(["apply", unowned_decl_path.clone(), "--plan", zero], [])?
+    require(unowned_apply.result == .review &&
+        unowned_apply.reason.contains("daemon reload is required"), "unowned reload apply")?
+    lab_write(unowned_path.clone(), unowned_original, 420)?
+    require(lab_ctl(["daemon-reload"]), "unowned reload restore")?
+    require(!observe_unit(units.unowned_reload)?.need_reload, "unowned reload restored")?
+
+    let failed_path = "/etc/systemd/system/${units.restart_failed}"
+    let failed_good = lab_service_named(units.restart_failed, "ok")
+    let failed_bad = lab_failed_named(units.restart_failed)
+    let failed_start_path = "$base/restart-failed-start.json"
+    let failed_start_decl = SystemDeclaration {
+        version: 2, steps: [lab_want(units.restart_failed)]
+    }
+    lab_decl(failed_start_path.clone(), failed_start_decl)?
+    let failed_start_plan = lab_cli(["plan", failed_start_path.clone()], [])?
+    require(failed_start_plan.result == .change_required &&
+        failed_start_plan.changes[0].action == .enable_and_start, "failed start plan")?
+    let failed_start = lab_cli(["apply", failed_start_path.clone(),
+        "--plan", lab_key(failed_start_plan)?], [])?
+    require(failed_start.result == .applied, "failed start apply")?
+    let failed_active = observe_unit(units.restart_failed)?
+    require(failed_active.unit_file == "enabled" && failed_active.active == "active" &&
+        unit_invocation_valid(failed_active.invocation), "failed service active")?
+    let failed_decl_path = "$base/restart-failed.json"
+    let failed_decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_lab_file(failed_path.clone(), failed_bad.clone(), "0644",
+                [digest(failed_good.clone())]),
+            .unit { name: units.restart_failed.clone(), enabled: .Some(true),
+                active: .Some(true), restart_on: [failed_path.clone()] }
+        ]
+    }
+    lab_decl(failed_decl_path.clone(), failed_decl)?
+    let failed_plan = lab_cli(["plan", failed_decl_path.clone()], [])?
+    require(failed_plan.result == .change_required && failed_plan.changes.len() == 2 &&
+        failed_plan.changes[0].action == .replace &&
+        failed_plan.changes[1].action == .restart &&
+        failed_plan.changes[1].reload == .Some(true), "failed restart plan")?
+    let failed_apply = lab_cli(["apply", failed_decl_path.clone(),
+        "--plan", lab_key(failed_plan)?], [])?
+    require(failed_apply.result == .incomplete &&
+        failed_apply.reason == "${units.restart_failed}: systemctl command failed",
+        "failed restart apply")?
+    let failed_state = observe_unit(units.restart_failed)?
+    require(failed_state.active == "failed", "failed restart state")?
+}
+
+priv fn lab_line_restart(units: LabUnits, base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let defaults = "$base/line-defaults"
+    lab_write(defaults.clone(), "A=1\nKEY=old\n", 420)?
+    std.sys.Clock.sleep(std.time.millis(50))
+    let start_path = "$base/line-start.json"
+    let start_decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_lab_line(defaults.clone(), "KEY=", .Some("KEY=old")),
+            .unit { name: units.line_service.clone(), enabled: .Some(true),
+                active: .Some(true), restart_on: [defaults.clone()] }
+        ]
+    }
+    lab_decl(start_path.clone(), start_decl)?
+    let start_plan = lab_cli(["plan", start_path.clone()], [])?
+    require(start_plan.result == .change_required && start_plan.changes.len() == 2 &&
+        start_plan.changes[0].action == .none &&
+        start_plan.changes[1].action == .enable_and_start &&
+        start_plan.changes[1].reload is .None, "line restart start plan")?
+    let start_applied = lab_cli(["apply", start_path.clone(), "--plan", lab_key(start_plan)?], [])?
+    require(start_applied.result == .applied &&
+        start_applied.changes[1].action == .enable_and_start, "line restart start apply")?
+    let started = observe_unit(units.line_service)?
+    require(started.unit_file == "enabled" && started.active == "active" &&
+        unit_invocation_valid(started.invocation) && started.main_start > 0,
+        "line restart start state")?
+    let first_id = started.invocation.clone()
+
+    let change_path = "$base/line-change.json"
+    let change_decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_lab_line(defaults.clone(), "KEY=", .Some("KEY=new"), ["KEY=old"]),
+            .unit { name: units.line_service.clone(), enabled: .Some(true),
+                active: .Some(true), restart_on: [defaults.clone()] }
+        ]
+    }
+    lab_decl(change_path.clone(), change_decl)?
+    let change_plan = lab_cli(["plan", change_path.clone()], [])?
+    require(change_plan.result == .change_required && change_plan.changes.len() == 2 &&
+        change_plan.changes[0].kind == "line" && change_plan.changes[0].action == .replace &&
+        change_plan.changes[1].action == .restart && change_plan.changes[1].reload is .None,
+        "line restart change plan")?
+    let change_applied = lab_cli(["apply", change_path.clone(), "--plan", lab_key(change_plan)?], [])?
+    require(change_applied.result == .applied &&
+        change_applied.changes[1].action == .restart, "line restart change apply")?
+    lab_expect_file(defaults.clone(), "A=1\nKEY=new\n", 420)?
+    let changed = observe_unit(units.line_service)?
+    require(changed.unit_file == "enabled" && changed.active == "active" &&
+        unit_invocation_valid(changed.invocation) && changed.invocation != first_id &&
+        changed.main_start > 0, "line restart state")?
+    let changed_id = changed.invocation.clone()
+    let repeat_plan = lab_cli(["plan", change_path.clone()], [])?
+    require(repeat_plan.result == .current && repeat_plan.changes[1].action == .none,
+        "line restart repeat plan")?
+    let repeat = lab_cli(["apply", change_path.clone(), "--plan", lab_fingerprint(repeat_plan)?], [])?
+    require(repeat.result == .current && observe_unit(units.line_service)?.invocation == changed_id,
+        "line restart repeat apply")?
+}
+
+priv fn lab_dropin_remove(units: LabUnits, base: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    let dropin_path = "/etc/systemd/system/${units.dropin_service}.d/${units.dropin_service}.conf"
+    let before = observe_unit(units.dropin_service)?
+    require(before.load == "loaded" && before.dropins == [dropin_path.clone()] && !before.need_reload,
+        "dropin fixture state")?
+    let path = "$base/dropin-remove.json"
+    let decl = SystemDeclaration {
+        version: 2,
+        steps: [
+            system_lab_absent(dropin_path.clone(), [digest(lab_dropin_text())]),
+            .unit { name: units.dropin_service.clone() }
+        ]
+    }
+    lab_decl(path.clone(), decl)?
+    let plan = lab_cli(["plan", path.clone()], [])?
+    require(plan.result == .change_required && plan.changes.len() == 2 &&
+        plan.changes[0].kind == "absent" && plan.changes[0].action == .remove &&
+        plan.changes[1].target == units.dropin_service &&
+        plan.changes[1].action == .reload && plan.changes[1].reload is .None,
+        "dropin remove plan")?
+    let applied = lab_cli(["apply", path.clone(), "--plan", lab_key(plan)?], [])?
+    require(applied.result == .applied && applied.changes[1].action == .reload,
+        "dropin remove apply")?
+    require(!std.sys.Fs.exists(dropin_path.clone())?, "dropin file remains")?
+    let state = observe_unit(units.dropin_service)?
+    require(state.dropins.is_empty() && !state.need_reload, "dropin remove state")?
+    let current = lab_cli(["plan", path.clone()], [])?
+    require(current.result == .current, "dropin remove current")?
 }
 
 priv fn lab_settings_exercise(units: LabUnits, base: str)
@@ -826,7 +1317,15 @@ pub fn system_units_lab.main()
             cli_service: "setright-lab-$token-cli.service",
             cli_timer: "setright-lab-$token-cli.timer",
             cli_kill_service: "setright-lab-$token-kill-failed.service",
-            cli_kill_timer: "setright-lab-$token-kill.timer"
+            cli_kill_timer: "setright-lab-$token-kill.timer",
+            owned_service: "setright-lab-$token-owned.service",
+            owned_timer: "setright-lab-$token-owned.timer",
+            kill_reload_service: "setright-lab-$token-reload.service",
+            restart_service: "setright-lab-$token-restart.service",
+            line_service: "setright-lab-$token-line.service",
+            dropin_service: "setright-lab-$token-dropin.service",
+            unowned_reload: "setright-lab-$token-unowned.service",
+            restart_failed: "setright-lab-$token-restart-failed.service"
         }
         let base = "/root/setright-system-lab-cli-$token"
         require(lab_absent(base.clone()), "cli lab base exists")?
@@ -834,7 +1333,7 @@ pub fn system_units_lab.main()
         defer std.sys.Fs.remove_tree(base)?
         defer lab_cleanup(units)?
         lab_setup(units)?
-        lab_exercise(units) catch {
+        lab_exercise(units, base.clone()) catch {
             Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
             _ => ?
         }
@@ -842,10 +1341,22 @@ pub fn system_units_lab.main()
             Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
             _ => ?
         }
+        lab_unit_lifecycle(units, base.clone()) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+            _ => ?
+        }
+        lab_line_restart(units, base.clone()) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+            _ => ?
+        }
+        lab_dropin_remove(units, base.clone()) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+            _ => ?
+        }
         lab_settings_exercise(units, base) catch {
             Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
             _ => ?
         }
-        std.sys.Stdio.write_out("system units lab: disabled+stopped, enabled+stopped, disabled+running, current, stale plan, masked, missing, failed, static, CLI file+link+unit order and network-namespace settings verified\n")?
+        std.sys.Stdio.write_out("system units lab: disabled+stopped, enabled+stopped, disabled+running, current, stale plan, masked, missing, failed, static, CLI file+link+unit order, owned reloads, restarts and network-namespace settings verified\n")?
     }
 }
