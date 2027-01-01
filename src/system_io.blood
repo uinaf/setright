@@ -494,25 +494,46 @@ fn system_publish_link(link: SystemLinkDecl, change: SystemLinkChange, fresh: Sy
     let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
     require(dir_meta.dev == last.dev && dir_meta.inode == last.inode &&
         dir_meta.inode_hi == last.inode_hi, "parent changed")?
-    if fresh.pending_entry.kind == .missing {
-        let at_target = change.action == .create
-        let name = if at_target { target_name.clone() } else { pending_name.clone() }
-        std.os.symlinkat(link.to, dir, name) catch {
+    let has_pending = fresh.pending_entry.kind != .missing
+    if !has_pending && change.action == .create {
+        std.os.symlinkat(link.to, dir, target_name) catch {
             std.os.Errno { code } => if code == std.os.EEXIST {
-                return .Review { reason: if at_target {
-                    "$target: competing writer created the target; plan again"
-                } else { "$target: pending link $pending_path already exists; plan again" } }
+                return .Review { reason: "$target: competing writer created the target; plan again" }
             } else { fail std.os.Errno { code: code } }
         }
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-        if at_target { return .Applied }
-        let late = system_observe_entry(dir, target_name)?
-        if late.entry != fresh.target_entry || late.text != fresh.target_text {
+        return .Applied
+    }
+    if !has_pending {
+        std.os.symlinkat(link.to, dir, pending_name) catch {
+            std.os.Errno { code } => if code == std.os.EEXIST {
+                return .Review { reason: "$target: pending link $pending_path already exists; plan again" }
+            } else { fail std.os.Errno { code: code } }
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    }
+    if change.action == .create {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(pending_path),
+            std.path.OsPath.from_str(target)) catch {
+            std.sys.IoError { kind, .. } => if kind == .Exists {
+                return .Review { reason: "$target: competing writer created the target; plan again" }
+            } else { fail std.sys.IoError { kind: kind, path: target.clone() } }
+        }
+        let linked = system_observe_entry(dir, pending_name)?
+        require(linked.entry.kind == .symlink && linked.entry.uid == 0 && linked.entry.gid == 0 &&
+            linked.text == .Some(link.to.clone()), "pending link changed")?
+        dir.unlink_at_bytes(pending_name, 0)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        return .Applied
+    }
+    let late = system_observe_entry(dir, target_name)?
+    if late.entry != fresh.target_entry || late.text != fresh.target_text {
+        if !has_pending {
             let staged = system_observe_entry(dir, pending_name)?
             system_unlink_verified(dir, pending_name, staged.entry)?
             std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
-            return .Stale { reason: "$target: target changed before publication" }
         }
+        return .Stale { reason: "$target: target changed before publication" }
     }
     let staged = system_observe_entry(dir, pending_name)?
     require(staged.entry.kind == .symlink && staged.entry.uid == 0 && staged.entry.gid == 0 &&
