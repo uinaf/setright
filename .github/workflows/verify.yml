@@ -117,22 +117,11 @@ jobs:
           blood --db .lab/store build revision_stall.main -o .lab/revision-stall
           blood --db .lab/store run revision_deadline.main
           blood --db .lab/store build remote_rollout.main -o .lab/remote-rollout
-          blood --db .lab/store build remote_rollout_cut.main -o .lab/remote-rollout-cut
           mkdir -p .lab/runner-trial/.lab
           blood --db .lab/store build ssh_runner_cut.main -o .lab/runner-trial/.lab/batch
           (cd examples && blood --db ../.lab/example-store build ssh_runner_lab.main -o ../.lab/runner-trial/.lab/runner-lab)
-          mkdir -p .lab/active-trial/.lab
-          blood --db .lab/store build archive_gate.main -o .lab/active-trial/.lab/batch
-          (cd examples && blood --db ../.lab/example-store build active_archive.main -o ../.lab/active-trial/.lab/controller-lab)
-          blood --db .lab/store build partition_gate.main -o .lab/partition-gate
-          (cd examples && blood --db ../.lab/example-store build partition_lab.main -o ../.lab/partition-lab)
-          (cd examples && blood --db ../.lab/example-store build remote_rollout_lab.main -o ../.lab/remote-rollout-lab)
           blood --db .lab/store build service.main -o .lab/service
           blood --db .lab/store build service_fleet.main -o .lab/service-fleet
-          blood --db .lab/store build service_agent.main -o .lab/service-agent
-          blood --db .lab/store build worker_writer.main -o .lab/worker-writer
-          blood --db .lab/store build service_cut.main -o .lab/service-cut
-          blood --db .lab/store build service_lab.main -o .lab/service-lab
           blood --db .lab/store build deb.main -o .lab/deb
           blood --db .lab/store run ssh_help_lab.main
           (cd examples && blood --db ../.lab/example-store build deb_input_lab.main -o ../.lab/deb-input-lab)
@@ -140,15 +129,9 @@ jobs:
           (cd examples && blood --db ../.lab/example-store build ssh_input_lab.main -o ../.lab/ssh-input-lab)
           .lab/ssh-input-lab
           blood --db .lab/store build deb_runner.main -o .lab/deb-runner
-          (cd examples && blood --db ../.lab/example-store build deb_lab.main -o ../.lab/deb-lab)
           (cd examples && blood --db ../.lab/example-store build render.main -o ../.lab/render)
           (cd examples && blood --db ../.lab/example-store build profile_lab.main -o ../.lab/profile-lab)
           .lab/profile-lab
-          (cd worker && blood --db ../.lab/fixture-store build -o ../.lab/worker)
-          (cd worker && blood --db ../.lab/fixture-store build witness.main -o ../.lab/witness)
-          (cd worker && blood --db ../.lab/fixture-store build transient.main -o ../.lab/transient-worker)
-          blood --db .lab/store build unit_lab.main -o .lab/unit-lab
-          blood --db .lab/store build unit_writer.main -o .lab/unit-writer
           (cd examples && blood --db ../.lab/example-store build ssh_lab.main -o ../.lab/ssh-lab)
           (cd examples && blood --db ../.lab/example-store build parity.main -o ../.lab/parity)
           python3 -m venv .lab/tools
@@ -180,8 +163,7 @@ jobs:
           blood --db .lab/store build system_lab.main -o .lab/system-lab
           ssh -V
           docker build -t setright-ssh .github/ssh
-          docker build --target link -t setright-link .github/ssh
-          docker image inspect setright-ssh setright-link --format '{{.Id}}'
+          docker image inspect setright-ssh --format '{{.Id}}'
       - &archive-workspace
         name: Collect failed developer workspace and disposable home
         if: failure()
@@ -261,7 +243,8 @@ jobs:
             -v "$PWD/.lab/system:/trial/system:ro" \
             -v "$PWD/.lab/system-lab:/trial/system-lab:ro" \
             --entrypoint /trial/system-lab setright-ssh
-      - name: Start disposable SSH servers with independent host keys
+      - &ssh-servers
+        name: Start disposable SSH servers with independent host keys
         shell: bash
         run: |
           mkdir -m 700 /dev/shm/setright
@@ -311,6 +294,99 @@ jobs:
           .lab/owner-lab
       - name: Distribute and verify through independent channels
         run: .lab/ssh-lab
+      - name: Recover after the runner dies during SSH publication
+        run: |
+          cp .lab/remote .lab/runner-trial/.lab/
+          mkdir -m 700 .lab/runner-trial/.operator
+          install -m 600 .operator/shoal.port .operator/known_hosts .lab/runner-trial/.operator/
+          cd .lab/runner-trial
+          .lab/runner-lab
+      - name: Compare SSH role behavior
+        run: .lab/parity
+      - &socket-teardown
+        name: Check command socket teardown
+        if: always()
+        run: |
+          if [[ -d .lab ]]; then
+            sockets=$(find .lab -name 'mux-*')
+            test -z "$sockets"
+          fi
+      - &failed-ssh
+        name: Record failed SSH setup
+        if: failure()
+        run: |
+          for host in partition-complete partition-partial partition-busy; do
+            if [[ -s ".lab/$host/container" ]]; then
+              docker logs "setright-$host" || true
+              docker exec -u tester "setright-$host" find setright partition-gate -printf '%p %m %u\n' || true
+            fi
+          done
+          for host in one two node1 node2 node3 atlas shoal beacon; do
+            docker logs "setright-$host" || true
+            docker exec -u tester "setright-$host" find ansible mitogen pyinfra -printf '%p %m %u\n' || true
+            docker exec -u tester "setright-$host" find deb -printf '%p %m %u\n' || true
+            docker exec -u tester "setright-$host" head -c 1024 deb/root/var/lib/dpkg/status || true
+            docker exec -u tester "setright-$host" find setright service service-control -printf '%p %m %u\n' || true
+            docker exec -u tester "setright-$host" find service service-control -type f -print -exec head -c 1024 '{}' \; -printf '\n' || true
+          done
+      - &destroy-ssh
+        name: Destroy SSH fixtures
+        if: always()
+        run: |
+          status=0
+          rm -rf .operator || status=1
+          rm -rf .lab/runner-trial/.operator || status=1
+          rm -rf .lab/active-trial/.operator || status=1
+          rm -f .lab/client .lab/known_hosts .lab/hosts || status=1
+          for host in partition-complete partition-partial partition-busy; do
+            if [[ -s ".lab/$host/container" ]]; then
+              for action in down up; do
+                if docker container inspect "setright-$host-$action" >/dev/null 2>&1; then
+                  docker rm -f "setright-$host-$action" || status=1
+                fi
+              done
+              docker rm -f "$(<".lab/$host/container")" || status=1
+            fi
+            docker network rm -f "setright-lab-$host" || status=1
+            rm -rf ".lab/$host/.operator" || status=1
+            [[ ! -e ".lab/$host/.operator" && ! -L ".lab/$host/.operator" ]] || status=1
+          done
+          rm -rf /dev/shm/setright || status=1
+          for host in one two node1 node2 node3 atlas shoal beacon; do
+            docker rm -f "setright-$host" || status=1
+          done
+          docker network rm -f setright-lab || status=1
+          for path in .operator .lab/runner-trial/.operator .lab/active-trial/.operator .lab/client .lab/known_hosts .lab/hosts /dev/shm/setright; do
+            [[ ! -e "$path" && ! -L "$path" ]] || status=1
+          done
+          containers=$(docker ps -aq --filter name=setright-) || status=1
+          networks=$(docker network ls -q --filter name=setright-lab) || status=1
+          test -z "$containers$networks" || status=1
+          if [[ $status == 0 ]]; then echo "Removed SSH servers, networks, operator directories and disposable keys"; fi
+          exit "$status"
+  rollout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *linux-checkout
+      - *compiler
+      - name: Build the rollout controller
+        run: |
+          export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
+          blood --db .lab/store build batch.main -o .lab/batch
+          blood --db .lab/store build remote.main -o .lab/remote
+          blood --db .lab/store build remote_rollout.main -o .lab/remote-rollout
+          blood --db .lab/store build remote_rollout_cut.main -o .lab/remote-rollout-cut
+          (cd examples && blood --db ../.lab/example-store build remote_rollout_lab.main -o ../.lab/remote-rollout-lab)
+          mkdir -p .lab/active-trial/.lab
+          blood --db .lab/store build archive_gate.main -o .lab/active-trial/.lab/batch
+          (cd examples && blood --db ../.lab/example-store build active_archive.main -o ../.lab/active-trial/.lab/controller-lab)
+          blood --db .lab/store build partition_gate.main -o .lab/partition-gate
+          (cd examples && blood --db ../.lab/example-store build partition_lab.main -o ../.lab/partition-lab)
+          docker build -t setright-ssh .github/ssh
+          docker build --target link -t setright-link .github/ssh
+          docker image inspect setright-ssh setright-link --format '{{.Id}}'
+      - *ssh-servers
       - name: Verify ordered SSH inventory approval and late drift
         run: .lab/remote-rollout-lab
       - name: Verify the partial archive after the controller dies during an active command
@@ -337,13 +413,6 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
-      - name: Recover after the runner dies during SSH publication
-        run: |
-          cp .lab/remote .lab/runner-trial/.lab/
-          mkdir -m 700 .lab/runner-trial/.operator
-          install -m 600 .operator/shoal.port .operator/known_hosts .lab/runner-trial/.operator/
-          cd .lab/runner-trial
-          .lab/runner-lab
       - name: Disconnect three active SSH rollouts and verify recovery
         id: partitions
         shell: bash
@@ -402,6 +471,34 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
+      - *socket-teardown
+      - *failed-ssh
+      - *destroy-ssh
+  services:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *linux-checkout
+      - *compiler
+      - name: Build the service, package and unit labs
+        run: |
+          export PATH="$PWD/.lab/compiler:/usr/lib/llvm-18/bin:$PATH"
+          blood --db .lab/store build service.main -o .lab/service
+          blood --db .lab/store build service_fleet.main -o .lab/service-fleet
+          blood --db .lab/store build deb.main -o .lab/deb
+          blood --db .lab/store build deb_runner.main -o .lab/deb-runner
+          blood --db .lab/store build service_agent.main -o .lab/service-agent
+          blood --db .lab/store build worker_writer.main -o .lab/worker-writer
+          blood --db .lab/store build service_cut.main -o .lab/service-cut
+          blood --db .lab/store build service_lab.main -o .lab/service-lab
+          (cd examples && blood --db ../.lab/example-store build deb_lab.main -o ../.lab/deb-lab)
+          (cd worker && blood --db ../.lab/fixture-store build -o ../.lab/worker)
+          (cd worker && blood --db ../.lab/fixture-store build witness.main -o ../.lab/witness)
+          (cd worker && blood --db ../.lab/fixture-store build transient.main -o ../.lab/transient-worker)
+          blood --db .lab/store build unit_lab.main -o .lab/unit-lab
+          blood --db .lab/store build unit_writer.main -o .lab/unit-writer
+          docker build -t setright-ssh .github/ssh
+      - *ssh-servers
       - name: Check running services and interrupted restarts
         run: |
           for host in one two; do
@@ -411,8 +508,6 @@ jobs:
           .lab/service-lab
       - name: Verify pinned Debian package changes
         run: .lab/deb-lab
-      - name: Compare SSH role behavior
-        run: .lab/parity
       - name: Verify a transient systemd user service
         run: |
           systemctl --version
@@ -441,64 +536,9 @@ jobs:
           cp .lab/{unit-lab,unit-writer,worker,witness,transient-worker} .lab/startup-failure/.lab/
           cd .lab/startup-failure
           .lab/unit-lab startup-failure
-      - name: Check command socket teardown
-        if: always()
-        run: |
-          if [[ -d .lab ]]; then
-            sockets=$(find .lab -name 'mux-*')
-            test -z "$sockets"
-          fi
-      - name: Record failed SSH setup
-        if: failure()
-        run: |
-          for host in partition-complete partition-partial partition-busy; do
-            if [[ -s ".lab/$host/container" ]]; then
-              docker logs "setright-$host" || true
-              docker exec -u tester "setright-$host" find setright partition-gate -printf '%p %m %u\n' || true
-            fi
-          done
-          for host in one two node1 node2 node3 atlas shoal beacon; do
-            docker logs "setright-$host" || true
-            docker exec -u tester "setright-$host" find ansible mitogen pyinfra -printf '%p %m %u\n' || true
-            docker exec -u tester "setright-$host" find deb -printf '%p %m %u\n' || true
-            docker exec -u tester "setright-$host" head -c 1024 deb/root/var/lib/dpkg/status || true
-            docker exec -u tester "setright-$host" find setright service service-control -printf '%p %m %u\n' || true
-            docker exec -u tester "setright-$host" find service service-control -type f -print -exec head -c 1024 '{}' \; -printf '\n' || true
-          done
-      - name: Destroy SSH fixtures
-        if: always()
-        run: |
-          status=0
-          rm -rf .operator || status=1
-          rm -rf .lab/runner-trial/.operator || status=1
-          rm -rf .lab/active-trial/.operator || status=1
-          rm -f .lab/client .lab/known_hosts .lab/hosts || status=1
-          for host in partition-complete partition-partial partition-busy; do
-            if [[ -s ".lab/$host/container" ]]; then
-              for action in down up; do
-                if docker container inspect "setright-$host-$action" >/dev/null 2>&1; then
-                  docker rm -f "setright-$host-$action" || status=1
-                fi
-              done
-              docker rm -f "$(<".lab/$host/container")" || status=1
-            fi
-            docker network rm -f "setright-lab-$host" || status=1
-            rm -rf ".lab/$host/.operator" || status=1
-            [[ ! -e ".lab/$host/.operator" && ! -L ".lab/$host/.operator" ]] || status=1
-          done
-          rm -rf /dev/shm/setright || status=1
-          for host in one two node1 node2 node3 atlas shoal beacon; do
-            docker rm -f "setright-$host" || status=1
-          done
-          docker network rm -f setright-lab || status=1
-          for path in .operator .lab/runner-trial/.operator .lab/active-trial/.operator .lab/client .lab/known_hosts .lab/hosts /dev/shm/setright; do
-            [[ ! -e "$path" && ! -L "$path" ]] || status=1
-          done
-          containers=$(docker ps -aq --filter name=setright-) || status=1
-          networks=$(docker network ls -q --filter name=setright-lab) || status=1
-          test -z "$containers$networks" || status=1
-          if [[ $status == 0 ]]; then echo "Removed SSH servers, networks, operator directories and disposable keys"; fi
-          exit "$status"
+      - *socket-teardown
+      - *failed-ssh
+      - *destroy-ssh
   timers-monitoring:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1136,7 +1176,7 @@ jobs:
       - *check-evidence
       - *preserve-lab-evidence
   verify:
-    needs: [changes, lab, ssh, timers-monitoring, timing]
+    needs: [changes, lab, ssh, rollout, services, timers-monitoring, timing]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -1145,6 +1185,8 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           LAB_RESULT: ${{ needs.lab.result }}
           SSH_RESULT: ${{ needs.ssh.result }}
+          ROLLOUT_RESULT: ${{ needs.rollout.result }}
+          SERVICES_RESULT: ${{ needs.services.result }}
           TIMERS_RESULT: ${{ needs.timers-monitoring.result }}
           TIMING_RESULT: ${{ needs.timing.result }}
           TIMING_CHANGED: ${{ needs.changes.outputs.timing }}
@@ -1153,6 +1195,8 @@ jobs:
           test "$CHANGES_RESULT" = success
           test "$LAB_RESULT" = success
           test "$SSH_RESULT" = success
+          test "$ROLLOUT_RESULT" = success
+          test "$SERVICES_RESULT" = success
           test "$TIMERS_RESULT" = success
           case "$TIMING_CHANGED" in
             true|false) ;;
