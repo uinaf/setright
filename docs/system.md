@@ -143,21 +143,8 @@ four-digit octal `mode` with the same restrictions as files. It creates only the
 last path component; the parent must already exist or be created by an earlier
 `directory` step.
 
-A `file` or `directory` step with `owner` or `group` follows the safety rule
-below. Without them it keeps the root:root behaviour. Paths whose parents are all
-safe root-owned directories are in root's place: Setright works as root, sets the
-new entry's owner and group through its open file handle before publication, and
-never changes ownership by path. If the first parent owned by the declared owner
-is reached after safe root-owned parents, the path is in the owner's place:
-Setright changes its effective groups, main gid and uid to the owner's for planning,
-apply observation, writing, pending cleanup and reading back, then restores root
-before anything else runs; if it cannot restore the previous rights it prints a
-plain line to stderr and exits 101, and if effective capabilities remain after
-dropping it prints a plain line and exits 102. Work below that
-parent uses verified directory handles, so an owner swapping files for links,
-hard links or pipes only reaches what the owner could reach alone. A folder
-mounted by the owner with FUSE can still make Setright wait, because the owner
-answers its reads.
+With `owner` or `group`, where a `file` or `directory` step lies decides whose
+rights Setright uses; see [Files of another user](#files-of-another-user).
 
 A `line` step has a `path` that follows the file path rules and is unique across
 steps. `key` is a literal prefix and `line` must start with it; both are single
@@ -520,36 +507,53 @@ test.
 | Other owner, symlink, regular file, other type | `review` |
 | Unsafe parent, or missing parent without an earlier directory step | `review` |
 
-For a `file` or `directory` step with `owner` or `group`, the first parent
-owned by the declared owner is the boundary. Every parent above it must pass
-the root safety rule, and every parent below it must be a real directory of the
-same owner that not everybody may write to, unless it is sticky; anything else
-stops for `review`. A root-owned target in the
-owner's folder, a third user's file or folder, a folder with setgid whose group
-is not root, and a symlink among the parents also stop for `review`.
+### Files of another user
 
-| Existing owned target | Decision |
+These rules hold for a `file` or `directory` step with `owner` or `group`.
+
+- **Root's place:** every parent passes the root safety rule. Setright works as
+  root and sets owner and group on the open file before it goes live.
+- **The owner's place:** it starts at the first parent that belongs to the
+  declared owner. Parents above it pass the root safety rule. From there on,
+  every parent is a real directory of the same owner, and not writable by
+  everybody unless it is sticky.
+- **Rights in the owner's place:** Setright reads and writes with the owner's
+  user and main group and no other groups, and opens each folder from the one
+  above it. Swapped files, links and pipes only reach what the owner could reach
+  alone.
+- **One call stays root:** giving an open file or folder of the owner a declared
+  group that the owner isn't in.
+- **Getting root back:** it happens before the next step, also after an error.
+  If Setright can't change between root and the owner, it exits with 101. If it
+  still has root's capabilities as the owner, it exits with 102. Both print one
+  line to stderr.
+- **Review:** anything else among the parents, such as a link or a folder of a
+  third user. So is a new entry in a setgid folder, unless that folder is
+  `root:root`.
+- **Limit:** a folder that the owner mounted through FUSE can make Setright
+  wait, because the owner answers its reads.
+
+| What is there | Decision |
 | --- | --- |
-| Missing | `create` with the declared owner and group |
+| Nothing | `create` with the declared owner and group |
 | Declared content with right owner, group and mode | `none` |
 | Declared content with right owner but another mode or group | `correct` |
 | Listed content with right owner | `replace` by rename |
-| Root-owned file with declared or listed content in root's place | `replace` by rename with the new owner |
-| Root-owned empty directory in root's place | `correct` owner, group and mode |
+| Root-owned file with declared or listed content, in root's place | `replace` by rename with the new owner |
+| Root-owned empty directory, in root's place | `correct` owner, group and mode |
 | Root-owned directory with entries | `review` |
 | Any other owner, or unlisted file content | `review` |
 
-A pending file in the owner's place is accepted for removal only when it is a
-regular file of the declared owner with one hard link; otherwise it stops for
-`review`. In root's place a pending file is accepted only as the expected
-root:root prefix or with the declared owner and metadata. Error or kill never
-leaves a pending file with another owner: the next plan recognises the leftover
-and the next run removes or finishes it. A missing account, group or home folder
-is `pending` only when an earlier user or group step creates it; at its turn
-apply looks again and may only create, never replace. A file `test` is refused
-in the owner's folder because a root-run test could read a swapped file, while
-`once` works in both places. With `undo_after`, a file or directory step with
-`owner` or `group` stops for `review` before any change.
+- **Missing account, group or home folder:** `pending` when an earlier `user` or
+  `group` step creates it, otherwise `review`. At its turn apply looks again and
+  may only create, never replace.
+- **Pending file after an interruption:** the next plan recognises it and the
+  next run removes it. In the owner's place it must be a regular file of the
+  owner with one link. In root's place it must be a private prefix or exact copy
+  of the declared text, owned by root or as declared. Anything else is `review`.
+- **`test`** is refused with an owner other than root: it runs as root, and the
+  owner could change the file meanwhile. `once` works in both places.
+- **`undo_after`** stops for `review` before any change.
 
 For a `line` step, the target must already exist as a root-owned regular file
 with one link, at most 64 KiB, valid UTF-8 and an accepted mode; otherwise

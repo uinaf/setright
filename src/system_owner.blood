@@ -18,11 +18,18 @@ service OwnerRights {
 
 layer OwnerLive: OwnerRights needs { OwnerFd, std.sys.Process, std.os.Libc } {
     fn groups() -> Option<Vec<u32>> {
-        let probe: Vec<u32> = Vec.filled(64u64, 0u32)
-        let count = OwnerFd.getgroups(64, mut probe.slice_mut(0u64, 64u64)) catch {
+        // Size 0 only asks how many there are.
+        let none: Vec<u32> = [0u32]
+        let total = OwnerFd.getgroups(0, mut none.slice_mut(0u64, 1u64)) catch {
             std.os.Errno { .. } => return .None
         }
-        if count < 0 || count > 64 { return .None }
+        if total < 0 { return .None }
+        let room = total.to_u64() + 1u64
+        let probe: Vec<u32> = Vec.filled(room, 0u32)
+        let count = OwnerFd.getgroups(room.to_i32(), mut probe.slice_mut(0u64, room)) catch {
+            std.os.Errno { .. } => return .None
+        }
+        if count != total { return .None }
         let kept: Vec<u32> = Vec.with_capacity(count.to_u64())
         for i in 0u64..count.to_u64() { kept.push(probe[i]) }
         .Some(move kept)
@@ -51,21 +58,20 @@ layer OwnerLive: OwnerRights needs { OwnerFd, std.sys.Process, std.os.Libc } {
         let kind = system_entry_kind(meta.kind)
         if std.sys.stat_uid(st).to_u64() != expected_uid { return false }
         if !((kind == .regular && meta.nlink == 1) || kind == .directory) { return false }
-        if expected_uid == 0u64 {
-            try { OwnerFd.fchown(fd, uid, gid)?; true } catch { std.os.Errno { .. } => false }
-        } else {
-            if uid != 4294967295u32 { return false }
-            let root = try { OwnerFd.seteuid(0)?; true } catch { std.os.Errno { .. } => false }
-            if !root { return false }
-            let changed = try { OwnerFd.fchown(fd, 4294967295u32, gid)?; true } catch {
-                std.os.Errno { .. } => false
-            }
-            let back = try { OwnerFd.seteuid(expected_uid.to_u32())?; true } catch {
-                std.os.Errno { .. } => false
-            }
-            if !back { system_owner_end(101) }
-            changed
+        let .Some(me) = std.os.current_euid() else { return false }
+        if me == 0u32 {
+            return try { OwnerFd.fchown(fd, uid, gid)?; true } catch { std.os.Errno { .. } => false }
         }
+        // With the owner's rights, only the group of the owner's own entry may change.
+        if expected_uid != me.to_u64() || uid != 4294967295u32 { return false }
+        let root = try { OwnerFd.seteuid(0)?; true } catch { std.os.Errno { .. } => false }
+        if !root { return false }
+        let changed = try { OwnerFd.fchown(fd, 4294967295u32, gid)?; true } catch {
+            std.os.Errno { .. } => false
+        }
+        let back = try { OwnerFd.seteuid(me)?; true } catch { std.os.Errno { .. } => false }
+        if !back { system_owner_end(101) }
+        changed
     }
 }
 
@@ -657,7 +663,7 @@ fn system_owner_parent_review(target: str, parents: Vec<ParentObservation>,
 
 priv fn system_owner_end(code: u8) needs { std.sys.Process, std.os.Libc } {
     if code == 101u8 {
-        std.os.write_stderr("setright: cannot restore rights; stopped\n")
+        std.os.write_stderr("setright: cannot change between root and the owner; stopped\n")
     } else if code == 102u8 {
         std.os.write_stderr("setright: effective capabilities remain; stopped\n")
     }
@@ -1081,7 +1087,8 @@ test "owner and group declarations decode and validate names" {
         "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/srv/a\",\"mode\":\"0755\",\"group\":\"Bad\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/srv/a\",\"text\":\"x\",\"mode\":\"0644\",\"owner\":\"alice\",\"owner\":\"bob\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/srv/a\",\"text\":\"x\",\"mode\":\"4750\",\"owner\":\"alice\"}]}",
-        "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/srv/a\",\"mode\":\"2755\",\"group\":\"staff\"}]}"
+        "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/srv/a\",\"mode\":\"2755\",\"group\":\"staff\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/srv/a\",\"text\":\"x\",\"mode\":\"0644\",\"owner\":\"alice\",\"test\":[\"/bin/true\"]}]}"
     ]
     for raw in bad {
         let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
@@ -1169,17 +1176,6 @@ test "file owner decisions cover root and owner places" {
     let other = system_step_decide(step, owner_test_obs("/srv/app/a", unexpected,
         .Some("other\n"), owner_obs.clone(), owner_place.clone()))
     assert other.action == .review && other.reason.contains("unexpected content")
-    let listed_step = owner_test_file_step("/srv/app/a", "one\n", "0640", .Some("alice"),
-        .Some("staff"))
-    let listed = owner_test_obs("/srv/app/a", root_file.clone(), .Some("one\n"),
-        owner_obs.clone(), owner_place.clone())
-    assert system_step_decide(listed_step, listed).action == .review
-
-    let tested_step: SystemStep = .file { path: "/srv/app/a", text: "one\n", mode: "0640",
-        r#test: .Some(["/bin/true"]), owner: .Some("alice"), group: .Some("staff") }
-    let tested = system_step_decide(tested_step, owner_test_obs("/srv/app/a",
-        empty.clone(), .None, owner_obs.clone(), owner_place.clone()))
-    assert tested.action == .review && tested.reason.contains("test is not allowed")
 
     let once_step: SystemStep = .file { path: "/srv/app/a", text: "one\n", mode: "0640",
         once: .Some(true), owner: .Some("alice"), group: .Some("staff") }
@@ -1326,7 +1322,6 @@ test "directory owner decisions split root and owner places and occupied folders
     occupied_obs.occupied = true
     let occupied = system_step_decide(dir_step, occupied_obs)
     assert occupied.action == .review && occupied.reason.contains("root-owned directory has entries")
-    let root_same = owner_test_dir_step("/srv/app", "0755", .None, .None)
     let root_default = owner_test_user(.None, .None)
     root_default.place = .root
     let mode_obs = owner_test_obs("/srv/app", root_dir.clone(), .None,
@@ -1334,7 +1329,6 @@ test "directory owner decisions split root and owner places and occupied folders
     mode_obs.occupied = true
     assert system_step_decide(owner_test_dir_step("/srv/app", "0700", .None, .None),
         mode_obs).action == .correct
-    let _ = root_same
     let group_owner = owner_test_user(.None, .Some("staff"))
     group_owner.place = .root
     let group_empty = owner_test_obs("/srv/app", root_dir.clone(), .None,
@@ -1353,7 +1347,7 @@ test "directory owner decisions split root and owner places and occupied folders
     owner_place.place = .owner
     let place_parents = [owner_test_parent("/srv", 0, 0, 493), owner_parent.clone(),]
     let owned_dir = system_obs_entry(.directory, 488u64, 1000u64, 2000u64, 0u64, "", 0u64)
-    let owned_obs = owner_test_obs("/srv/app/sub", owned_dir.clone(), .None,
+    let owned_obs = owner_test_obs("/srv/app/sub", owned_dir, .None,
         [place_parents[0].clone(), owner_parent], owner_place.clone())
     owned_obs.occupied = true
     assert system_step_decide(owner_test_dir_step("/srv/app/sub", "0750",
@@ -1364,7 +1358,6 @@ test "directory owner decisions split root and owner places and occupied folders
     assert system_step_decide(owner_test_dir_step("/srv/app/sub", "0750",
         .Some("alice"), .Some("staff")), owner_test_obs("/srv/app/sub", root_owned,
         .None, place, owner_place)).action == .review
-    let _ = owned_dir
 }
 
 test "owner steps refuse undo, show names in preview and hide internal ids" {

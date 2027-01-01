@@ -172,6 +172,10 @@ fn system_file_valid(path: str, text: str, mode: str, replaces: Vec<str>,
     }
     system_file_test_valid(path, r#test)?
     system_owner_valid(path, mode, owner, group)?
+    // The test runs as root, and the owner could change the file while it does.
+    if r#test is .Some(_) && owner is .Some(name) && name != "root" {
+        fail SystemInvalid { reason: "test is not allowed with an owner other than root: $path" }
+    }
 }
 
 fn system_file_backup_name(path: str) -> str {
@@ -338,10 +342,6 @@ fn system_file_decide(path: str, text: str, mode: str, replaces: Vec<str>,
             .Review { reason } => {
                 return system_file_review(target, observed.entry.clone(), reason, owner_obs.clone())
             }
-        }
-        if has_test && obs.place == .owner {
-            return system_file_review(target, observed.entry.clone(),
-                "$target: test is not allowed in a folder owned by ${obs.owner_name}", owner_obs.clone())
         }
     }
     let parent_reason = match owner_obs.clone() {
@@ -567,10 +567,7 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
     let gid = match owner.clone() { .Some(obs) => obs.gid, .None => 0u64 }
     let main_gid = match owner.clone() { .Some(obs) => obs.owner_main_gid, .None => 0u64 }
     let owner_place = match owner.clone() { .Some(obs) => obs.place == .owner, .None => false }
-    let initial_gid = if owner_place {
-        let last = fresh.parents[fresh.parents.len() - 1u64]
-        if (last.mode & 1024u64) != 0u64 { last.gid } else { main_gid }
-    } else { 0u64 }
+    let initial_gid = if owner_place { main_gid } else { 0u64 }
     match owner {
         .Some(obs) if obs.place == .owner =>
             system_owner_publish_in_owner(obs, fresh.parents.clone(), path.clone()) {
@@ -658,14 +655,14 @@ fn system_file_publish_at_core(dir: std.os.DirFd, path: str, text: str, mode: st
         .Failed { reason } => return .Incomplete { reason: "$target: $reason" }
     }
     defer std.sys.close_quiet(move fd)
-    SystemChangeHook.completed()
+    SystemChangeHook.reached()
     if !system_owner_chown_raw(fd.borrow().raw_fd(), uid, gid, initial_uid, initial_gid) {
         return .Incomplete { reason: "$target: cannot set pending owner" }
     }
-    SystemChangeHook.completed()
+    SystemChangeHook.reached()
     let payload = std.bytes.of_str(text)
     std.sys.Fs.write_all(fd, payload.view_of())?
-    SystemChangeHook.completed()
+    SystemChangeHook.reached()
     let mode_bits = system_mode_bits(mode) ?? 0u64
     let staged = match system_pending_finish(dir, pending_name.clone(), fd, text.len(),
         digest(text), mode_bits, 65536, uid, gid) {
@@ -673,7 +670,7 @@ fn system_file_publish_at_core(dir: std.os.DirFd, path: str, text: str, mode: st
         .Review { reason } | .Incomplete { reason } =>
             return .Incomplete { reason: "$target: $reason" }
     }
-    SystemChangeHook.completed()
+    SystemChangeHook.reached()
     if has_placeholder {
         let outcome = system_file_test_run(r#test.clone(), pending_path.clone())
         if outcome != .Passed {
@@ -689,7 +686,7 @@ fn system_file_publish_at_core(dir: std.os.DirFd, path: str, text: str, mode: st
         dir.borrow_dir().sync()?
         return .Stale { reason: "$target: target changed before publication" }
     }
-    SystemChangeHook.completed()
+    SystemChangeHook.reached()
     let backup_entry = SystemEntry {}
     if needs_backup && change.action != .create {
         if fresh.backup is .None {
@@ -716,7 +713,7 @@ fn system_file_publish_at_core(dir: std.os.DirFd, path: str, text: str, mode: st
                 made.entry.digest == fresh.entry.digest && made.text == fresh.text,
                 "backup changed")?
             backup_entry = made.entry
-            SystemChangeHook.completed()
+            SystemChangeHook.reached()
         } else {
             let expected_backup = system_file_observation_backup(fresh.clone())
             let now_backup = system_observe_entry(dir, backup_name.clone())?
@@ -740,7 +737,7 @@ fn system_file_publish_at_core(dir: std.os.DirFd, path: str, text: str, mode: st
             return .Review { reason: "$target: competing writer created the target; plan again" }
         }
     }
-    SystemChangeHook.completed()
+    SystemChangeHook.reached()
     let published_entry = staged.clone()
     if r#test.len() > 0 && !has_placeholder {
         let outcome = system_file_test_run(r#test.clone(), target.clone())

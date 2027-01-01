@@ -292,7 +292,7 @@ priv fn owner_lab_world_writable_test(decl_dir: str, root_place: str, user: str,
         "world writable below")?
 }
 
-priv fn owner_lab_group_correction_test(decl_dir: str, owner_dir: str, user: str,
+priv fn owner_lab_group_correction_test(decl_dir: str, work_root: str, owner_dir: str, user: str,
     extra: str, uid: u64, main_gid: u64, extra_gid: u64)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -317,17 +317,29 @@ priv fn owner_lab_group_correction_test(decl_dir: str, owner_dir: str, user: str
     owner_lab_dir(dir_target.clone(), 448u32)?
     system_lab_chown(dir_target.clone(), "$uid:$main_gid")?
     system_lab_chmod(dir_target.clone(), 1512u32)?
+    // What follows in the same run needs root: a file only root may read, and a program.
+    let root_file = "$work_root/after-group-correct"
+    let record = "$work_root/after-group-correct-id"
+    require(owner_lab_reset_path(root_file.clone()) && owner_lab_reset_path(record.clone()),
+        "group correct reset")?
+    let script = system_lab_program_script("$work_root/record-id",
+        "if [ $$1 = check ]; then [ -s $record ] && exit 0; echo record the ids; exit 10; fi\n/usr/bin/id -u > $record\n/usr/bin/id -g >> $record\n")?
     let dir_decl = owner_lab_decl(decl_dir.clone(), "group-correct-dir", [
-        owner_lab_dir_step(dir_target.clone(), "0750", .Some(user.clone()), .Some(extra.clone()))
+        owner_lab_dir_step(dir_target.clone(), "0750", .Some(user.clone()), .Some(extra.clone())),
+        owner_lab_file_step(root_file.clone(), "root\n", "0600", .None, .None),
+        .program { name: "record-id", run: [script.clone()] }
     ])?
     let dir_plan = system_lab_plan(dir_decl.clone())?
     require(dir_plan.result == .change_required &&
         dir_plan.changes[0].action == .correct &&
         dir_plan.changes[0].old_mode == "2750" &&
         dir_plan.changes[0].new_owner == "${user}:${extra}",
-        "group correct dir plan")?
+        "group correct dir plan in $owner_dir: ${dir_plan.reason}")?
     let dir_applied = system_lab_apply(dir_decl.clone(), system_lab_key(dir_plan)?)?
-    require(dir_applied.result == .applied, "group correct dir apply")?
+    require(dir_applied.result == .applied,
+        "group correct dir apply in $owner_dir: ${dir_applied.reason}")?
+    owner_lab_expect_regular(root_file, "root\n", 384u32, 0u64, 0u64, "root file after group correct")?
+    require(std.sys.Fs.read_text(record)? == "0\n0\n", "program after group correct ran without root")?
     owner_lab_expect_dir(dir_target, 488u32, uid, extra_gid, "group-correct-dir")?
     owner_lab_current(dir_decl, "group-correct-dir current")?
 }
@@ -367,7 +379,10 @@ priv fn owner_lab_ids_test(decl_dir: str, work_root: str, owner_dir: str, user: 
         OwnerRights, OwnerFd, SystemChangeHook }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
     let saved_groups = match OwnerRights.groups() { .Some(list) => list.clone(), .None => [] }
-    let with_extra = owner_lab_set_groups([0u32, extra_gid.to_u32()])
+    // More groups than any small buffer holds; all of them have to come back.
+    let many: Vec<u32> = [0u32, extra_gid.to_u32()]
+    for i in 0u32..100u32 { many.push(50_000u32 + i) }
+    let with_extra = owner_lab_set_groups(many)
     require(with_extra, "ids test: cannot set supplementary groups")?
     let uid_before = owner_lab_uid_line()
     let gid_before = owner_lab_gid_line()
@@ -513,82 +528,85 @@ priv fn owner_lab_rename(from: str, to: str) -> bool needs { std.sys.Fs } {
     try { let _ = std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-priv layer OwnerLabHook: SystemChangeHook
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
-    fn completed() {
-        let args = std.os.args()
-        if args.len() == 0 { return }
-        if args[0] == "owner-gap" && args.len() == 6u64 {
-            let next = match owner_lab_counter_next(args[1].clone()) {
-                .Some(n) => n,
-                .None => return
-            }
-            if next == 5u64 {
-                let _ = owner_lab_remove_file(args[2].clone())
-                let _ = owner_lab_symlink(args[3].clone(), args[2].clone())
-            }
-        } else if args[0] == "owner-gap-link" && args.len() == 6u64 {
-            let next = match owner_lab_counter_next(args[1].clone()) {
-                .Some(n) => n,
-                .None => return
-            }
-            if next == 5u64 {
-                let _ = owner_lab_remove_file(args[2].clone())
-                let _ = owner_lab_rename(args[3].clone(), args[2].clone())
-            }
-        } else if args[0] == "owner-ids" && args.len() == 5u64 {
-            let next = match owner_lab_counter_next(args[1].clone()) {
-                .Some(n) => n,
-                .None => return
-            }
-            if next == 2u64 {
-                let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
-                let out = ""
-                for line in status.split("\n") {
-                    if line.starts_with("Uid:") || line.starts_with("Gid:") ||
-                        line.starts_with("Groups:") || line.starts_with("CapEff:") {
-                        out.push(line.clone())
-                        out.push("\n")
-                    }
-                }
-                std.sys.write_text(args[2].clone(), out) catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("owner ids hook write failed")
-                        return
-                    }
+priv fn owner_lab_hook() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() == 0 { return }
+    if args[0] == "owner-gap" && args.len() == 6u64 {
+        let next = match owner_lab_counter_next(args[1].clone()) {
+            .Some(n) => n,
+            .None => return
+        }
+        if next == 5u64 {
+            let _ = owner_lab_remove_file(args[2].clone())
+            let _ = owner_lab_symlink(args[3].clone(), args[2].clone())
+        }
+    } else if args[0] == "owner-gap-link" && args.len() == 6u64 {
+        let next = match owner_lab_counter_next(args[1].clone()) {
+            .Some(n) => n,
+            .None => return
+        }
+        if next == 5u64 {
+            let _ = owner_lab_remove_file(args[2].clone())
+            let _ = owner_lab_rename(args[3].clone(), args[2].clone())
+        }
+    } else if args[0] == "owner-ids" && args.len() == 5u64 {
+        let next = match owner_lab_counter_next(args[1].clone()) {
+            .Some(n) => n,
+            .None => return
+        }
+        if next == 2u64 {
+            let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
+            let out = ""
+            for line in status.split("\n") {
+                if line.starts_with("Uid:") || line.starts_with("Gid:") ||
+                    line.starts_with("Groups:") || line.starts_with("CapEff:") {
+                    out.push(line.clone())
+                    out.push("\n")
                 }
             }
-        } else if args[0] == "owner-kill" && args.len() == 5u64 {
-            let target = std.num.parse_u64(args[1].clone()) catch {
-                std.Malformed { .. } => return,
-                std.Overflow { .. } => return
-            }
-            let next = match owner_lab_counter_next(args[2].clone()) {
-                .Some(n) => n,
-                .None => {
-                    std.sys.Stdio.eprintln("owner kill hook counter failed")
+            std.sys.write_text(args[2].clone(), out) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("owner ids hook write failed")
                     return
                 }
             }
-            if next == target {
-                std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9) catch {
-                    std.os.Errno { code } => std.sys.Stdio.eprintln("owner kill failed: $code")
-                }
-            }
-        } else if args[0] == "owner-tamper" && args.len() == 5u64 {
-            let next = match owner_lab_counter_next(args[1].clone()) {
-                .Some(n) => n,
-                .None => return
-            }
-            if next == 3u64 {
-                let fd = std.sys.Fs.open(args[2].clone(), .ReadNonBlockNoFollow) catch {
-                    std.sys.IoError { .. } => return
-                }
-                defer std.sys.close_quiet(move fd)
-                std.sys.set_file_mode(fd, 511u32) catch { std.sys.IoError { .. } => return }
+        }
+    } else if args[0] == "owner-kill" && args.len() == 5u64 {
+        let target = std.num.parse_u64(args[1].clone()) catch {
+            std.Malformed { .. } => return,
+            std.Overflow { .. } => return
+        }
+        let next = match owner_lab_counter_next(args[2].clone()) {
+            .Some(n) => n,
+            .None => {
+                std.sys.Stdio.eprintln("owner kill hook counter failed")
+                return
             }
         }
+        if next == target {
+            std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9) catch {
+                std.os.Errno { code } => std.sys.Stdio.eprintln("owner kill failed: $code")
+            }
+        }
+    } else if args[0] == "owner-tamper" && args.len() == 5u64 {
+        let next = match owner_lab_counter_next(args[1].clone()) {
+            .Some(n) => n,
+            .None => return
+        }
+        if next == 3u64 {
+            let fd = std.sys.Fs.open(args[2].clone(), .ReadNonBlockNoFollow) catch {
+                std.sys.IoError { .. } => return
+            }
+            defer std.sys.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 511u32) catch { std.sys.IoError { .. } => return }
+        }
     }
+}
+
+priv layer OwnerLabHook: SystemChangeHook
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    fn completed() { owner_lab_hook() }
+    fn reached() { owner_lab_hook() }
 }
 
 priv fn owner_lab_write_reply(reply: SystemReply) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -1288,8 +1306,21 @@ pub fn system_owner_lab_exercise(base: str, token: str)
     owner_lab_dir_lifecycle(decl_dir.clone(), "$owner_place/dir-both", .Some(user.clone()),
         .Some(extra_group.clone()), uid, extra_gid, both_label.clone())?
 
-    owner_lab_group_correction_test(decl_dir.clone(), owner_place.clone(), user.clone(),
-        extra_group.clone(), uid, main_gid, extra_gid)?
+    for place in [owner_place.clone(), root_place.clone()] {
+        owner_lab_group_correction_test(decl_dir, work_root, place, user,
+            extra_group, uid, main_gid, extra_gid)?
+    }
+    for gid in [main_gid, 0u64] {
+        let shared = "$owner_place/setgid-$gid"
+        owner_lab_dir(shared.clone(), 448u32)?
+        system_lab_chown(shared.clone(), "$uid:$gid")?
+        system_lab_chmod(shared.clone(), 1512u32)?
+        for step in [owner_lab_file_step("$shared/new", "one\n", "0640", .Some(user.clone()), .None),
+            owner_lab_dir_step("$shared/new", "0750", .Some(user.clone()), .None)] {
+            let shared_decl = owner_lab_decl(decl_dir, "setgid-$gid", [step.clone()])?
+            owner_lab_plan_review(shared_decl, "$shared/new", "(setgid)", "setgid owner folder $gid")?
+        }
+    }
     owner_lab_world_writable_test(decl_dir.clone(), root_place.clone(), user.clone(),
         extra_group.clone(), uid, main_gid)?
 
