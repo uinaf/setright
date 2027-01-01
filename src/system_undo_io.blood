@@ -1,0 +1,228 @@
+namespace lab
+
+fn system_undo_observe(path: str) -> SystemObservation needs { std.sys.Fs, std.os.Libc } fails { SystemUndoError } {
+    match system_observe_path_step(path.clone()) {
+        .Observed { observation } => observation,
+        .Failed { reason } => fail SystemUndoError { reason: "$path: $reason" }
+    }
+}
+
+fn system_undo_record_observe() -> (SystemObservation, bool) needs { std.sys.Fs, std.os.Libc } fails { SystemUndoError } {
+    let path = system_undo_record_path()
+    let observed = system_undo_observe(path.clone())?
+    let missing = system_undo_dir_missing(path, observed.parents)?
+    (observed, missing)
+}
+
+fn system_undo_remove(path: str, kind: EntryKind, mode: Option<u64>, max_links: u64)
+    needs { std.sys.Fs, std.os.Libc } fails { SystemUndoError } {
+    let observed = system_undo_observe(path.clone())?
+    for parent in observed.parents {
+        if parent.kind == .missing { return }
+        if !parent.safe {
+            fail SystemUndoError { reason: "$path: parent ${parent.path} ${parent.reason}" }
+        }
+    }
+    let entry = observed.entry.clone()
+    if entry.kind == .missing { return }
+    if !system_undo_meta_ok(entry.clone(), kind, mode, max_links) {
+        fail SystemUndoError { reason: "$path: unexpected metadata" }
+    }
+    let parent = system_dirname(path).clone()
+    let dir = std.os.DirFd.open_dir_nofollow(parent.clone()) catch {
+        _ => fail SystemUndoError { reason: "$path: cannot open parent", result: .incomplete }
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let last = observed.parents[observed.parents.len() - 1u64]
+    let meta = std.sys.stat_meta(dir.borrow().fstat() catch {
+        _ => fail SystemUndoError { reason: "$path: cannot inspect parent", result: .incomplete }
+    })
+    if meta.dev != last.dev || meta.inode != last.inode || meta.inode_hi != last.inode_hi {
+        fail SystemUndoError { reason: "$path: parent changed", result: .incomplete }
+    }
+    system_unlink_verified(dir, system_basename(path), entry) catch {
+        _ => fail SystemUndoError { reason: "$path: cannot remove", result: .incomplete }
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) catch {
+        _ => fail SystemUndoError { reason: "$path: cannot sync parent", result: .incomplete }
+    }
+}
+
+fn system_undo_record_write(record: SystemUndoRecord)
+    needs { std.sys.Fs, std.os.Libc } fails { SystemUndoError } {
+    let path = system_undo_record_path()
+    let (_, missing) = system_undo_record_observe()?
+    if missing {
+        let dir = system_undo_dir_path()
+        std.sys.Fs.create_dir_mode(dir.clone(), 448) catch {
+            _ => fail SystemUndoError { reason: "$dir: cannot create undo directory" }
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/var/lib")) catch {
+            _ => fail SystemUndoError { reason: "/var/lib: cannot sync undo directory parent" }
+        }
+        let (_, still_missing) = system_undo_record_observe()?
+        if still_missing {
+            fail SystemUndoError { reason: "$path: undo directory is not root-owned mode 0700" }
+        }
+    }
+    durable_text(path.clone(), std.json.encode(record)) catch {
+        _ => fail SystemUndoError { reason: "$path: cannot write undo record" }
+    }
+}
+
+fn system_undo_record_read() -> Option<SystemUndoRecord>
+    needs { std.sys.Fs, std.os.Libc } fails { SystemUndoError } {
+    let path = system_undo_record_path()
+    let (observed, missing) = system_undo_record_observe()?
+    if missing { return .None }
+    if observed.entry.kind == .missing { return .None }
+    if observed.entry.len == 0 || observed.entry.len > system_undo_record_limit() ||
+        !system_undo_meta_ok(observed.entry, .regular, .Some(384), 1) {
+        fail SystemUndoError { reason: "$path: undo record is not a root-owned mode 0600 regular file" }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path.clone(), system_undo_record_limit()) catch {
+        _ => fail SystemUndoError { reason: "$path: cannot read undo record" }
+    }
+    let text = std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
+        _ => fail SystemUndoError { reason: "$path: undo record is not UTF-8" }
+    }
+    let record = system_undo_decode(text) catch {
+        Rejected { reason } => fail SystemUndoError { reason: "$path: $reason" }
+    }
+    .Some(move record)
+}
+
+fn system_undo_record_delete() needs { std.sys.Fs, std.os.Libc } fails { SystemUndoError } {
+    let (_, missing) = system_undo_record_observe()?
+    if missing { return }
+    system_undo_remove(system_undo_record_path(), .regular, .Some(384), 1)?
+}
+
+fn system_undo_pending_cleanup(declaration: SystemDeclaration)
+    needs { std.sys.Fs, std.os.Libc } fails { SystemUndoError } {
+    for step in declaration.steps {
+        let kind = system_step_kind(step)
+        if kind != "file" && kind != "line" && kind != "absent" && kind != "link" { continue }
+        let target = system_step_target(step)
+        let want: EntryKind = if kind == "link" { .symlink } else { .regular }
+        system_undo_remove(system_pending_path(target), want, .None, 2)?
+    }
+}
+
+fn system_undo_timer_cleanup_files() needs { std.sys.Fs, std.os.Libc } fails { SystemUndoError } {
+    let paths: Vec<str> = [
+        system_pending_path(system_undo_timer_path()),
+        system_pending_path(system_undo_service_path()),
+        system_undo_timer_path(), system_undo_service_path(), system_undo_wants_path()
+    ]
+    for i in 0u64..paths.len() {
+        let kind: EntryKind = if i == 4u64 { .symlink } else { .regular }
+        let mode: Option<u64> = if i == 2u64 || i == 3u64 { .Some(420u64) } else { .None }
+        system_undo_remove(paths[i].clone(), kind, mode, 2)?
+    }
+}
+
+fn system_undo_timer_install(seconds: u64)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, SystemChangeHook, UnitSystem } fails { SystemUndoError } {
+    let raw = std.sys.Process.self_path() catch {
+        _ => fail SystemUndoError { reason: "system program: cannot determine path" }
+    }
+    let program = std.sys.Fs.resolve(raw) catch {
+        _ => fail SystemUndoError { reason: "system program: cannot resolve path" }
+    }
+    let observed = system_undo_observe(program.clone())?
+    let bad = system_undo_program_ok(program.clone(), observed)
+    if bad != "" { fail SystemUndoError { reason: bad } }
+    let timer = system_undo_timer_name()
+    let service = system_undo_service_name()
+    let _ = UnitSystem.action("stop", timer.clone())
+    let _ = UnitSystem.action("disable", timer.clone())
+    let _ = UnitSystem.action("reset-failed", timer.clone())
+    let _ = UnitSystem.action("stop", service.clone())
+    let _ = UnitSystem.action("reset-failed", service)
+    system_undo_timer_cleanup_files()?
+    let reply = system_undo_apply_declaration(system_undo_timer_declaration(program, seconds))
+    if reply.result == .applied { return }
+    let reason = if reply.reason != "" { reply.reason.clone() } else { "$timer: timer install failed" }
+    fail SystemUndoError { reason: reason }
+}
+
+fn system_undo_unit_state(name: str) -> UnitState needs { UnitSystem } fails { SystemUndoError } {
+    let observed = UnitSystem.observe(name.clone(), []) catch {
+        _ => fail SystemUndoError { reason: "$name: cannot observe unit", result: .incomplete }
+    }
+    let .Some(state) = observed.unit else {
+        fail SystemUndoError { reason: "$name: systemctl reported an invalid unit state", result: .incomplete }
+    }
+    state
+}
+
+fn system_undo_timer_remove()
+    needs { std.sys.Fs, std.os.Libc, UnitSystem } fails { SystemUndoError } {
+    let timer = system_undo_timer_name()
+    let _ = UnitSystem.action("stop", timer.clone())
+    let _ = UnitSystem.action("disable", timer.clone())
+    system_undo_timer_cleanup_files()?
+    if !UnitSystem.action("daemon-reload", "") {
+        fail SystemUndoError { reason: "$timer: daemon-reload failed", result: .incomplete }
+    }
+    let state = system_undo_unit_state(timer.clone())?
+    if state.active == "active" || state.unit_file == "enabled" {
+        fail SystemUndoError { reason: "$timer: timer is still active or enabled", result: .incomplete }
+    }
+}
+
+fn system_undo_unit_restart(name: str) needs { UnitSystem } fails { SystemUndoError } {
+    if !UnitSystem.action("restart", name.clone()) {
+        fail SystemUndoError { reason: "$name: restart failed", result: .incomplete }
+    }
+    let state = system_undo_unit_state(name.clone())?
+    if state.active != "active" {
+        fail SystemUndoError { reason: "$name: not active after restart", result: .incomplete }
+    }
+    if state.need_reload {
+        fail SystemUndoError { reason: "$name: still needs a daemon reload", result: .incomplete }
+    }
+}
+
+fn system_undo_plan_file(file: str) -> SystemReply needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    match system_load_declaration(file) {
+        .Invalid { reason } => SystemReply { result: .invalid_input, reason: reason },
+        .Ok { raw, declaration } => match system_plan_state(declaration, raw) {
+            .Stop { reply } => reply,
+            .Ready { planned, .. } => planned
+        }
+    }
+}
+
+fn system_undo_apply_declaration(declaration: SystemDeclaration) -> SystemReply
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, SystemChangeHook, UnitSystem } {
+    let raw = std.json.encode(declaration)
+    match system_plan_state(declaration, raw) {
+        .Stop { reply } => reply,
+        .Ready { planned, observations } => {
+            let key = planned.fingerprint.clone()
+            system_apply_planned(declaration, planned, observations, key)
+        }
+    }
+}
+
+layer SystemUndoLive: SystemUndo
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, SystemChangeHook, UnitSystem } {
+    fn timer_install(seconds: u64) fails { SystemUndoError } { system_undo_timer_install(seconds)? }
+    fn timer_remove() fails { SystemUndoError } { system_undo_timer_remove()? }
+    fn record_write(record: SystemUndoRecord) fails { SystemUndoError } { system_undo_record_write(record)? }
+    fn record_read() -> Option<SystemUndoRecord> fails { SystemUndoError } { system_undo_record_read()? }
+    fn record_delete() fails { SystemUndoError } { system_undo_record_delete()? }
+    fn plan_file(file: str) -> SystemReply { system_undo_plan_file(file) }
+    fn apply_declaration(declaration: SystemDeclaration) -> SystemReply { system_undo_apply_declaration(declaration) }
+    fn apply_planned(declaration: SystemDeclaration, planned: SystemReply,
+        observations: Vec<SystemObservation>, expected: str) -> SystemReply {
+        system_apply_planned(declaration, planned, observations, expected)
+    }
+    fn pending_cleanup(declaration: SystemDeclaration) fails { SystemUndoError } {
+        system_undo_pending_cleanup(declaration)?
+    }
+    fn unit_action(verb: str, name: str) -> bool { UnitSystem.action(verb, name) }
+    fn unit_restart(name: str) fails { SystemUndoError } { system_undo_unit_restart(name)? }
+}

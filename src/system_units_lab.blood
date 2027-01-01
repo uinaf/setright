@@ -5,7 +5,7 @@ struct LabUnits {
     cli_service: str, cli_timer: str, cli_kill_service: str, cli_kill_timer: str,
     owned_service: str, owned_timer: str, kill_reload_service: str, restart_service: str,
     line_service: str, dropin_service: str,
-    unowned_reload: str, restart_failed: str
+    unowned_reload: str, restart_failed: str, sshd: str, slow: str
 }
 
 priv fn lab_installed(units: LabUnits) -> Vec<str> {
@@ -16,7 +16,8 @@ priv fn lab_installed(units: LabUnits) -> Vec<str> {
         units.cli_kill_service.clone(), units.cli_kill_timer.clone(),
         units.kill_reload_service.clone(), units.restart_service.clone(),
         units.line_service.clone(), units.dropin_service.clone(),
-        units.unowned_reload.clone(), units.restart_failed.clone()
+        units.unowned_reload.clone(), units.restart_failed.clone(), units.sshd.clone(),
+        units.slow.clone()
     ]
 }
 
@@ -125,6 +126,8 @@ fn lab_setup(units: LabUnits)
         lab_service_named(units.line_service, "line"))?
     std.sys.write_text("$root/${units.dropin_service}",
         lab_service_named(units.dropin_service, "dropin"))?
+    std.sys.write_text("$root/${units.slow}",
+        "[Unit]\nDescription=Setright lab slow\n\n[Service]\nType=simple\nExecStartPre=/bin/sleep 2\nExecStart=/usr/bin/sleep 300\nRestart=no\n\n[Install]\nWantedBy=multi-user.target\n")?
     let dropin_dir = "$root/${units.dropin_service}.d"
     require(lab_absent(dropin_dir.clone()), "disposable unit drop-in in use: $dropin_dir")?
     std.sys.Fs.create_dir_mode(dropin_dir.clone(), 493)?
@@ -146,6 +149,8 @@ fn lab_cleanup(units: LabUnits)
     let root = "/etc/systemd/system"
     for name in lab_all_names(units) { lab_remove("$root/$name") }
     lab_remove_tree("$root/${units.dropin_service}.d")
+    lab_remove_tree("$root/${units.sshd}.d")
+    lab_undo_cleanup()
     let _ = lab_ctl(["daemon-reload"])
     let deadline = std.sys.Clock.now() + 5_000_000_000
     loop {
@@ -1300,6 +1305,609 @@ priv fn lab_settings_exercise(units: LabUnits, base: str)
     require(lab_setting_value(path, [])? == host_before, "settings changed host value")?
 }
 
+priv fn lab_undo_cleanup() needs { std.sys.Fs, std.sys.Process } {
+    let _ = lab_ctl(["stop", "setright-undo.service"])
+    let _ = lab_ctl(["stop", "setright-undo.timer"])
+    let _ = lab_ctl(["disable", "setright-undo.timer"])
+    let _ = lab_ctl(["reset-failed", "setright-undo.service"])
+    lab_remove("/etc/systemd/system/setright-undo.timer")
+    lab_remove("/etc/systemd/system/setright-undo.service")
+    lab_remove("/etc/systemd/system/timers.target.wants/setright-undo.timer")
+    lab_remove_tree("/var/lib/setright")
+    let _ = lab_ctl(["daemon-reload"])
+}
+
+priv fn lab_sshd_port() -> str { "22222" }
+
+priv fn lab_sshd_config(units: LabUnits, base: str) -> str {
+    "Port ${lab_sshd_port()}\nListenAddress 127.0.0.1\nHostKey $base/sshd/host_key\nPidFile $base/sshd/sshd.pid\nAuthorizedKeysFile $base/sshd/authorized_keys\nPermitRootLogin yes\nAllowUsers root\nMaxAuthTries 6\nPubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nLogLevel VERBOSE\n"
+}
+
+priv fn lab_sshd_unit_text(units: LabUnits, base: str) -> str {
+    "[Unit]\nDescription=Setright lab sshd ${units.sshd}\n\n[Service]\nType=simple\nExecStart=/usr/sbin/sshd -D -e -f $base/sshd.conf\nRestart=no\n\n[Install]\nWantedBy=multi-user.target\n"
+}
+
+priv fn lab_ssh_args(client_key: str, remote: str) -> Vec<str> {
+    ["-p", lab_sshd_port(), "-i", client_key.clone(), "-o", "BatchMode=yes",
+     "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+     "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes",
+     "-o", "ConnectTimeout=3", "-o", "LogLevel=ERROR", "-o", "PreferredAuthentications=publickey",
+     "root@127.0.0.1", remote.clone()]
+}
+
+priv fn lab_ssh_run(client_key: str, remote: str) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let out = lab_run("/usr/bin/ssh", lab_ssh_args(client_key, remote), [])?
+    require(!out.timed_out && !out.truncated, "ssh transport incomplete for '$remote'")?
+    move out
+}
+
+priv fn lab_ssh_ok(client_key: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let out = lab_ssh_run(client_key, "true")?
+    out.status == .Code(0)
+}
+
+priv fn lab_ssh_reply(client_key: str, remote: str, label: str) -> SystemReply
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected, std.Malformed } {
+    let out = lab_ssh_run(client_key, remote)?
+    require(out.status == .Code(0), "$label: expected ssh command exit 0, got ${out.status}")?
+    let raw = std.text.from_utf8(out.stdout)?
+    let decoded: Option<SystemReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "$label: invalid system reply JSON: '$raw'" } }
+    require(raw == "${std.json.encode(reply)}\n", "$label: noncanonical system reply '$raw'")?
+    move reply
+}
+
+priv fn lab_timed_system(base: str, args: Vec<str>, label: str) -> SystemReply
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let out = lab_run("$base/system", args, [])?
+    require(out.status == .Code(0) && !out.timed_out && !out.truncated && out.stderr.len() == 0,
+        "$label: expected system exit 0 without stderr, got status=${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr_len=${out.stderr.len()}")?
+    let raw = std.text.from_utf8(out.stdout)?
+    let decoded: Option<SystemReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "$label: invalid system reply JSON: '$raw'" } }
+    require(raw == "${std.json.encode(reply)}\n", "$label: noncanonical system reply '$raw'")?
+    move reply
+}
+
+priv fn lab_timed_undo(base: str, label: str) -> SystemReply
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let out = lab_run("$base/system", ["undo"], [])?
+    require(!out.timed_out && !out.truncated && out.stderr.len() == 0 &&
+        (out.status == .Code(0) || out.status == .Code(1)),
+        "$label: expected system undo exit 0 or 1 without stderr, got status=${out.status} timeout=${out.timed_out} truncated=${out.truncated} stderr_len=${out.stderr.len()}")?
+    let raw = std.text.from_utf8(out.stdout)?
+    let decoded: Option<SystemReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "$label: invalid system reply JSON: '$raw'" } }
+    require(raw == "${std.json.encode(reply)}\n", "$label: noncanonical system reply '$raw'")?
+    require((out.status == .Code(0)) == (reply.result == .applied || reply.result == .current),
+        "$label: expected exit status to match result, got status=${out.status} result=${lab_result_name(reply.result)}")?
+    move reply
+}
+
+priv fn lab_timed_plan(base: str, decl: str, label: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let reply = lab_timed_system(base, ["plan", decl.clone()], "$label plan")?
+    require(reply.result == .change_required, "$label: expected plan change_required, got ${lab_result_name(reply.result)} reason '${reply.reason}'")?
+    lab_key(reply)?
+}
+
+priv fn lab_timed_decl_line(base: str, name: str, config: str, key: str, line: str,
+    replaces: Vec<str>, sshd: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$base/$name.json"
+    lab_decl(path.clone(), SystemDeclaration {
+        version: 2, undo_after: .Some(30u64),
+        steps: [
+            system_lab_line(config.clone(), key, .Some(line.clone()), replaces.clone()),
+            .unit { name: sshd.clone(), enabled: .Some(true), active: .Some(true),
+                restart_on: [config.clone()] }
+        ]
+    })?
+    move path
+}
+
+priv fn lab_timed_apply_ssh(base: str, decl: str, key: str, client_key: str, label: str)
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let _ = lab_ssh_run(client_key, "$base/system apply $decl --plan $key")?
+    let _ = label
+}
+
+priv fn lab_timed_wait_record(label: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        if !lab_absent("/var/lib/setright/undo.json") { return }
+        require(std.sys.Clock.now() < deadline,
+            "$label: expected undo record present, got missing after 10s")?
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn lab_timed_wait_absent(path: str, label: str, timeout_ms: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        if lab_absent(path) { return }
+        require(std.sys.Clock.now() < deadline,
+            "$label: expected $path missing, got present after ${timeout_ms}ms")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn lab_timed_wait_undo_clean(label: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
+    let deadline = std.sys.Clock.now() + 45_000_000_000
+    loop {
+        let record = lab_absent("/var/lib/setright/undo.json")
+        let timer = lab_absent("/etc/systemd/system/setright-undo.timer")
+        let service = lab_absent("/etc/systemd/system/setright-undo.service")
+        let wants = lab_absent("/etc/systemd/system/timers.target.wants/setright-undo.timer")
+        if record && timer && service && wants { return }
+        require(std.sys.Clock.now() < deadline,
+            "$label: expected record, timer and service missing after 45s, got record=${!record} timer=${!timer} service=${!service} wants=${!wants}")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn lab_timed_wait_unit(unit: str, active: str, label: str)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    loop {
+        let state = observe_unit(unit)?
+        if state.active == active { return }
+        require(std.sys.Clock.now() < deadline,
+            "$label: expected unit $unit active '$active', got '${state.active}' load '${state.load}' unit_file '${state.unit_file}'")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn lab_wait_ssh(client_key: str, want: bool, label: str)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Rejected } {
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    loop {
+        let ok = lab_ssh_ok(client_key)?
+        if ok == want { return }
+        let expected = if want { "succeed" } else { "fail" }
+        let actual = if ok { "succeeded" } else { "failed" }
+        require(std.sys.Clock.now() < deadline,
+            "$label: expected ssh login to $expected, got $actual after 15s")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn lab_timed_wait_restart(unit: str, before_id: str, label: str)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    loop {
+        let state = observe_unit(unit)?
+        if state.active == "active" && state.invocation != before_id &&
+            unit_invocation_valid(state.invocation) { return }
+        require(std.sys.Clock.now() < deadline,
+            "$label: expected unit $unit active with new invocation, got active '${state.active}' invocation '${state.invocation}' before '$before_id'")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn lab_timed_expect_file(path: str, text: str, mode: u32, label: str)
+    needs { std.sys.Fs, std.os.Libc } fails { Rejected } {
+    let stat = std.sys.Fs.lstat(path.clone()) catch {
+        std.sys.IoError { kind, .. } => fail Rejected {
+            reason: "$label: expected $path mode $mode bytes '$text', got ${system_io_message(kind)}"
+        }
+    }
+    let raw = std.os.lstat_bytes(path.clone()) catch {
+        std.os.Errno { .. } => fail Rejected { reason: "$label: expected root:root metadata for $path" }
+    }
+    let actual = std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { kind, .. } => "<${system_io_message(kind)}>",
+        std.Malformed { .. } => "<not UTF-8>"
+    }
+    let ok = stat.kind == .File && stat.nlink == 1 &&
+        (stat.mode & 4095u16).to_u64() == mode.to_u64() && stat.len == text.len() &&
+        std.sys.stat_uid(raw) == 0 && std.sys.stat_gid(raw) == 0 && actual == text
+    require(ok, "$label: expected $path owner root:root mode $mode bytes '$text', got kind=${system_lab_kind_name(stat.kind)} mode=${stat.mode & 4095u16} uid=${std.sys.stat_uid(raw)} gid=${std.sys.stat_gid(raw)} len=${stat.len} bytes '$actual'")?
+}
+
+priv fn lab_copy_system(base: str) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, Rejected } {
+    let source = lab_sibling("system")?
+    let bytes = std.sys.Fs.read(source)?
+    let path = "$base/system"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, 493)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+    std.sys.set_file_mode(fd, 493)?
+    std.sys.Fs.sync(fd, .Stable)?
+    require(std.sys.Fs.read(path)? == bytes, "system copy mismatch")?
+}
+
+priv fn lab_sshd_setup(units: LabUnits, base: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    require(std.sys.Fs.exists("/usr/sbin/sshd")?, "missing /usr/sbin/sshd")?
+    require(std.sys.Fs.exists("/usr/bin/ssh-keygen")?, "missing /usr/bin/ssh-keygen")?
+    require(std.sys.Fs.exists("/usr/bin/ssh")?, "missing /usr/bin/ssh")?
+    let dir = "$base/sshd"
+    require(lab_absent(dir.clone()), "sshd lab dir exists")?
+    std.sys.Fs.create_dir_mode(dir.clone(), 448)?
+    let host = lab_run("/usr/bin/ssh-keygen",
+        ["-q", "-t", "ed25519", "-N", "", "-f", "$dir/host_key"], [])?
+    require(host.status == .Code(0) && !host.timed_out && !host.truncated,
+        "sshd host key generation failed: ${host.status}")?
+    let client = lab_run("/usr/bin/ssh-keygen",
+        ["-q", "-t", "ed25519", "-N", "", "-f", "$dir/client_key"], [])?
+    require(client.status == .Code(0) && !client.timed_out && !client.truncated,
+        "sshd client key generation failed: ${client.status}")?
+    let pub = std.sys.Fs.read_text("$dir/client_key.pub")?
+    lab_write("$dir/authorized_keys", pub, 384)?
+    lab_write("$base/sshd.conf", lab_sshd_config(units, base), 420)?
+    if lab_absent("/run/sshd") { std.sys.Fs.create_dir_mode("/run/sshd", 493)? }
+    std.sys.write_text("/etc/systemd/system/${units.sshd}", lab_sshd_unit_text(units, base))?
+    require(lab_ctl(["daemon-reload"]), "sshd lab daemon-reload failed")?
+    require(lab_ctl(["enable", units.sshd.clone()]), "sshd lab enable failed")?
+    require(lab_ctl(["start", units.sshd.clone()]), "sshd lab start failed")?
+    lab_timed_wait_unit(units.sshd.clone(), "active", "sshd lab start")?
+    lab_wait_ssh("$base/sshd/client_key", true, "sshd lab first login")?
+}
+
+priv fn lab_timed_reset(units: LabUnits, base: str, baseline: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    lab_undo_cleanup()
+    lab_write("$base/sshd.conf", baseline, 420)?
+    require(lab_ctl(["restart", units.sshd.clone()]), "sshd reset restart failed")?
+    lab_timed_wait_unit(units.sshd.clone(), "active", "sshd reset")?
+    lab_wait_ssh("$base/sshd/client_key", true, "sshd reset login")?
+}
+
+priv fn lab_timed_journal(units: LabUnits) needs { std.sys.Process, std.sys.Stdio } {
+    let out = lab_run("/usr/bin/journalctl",
+        ["--no-pager", "-n", "120", "-u", units.sshd.clone(),
+         "-u", "setright-undo.service", "-u", "setright-undo.timer"], []) catch {
+        std.sys.IoError { .. } => return
+    }
+    if out.status != .Code(0) { return }
+    let text = std.text.from_utf8(out.stdout) catch { std.Malformed { .. } => return }
+    for line in std.text.split(text, "\n") {
+        if line.contains("PRIVATE KEY") || line.contains("OPENSSH PRIVATE") { continue }
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+priv fn lab_timed_undo_exercise(units: LabUnits, base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let program = "$base/system"
+    lab_copy_system(base)?
+    lab_sshd_setup(units, base)?
+    let config = "$base/sshd.conf"
+    let baseline = lab_sshd_config(units, base)
+    let client_key = "$base/sshd/client_key"
+    let sshd = units.sshd.clone()
+    let good_text = baseline.replace("MaxAuthTries 6", "MaxAuthTries 5")
+    let bad_text = baseline.replace("MaxAuthTries 6", "MaxAuthTries bogus")
+    let refuse_text = baseline.replace("AllowUsers root", "AllowUsers nobody")
+    let edited_text = baseline.replace("MaxAuthTries 6", "MaxAuthTries 3")
+
+    // Good change: session may die, new login works, confirm keeps it past the deadline.
+    // Batch the deadline wait with a created drop-in that must be undone automatically.
+    let before_good = observe_unit(sshd.clone())?
+    let good_decl = lab_timed_decl_line(base, "good", config, "MaxAuthTries ",
+        "MaxAuthTries 5", ["MaxAuthTries 6"], sshd.clone())?
+    let good_key = lab_timed_plan(base, good_decl.clone(), "good")?
+    lab_timed_apply_ssh(base, good_decl.clone(), good_key.clone(), client_key, "good apply")?
+    lab_timed_wait_record("good apply")?
+    lab_timed_wait_restart(sshd.clone(), before_good.invocation.clone(), "good apply sshd")?
+    lab_wait_ssh(client_key, true, "good apply new login")?
+    lab_timed_expect_file(config, good_text, 420, "good apply config")?
+    let timer_text = std.sys.Fs.read_text("/etc/systemd/system/setright-undo.timer")?
+    require(timer_text.contains("OnActiveSec=30s") && timer_text.contains("WantedBy=timers.target"),
+        "good timer: expected OnActiveSec=30s and timers.target, got '$timer_text'")?
+    let service_text = std.sys.Fs.read_text("/etc/systemd/system/setright-undo.service")?
+    require(service_text.contains("ExecStart=$program undo") &&
+        service_text.contains("Restart=on-failure") && service_text.contains("StartLimitIntervalSec=0"),
+        "good service: expected ExecStart=$program undo and retries, got '$service_text'")?
+    let enabled = lab_run("/usr/bin/systemctl", ["is-enabled", "setright-undo.timer"], [])?
+    let enabled_text = std.text.from_utf8(enabled.stdout)?
+    require(enabled.status == .Code(0) && enabled_text == "enabled\n",
+        "good timer: expected is-enabled enabled, got status=${enabled.status} output '$enabled_text'")?
+    let timer_state = observe_unit("setright-undo.timer")?
+    require(timer_state.active == "active",
+        "good timer: expected active, got '${timer_state.active}'")?
+    let confirmed = lab_ssh_reply(client_key,
+        "$program confirm $good_decl --plan $good_key", "good confirm")?
+    require(confirmed.result == .applied,
+        "good confirm: expected applied, got ${lab_result_name(confirmed.result)} reason '${confirmed.reason}'")?
+    require(lab_absent("/var/lib/setright/undo.json") &&
+        lab_absent("/etc/systemd/system/setright-undo.timer") &&
+        lab_absent("/etc/systemd/system/setright-undo.service"),
+        "good confirm: expected record, timer and service missing")?
+
+    let dropin_dir = "/etc/systemd/system/${sshd}.d"
+    require(lab_absent(dropin_dir.clone()), "sshd drop-in dir exists")?
+    std.sys.Fs.create_dir_mode(dropin_dir.clone(), 493)?
+    let dropin_path = "$dropin_dir/10-lab.conf"
+    let dropin_text = "[Service]\nEnvironment=SETRIGHT_LAB_DROPIN=1\n"
+    let dropin_decl = "$base/dropin-created.json"
+    lab_decl(dropin_decl.clone(), SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [
+        system_lab_file(dropin_path.clone(), dropin_text.clone(), "0644"),
+        .unit { name: sshd.clone(), enabled: .Some(true), active: .Some(true),
+            restart_on: [dropin_path.clone()] }
+    ]})?
+    let dropin_key = lab_timed_plan(base, dropin_decl.clone(), "dropin")?
+    let before_dropin = observe_unit(sshd.clone())?
+    lab_timed_apply_ssh(base, dropin_decl, dropin_key, client_key, "dropin apply")?
+    lab_timed_wait_record("dropin apply")?
+    lab_timed_wait_restart(sshd.clone(), before_dropin.invocation.clone(), "dropin sshd")?
+    lab_wait_ssh(client_key, true, "dropin login")?
+    lab_timed_expect_file(dropin_path.clone(), dropin_text, 420, "dropin created")?
+    let dropin_state = observe_unit(sshd.clone())?
+    require(dropin_state.dropins.contains(dropin_path.clone()),
+        "dropin created: expected drop-in '$dropin_path', got '${std.text.join(dropin_state.dropins.clone(), " ")}'")?
+    std.sys.Clock.sleep(std.time.millis(31_000))
+    lab_timed_expect_file(config, good_text, 420, "good after deadline config")?
+    lab_timed_wait_undo_clean("dropin undo")?
+    require(lab_absent(dropin_path.clone()),
+        "dropin undo: expected $dropin_path missing, got present")?
+    let dropin_after = observe_unit(sshd.clone())?
+    require(dropin_after.dropins.is_empty(),
+        "dropin undo: expected no drop-ins, got '${std.text.join(dropin_after.dropins.clone(), " ")}'")?
+    lab_timed_wait_unit(sshd.clone(), "active", "dropin undo sshd")?
+    lab_wait_ssh(client_key, true, "dropin undo login")?
+    lab_timed_reset(units, base, baseline)?
+
+    // Config that stops sshd from starting: login refused, then restored after deadline.
+    let before_stop = observe_unit(sshd.clone())?
+    let stop_decl = lab_timed_decl_line(base, "stop-sshd", config, "MaxAuthTries ",
+        "MaxAuthTries bogus", ["MaxAuthTries 6"], sshd.clone())?
+    let stop_key = lab_timed_plan(base, stop_decl.clone(), "stop-sshd")?
+    lab_timed_apply_ssh(base, stop_decl, stop_key, client_key, "stop-sshd apply")?
+    lab_timed_wait_record("stop-sshd apply")?
+    lab_timed_wait_unit(sshd.clone(), "failed", "stop-sshd failed unit")?
+    lab_wait_ssh(client_key, false, "stop-sshd login refused")?
+    lab_timed_expect_file(config, bad_text, 420, "stop-sshd config")?
+    lab_timed_wait_undo_clean("stop-sshd undo")?
+    lab_timed_expect_file(config, baseline, 420, "stop-sshd restored")?
+    lab_timed_wait_restart(sshd.clone(), before_stop.invocation.clone(), "stop-sshd undo sshd")?
+    lab_wait_ssh(client_key, true, "stop-sshd restored login")?
+    lab_timed_reset(units, base, baseline)?
+
+    // Valid config that refuses the user: login fails, then works again after deadline.
+    let before_refuse = observe_unit(sshd.clone())?
+    let refuse_decl = lab_timed_decl_line(base, "refuse-user", config, "AllowUsers ",
+        "AllowUsers nobody", ["AllowUsers root"], sshd.clone())?
+    let refuse_key = lab_timed_plan(base, refuse_decl.clone(), "refuse-user")?
+    lab_timed_apply_ssh(base, refuse_decl, refuse_key, client_key, "refuse-user apply")?
+    lab_timed_wait_record("refuse-user apply")?
+    lab_timed_wait_restart(sshd.clone(), before_refuse.invocation.clone(), "refuse-user sshd")?
+    lab_wait_ssh(client_key, false, "refuse-user login refused")?
+    lab_timed_expect_file(config, refuse_text, 420, "refuse-user config")?
+    lab_timed_wait_undo_clean("refuse-user undo")?
+    lab_timed_expect_file(config, baseline, 420, "refuse-user restored")?
+    lab_timed_wait_restart(sshd.clone(), before_refuse.invocation.clone(), "refuse-user undo sshd")?
+    lab_wait_ssh(client_key, true, "refuse-user restored login")?
+    lab_timed_reset(units, base, baseline)?
+
+    // Nobody confirms a good change: undone by the deadline.
+    let before_nobody = observe_unit(sshd.clone())?
+    let nobody_decl = lab_timed_decl_line(base, "nobody", config, "MaxAuthTries ",
+        "MaxAuthTries 5", ["MaxAuthTries 6"], sshd.clone())?
+    let nobody_key = lab_timed_plan(base, nobody_decl.clone(), "nobody")?
+    lab_timed_apply_ssh(base, nobody_decl, nobody_key, client_key, "nobody apply")?
+    lab_timed_wait_record("nobody apply")?
+    lab_timed_wait_restart(sshd.clone(), before_nobody.invocation.clone(), "nobody sshd")?
+    lab_wait_ssh(client_key, true, "nobody login")?
+    lab_timed_expect_file(config, good_text, 420, "nobody config")?
+    lab_timed_wait_undo_clean("nobody undo")?
+    lab_timed_expect_file(config, baseline, 420, "nobody restored")?
+    lab_timed_wait_unit(sshd.clone(), "active", "nobody undo sshd")?
+    lab_wait_ssh(client_key, true, "nobody restored login")?
+    lab_timed_reset(units, base, baseline)?
+
+    // Timer starts again from its enabled state (reboot stand-in), then manual undo restores.
+    let before_reboot = observe_unit(sshd.clone())?
+    let reboot_decl = lab_timed_decl_line(base, "reboot", config, "MaxAuthTries ",
+        "MaxAuthTries 5", ["MaxAuthTries 6"], sshd.clone())?
+    let reboot_key = lab_timed_plan(base, reboot_decl.clone(), "reboot")?
+    lab_timed_apply_ssh(base, reboot_decl, reboot_key, client_key, "reboot apply")?
+    lab_timed_wait_record("reboot apply")?
+    lab_timed_wait_restart(sshd.clone(), before_reboot.invocation.clone(), "reboot sshd")?
+    lab_wait_ssh(client_key, true, "reboot login")?
+    let reboot_enabled = lab_run("/usr/bin/systemctl", ["is-enabled", "setright-undo.timer"], [])?
+    require(reboot_enabled.status == .Code(0) &&
+        std.text.from_utf8(reboot_enabled.stdout)? == "enabled\n",
+        "reboot timer: expected enabled, got status=${reboot_enabled.status}")?
+    require(lab_ctl(["stop", "setright-undo.timer"]), "reboot timer stop failed")?
+    let stopped_timer = observe_unit("setright-undo.timer")?
+    require(stopped_timer.active == "inactive",
+        "reboot timer: expected inactive after stop, got '${stopped_timer.active}'")?
+    require(!lab_absent("/var/lib/setright/undo.json"),
+        "reboot timer: expected record to remain while timer stopped")?
+    require(lab_ctl(["start", "setright-undo.timer"]), "reboot timer start failed")?
+    let restarted_timer = observe_unit("setright-undo.timer")?
+    require(restarted_timer.active == "active",
+        "reboot timer: expected active after enabled start, got '${restarted_timer.active}'")?
+    let reboot_undo = lab_timed_undo(base, "reboot undo")?
+    require(reboot_undo.result == .applied,
+        "reboot undo: expected applied, got ${lab_result_name(reboot_undo.result)} reason '${reboot_undo.reason}'")?
+    lab_timed_expect_file(config, baseline, 420, "reboot restored")?
+    lab_timed_wait_unit(sshd.clone(), "active", "reboot undo sshd")?
+    lab_wait_ssh(client_key, true, "reboot restored login")?
+    lab_timed_reset(units, base, baseline)?
+
+    // Killed after the file change, before the sshd restart: a slow unit restart
+    // holds the apply loop open while the file is already changed.
+    require(lab_ctl(["enable", units.slow.clone()]), "slow unit enable failed")?
+    require(lab_ctl(["start", units.slow.clone()]), "slow unit start failed")?
+    lab_timed_wait_unit(units.slow.clone(), "active", "slow unit active")?
+    let kill_decl = "$base/kill-before-restart.json"
+    lab_decl(kill_decl.clone(), SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [
+        system_lab_line(config.clone(), "MaxAuthTries ", .Some("MaxAuthTries 5"), ["MaxAuthTries 6"]),
+        .unit { name: units.slow.clone(), enabled: .Some(true), active: .Some(true),
+            restart_on: [config.clone()] },
+        .unit { name: sshd.clone(), enabled: .Some(true), active: .Some(true),
+            restart_on: [config.clone()] }
+    ]})?
+    let kill_key = lab_timed_plan(base, kill_decl.clone(), "kill-before-restart")?
+    let before_kill = observe_unit(sshd.clone())?
+    let remote = "sh -c 'echo $$$$ > $base/apply.pid; exec $program apply $kill_decl --plan $kill_key'"
+    let ssh_cmd = std.sys.command("/usr/bin/ssh")
+    ssh_cmd.args = lab_ssh_args(client_key, remote)
+    ssh_cmd.env = .Some([])
+    ssh_cmd.timeout_ns = 20_000_000_000
+    let apply_child = std.sys.spawn_io(ssh_cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true
+    })?
+    defer apply_child.abort()
+    let kill_deadline = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        let pid_ready = !lab_absent("$base/apply.pid")
+        let changed = pid_ready && std.sys.Fs.read_text(config)? == good_text
+        if changed { break }
+        require(std.sys.Clock.now() < kill_deadline,
+            "kill-before-restart: expected new config and apply pid, got pid=$pid_ready changed=$changed")?
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let pid_text = std.sys.Fs.read_text("$base/apply.pid")?
+    let pid = std.num.parse_u64(std.text.trim(pid_text)) catch {
+        std.Malformed { .. } => fail Rejected { reason: "kill-before-restart: invalid apply pid '$pid_text'" },
+        std.Overflow { .. } => fail Rejected { reason: "kill-before-restart: overflowing apply pid '$pid_text'" }
+    }
+    require(pid > 1u64, "kill-before-restart: expected apply pid > 1, got $pid")?
+    std.sys.Process.kill(pid, 9)?
+    let _ = apply_child.wait_within(10_000_000_000)?
+    let after_kill = observe_unit(sshd.clone())?
+    require(after_kill.active == "active" && after_kill.invocation == before_kill.invocation,
+        "kill-before-restart: expected sshd still active invocation '${before_kill.invocation}', got active '${after_kill.active}' invocation '${after_kill.invocation}'")?
+    lab_timed_expect_file(config, good_text, 420, "kill-before-restart config")?
+    require(!lab_absent("/var/lib/setright/undo.json"),
+        "kill-before-restart: expected undo record present")?
+    let killed_undo = lab_timed_undo(base, "kill-before-restart undo")?
+    require(killed_undo.result == .applied,
+        "kill-before-restart undo: expected applied, got ${lab_result_name(killed_undo.result)} reason '${killed_undo.reason}'")?
+    lab_timed_expect_file(config, baseline, 420, "kill-before-restart restored")?
+    lab_timed_wait_unit(sshd.clone(), "active", "kill-before-restart undo sshd")?
+    lab_timed_wait_unit(units.slow.clone(), "active", "kill-before-restart undo slow")?
+    lab_wait_ssh(client_key, true, "kill-before-restart restored login")?
+    lab_timed_reset(units, base, baseline)?
+    // slow stays enabled and active for the kill-during-undo case.
+
+    // Killed during undo: small restored files and a slow recorded unit restart let
+    // the killer catch undo after files are restored but before the service is back.
+    let watch = "$base/undo-watch"
+    let marker = "$base/undo-marker"
+    let watch_old = "old\n"
+    let watch_new = "new\n"
+    lab_write(watch.clone(), watch_old.clone(), 420)?
+    let undo_decl = "$base/kill-during-undo.json"
+    lab_decl(undo_decl.clone(), SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [
+        system_lab_file(watch.clone(), watch_new.clone(), "0644", [digest(watch_old.clone())]),
+        system_lab_file(marker.clone(), "marker\n", "0644"),
+        .unit { name: units.slow.clone(), enabled: .Some(true), active: .Some(true),
+            restart_on: [watch.clone()] }
+    ]})?
+    let undo_key = lab_timed_plan(base, undo_decl.clone(), "kill-during-undo")?
+    lab_timed_apply_ssh(base, undo_decl, undo_key, client_key, "kill-during-undo apply")?
+    lab_timed_wait_record("kill-during-undo apply")?
+    lab_timed_expect_file(watch.clone(), watch_new, 420, "kill-during-undo applied watch")?
+    lab_timed_expect_file(marker.clone(), "marker\n", 420, "kill-during-undo applied marker")?
+    let script = "while :; do\n  if [ \"$$(cat '${watch}')\" = \"old\" ] && [ ! -e '${marker}' ]; then\n    state=$$(/usr/bin/systemctl is-active '${units.slow}' || true)\n    if [ \"$$state\" != \"active\" ]; then break; fi\n  fi\n  /bin/sleep 0.002\ndone\npid=$$(/usr/bin/systemctl show -p MainPID --value setright-undo.service)\nif [ -n \"$$pid\" ] && [ \"$$pid\" != \"0\" ]; then kill -9 \"$$pid\"; exit 0; fi\nexit 1\n"
+    let killer_cmd = std.sys.command("/bin/sh")
+    killer_cmd.args = ["-c", script]
+    killer_cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    killer_cmd.timeout_ns = 60_000_000_000
+    let killer = std.sys.spawn_io(killer_cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true
+    })?
+    defer killer.abort()
+    require(lab_ctl(["start", "--no-block", "setright-undo.service"]),
+        "kill-during-undo service start failed")?
+    let killer_exit = killer.wait_within(10_000_000_000)?
+    require(killer_exit is .Some(.Code(0)),
+        "kill-during-undo: expected killer exit 0, got ${killer_exit}")?
+    require(!lab_absent("/var/lib/setright/undo.json"),
+        "kill-during-undo: expected record to remain after kill")?
+    lab_timed_expect_file(watch.clone(), watch_old, 420, "kill-during-undo files restored before retry")?
+    require(lab_absent(marker.clone()),
+        "kill-during-undo: expected marker missing before retry, got present")?
+    let mid = observe_unit(units.slow.clone())?
+    require(mid.active != "active",
+        "kill-during-undo: expected slow not active at kill, got '${mid.active}'")?
+    lab_timed_wait_undo_clean("kill-during-undo retry")?
+    lab_timed_expect_file(watch.clone(), watch_old, 420, "kill-during-undo restored watch")?
+    require(lab_absent(marker.clone()),
+        "kill-during-undo: expected marker missing, got present")?
+    lab_timed_wait_unit(units.slow.clone(), "active", "kill-during-undo undo slow")?
+    lab_wait_ssh(client_key, true, "kill-during-undo restored login")?
+    require(lab_ctl(["stop", units.slow.clone()]), "slow unit stop failed")?
+
+    // Pending files as apply would leave them during a crash: partial write and
+    // two-link create moment. The lab cannot hook mid-pending, so it places them.
+    let pending_a = "$base/pending-a"
+    let pending_b = "$base/pending-b"
+    let pending_decl = "$base/pending.json"
+    lab_decl(pending_decl.clone(), SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [
+        system_lab_file(pending_a.clone(), "a\n", "0644"),
+        system_lab_file(pending_b.clone(), "b\n", "0644")
+    ]})?
+    let pending_key = lab_timed_plan(base, pending_decl.clone(), "pending")?
+    lab_timed_apply_ssh(base, pending_decl, pending_key, client_key, "pending apply")?
+    lab_timed_wait_record("pending apply")?
+    lab_timed_expect_file(pending_a.clone(), "a\n", 420, "pending apply a")?
+    lab_timed_expect_file(pending_b.clone(), "b\n", 420, "pending apply b")?
+    let pending_a_path = system_pending_path(pending_a.clone())
+    let pending_b_path = system_pending_path(pending_b.clone())
+    lab_write(pending_a_path.clone(), "a", 384)?
+    let linked = lab_run("/bin/ln", [pending_b.clone(), pending_b_path.clone()], [])?
+    require(linked.status == .Code(0) && !linked.timed_out && !linked.truncated,
+        "pending link failed: ${linked.status}")?
+    require(std.sys.Fs.lstat(pending_b.clone())?.nlink == 2,
+        "pending link: expected nlink 2, got ${std.sys.Fs.lstat(pending_b.clone())?.nlink}")?
+    let pending_undo = lab_timed_undo(base, "pending undo")?
+    require(pending_undo.result == .applied,
+        "pending undo: expected applied, got ${lab_result_name(pending_undo.result)} reason '${pending_undo.reason}'")?
+    require(lab_absent(pending_a.clone()) && lab_absent(pending_b.clone()) &&
+        lab_absent(pending_a_path) && lab_absent(pending_b_path),
+        "pending undo: expected targets and pending files missing")?
+    require(lab_absent("/var/lib/setright/undo.json") &&
+        lab_absent("/etc/systemd/system/setright-undo.timer") &&
+        lab_absent("/etc/systemd/system/setright-undo.service"),
+        "pending undo: expected record, timer and service missing")?
+
+    // Someone edits the file while waiting: undo refuses, sshd keeps running, record stays.
+    let before_edit = observe_unit(sshd.clone())?
+    let edit_decl = lab_timed_decl_line(base, "edited", config, "MaxAuthTries ",
+        "MaxAuthTries 5", ["MaxAuthTries 6"], sshd.clone())?
+    let edit_key = lab_timed_plan(base, edit_decl.clone(), "edited")?
+    lab_timed_apply_ssh(base, edit_decl, edit_key, client_key, "edited apply")?
+    lab_timed_wait_record("edited apply")?
+    lab_timed_wait_restart(sshd.clone(), before_edit.invocation.clone(), "edited sshd")?
+    lab_wait_ssh(client_key, true, "edited login")?
+    let running = observe_unit(sshd.clone())?
+    let running_id = running.invocation.clone()
+    lab_write(config.clone(), edited_text, 420)?
+    let refused = lab_timed_undo(base, "edited undo")?
+    require(refused.result == .review,
+        "edited undo: expected review, got ${lab_result_name(refused.result)} reason '${refused.reason}'")?
+    let still = observe_unit(sshd.clone())?
+    require(still.active == "active" && still.invocation == running_id,
+        "edited undo: expected sshd still active invocation '$running_id', got active '${still.active}' invocation '${still.invocation}'")?
+    lab_wait_ssh(client_key, true, "edited undo sshd login")?
+    require(!lab_absent("/var/lib/setright/undo.json"),
+        "edited undo: expected undo record kept, got missing")?
+    require(!lab_absent("/etc/systemd/system/setright-undo.timer"),
+        "edited undo: expected undo timer kept, got missing")?
+    lab_write(config.clone(), good_text, 420)?
+    let recovered = lab_timed_undo(base, "edited recovered undo")?
+    require(recovered.result == .applied,
+        "edited recovered undo: expected applied, got ${lab_result_name(recovered.result)} reason '${recovered.reason}'")?
+    lab_timed_expect_file(config, baseline, 420, "edited recovered restored")?
+    lab_timed_wait_unit(sshd.clone(), "active", "edited recovered sshd")?
+    lab_wait_ssh(client_key, true, "edited recovered login")?
+    lab_timed_reset(units, base, baseline)?
+}
+
 pub fn system_units_lab.main()
     fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected, std.os.Errno } {
     provide { std.sys.Host, std.os.Libc } {
@@ -1325,7 +1933,9 @@ pub fn system_units_lab.main()
             line_service: "setright-lab-$token-line.service",
             dropin_service: "setright-lab-$token-dropin.service",
             unowned_reload: "setright-lab-$token-unowned.service",
-            restart_failed: "setright-lab-$token-restart-failed.service"
+            restart_failed: "setright-lab-$token-restart-failed.service",
+            sshd: "setright-lab-$token-sshd.service",
+            slow: "setright-lab-$token-slow.service"
         }
         let base = "/root/setright-system-lab-cli-$token"
         require(lab_absent(base.clone()), "cli lab base exists")?
@@ -1353,10 +1963,22 @@ pub fn system_units_lab.main()
             Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
             _ => ?
         }
-        lab_settings_exercise(units, base) catch {
+        lab_settings_exercise(units, base.clone()) catch {
             Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
             _ => ?
         }
-        std.sys.Stdio.write_out("system units lab: disabled+stopped, enabled+stopped, disabled+running, current, stale plan, masked, missing, failed, static, CLI file+link+unit order, owned reloads, restarts and network-namespace settings verified\n")?
+        lab_timed_undo_exercise(units, base.clone()) catch {
+            Rejected { reason } => {
+                std.sys.Stdio.eprintln(reason)
+                lab_timed_journal(units)
+                fail Rejected { reason: reason }
+            }
+            _ => {
+                std.sys.Stdio.eprintln("timed undo lab failed with an unexpected error")
+                lab_timed_journal(units)
+                fail Rejected { reason: "timed undo lab failed with an unexpected error" }
+            }
+        }
+        std.sys.Stdio.write_out("system units lab: disabled+stopped, enabled+stopped, disabled+running, current, stale plan, masked, missing, failed, static, CLI file+link+unit order, owned reloads, restarts, network-namespace settings and timed undo lock-out/recovery verified\n")?
     }
 }
