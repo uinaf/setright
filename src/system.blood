@@ -18,7 +18,12 @@ struct SystemDeclaration {
 @derive(Eq, std.Json)
 @std.Json(tag: "kind", deny_unknown_fields)
 enum SystemStep {
-    file { path: str, text: str, mode: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
+    file {
+        path: str, text: str, mode: str,
+        @std.Json(omit_empty) replaces: Vec<str> = [],
+        @std.Json(omit_empty) r#test: Option<Vec<str>> = .None,
+        @std.Json(omit_empty) once: Option<bool> = .None
+    },
     directory { path: str, mode: str },
     line { path: str, key: str, @std.Json(omit_empty) line: Option<str> = .None, @std.Json(omit_empty) replaces: Vec<str> = [] },
     absent { path: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
@@ -109,7 +114,9 @@ struct SystemObservation {
     @std.Json(omit_empty) unit_files: Vec<UnitWatch> = [],
     package: Option<PackageObservation> = .None,
     @std.Json(omit_empty) check: Option<CheckOutcome> = .None,
-    @std.Json(omit_empty) program: Option<ProgramObservation> = .None
+    @std.Json(omit_empty) program: Option<ProgramObservation> = .None,
+    @std.Json(omit_empty) backup: Option<SystemEntry> = .None,
+    @std.Json(omit_empty) backup_text: Option<str> = .None
 }
 
 @derive(Eq, std.Json)
@@ -134,6 +141,10 @@ struct SystemChange {
     @std.Json(omit_empty) new: str = "",
     @std.Json(omit_empty) pending_path: str = "",
     @std.Json(omit_empty) pending_removal: Option<bool> = .None,
+    @std.Json(omit_empty) r#test: Vec<str> = [],
+    @std.Json(omit_empty) once: Option<bool> = .None,
+    @std.Json(omit_empty) backup_path: str = "",
+    @std.Json(omit_empty) backup_removal: Option<bool> = .None,
     @std.Json(omit_empty) removed_lines: Vec<str> = [],
     @std.Json(omit_empty) added_lines: Vec<str> = [],
     @std.Json(omit_empty) removed_no_newline: Option<bool> = .None,
@@ -288,7 +299,8 @@ fn system_step_stale(step: SystemStep) -> str {
 
 fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
     match step {
-        .file { path, text, mode, replaces } => system_file_valid(path, text, mode, replaces)?,
+        .file { path, text, mode, replaces, r#test, .. } =>
+            system_file_valid(path, text, mode, replaces, r#test)?,
         .directory { path, mode } => system_directory_valid(path, mode)?,
         .line { path, key, line, replaces } => system_line_valid(path, key, line, replaces)?,
         .absent { path, replaces } => system_absent_valid(path, replaces)?,
@@ -306,8 +318,8 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
 fn system_step_decide(step: SystemStep, observed: SystemObservation,
     prior: Vec<SystemChange> = []) -> SystemChange {
     let change = match step {
-        .file { path, text, mode, replaces } =>
-            system_file_decide(path, text, mode, replaces, observed, prior),
+        .file { path, text, mode, replaces, r#test, once } =>
+            system_file_decide(path, text, mode, replaces, observed, prior, r#test, once == .Some(true)),
         .directory { path, mode } => system_directory_decide(path, mode, observed, prior),
         .line { path, key, line, replaces } => system_line_decide(path, key, line, replaces, observed),
         .absent { path, replaces } => system_absent_decide(path, replaces, observed),
@@ -347,6 +359,7 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
     let targets: Vec<str> = []
     let paths: Vec<str> = []
     let pending: Vec<str> = []
+    let backups: Vec<str> = []
     let waits = 0u64
     for step in decl.steps {
         system_step_valid(step)?
@@ -362,6 +375,7 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
         if kind == "file" || kind == "link" || kind == "line" || kind == "absent" {
             paths.push(target.clone())
             pending.push(system_pending_path(target))
+            if kind == "file" { backups.push(system_file_backup_path(target.clone())) }
         } else if kind == "directory" {
             paths.push(target.clone())
         }
@@ -374,6 +388,14 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
     for path in pending {
         if paths.contains(path) {
             fail SystemInvalid { reason: "pending path collides with a target: $path" }
+        }
+    }
+    for path in backups {
+        if paths.contains(path) {
+            fail SystemInvalid { reason: "backup path collides with a target: $path" }
+        }
+        if pending.contains(path) {
+            fail SystemInvalid { reason: "backup path collides with a pending path: $path" }
         }
     }
     if decl.undo_after is .Some(seconds) && waits >= seconds {
@@ -488,7 +510,12 @@ fn system_preview_text(reply: SystemReply) -> str {
         if change.kind == "file" || change.kind == "directory" ||
             change.kind == "line" || change.kind == "absent" {
             out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
-            if change.action == .review {
+            if change.once == .Some(true) { out.push("  once: true\n") }
+            if change.r#test.len() > 0 { out.push("  test: ${system_file_test_preview(change.r#test)}\n") }
+            if change.action == .pending {
+                out.push("  fails now: ${system_escape(change.reason)}\n")
+                out.push("  checked again after the changes above it\n")
+            } else if change.action == .review {
                 out.push("  reason: ${system_escape(change.reason)}\n")
                 out.push(system_preview_diff("  -", change.removed_lines, change.removed_no_newline))
                 out.push(system_preview_diff("  +", change.added_lines, change.added_no_newline))
@@ -505,6 +532,9 @@ fn system_preview_text(reply: SystemReply) -> str {
             }
             if change.pending_removal == .Some(true) {
                 out.push("  remove pending: ${system_escape(change.pending_path)}\n")
+            }
+            if change.backup_removal == .Some(true) {
+                out.push("  remove backup: ${system_escape(change.backup_path)}\n")
             }
         } else if change.kind == "link" || change.kind == "setting" {
             out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
@@ -556,7 +586,7 @@ fn system_preview_text(reply: SystemReply) -> str {
 fn system_change_pending(change: SystemChange) -> bool {
     change.kind != "check" &&
         ((change.action != .none && change.action != .review) ||
-         change.pending_removal == .Some(true))
+         change.pending_removal == .Some(true) || change.backup_removal == .Some(true))
 }
 
 fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observations: Vec<SystemObservation>) -> SystemReply {
@@ -643,8 +673,8 @@ test "rejects invalid declarations at each boundary" {
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"06444\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0664\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0646\"}]}",
-        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"4644\"}]}",
-        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"1644\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0466\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0766\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"064a\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\",\"replaces\":[\"bad\"]}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\",\"extra\":1}]}",
@@ -729,13 +759,14 @@ test "declarations cannot target Setright's own files or units" {
 }
 
 test "paths, parents, pending names and modes are exact" {
-    for mode in ["0644", "0600", "0400", "0755", "0444", "0640", "0604", "0000"] {
+    for mode in ["0644", "0600", "0400", "0755", "0444", "0640", "0604", "0000", "2755", "4750", "1644"] {
         assert system_mode_bits(mode) is .Some(_)
     }
     assert system_mode_bits("0644") == .Some(420)
     assert system_mode_bits("0600") == .Some(384)
+    assert system_mode_bits("2755") == .Some(1517) && system_mode_bits("4750") == .Some(2536) && system_mode_bits("4644") == .Some(2468)
     assert system_octal4(420) == "0644" && system_octal4(384) == "0600" && system_octal4(2048 + 420) == "4644"
-    for mode in ["644", "00644", "0664", "0646", "0766", "4644", "2644", "1644", "0648", "064a", "0644 "] {
+    for mode in ["644", "00644", "0664", "0646", "0766", "0466", "2764", "2756", "0648", "064a", "0644 "] {
         assert system_mode_bits(mode) is .None
     }
     assert system_owner(0, 0) == "root:root" && system_owner(1000, 1000) == "1000:1000"

@@ -9,6 +9,8 @@ as root on Linux; there is no daemon. The declaration is one JSON document:
 {"version":2,"steps":[
  {"kind":"directory","path":"/etc/example.d","mode":"0755"},
  {"kind":"file","path":"/etc/example","text":"one\n","mode":"0644","replaces":["<sha256>"]},
+ {"kind":"file","path":"/etc/example.d/10-example","text":"one\n","mode":"0440","test":["/usr/sbin/visudo","-cf","{}"]},
+ {"kind":"file","path":"/etc/example.d/20-once","text":"one\n","mode":"0644","once":true},
  {"kind":"line","path":"/etc/default/example","key":"EXAMPLE_FLAG=","line":"EXAMPLE_FLAG=true","replaces":["EXAMPLE_FLAG=false"]},
  {"kind":"absent","path":"/etc/example.old","replaces":["<sha256>"]},
  {"kind":"link","path":"/etc/a","to":"/usr/share/a","replaces":["/usr/share/b"]},
@@ -33,14 +35,18 @@ duration in seconds from 30 to 3600, counted from before the first change; it is
 part of the declaration and its fingerprint. All `wait` values together,
 with 20 seconds for a unit that sets `active` without one, must be less than
 `undo_after`. Unknown fields, unknown kinds,
-duplicate targets across kinds, duplicate paths including pending names,
+duplicate targets across kinds, duplicate paths including pending and backup names,
 setting names or unit names, and relative or noncanonical paths are invalid.
 `replaces` is optional.
 For file and `absent` steps it lists lowercase SHA-256 digests of older text
 that may be overwritten or removed. Each file has UTF-8 `text` of at most
-64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid, sticky
-and group/other write bits are invalid. The basename is at most 230 bytes so
-its hidden pending sibling fits a Linux name. The declaration path is read
+64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid and
+sticky bits such as `"2755"` and `"4750"` are allowed when declared, while
+group/other write bits are invalid. The basename is at most 230 bytes so its
+hidden pending and backup siblings fit a Linux name. A file step may set
+`"once":true` and may declare `test` as 1-64 entries: an absolute canonical
+program path and arguments of 1-1024 printable bytes. At most one argument may
+be `{}`, and it must be the whole argument. The declaration path is read
 without following symlinks, bounded to 16 MiB, and must stay an unchanged regular
 file; otherwise it is `invalid_input`.
 
@@ -147,7 +153,10 @@ reasons name the target; unexpected content adds its SHA-256 digest for
 `replaces`. For unexpected UTF-8 content, `preview` shows removed/added lines;
 `plan` and `apply` JSON omit them. Preview prints one line per declared step in
 declaration order. File and line steps show target, action, old/new mode and
-owner, and line changes; a directory step shows target, action and old/new mode
+owner, and line changes; a file step with `once` also shows `once: true`, a file
+test shows `test: <command>` with escaped arguments, a file `pending` on its
+test shows `fails now: ...` and `checked again after the changes above it`, and a
+leftover backup shows `remove backup: <path>`. A directory step shows target, action and old/new mode
 and owner without line changes. An absent step shows target, action, current mode and
 owner for an existing target, and its removed lines; a missing target shows
 only `none`. When there is no new mode or owner, preview prints just
@@ -208,7 +217,9 @@ records include `old_mode`, `new_mode`, `old_owner`, `new_owner`,
 `removed_lines`, `added_lines`, `removed_no_newline`, `added_no_newline`,
 `pending_path` and `pending_removal`. File and line changes always include
 `pending_removal`, true when a pending file is removed and false otherwise;
-other kinds omit it. Directory records include `old_mode`, `new_mode`,
+other kinds omit it. A file record with a test includes `test`, one with `once`
+includes `"once":true`, and leftover backup records include `backup_path`, plus `backup_removal`
+when only removing it. Directory records include `old_mode`, `new_mode`,
 `old_owner` and `new_owner` and omit line and pending fields. Absent records include `old_mode`,
 `old_owner`, `removed_lines` and `removed_no_newline` for an existing target
 and never include `new_mode` or `new_owner`. Link and setting records put the
@@ -258,6 +269,47 @@ must match. One shared path helper checks this for all path kinds.
 | Text listed in `replaces` | `replace` atomically, showing line differences |
 | Other text | `review` with the content digest |
 | Symlink, hard link, directory, other type | `review` |
+
+With `once: true`, an existing root-owned or foreign-owned regular file with one
+link is `none` whatever its text, mode or owner; a symlink, hard link, directory
+or other type still stops for `review`. A missing file is still created.
+
+A file `test` command uses the same trust rule, environment (`LC_ALL=C`,
+`LANG=C`, `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `HOME=/root`), 30-second timeout
+and 64 KiB output limit as a `check` step, and its output is never shown in
+previews or replies. A missing, untrusted, timed-out, loud or non-UTF-8 test
+stops for `review` before any change, or ends `incomplete` after a change.
+A missing program or a failing test can be deferred by an earlier planned change
+the same way as a `check` step: a file that needs a change keeps its action and
+is tested at its own place during apply, while an already correct file becomes
+`pending` and is tested again there, ending `incomplete` if it still fails. An
+untrusted program always stops for `review`; without an earlier planned change a
+missing program also stops for `review`.
+
+Use the `{}` form when the tool can check one file by the path it is given, such
+as `["/usr/sbin/visudo","-cf","{}"]` for `/etc/sudoers.d` files. Setright stages
+the candidate as `.NAME.setright-pending` in the target directory with its final
+owner and mode, never with broader access than the final file, and runs the test
+with the staged path before publication. If it fails, the old file is never
+touched and the pending file is removed. Tools that judge a file by its folder
+or name (for example `sudoers.d` ignores names containing a dot) need a tool
+that checks the explicit path, as `visudo -cf` does.
+
+Use the form without `{}` when the program can only judge the whole
+configuration, such as `["/usr/sbin/sshd","-t"]`. Setright publishes the new
+file, runs the test, and on failure restores the old bytes, mode and owner from
+a hidden `.NAME.setright-backup` sibling right away; a file that did not exist
+before is removed again. Before replacing, Setright hard-links the old file to
+that backup and syncs the directory, so a kill leaves the old file recoverable.
+Whenever the target file is already correct, every plan and apply runs the test;
+a failing test there stops for `review` (or is `pending` when an earlier change
+is planned) and never reports `current`. A leftover backup whose target is
+correct is removed after a passing test; a backup beside a target that needs
+replacement or has an unexpected shape stops for `review`. When a correct file
+fails its test beside a valid leftover backup, the reason also says the old file
+is kept at the backup path. `test` output is hidden in both forms. With
+`undo_after`, the undo record still restores the old file without rerunning the
+test.
 
 | Existing directory target | Decision |
 | --- | --- |
@@ -542,6 +594,15 @@ dot files. Setright creates it with no-replace semantics as a root-owned `0600`
 file with one hard link, writes and syncs the declared text, sets the target
 mode (the declared mode for a file, the existing mode for a line edit) and syncs
 again before publication, so the target never appears with the staging mode.
+For a file test with `{}`, the test runs on that staged path after the final
+mode and owner are set and before link or rename. For a test without `{}`,
+Setright first hard-links the old target to `.NAME.setright-backup` and syncs
+the directory, publishes the new target, runs the test, removes the backup on
+success, or renames the backup over the target on failure; a created target is
+unlinked on failure. If a kill leaves the backup, the next plan accepts a
+two-link target and backup of the same inode for replacement, or a valid
+root-owned regular backup beside a correct target for cleanup; anything else
+stops for `review`.
 
 Creation hard-links the pending file to the target without replacing an
 existing file, verifies the link and removes the pending name. A competing
@@ -599,11 +660,13 @@ A plan fingerprint is SHA-256 over the exact declaration bytes, the Linux boot
 identity (`/proc/sys/kernel/random/boot_id`) and the complete observation: every
 parent's kind, owner, mode and identity; every target's kind, owner, mode, link
 count, identity, length and content digest, with an absent directory recording
-whether it is occupied; every file and line pending entry; every link's kind,
-owner, identity and exact link text (bound as a digest) including its pending
-entry; each setting's path, parent safety and metadata, entry kind, owner, mode
-and raw content digest and stripped value, with procfs inode identity zeroed
-because the kernel allocates procfs inodes lazily; and each unit's complete
+whether it is occupied; every file and line pending entry and any file backup entry and text; every
+file test outcome when it runs (passed or which failure), never its command
+output; every link's kind, owner, identity and exact link text (bound as a
+digest) including its pending entry; each setting's path, parent safety and
+metadata, entry kind, owner, mode and raw content digest and stripped value,
+with procfs inode identity zeroed because the kernel allocates procfs inodes
+lazily; and each unit's complete
 `UnitState` (load state, unit-file state, active state, fragment, drop-ins,
 reload flag, invocation ID, main process start time, `CanReload`,
 `StateChangeTimestamp`, `InactiveEnterTimestamp` and `ReloadResult`) together
@@ -628,7 +691,10 @@ its first write, and re-observes each step immediately before acting. A fresh
 observation must equal the approved observation, except for the parent recheck
 allowances described in [Decisions](#decisions); checks and programs are
 instead read and checked again at their own place. A passing check is no
-change; a failing or unanswered check ends `incomplete`. A program runs its
+change; a failing or unanswered check ends `incomplete`. A file test runs
+again when the file is already correct, before publication on the staged path
+for `{}`, and after publication for the whole-config form with rollback on
+failure; a failing verification ends `incomplete`. A program runs its
 check again and applies only if it asks; another script or other check lines
 stop before apply, except for a pending program whose script or dependency was
 replaced by an earlier step. An earlier unnamed step that changes a program's
@@ -741,6 +807,7 @@ kinds and plan checks:
 | --- | --- |
 | `file` or `line`: replace or correct | `file` with the old text and mode, `replaces` = new digest |
 | `file`: create | `absent`, `replaces` = new digest |
+| `file` with a `test`: replace, correct or create | same restore step, without `test` or `once`; undo restores the old file even if the old file would fail the test |
 | `directory`: create | not a restore step: the path is removed after units recover, only when it is a root-owned empty directory |
 | `directory`: correct | `directory` with the old mode when that mode is allowed |
 | `link`: replace | `link` to the old destination |
@@ -789,7 +856,16 @@ The file lab runs as root in a disposable Linux container with no network and
 writes only beneath `/root/setright-system-lab-<pid>` in that container. It
 covers creation, repeat, wrong mode and owner, listed older text, unexpected
 text (preview lines and stopped-before-write), escaping, late target edits,
-competing creators and partial publication, target and parent symlinks,
+competing creators and partial publication, file `test` in both forms including
+staged owner/mode and environment, failed rollback and created-file removal,
+plan-time test failure on a correct file, hidden output, output limit, untrusted
+and missing test programs, a test program created by an earlier step passing and
+failing, a missing program without an earlier change, leftover backup cleanup,
+kills during staging, after the backup link, after rename and after create, the
+backup path in the post-kill failure reason, undo restoring an old special
+mode without rerunning the test, `once` leaving foreign-owned files alone while
+refusing links and directories, special file and directory modes, target and
+parent symlinks,
 writable and foreign parents, hard links, stale approval for declaration,
 observation and boot changes, termination between files, partial, declared-mode
 and two-link pending recovery, unsafe pending files, the writer lock, line
