@@ -850,119 +850,102 @@ fn system_owner_observe_path(path: str, owner_name: Option<str>, group_name: Opt
         base.owner = .Some(filled)
         return .Observed { observation: move base }
     }
-    if owner.uid == 0u64 {
-        let observed = system_observe_path(path.clone(), max_digest) catch {
-            std.sys.IoError { kind, .. } => return .Failed {
-                reason: "cannot observe: ${system_io_message(kind)}"
-            },
-            std.os.Errno { .. } => return .Failed { reason: "cannot observe metadata" },
-            Rejected { reason } => return .Failed { reason: reason.clone() }
-        }
-        if directory && observed.entry.kind == .directory {
-            let occupied = match system_owner_occupied_path(path.clone()) {
-                .Some(value) => value,
-                .None => return .Failed { reason: "cannot list directory" }
+    if owner.uid != 0u64 {
+        let parent_paths = system_parents(path.clone())
+        let observed_parents: Vec<ParentObservation> = []
+        let boundary: Option<u64> = .None
+        let review_reason = ""
+        let i = 0u64
+        while i < parent_paths.len() && boundary is .None && review_reason == "" {
+            let pp = parent_paths[i]
+            let parent = system_observe_parent(pp.clone()) catch {
+                std.os.Errno { .. } => return .Failed { reason: "cannot observe metadata" }
             }
-            observed.occupied = occupied
-        }
-        let filled = system_owner_fill_names(owner, local, observed.clone())
-        observed.owner = .Some(filled)
-        return .Observed { observation: move observed }
-    }
-    let parent_paths = system_parents(path.clone())
-    let observed_parents: Vec<ParentObservation> = []
-    let boundary: Option<u64> = .None
-    let review_reason = ""
-    let i = 0u64
-    while i < parent_paths.len() && boundary is .None && review_reason == "" {
-        let pp = parent_paths[i]
-        let parent = system_observe_parent(pp.clone()) catch {
-            std.os.Errno { .. } => return .Failed { reason: "cannot observe metadata" }
-        }
-        if parent.kind != .missing && parent.uid == owner.uid {
-            if parent.kind == .directory {
-                if system_owner_world_writable(parent.mode) {
-                    review_reason = "$path: parent ${parent.path} is writable by others without the sticky bit"
-                    observed_parents.push(parent)
+            if parent.kind != .missing && parent.uid == owner.uid {
+                if parent.kind == .directory {
+                    if system_owner_world_writable(parent.mode) {
+                        review_reason = "$path: parent ${parent.path} is writable by others without the sticky bit"
+                        observed_parents.push(parent)
+                        break
+                    }
+                    let valid = ParentObservation {
+                        path: parent.path.clone(), kind: parent.kind, mode: parent.mode,
+                        uid: parent.uid, gid: parent.gid, dev: parent.dev, inode: parent.inode,
+                        inode_hi: parent.inode_hi, safe: true, reason: ""
+                    }
+                    observed_parents.push(valid)
+                    boundary = .Some(i)
                     break
                 }
-                let valid = ParentObservation {
-                    path: parent.path.clone(), kind: parent.kind, mode: parent.mode,
-                    uid: parent.uid, gid: parent.gid, dev: parent.dev, inode: parent.inode,
-                    inode_hi: parent.inode_hi, safe: true, reason: ""
-                }
-                observed_parents.push(valid)
-                boundary = .Some(i)
+                let what = if parent.kind == .symlink { "is a symlink" }
+                    else if parent.kind == .regular { "is a regular file, not a directory" }
+                    else { "is not a real directory" }
+                review_reason = "$path: parent ${parent.path} $what"
+                observed_parents.push(parent)
                 break
             }
-            let what = if parent.kind == .symlink { "is a symlink" }
-                else if parent.kind == .regular { "is a regular file, not a directory" }
-                else { "is not a real directory" }
-            review_reason = "$path: parent ${parent.path} $what"
-            observed_parents.push(parent)
-            break
-        }
-        if parent.kind == .missing {
-            observed_parents.push(parent)
-            for j in i + 1u64..parent_paths.len() {
-                let next = system_observe_parent(parent_paths[j].clone()) catch {
-                    std.os.Errno { .. } => return .Failed { reason: "cannot observe metadata" }
+            if parent.kind == .missing {
+                observed_parents.push(parent)
+                for j in i + 1u64..parent_paths.len() {
+                    let next = system_observe_parent(parent_paths[j].clone()) catch {
+                        std.os.Errno { .. } => return .Failed { reason: "cannot observe metadata" }
+                    }
+                    observed_parents.push(next)
                 }
-                observed_parents.push(next)
+                break
             }
-            break
-        }
-        if !parent.safe {
-            review_reason = "$path: parent ${parent.path} ${parent.reason}"
+            if !parent.safe {
+                review_reason = "$path: parent ${parent.path} ${parent.reason}"
+                observed_parents.push(parent)
+                break
+            }
             observed_parents.push(parent)
-            break
+            i += 1u64
         }
-        observed_parents.push(parent)
-        i += 1u64
-    }
-    if review_reason != "" {
-        let base = SystemObservation {
-            target: path.clone(), parents: observed_parents
-        }
-        let filled = system_owner_fill_names(owner, local, base.clone())
-        filled.place = .review
-        filled.place_reason = review_reason
-        base.owner = .Some(filled)
-        return .Observed { observation: move base }
-    }
-    if boundary is .Some(index) {
-        let last = observed_parents[observed_parents.len() - 1u64]
-        let anchor = std.os.DirFd.open_dir_nofollow(last.path.clone()) catch {
-            std.os.Errno { .. } => return .Failed { reason: "cannot open owner folder ${last.path}" }
-        }
-        let raw = anchor.borrow().fstat() catch {
-            std.os.Errno { .. } => {
-                std.os.DirFd.close_quiet(move anchor)
-                return .Failed { reason: "cannot inspect owner folder ${last.path}" }
+        if review_reason != "" {
+            let base = SystemObservation {
+                target: path.clone(), parents: observed_parents
             }
+            let filled = system_owner_fill_names(owner, local, base.clone())
+            filled.place = .review
+            filled.place_reason = review_reason
+            base.owner = .Some(filled)
+            return .Observed { observation: move base }
         }
-        let meta = std.sys.stat_meta(raw)
-        if meta.dev != last.dev || meta.inode != last.inode || meta.inode_hi != last.inode_hi {
-            std.os.DirFd.close_quiet(move anchor)
-            return .Failed { reason: "owner folder ${last.path} changed" }
-        }
-        let below: Vec<str> = []
-        for j in index + 1u64..parent_paths.len() { below.push(parent_paths[j].clone()) }
-        let owner_ready = owner.clone()
-        owner_ready.place = .owner
-        owner_ready.place_reason = ""
-        let walk_parents = observed_parents.clone()
-        let outcome = system_owner_run(owner.uid, owner.owner_main_gid, move anchor) {
-            anchor_dir => system_owner_walk_below(anchor_dir, path.clone(), below.clone(), 0u64,
-                owner_ready.uid, mut walk_parents, max_digest, directory)
-        }
-        match outcome {
-            .Failed { reason } => return .Failed { reason: move reason },
-            .Observed { observation } => {
-                let obs = observation
-                let filled = system_owner_fill_names(owner_ready, local, obs.clone())
-                obs.owner = .Some(filled)
-                return .Observed { observation: move obs }
+        if boundary is .Some(index) {
+            let last = observed_parents[observed_parents.len() - 1u64]
+            let anchor = std.os.DirFd.open_dir_nofollow(last.path.clone()) catch {
+                std.os.Errno { .. } => return .Failed { reason: "cannot open owner folder ${last.path}" }
+            }
+            let raw = anchor.borrow().fstat() catch {
+                std.os.Errno { .. } => {
+                    std.os.DirFd.close_quiet(move anchor)
+                    return .Failed { reason: "cannot inspect owner folder ${last.path}" }
+                }
+            }
+            let meta = std.sys.stat_meta(raw)
+            if meta.dev != last.dev || meta.inode != last.inode || meta.inode_hi != last.inode_hi {
+                std.os.DirFd.close_quiet(move anchor)
+                return .Failed { reason: "owner folder ${last.path} changed" }
+            }
+            let below: Vec<str> = []
+            for j in index + 1u64..parent_paths.len() { below.push(parent_paths[j].clone()) }
+            let owner_ready = owner.clone()
+            owner_ready.place = .owner
+            owner_ready.place_reason = ""
+            let walk_parents = observed_parents.clone()
+            let outcome = system_owner_run(owner.uid, owner.owner_main_gid, move anchor) {
+                anchor_dir => system_owner_walk_below(anchor_dir, path.clone(), below.clone(), 0u64,
+                    owner_ready.uid, mut walk_parents, max_digest, directory)
+            }
+            match outcome {
+                .Failed { reason } => return .Failed { reason: move reason },
+                .Observed { observation } => {
+                    let obs = observation
+                    let filled = system_owner_fill_names(owner_ready, local, obs.clone())
+                    obs.owner = .Some(filled)
+                    return .Observed { observation: move obs }
+                }
             }
         }
     }
