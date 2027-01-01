@@ -4,7 +4,7 @@ namespace lab
 // writer lock, durable pending publication and verification data for the caller.
 
 enum SystemDeclarationLoad {
-    Ok { raw: str, declaration: SystemDeclaration },
+    Ok { raw: str, declaration: SystemDeclaration, base: str },
     Invalid { reason: str }
 }
 
@@ -49,7 +49,8 @@ fn system_io_message(kind: std.sys.IoKind) -> str {
         .UnexpectedEof => "unexpected end of file",
         .WouldBlock => "busy",
         .NotPermitted => "not permitted",
-        .Other { code } => "io error $code"
+        .Other { code } => if code == std.os.ENOSPC { "no space left on device" }
+            else { "io error $code" }
     }
 }
 
@@ -96,7 +97,13 @@ fn system_load_declaration(path: str) -> SystemDeclarationLoad needs { std.sys.F
     let decl = system_declaration_read(text) catch {
         SystemInvalid { reason } => return .Invalid { reason: move reason }
     }
-    .Ok { raw: move text, declaration: move decl }
+    // Files named by `from` lie next to the declaration, also when its path is relative.
+    let full = if path.starts_with("/") { path.clone() } else {
+        std.sys.Fs.resolve(path) catch {
+            e => return .Invalid { reason: "cannot locate declaration: ${system_io_message(e.kind)}" }
+        }
+    }
+    .Ok { raw: move text, declaration: move decl, base: system_dirname(full).clone() }
 }
 
 fn system_read_boot() -> str needs { std.sys.Fs } fails { Rejected } {
@@ -159,7 +166,26 @@ fn system_observe_parents(path: str) -> Vec<ParentObservation>
     parents
 }
 
-fn system_observe_entry(dir: std.os.DirFd, name: str, procfs: bool = false) -> SystemObserved
+fn system_hash_fd(fd: std.os.Fd, len: u64) -> Option<str> needs { std.sys.Fs } {
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let at = 0u64
+    while at < len {
+        let remaining = len - at
+        let size = if remaining < 65536 { remaining } else { 65536 }
+        std.bytes.Bytes.clear(mut chunk)
+        let n = std.sys.Fs.read_at(fd, at, size, mut chunk) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 || n != chunk.len() || n > size { return .None }
+        hash.update(chunk.view_of())
+        at += n
+    }
+    .Some(std.enc.hex_str(hash.finish()))
+}
+
+fn system_observe_entry(dir: std.os.DirFd, name: str, procfs: bool = false,
+    max_digest: u64 = 65536) -> SystemObserved
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let raw = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
         e => {
@@ -183,30 +209,40 @@ fn system_observe_entry(dir: std.os.DirFd, name: str, procfs: bool = false) -> S
                 observed.text = .Some(target.clone())
             }
         }
-    } else if kind == .regular && meta.len <= 65536 && (meta.nlink == 1 || meta.nlink == 2) {
+    } else if kind == .regular && (meta.nlink == 1 || meta.nlink == 2) &&
+        (meta.len <= max_digest || (procfs && meta.len == 0)) {
         let fd = dir.open_at_bytes(name,
             std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
         defer std.sys.close_quiet(move fd)
         require(std.sys.stat_meta(fd.fstat()?) == meta, "file changed")?
-        let bytes = std.bytes.Bytes.with_capacity(
-            if meta.len > 0 { meta.len } else if procfs { 130 } else { 0 })
-        let n = if meta.len > 0 {
-            std.sys.Fs.read_at(fd, 0, meta.len, mut bytes)?
-        } else if procfs {
-            std.sys.Fs.read_some_max(fd, mut bytes, 130)?
-        } else { 0u64 }
-        require((n == meta.len || (procfs && meta.len == 0u64)) &&
-            std.sys.stat_meta(fd.fstat()?) == meta &&
-            std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) == meta,
-            "file changed")?
-        observed.entry.digest = digest(bytes.view_of())
-        let vec = std.bytes.Bytes.into_vec(move bytes)
-        observed.text = try { .Some(std.text.from_utf8(vec)?) } catch { std.Malformed { .. } => .None }
+        if meta.len <= 65536 {
+            let bytes = std.bytes.Bytes.with_capacity(
+                if meta.len > 0 { meta.len } else if procfs { 130 } else { 0 })
+            let n = if meta.len > 0 {
+                std.sys.Fs.read_at(fd, 0, meta.len, mut bytes)?
+            } else if procfs {
+                std.sys.Fs.read_some_max(fd, mut bytes, 130)?
+            } else { 0u64 }
+            require((n == meta.len || (procfs && meta.len == 0u64)) &&
+                std.sys.stat_meta(fd.fstat()?) == meta &&
+                std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) == meta,
+                "file changed")?
+            observed.entry.digest = digest(bytes.view_of())
+            let vec = std.bytes.Bytes.into_vec(move bytes)
+            observed.text = try { .Some(std.text.from_utf8(vec)?) } catch { std.Malformed { .. } => .None }
+        } else {
+            let maybe = system_hash_fd(fd, meta.len)
+            require(maybe is .Some(_) &&
+                std.sys.stat_meta(fd.fstat()?) == meta &&
+                std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) == meta,
+                "file changed")?
+            observed.entry.digest = maybe ?? ""
+        }
     }
     move observed
 }
 
-fn system_observe_path(path: str) -> SystemObservation
+fn system_observe_path(path: str, max_digest: u64 = 65536) -> SystemObservation
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let parents = system_observe_parents(path)?
     let safe = true
@@ -223,8 +259,8 @@ fn system_observe_path(path: str) -> SystemObservation
     let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
     require(dir_meta.dev == last.dev && dir_meta.inode == last.inode &&
         dir_meta.inode_hi == last.inode_hi, "parent changed")?
-    let target_obs = system_observe_entry(dir, system_basename(path))?
-    let pending_obs = system_observe_entry(dir, system_pending_name(path))?
+    let target_obs = system_observe_entry(dir, system_basename(path), false, max_digest)?
+    let pending_obs = system_observe_entry(dir, system_pending_name(path), false, max_digest)?
     let backup_obs = system_observe_entry(dir, system_file_backup_name(path))?
     let backup: Option<SystemEntry> = if backup_obs.entry.kind == .missing { .None } else { .Some(backup_obs.entry) }
     SystemObservation {
@@ -235,8 +271,8 @@ fn system_observe_path(path: str) -> SystemObservation
     }
 }
 
-fn system_observe_path_step(path: str) -> SystemObserveStep needs { std.sys.Fs, std.os.Libc } {
-    let observation = system_observe_path(path) catch {
+fn system_observe_path_step(path: str, max_digest: u64 = 65536) -> SystemObserveStep needs { std.sys.Fs, std.os.Libc } {
+    let observation = system_observe_path(path, max_digest) catch {
         std.sys.IoError { kind, .. } => return .Failed { reason: "cannot observe: ${system_io_message(kind)}" },
         std.os.Errno { .. } => return .Failed { reason: "cannot observe metadata" },
         Rejected { reason } => return .Failed { reason: reason.clone() }
@@ -244,11 +280,14 @@ fn system_observe_path_step(path: str) -> SystemObserveStep needs { std.sys.Fs, 
     .Observed { observation: move observation }
 }
 
-fn system_step_observe(step: SystemStep, later_packages: Vec<str> = []) -> SystemObserveStep
+fn system_step_observe(step: SystemStep, base: str = "",
+    later_packages: Vec<str> = []) -> SystemObserveStep
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
     match step {
         .file { path, text, mode, r#test, once, .. } =>
             system_file_observe(path, text, mode, r#test, once == .Some(true)),
+        .download { path, url, sha256, member, file_sha256, from, .. } =>
+            system_download_observe(path, base, url, sha256, member, file_sha256, from),
         .directory { path, .. } | .link { path, .. } |
             .line { path, .. } => system_observe_path_step(path),
         .absent { path, .. } => system_absent_observe(path),
@@ -265,11 +304,15 @@ fn system_step_observe(step: SystemStep, later_packages: Vec<str> = []) -> Syste
     }
 }
 
-fn system_step_apply(step: SystemStep, change: SystemChange, fresh: SystemObservation)
-    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem, SystemChangeHook } {
+fn system_step_apply(step: SystemStep, change: SystemChange, fresh: SystemObservation,
+    base: str = "")
+    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem, SystemChangeHook, SystemDownloadFd } {
     match step {
         .file { path, text, mode, r#test, .. } =>
             system_file_step_apply(path, text, mode, r#test, change, fresh),
+        .download { path, url, sha256, member, file_sha256, from, mode, .. } =>
+            system_download_apply(path, url, sha256, member, file_sha256, from, mode,
+                change, fresh, base),
         .directory { path, mode } => system_directory_apply(path, mode, change, fresh),
         .line { path, key, line, replaces } => system_line_apply(path, key, line, replaces, change, fresh),
         .absent { path, .. } => system_absent_apply(path, fresh),
@@ -290,7 +333,7 @@ fn system_step_apply(step: SystemStep, change: SystemChange, fresh: SystemObserv
     }
 }
 
-fn system_observe_all(decl: SystemDeclaration) -> Vec<SystemObservation>
+fn system_observe_all(decl: SystemDeclaration, base: str = "") -> Vec<SystemObservation>
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } fails { SystemObserveError } {
     let observations: Vec<SystemObservation> = []
     let changes: Vec<SystemChange> = []
@@ -312,7 +355,7 @@ fn system_observe_all(decl: SystemDeclaration) -> Vec<SystemObservation>
                 .package_lists { .. } => system_package_later_names(decl.steps, i),
                 _ => []
             }
-            match system_step_observe(step, later) {
+            match system_step_observe(step, base, later) {
                 .Observed { observation } => observation,
                 .Failed { reason } => fail SystemObserveError {
                     target: target.clone(), reason: move reason
@@ -372,9 +415,144 @@ fn system_lock_step() -> SystemLockStep needs { std.sys.Fs, std.os.Libc } {
     .Acquired { fd: move lock }
 }
 
-fn system_unlink_verified(dir: std.os.DirFd, pending_name: str, expected: SystemEntry)
+fn system_unlink_verified(dir: std.os.DirFd, pending_name: str, expected: SystemEntry,
+    max_digest: u64 = 65536)
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
-    let now = system_observe_entry(dir, pending_name)?
+    let now = system_observe_entry(dir, pending_name, false, max_digest)?
     require(now.entry == expected, "pending changed")?
     dir.unlink_at_bytes(pending_name, 0)?
+}
+
+enum SystemStaged {
+    Ok { entry: SystemEntry },
+    Review { reason: str },
+    Incomplete { reason: str }
+}
+
+enum SystemPendingOpen {
+    Ready { fd: std.os.Fd, dev: u64, inode: u64, inode_hi: u64 },
+    Exists,
+    Failed { reason: str }
+}
+
+fn system_pending_open(dir: std.os.DirFd, pending_name: str) -> SystemPendingOpen
+    needs { std.sys.Fs, std.os.Libc } {
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL |
+        std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(pending_name, flags, 384u32) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EEXIST { return .Exists }
+            return .Failed { reason: "cannot create pending file" }
+        }
+    }
+    std.sys.set_file_mode(fd, 384u32) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.close_quiet(move fd)
+            return .Failed { reason: "cannot set pending mode: ${system_io_message(kind)}" }
+        }
+    }
+    let raw = fd.fstat() catch {
+        std.os.Errno { .. } => {
+            std.sys.close_quiet(move fd)
+            return .Failed { reason: "cannot inspect pending file" }
+        }
+    }
+    let meta = std.sys.stat_meta(raw)
+    if meta.kind != .File || meta.nlink != 1 || meta.len != 0 ||
+        (meta.mode & 4095u16) != 384u16 || std.sys.stat_uid(raw) != 0 ||
+        std.sys.stat_gid(raw) != 0 {
+        std.sys.close_quiet(move fd)
+        return .Failed { reason: "unexpected pending metadata" }
+    }
+    .Ready { fd: move fd, dev: meta.dev, inode: meta.inode, inode_hi: meta.inode_hi }
+}
+
+fn system_pending_finish(dir: std.os.DirFd, pending_name: str, fd: std.os.Fd,
+    expected_len: u64, expected_digest: str, mode_bits: u64, max_digest: u64) -> SystemStaged
+    needs { std.sys.Fs, std.os.Libc } {
+    std.sys.Fs.sync(fd, .Stable) catch {
+        std.sys.IoError { kind, .. } => return .Review {
+            reason: "cannot sync pending file: ${system_io_message(kind)}"
+        }
+    }
+    let raw0 = fd.fstat() catch {
+        std.os.Errno { .. } => return .Incomplete { reason: "cannot inspect pending file" }
+    }
+    let meta0 = std.sys.stat_meta(raw0)
+    if meta0.kind != .File || meta0.nlink != 1 || meta0.len != expected_len ||
+        (meta0.mode & 4095u16) != 384u16 || std.sys.stat_uid(raw0) != 0 ||
+        std.sys.stat_gid(raw0) != 0 {
+        return .Incomplete { reason: "unexpected pending metadata" }
+    }
+    std.sys.set_file_mode(fd, mode_bits.to_u32()) catch {
+        std.sys.IoError { kind, .. } => return .Review {
+            reason: "cannot set pending mode: ${system_io_message(kind)}"
+        }
+    }
+    std.sys.Fs.sync(fd, .Stable) catch {
+        std.sys.IoError { kind, .. } => return .Review {
+            reason: "cannot sync pending file: ${system_io_message(kind)}"
+        }
+    }
+    let raw1 = fd.fstat() catch {
+        std.os.Errno { .. } => return .Incomplete { reason: "cannot inspect pending file" }
+    }
+    let meta1 = std.sys.stat_meta(raw1)
+    if meta1.kind != .File || meta1.nlink != 1 || meta1.len != expected_len ||
+        (meta1.mode & 4095u16).to_u64() != mode_bits || std.sys.stat_uid(raw1) != 0 ||
+        std.sys.stat_gid(raw1) != 0 {
+        return .Incomplete { reason: "unexpected pending metadata" }
+    }
+    let staged = SystemEntry {
+        kind: .regular, mode: mode_bits, uid: 0, gid: 0, nlink: 1,
+        dev: meta1.dev, inode: meta1.inode, inode_hi: meta1.inode_hi,
+        len: expected_len, digest: expected_digest.clone()
+    }
+    let observed = system_observe_entry(dir, pending_name.clone(), false, max_digest) catch {
+        std.sys.IoError { .. } | std.os.Errno { .. } | Rejected { .. } =>
+            return .Incomplete { reason: "cannot verify pending file" }
+    }
+    if observed.entry != staged {
+        return .Incomplete { reason: "pending file changed before publication" }
+    }
+    .Ok { entry: staged }
+}
+
+enum SystemPublishPending {
+    Published,
+    Exists
+}
+
+fn system_publish_pending(dir: std.os.DirFd, target_name: str, pending_name: str,
+    pending_path: str, target: str, parent: str, staged: SystemEntry, create: bool)
+    -> SystemPublishPending
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    if create {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(pending_path.clone()),
+            std.path.OsPath.from_str(target.clone())) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .Exists { return .Exists }
+                fail std.sys.IoError { kind: kind, path: target.clone() }
+            }
+        }
+        let pending_raw = dir.fstatat(pending_name.clone(), std.os.AT_SYMLINK_NOFOLLOW)?
+        let pm = std.sys.stat_meta(pending_raw)
+        require(pm.kind == .File && pm.nlink == 2 && pm.dev == staged.dev &&
+            pm.inode == staged.inode && pm.inode_hi == staged.inode_hi &&
+            (pm.mode & 4095u16).to_u64() == staged.mode &&
+            std.sys.stat_uid(pending_raw) == 0 && std.sys.stat_gid(pending_raw) == 0,
+            "unexpected pending link metadata")?
+        dir.unlink_at_bytes(pending_name.clone(), 0)?
+    } else {
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(pending_path.clone()),
+            std.path.OsPath.from_str(target.clone()))?
+    }
+    let raw = dir.fstatat(target_name, std.os.AT_SYMLINK_NOFOLLOW)?
+    let entry = system_entry_from_stat(raw)
+    require(entry.kind == .regular && entry.mode == staged.mode && entry.uid == 0 &&
+        entry.gid == 0 && entry.nlink == 1 && entry.dev == staged.dev &&
+        entry.inode == staged.inode && entry.inode_hi == staged.inode_hi &&
+        entry.len == staged.len, "published metadata changed")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+    .Published
 }
