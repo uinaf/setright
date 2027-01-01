@@ -159,7 +159,7 @@ priv fn system_lab_cli_raw(args: Vec<str>, timeout_ns: u64) -> std.sys.BytesOutp
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound } {
     let cmd = system_lab_command(system_lab_sibling("system")?, args)?
     cmd.timeout_ns = timeout_ns
-    std.sys.run_bytes(cmd, 2_097_152)?
+    std.sys.run_bytes(cmd, system_declaration_limit() * 4u64)?
 }
 
 priv fn system_lab_cli_timeout(args: Vec<str>, timeout_ns: u64) -> str
@@ -1497,6 +1497,68 @@ priv fn system_lab_line_limit(base: str)
     require(over_apply.result == .review &&
         !std.sys.Fs.exists(system_pending_path(over_target.clone()))? &&
         system_lab_snapshot(dir)? == over_before, "line limit oversized wrote")?
+}
+
+priv fn system_lab_step_limit(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "step-limit")?
+    let count = system_steps_limit()
+    let old = "${std.text.repeat("a", 65535u64)}\n"
+    let new = "${std.text.repeat("b", 65535u64)}\n"
+    let old_digest = digest(old.clone())
+    let steps: Vec<SystemStep> = []
+    for i in 0u64..count {
+        let target = "$dir/10-step-$i"
+        system_lab_install(target.clone(), old, 420)?
+        steps.push(system_lab_file(target, new, "0644", [old_digest.clone()]))
+    }
+    let decl = SystemDeclaration { version: 2, steps: move steps }
+    let raw = std.json.encode(decl)
+    require(raw.len() > count * 65536u64 && raw.len() <= system_declaration_limit(),
+        "step limit declaration size")?
+    let decl_path = "$base/decl/step-limit.json"
+    system_lab_install(decl_path.clone(), raw.clone(), 384)?
+    let plan = system_lab_plan(decl_path.clone())?
+    require(plan.result == .change_required && plan.changes.len() == count &&
+        plan.changes[0].action == .replace && plan.changes[count - 1u64].action == .replace,
+        "step limit plan")?
+    let observations = system_observe_all(decl.clone()) catch {
+        SystemObserveError { reason, .. } => fail Rejected { reason: reason.clone() }
+    }
+    let key = system_lab_key(plan.clone())?
+    let applied = system_lab_apply(decl_path, key.clone())?
+    require(applied.result == .applied, "step limit apply")?
+    for i in 0u64..count {
+        system_lab_expect_file("$dir/10-step-$i", new, 420)?
+    }
+    let record = system_undo_build(decl, digest(raw), observations, plan, key)?
+    require(record.declaration.steps.len() == count, "step limit undo record")?
+    let record_raw = std.json.encode(record.clone())
+    require(record_raw.len() <= system_undo_record_limit(), "step limit undo record size")?
+    let _ = system_undo_decode(record_raw)?
+    let undone = system_lab_undo(record)?
+    require(undone.result == .applied, "step limit undo")?
+    for i in 0u64..count {
+        system_lab_expect_file("$dir/10-step-$i", old, 420)?
+    }
+
+    let over_steps: Vec<SystemStep> = []
+    for i in 0u64..count + 1u64 {
+        over_steps.push(system_lab_file("$dir/20-over-$i", "x\n", "0644"))
+    }
+    let over_path = system_lab_write_decl(base, "step-limit-over", over_steps)?
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let over_reply = system_lab_apply(over_path, zero.clone())?
+    require(over_reply.result == .invalid_input && over_reply.reason.contains("steps") &&
+        !std.sys.Fs.exists("$dir/20-over-0")?, "step limit over refused")?
+    let huge_target = "$dir/30-oversized"
+    let huge = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"$huge_target\",\"text\":\"${std.text.repeat("x", system_declaration_limit())}\",\"mode\":\"0644\"}]}"
+    let huge_path = "$base/decl/step-limit-huge.json"
+    system_lab_install(huge_path.clone(), huge, 384)?
+    let huge_reply = system_lab_apply(huge_path, zero)?
+    require(huge_reply.result == .invalid_input && huge_reply.reason.contains("exceeds") &&
+        !std.sys.Fs.exists(huge_target)?, "declaration size over refused")?
 }
 
 priv fn system_lab_absent_cases(base: str)
@@ -3242,6 +3304,7 @@ priv fn system_lab_suite(base: str)
     system_lab_mixed_order(base)?
     system_lab_line_edits(base)?
     system_lab_line_limit(base)?
+    system_lab_step_limit(base)?
     system_lab_absent_cases(base)?
     system_lab_directories(base)?
     system_lab_checks(base)?
