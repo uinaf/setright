@@ -1,0 +1,597 @@
+namespace lab
+
+// Native root-only lab for package lists and several packages steps. It runs
+// against a signed local file: repository on a disposable machine, redirects
+// apt to its own lists and cache through a temporary apt config, and leaves
+// /etc/apt and the refresh record as it found them.
+
+struct LabPackageLists {
+    token: str, base: str, repo: str, gnupg: str, key_path: str, source_path: str,
+    config_path: str, fifo_path: str,
+    pkg_a: str, pkg_b: str, marker: str, decl_a: str, decl_b: str, decl_bad: str,
+    marker_dir_existed: bool, marker_existed: bool, marker_text: str, marker_mode: u32,
+    keyrings_created: bool
+}
+
+priv fn lab_pl_absent(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => return kind == .NotFound
+    }
+    false
+}
+
+priv fn lab_pl_remove(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn lab_pl_remove_tree(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn lab_pl_base_env() -> Vec<str> {
+    ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LC_ALL=C", "LANG=C",
+        "DEBIAN_FRONTEND=noninteractive"]
+}
+
+priv fn lab_pl_env(gnupg: str) -> Vec<str> {
+    ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LC_ALL=C", "LANG=C",
+        "DEBIAN_FRONTEND=noninteractive", "GNUPGHOME=$gnupg"]
+}
+
+priv fn lab_pl_run(program: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64 = 60_000_000_000)
+    -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.cwd = "/"
+    cmd.timeout_ns = timeout_ns
+    std.sys.run_bytes(cmd, 4_194_304)?
+}
+
+priv fn lab_pl_ok(program: str, args: Vec<str>, env: Vec<str>, label: str)
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let out = lab_pl_run(program, args, env)?
+    require(out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Code(0),
+        "$label failed: status=${out.status} timeout=${out.timed_out} truncated=${out.truncated}")?
+}
+
+priv fn lab_pl_self() -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+}
+
+priv fn lab_pl_result_name(result: SystemResult) -> str {
+    match result {
+        .current => "current", .change_required => "change_required", .applied => "applied",
+        .stale_plan => "stale_plan", .review => "review", .incomplete => "incomplete",
+        .invalid_input => "invalid_input"
+    }
+}
+
+priv fn lab_pl_sibling(name: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound } {
+    let program = lab_pl_self()?
+    let dir = std.path.parent(program)?
+    "$dir/$name"
+}
+
+priv fn lab_pl_command(program: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = timeout_ns
+    move cmd
+}
+
+priv fn lab_pl_decode(raw: str) -> SystemReply fails { Rejected } {
+    let decoded: Option<SystemReply> = try std.json.decode(raw)
+    let .Some(reply) = move decoded else { fail Rejected { reason: "invalid system reply JSON" } }
+    require(raw == "${std.json.encode(reply)}\n", "noncanonical system reply")?
+    move reply
+}
+
+priv fn lab_pl_cli(args: Vec<str>, timeout_ns: u64 = 60_000_000_000) -> SystemReply
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    let out = std.sys.run_bytes(lab_pl_command(lab_pl_sibling("system")?, args,
+        [], timeout_ns), 2_097_152)?
+    require(!out.timed_out && !out.truncated && out.status == .Code(0) && out.stderr.len() == 0,
+        "system command failed")?
+    lab_pl_decode(std.text.from_utf8(out.stdout)?)?
+}
+
+priv fn lab_pl_preview(decl: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    let out = std.sys.run_bytes(lab_pl_command(lab_pl_sibling("system")?,
+        ["preview", decl.clone()], [], 60_000_000_000), 2_097_152)?
+    require(!out.timed_out && !out.truncated && out.status == .Code(0) && out.stderr.len() == 0,
+        "system preview failed")?
+    std.text.from_utf8(out.stdout)?
+}
+
+priv fn lab_pl_plan(decl: str) -> SystemReply
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    lab_pl_cli(["plan", decl.clone()], 60_000_000_000)?
+}
+
+priv fn lab_pl_apply(decl: str, key: str) -> SystemReply
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    lab_pl_cli(["apply", decl.clone(), "--plan", key.clone()], 180_000_000_000)?
+}
+
+priv fn lab_pl_key(reply: SystemReply) -> str fails { Rejected } {
+    require(reply.result == .change_required && reply.fingerprint.len() == 64,
+        "plan is not approvable: ${lab_pl_result_name(reply.result)}")?
+    reply.fingerprint.clone()
+}
+
+priv fn lab_pl_fingerprint(reply: SystemReply) -> str fails { Rejected } {
+    require((reply.result == .current || reply.result == .change_required) &&
+        reply.fingerprint.len() == 64,
+        "plan has no fingerprint: ${lab_pl_result_name(reply.result)}")?
+    reply.fingerprint.clone()
+}
+
+priv fn lab_pl_cut(n: u64, decl: str, key: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, Rejected } {
+    let env: Vec<str> = ["SETRIGHT_SYSTEM_LAB=1"]
+    let out = std.sys.run_bytes(lab_pl_command(lab_pl_sibling("system-cut")?,
+        ["$n", decl.clone(), "--plan", key.clone()], env, 180_000_000_000), 2_097_152)?
+    require(!out.timed_out && !out.truncated, "cut child limit")?
+    let text: Option<str> = try std.text.from_utf8(out.stdout.clone())
+    require(out.status == .Signal(9) && out.stdout.is_empty(),
+        "expected killed cut child after step $n, got ${out.status} out '${text ?? ""}'")?
+}
+
+priv fn lab_pl_write(path: str, text: str, mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, mode)?
+    defer std.sys.close_quiet(move fd)
+    let payload = std.bytes.of_str(text)
+    std.sys.Fs.write_all(fd, payload.view_of())?
+    std.sys.set_file_mode(fd, mode)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn lab_pl_exists(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn lab_pl_version(name: str) -> str needs { std.sys.Process } {
+    let args: Vec<str> = ["-W", r#"--showformat=${Version}"#, name.clone()]
+    let out = lab_pl_run("/usr/bin/dpkg-query", args, lab_pl_base_env(), 20_000_000_000) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    if out.spawn is .Some(_) || out.status != .Code(0) || out.timed_out || out.truncated { return "" }
+    let text: Option<str> = try std.text.from_utf8(out.stdout)
+    text ?? ""
+}
+
+priv fn lab_pl_purge(name: str) needs { std.sys.Process } {
+    let args: Vec<str> = ["--purge", name.clone()]
+    let _ = lab_pl_run("/usr/bin/dpkg", args, lab_pl_base_env(), 60_000_000_000) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn lab_pl_clean(repo: LabPackageLists) needs { std.sys.Fs, std.sys.Process } {
+    lab_pl_remove(repo.key_path.clone())
+    lab_pl_remove(repo.source_path.clone())
+    lab_pl_remove(repo.fifo_path.clone())
+    lab_pl_remove(repo.marker.clone())
+    lab_pl_purge(repo.pkg_a.clone())
+    lab_pl_purge(repo.pkg_b.clone())
+}
+
+priv fn lab_pl_reset_lists(repo: LabPackageLists)
+    needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno } {
+    lab_pl_remove_tree("${repo.base}/apt-lists")
+    lab_pl_remove_tree("${repo.base}/apt-cache")
+    std.os.mkdir_all("${repo.base}/apt-lists/partial")?
+    std.os.mkdir_all("${repo.base}/apt-cache/archives/partial")?
+}
+
+priv fn lab_pl_cleanup(repo: LabPackageLists)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    lab_pl_clean(repo.clone())
+    lab_pl_remove(repo.config_path.clone())
+    lab_pl_remove(repo.marker.clone())
+    if repo.marker_existed {
+        let _ = lab_pl_write(repo.marker.clone(), repo.marker_text.clone(),
+            repo.marker_mode) catch { std.sys.IoError { .. } =>
+                std.sys.Stdio.eprintln("package lists lab marker restore failed") }
+    } else if !repo.marker_dir_existed {
+        lab_pl_remove("/var/lib/setright")
+    }
+    if repo.keyrings_created { lab_pl_remove("/etc/apt/keyrings") }
+}
+
+priv fn lab_pl_declaration(path: str, repo: LabPackageLists, source_uri: str, key_path: str,
+    source_path: str, pkg_a: bool, pkg_b: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let key_text = std.sys.Fs.read_text("${repo.base}/key.asc")?
+    let source = "deb [signed-by=$key_path] $source_uri ./\n"
+    let steps: Vec<SystemStep> = [
+        .file { path: key_path.clone(), text: key_text.clone(), mode: "0644" },
+        .file { path: source_path.clone(), text: source.clone(), mode: "0644" },
+        .package_lists {}
+    ]
+    if pkg_a { steps.push(.packages { names: [repo.pkg_a.clone()] }) }
+    if pkg_b { steps.push(.packages { names: [repo.pkg_b.clone()] }) }
+    let decl = SystemDeclaration { version: 2, steps: move steps }
+    lab_pl_write(path, system_declaration_text(decl), 384)?
+}
+
+priv fn lab_pl_build_deb(repo: LabPackageLists, name: str, version: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let dir = "${repo.base}/build/$name-$version"
+    lab_pl_remove_tree(dir.clone())
+    std.os.mkdir_all("$dir/DEBIAN")?
+    std.os.mkdir_all("$dir/usr/share/$name")?
+    let control = "Package: $name\nVersion: $version\nArchitecture: all\nMaintainer: Setright Lab <lab@example.invalid>\nDescription: Setright lab package $name\n"
+    lab_pl_write("$dir/DEBIAN/control", control, 420)?
+    lab_pl_write("$dir/usr/share/$name/marker", "$name $version\n", 420)?
+    let out = "${repo.repo}/${name}_${version}_all.deb"
+    let args: Vec<str> = ["--build", dir.clone(), out.clone()]
+    lab_pl_ok("/usr/bin/dpkg-deb", args, lab_pl_base_env(), "dpkg-deb build $name")?
+}
+
+priv fn lab_pl_repo_write(repo: LabPackageLists, packages: Vec<(str, str)>)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let text = ""
+    for entry in packages {
+        let (name, version) = entry
+        let file = "${name}_${version}_all.deb"
+        let bytes = std.sys.Fs.read_regular_bounded("${repo.repo}/$file", 1_048_576)?
+        text.push("Package: $name\nVersion: $version\nArchitecture: all\nMaintainer: Setright Lab <lab@example.invalid>\n")
+        text.push("Filename: ./$file\nSize: ${bytes.len()}\nSHA256: ${digest(bytes.view_of())}\n")
+        text.push("Description: Setright lab package $name\n\n")
+    }
+    lab_pl_write("${repo.repo}/Packages", text.clone(), 420)?
+    let bytes = std.bytes.of_str(text)
+    let release = "Origin: Setright Lab\nLabel: Setright Lab\nSuite: stable\nCodename: stable\nArchitectures: all\nComponents: main\nSHA256:\n ${digest(bytes.view_of())} ${bytes.len()} Packages\n"
+    lab_pl_write("${repo.repo}/Release", release, 420)?
+    let args: Vec<str> = ["--batch", "--yes", "--digest-algo", "SHA256", "--clearsign",
+        "--output", "${repo.repo}/InRelease", "${repo.repo}/Release"]
+    lab_pl_ok("/usr/bin/gpg", args, lab_pl_env(repo.gnupg.clone()), "gpg clearsign")?
+}
+
+priv fn lab_pl_repo_key(repo: LabPackageLists)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, Rejected } {
+    std.os.mkdir_all("${repo.base}/repo")?
+    std.os.mkdir_all("${repo.base}/gnupg")?
+    let fd = std.sys.Fs.open("${repo.base}/gnupg", .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 448)?
+    let gen: Vec<str> = ["--batch", "--passphrase", "", "--quick-generate-key",
+        "Setright Lab <lab@example.invalid>", "ed25519", "sign", "never"]
+    lab_pl_ok("/usr/bin/gpg", gen, lab_pl_env(repo.gnupg.clone()), "gpg key generation")?
+    let export: Vec<str> = ["--batch", "--armor", "--export", "Setright Lab <lab@example.invalid>"]
+    let out = lab_pl_run("/usr/bin/gpg", export, lab_pl_env(repo.gnupg.clone()), 60_000_000_000)?
+    require(out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Code(0),
+        "gpg export failed")?
+    let key_text = std.text.from_utf8(out.stdout)?
+    require(key_text.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----"),
+        "expected ASCII armored key")?
+    lab_pl_write("${repo.base}/key.asc", key_text, 420)?
+}
+
+priv fn lab_pl_expect_versions(repo: LabPackageLists, a: str, b: str)
+    needs { std.sys.Process } fails { Rejected } {
+    require(lab_pl_version(repo.pkg_a.clone()) == a, "unexpected ${repo.pkg_a} version")?
+    require(lab_pl_version(repo.pkg_b.clone()) == b, "unexpected ${repo.pkg_b} version")?
+}
+
+priv fn lab_pl_external_update(repo: LabPackageLists)
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let update: Vec<str> = ["-o", "APT::Update::Error-Mode=any", "update"]
+    lab_pl_ok("/usr/bin/apt-get", update, lab_pl_base_env(), "external apt update")?
+}
+
+priv fn lab_pl_exercise_new_source(repo: LabPackageLists)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    lab_pl_clean(repo.clone())
+    lab_pl_reset_lists(repo.clone())?
+    lab_pl_build_deb(repo.clone(), repo.pkg_a.clone(), "1.0")?
+    lab_pl_build_deb(repo.clone(), repo.pkg_b.clone(), "1.0")?
+    lab_pl_repo_write(repo.clone(), [(repo.pkg_a.clone(), "1.0"), (repo.pkg_b.clone(), "1.0")].to_vec())?
+    lab_pl_declaration(repo.decl_a.clone(), repo.clone(), "file:${repo.repo}", repo.key_path.clone(),
+        repo.source_path.clone(), true, true)?
+
+    let preview = lab_pl_preview(repo.decl_a.clone())?
+    require(preview.contains("package_lists: refresh\n") &&
+        preview.contains("packages: pending\n") &&
+        preview.contains("packages: waiting for apt lists refresh for ${repo.pkg_a}\n") &&
+        preview.contains("packages: waiting for apt lists refresh for ${repo.pkg_b}\n"),
+        "new source preview: got '$preview'")?
+    let plan = lab_pl_plan(repo.decl_a.clone())?
+    require(plan.result == .change_required && plan.changes.len() == 5 &&
+        plan.changes[0].action == .create && plan.changes[1].action == .create &&
+        plan.changes[2].action == .refresh && plan.changes[3].action == .pending &&
+        plan.changes[4].action == .pending &&
+        plan.changes[3].reason.contains(repo.pkg_a.clone()) &&
+        plan.changes[4].reason.contains(repo.pkg_b.clone()),
+        "new source plan: got ${std.json.encode(plan)}")?
+    let applied = lab_pl_apply(repo.decl_a.clone(), lab_pl_key(plan)?)?
+    require(applied.result == .applied && applied.changes.len() == 5 &&
+        applied.changes[2].action == .refresh &&
+        applied.changes[3].action == .install && applied.changes[3].packages.len() == 1 &&
+        applied.changes[3].packages[0].name == repo.pkg_a &&
+        applied.changes[3].packages[0].version == "1.0" &&
+        applied.changes[3].packages[0].architecture == "all" &&
+        applied.changes[4].action == .install && applied.changes[4].packages.len() == 1 &&
+        applied.changes[4].packages[0].name == repo.pkg_b &&
+        applied.changes[4].packages[0].version == "1.0",
+        "new source apply: got ${std.json.encode(applied)}")?
+    lab_pl_expect_versions(repo.clone(), "1.0", "1.0")?
+    require(lab_pl_exists(repo.key_path.clone()) && lab_pl_exists(repo.source_path.clone()) &&
+        lab_pl_exists(repo.marker.clone()), "new source left files missing")?
+    let again = lab_pl_plan(repo.decl_a.clone())?
+    require(again.result == .current && again.changes.len() == 5 &&
+        again.changes[0].action == .none && again.changes[1].action == .none &&
+        again.changes[2].action == .none && again.changes[3].action == .none &&
+        again.changes[4].action == .none,
+        "new source second plan: got ${std.json.encode(again)}")?
+    let repeat_preview = lab_pl_preview(repo.decl_a.clone())?
+    require(repeat_preview.contains("package_lists: none\n") &&
+        repeat_preview.contains("packages: none\n"),
+        "new source second preview: got '$repeat_preview'")?
+    let repeat = lab_pl_apply(repo.decl_a.clone(), lab_pl_fingerprint(again)?)?
+    require(repeat.result == .current, "new source second apply: expected current")?
+}
+
+priv fn lab_pl_exercise_stale_lists(repo: LabPackageLists)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    lab_pl_purge(repo.pkg_b.clone())
+    lab_pl_declaration(repo.decl_b.clone(), repo.clone(), "file:${repo.repo}", repo.key_path.clone(),
+        repo.source_path.clone(), false, true)?
+    let plan = lab_pl_plan(repo.decl_b.clone())?
+    require(plan.result == .change_required && plan.changes.len() == 4 &&
+        plan.changes[0].action == .none && plan.changes[1].action == .none &&
+        plan.changes[2].action == .none && plan.changes[3].action == .install &&
+        plan.changes[3].packages.len() == 1 &&
+        plan.changes[3].packages[0].version == "1.0",
+        "stale plan setup: got ${std.json.encode(plan)}")?
+    let same_key = lab_pl_key(plan)?
+    lab_pl_external_update(repo.clone())?
+    let same_applied = lab_pl_apply(repo.decl_b.clone(), same_key)?
+    require(same_applied.result == .applied,
+        "same-set refresh apply: expected applied, got ${std.json.encode(same_applied)}")?
+    require(lab_pl_version(repo.pkg_b.clone()) == "1.0", "same-set refresh installed wrong version")?
+    lab_pl_purge(repo.pkg_b.clone())
+
+    let plan2 = lab_pl_plan(repo.decl_b.clone())?
+    require(plan2.result == .change_required && plan2.changes.len() == 4 &&
+        plan2.changes[3].action == .install && plan2.changes[3].packages.len() == 1 &&
+        plan2.changes[3].packages[0].version == "1.0",
+        "changed-set plan setup: got ${std.json.encode(plan2)}")?
+    let old_key = lab_pl_key(plan2)?
+    lab_pl_build_deb(repo.clone(), repo.pkg_b.clone(), "2.0")?
+    lab_pl_repo_write(repo.clone(), [(repo.pkg_a.clone(), "1.0"), (repo.pkg_b.clone(), "2.0")].to_vec())?
+    lab_pl_external_update(repo.clone())?
+    let stale = lab_pl_apply(repo.decl_b.clone(), old_key)?
+    require(stale.result == .stale_plan && stale.reason.contains("changed since approval"),
+        "changed-set refresh apply: expected stale_plan, got ${std.json.encode(stale)}")?
+    require(lab_pl_version(repo.pkg_b.clone()) == "", "changed-set refresh installed the package")?
+
+    lab_pl_remove(repo.marker.clone())
+    let refresh_plan = lab_pl_plan(repo.decl_b.clone())?
+    require(refresh_plan.result == .change_required && refresh_plan.changes.len() == 4 &&
+        refresh_plan.changes[2].action == .refresh && refresh_plan.changes[3].action == .pending,
+        "refresh plan after missing record: got ${std.json.encode(refresh_plan)}")?
+    let refresh_key = lab_pl_key(refresh_plan)?
+    lab_pl_external_update(repo.clone())?
+    let refreshed = lab_pl_apply(repo.decl_b.clone(), refresh_key)?
+    require(refreshed.result == .applied,
+        "same-set refresh before refresh apply: expected applied, got ${lab_pl_result_name(refreshed.result)} reason '${refreshed.reason}'")?
+    require(lab_pl_version(repo.pkg_b.clone()) == "2.0", "refresh pending install expected 2.0")?
+}
+
+priv fn lab_pl_exercise_bad_source(repo: LabPackageLists)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    lab_pl_clean(repo.clone())
+    lab_pl_reset_lists(repo.clone())?
+    lab_pl_declaration(repo.decl_bad.clone(), repo.clone(), "file:${repo.base}/no-such-repo",
+        repo.key_path.clone(), repo.source_path.clone(), true, false)?
+    let plan = lab_pl_plan(repo.decl_bad.clone())?
+    require(plan.result == .change_required && plan.changes.len() == 4 &&
+        plan.changes[2].action == .refresh && plan.changes[3].action == .pending,
+        "bad source plan: got ${std.json.encode(plan)}")?
+    let applied = lab_pl_apply(repo.decl_bad.clone(), lab_pl_key(plan)?)?
+    require(applied.result == .incomplete &&
+        applied.reason.contains("package_lists: apt-get update failed") &&
+        applied.reason.contains("${repo.base}/no-such-repo"),
+        "bad source apply: expected incomplete naming source, got ${std.json.encode(applied)}")?
+    require(applied.changes.len() == 4 && applied.changes[3].action == .pending,
+        "bad source apply changed later step record")?
+    require(!lab_pl_exists(repo.marker.clone()), "bad source wrote refresh record")?
+    require(lab_pl_version(repo.pkg_a.clone()) == "", "bad source installed a package")?
+}
+
+priv fn lab_pl_exercise_watched_path(repo: LabPackageLists)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    lab_pl_clean(repo.clone())
+    lab_pl_reset_lists(repo.clone())?
+    lab_pl_ok("/usr/bin/mkfifo", [repo.fifo_path.clone()], lab_pl_base_env(), "mkfifo")?
+    let path = "${repo.base}/decl-watched.yaml"
+    lab_pl_write(path.clone(), "version: 2\nsteps:\n  - kind: package_lists\n", 384)?
+    let reply = lab_pl_plan(path)?
+    require(reply.result == .review && reply.reason.contains(repo.fifo_path.clone()),
+        "watched path plan: expected review naming path, got ${std.json.encode(reply)}")?
+    lab_pl_remove(repo.fifo_path.clone())
+}
+
+priv fn lab_pl_exercise_kills(repo: LabPackageLists)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    lab_pl_clean(repo.clone())
+    lab_pl_reset_lists(repo.clone())?
+    lab_pl_build_deb(repo.clone(), repo.pkg_a.clone(), "1.0")?
+    lab_pl_build_deb(repo.clone(), repo.pkg_b.clone(), "1.0")?
+    lab_pl_repo_write(repo.clone(), [(repo.pkg_a.clone(), "1.0"), (repo.pkg_b.clone(), "1.0")].to_vec())?
+    lab_pl_declaration(repo.decl_a.clone(), repo.clone(), "file:${repo.repo}", repo.key_path.clone(),
+        repo.source_path.clone(), true, true)?
+    let n = 1u64
+    while n <= 5u64 {
+        lab_pl_clean(repo)
+        lab_pl_reset_lists(repo)?
+        let plan = lab_pl_plan(repo.decl_a)?
+        require(plan.result == .change_required, "kill $n plan: expected change_required")?
+        lab_pl_cut(n, repo.decl_a, lab_pl_key(plan)?)?
+        require(lab_pl_exists(repo.key_path), "kill $n missing key")?
+        require(lab_pl_exists(repo.source_path) == (n >= 2u64), "kill $n source state")?
+        require(lab_pl_exists(repo.marker) == (n >= 3u64), "kill $n refresh record state")?
+        require(lab_pl_version(repo.pkg_a) == (if n >= 4u64 { "1.0" } else { "" }),
+            "kill $n package a state")?
+        require(lab_pl_version(repo.pkg_b) == (if n >= 5u64 { "1.0" } else { "" }),
+            "kill $n package b state")?
+        let resumed = lab_pl_plan(repo.decl_a)?
+        if n == 5u64 {
+            require(resumed.result == .current, "kill 5 resume plan: expected current")?
+        } else {
+            require(resumed.result == .change_required, "kill $n resume plan: expected change_required")?
+        }
+        let applied = lab_pl_apply(repo.decl_a, lab_pl_fingerprint(resumed)?)?
+        require(applied.result == (if n == 5u64 { .current } else { .applied }),
+            "kill $n resume apply: got ${lab_pl_result_name(applied.result)} reason '${applied.reason}'")?
+        lab_pl_expect_versions(repo, "1.0", "1.0")?
+        require(lab_pl_exists(repo.marker), "kill $n resume missing refresh record")?
+        let after = lab_pl_plan(repo.decl_a)?
+        require(after.result == .current, "kill $n second plan: expected current")?
+        n += 1u64
+    }
+}
+
+priv fn lab_pl_exercise_install_failure(repo: LabPackageLists)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    lab_pl_purge(repo.pkg_b.clone())
+    let plan = lab_pl_plan(repo.decl_b.clone())?
+    require(plan.result == .change_required && plan.changes.len() == 4 &&
+        plan.changes[2].action == .none && plan.changes[3].action == .install &&
+        plan.changes[3].packages.len() == 1 && plan.changes[3].packages[0].version == "1.0",
+        "missing deb plan: got ${std.json.encode(plan)}")?
+    let key = lab_pl_key(plan)?
+    lab_pl_remove("${repo.repo}/${repo.pkg_b}_1.0_all.deb")
+    let applied = lab_pl_apply(repo.decl_b.clone(), key)?
+    require(applied.result == .incomplete &&
+        applied.reason.contains("packages: apt-get install failed:") &&
+        applied.reason.contains("Failed to fetch"),
+        "missing deb apply: expected incomplete with apt line, got ${std.json.encode(applied)}")?
+    require(lab_pl_version(repo.pkg_b.clone()) == "", "missing deb installed the package")?
+}
+
+fn lab_package_lists_exercise(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let token = std.enc.hex_str(std.sys.Random.bytes(8)?)
+    require(token.len() == 16, "missing lab identity")?
+    let marker = "/var/lib/setright/apt-refresh"
+    let marker_dir = "/var/lib/setright"
+    let marker_dir_existed = !lab_pl_absent(marker_dir)
+    let marker_existed = !lab_pl_absent(marker.clone())
+    let marker_text = ""
+    let marker_mode = 384u32
+    if marker_existed {
+        let meta = std.sys.Fs.lstat(marker.clone())?
+        require(meta.kind == .File, "package lists lab marker is not a regular file")?
+        marker_text = std.sys.Fs.read_text(marker.clone())?
+        marker_mode = (meta.mode & 4095u16).to_u32()
+    }
+    let keyrings_created = lab_pl_absent("/etc/apt/keyrings")
+    if keyrings_created { std.sys.Fs.create_dir_mode("/etc/apt/keyrings", 493)? }
+    let repo = LabPackageLists {
+        token: token.clone(), base: base.clone(), repo: "$base/repo", gnupg: "$base/gnupg",
+        key_path: "/etc/apt/keyrings/setright-lab-$token.asc",
+        source_path: "/etc/apt/sources.list.d/setright-lab-$token.list",
+        config_path: "/etc/apt/apt.conf.d/99-setright-lab-$token",
+        fifo_path: "/etc/apt/sources.list.d/setright-lab-$token-fifo",
+        pkg_a: "setright-lab-$token-a", pkg_b: "setright-lab-$token-b",
+        marker: marker.clone(), decl_a: "$base/decl-a.yaml", decl_b: "$base/decl-b.yaml",
+        decl_bad: "$base/decl-bad.yaml",
+        marker_dir_existed: marker_dir_existed, marker_existed: marker_existed,
+        marker_text: marker_text, marker_mode: marker_mode,
+        keyrings_created: keyrings_created
+    }
+    defer lab_pl_cleanup(repo.clone())
+    std.os.mkdir_all("${repo.base}/apt-empty")?
+    std.os.mkdir_all("${repo.base}/apt-lists/partial")?
+    std.os.mkdir_all("${repo.base}/apt-cache/archives/partial")?
+    let config = "Dir::Etc::sourcelist \"${repo.source_path}\";\nDir::Etc::sourceparts \"${repo.base}/apt-empty\";\nDir::State::lists \"${repo.base}/apt-lists\";\nDir::Cache \"${repo.base}/apt-cache\";\nAPT::Sandbox::User \"root\";\n"
+    lab_pl_write(repo.config_path.clone(), config, 420)?
+    lab_pl_clean(repo.clone())
+    lab_pl_repo_key(repo.clone()) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln("package lists lab key: $reason"); fail Rejected { reason } },
+        _ => ?
+    }
+    lab_pl_exercise_new_source(repo.clone()) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln("package lists lab new source: $reason"); fail Rejected { reason } },
+        _ => ?
+    }
+    lab_pl_exercise_stale_lists(repo.clone()) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln("package lists lab stale lists: $reason"); fail Rejected { reason } },
+        _ => ?
+    }
+    lab_pl_exercise_bad_source(repo.clone()) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln("package lists lab bad source: $reason"); fail Rejected { reason } },
+        _ => ?
+    }
+    lab_pl_exercise_watched_path(repo.clone()) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln("package lists lab watched path: $reason"); fail Rejected { reason } },
+        _ => ?
+    }
+    lab_pl_exercise_kills(repo.clone()) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln("package lists lab kills: $reason"); fail Rejected { reason } },
+        _ => ?
+    }
+    lab_pl_exercise_install_failure(repo.clone()) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln("package lists lab install failure: $reason"); fail Rejected { reason } },
+        _ => ?
+    }
+    lab_pl_cleanup(repo.clone())
+    require(lab_pl_absent(repo.key_path.clone()) && lab_pl_absent(repo.source_path.clone()) &&
+        lab_pl_absent(repo.config_path.clone()) && lab_pl_absent(repo.fifo_path.clone()),
+        "package lists lab cleanup left apt files")?
+    if repo.marker_existed {
+        require(!lab_pl_absent(repo.marker.clone()) &&
+            std.sys.Fs.read_text(repo.marker.clone())? == repo.marker_text,
+            "package lists lab marker not restored")?
+        let meta = std.sys.Fs.lstat(repo.marker.clone())?
+        require((meta.mode & 4095u16).to_u32() == repo.marker_mode,
+            "package lists lab marker mode not restored")?
+    } else {
+        require(lab_pl_absent(repo.marker.clone()), "package lists lab marker remains")?
+        if !repo.marker_dir_existed {
+            require(lab_pl_absent("/var/lib/setright"), "package lists lab marker dir remains")?
+        }
+    }
+    if repo.keyrings_created {
+        require(lab_pl_absent("/etc/apt/keyrings"), "package lists lab keyrings dir remains")?
+    }
+    require(lab_pl_version(repo.pkg_a.clone()) == "" && lab_pl_version(repo.pkg_b.clone()) == "",
+        "package lists lab cleanup left packages")?
+}
+
+// Runs only the package lists cases. The systemd lab runs them in CI.
+pub fn system_package_lists_lab.main()
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    provide { std.sys.Host, std.os.Libc } {
+        require(std.os.linux() && std.os.current_euid() == .Some(0u32),
+            "package lists lab requires root on Linux")?
+        let token = std.enc.hex_str(std.sys.Random.bytes(8)?)
+        require(token.len() == 16, "missing lab identity")?
+        let base = "/root/setright-package-lists-lab-$token"
+        require(lab_pl_absent(base.clone()), "package lists lab base exists")?
+        std.sys.Fs.create_dir_mode(base.clone(), 448)?
+        lab_package_lists_exercise(base.clone()) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln("package lists lab: $reason"); fail Rejected { reason } }
+            _ => ?
+        }
+        std.sys.Fs.remove_tree(base.clone())?
+        std.sys.Stdio.write_out("package lists lab passed\n")?
+    }
+}

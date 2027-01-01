@@ -49,6 +49,7 @@ enum SystemStep {
         @std.Json(omit_empty) wait: Option<u64> = .None
     },
     packages { names: Vec<str> },
+    package_lists {},
     check {
         name: str,
         run: Vec<str>,
@@ -89,7 +90,7 @@ struct SystemVersion { version: u64 }
 enum SystemResult { current, change_required, applied, stale_plan, review, incomplete, invalid_input }
 
 @derive(Copy, Eq, std.Json)
-enum SystemAction { none, create, replace, correct, remove, set, enable, disable, stop, disable_and_stop, start, enable_and_start, reload, reload_service, restart, enable_and_restart, enable_and_reload_service, install, run, pending, review }
+enum SystemAction { none, create, replace, correct, remove, set, enable, disable, stop, disable_and_stop, start, enable_and_start, reload, reload_service, restart, enable_and_restart, enable_and_reload_service, install, refresh, run, pending, review }
 
 @derive(Copy, Eq, std.Json)
 enum EntryKind { missing, regular, directory, symlink, other }
@@ -141,6 +142,7 @@ struct SystemObservation {
     @std.Json(omit_empty) watched: Vec<UnitWatch> = [],
     @std.Json(omit_empty) unit_files: Vec<UnitWatch> = [],
     package: Option<PackageObservation> = .None,
+    @std.Json(omit_empty) package_lists: Option<PackageListsObservation> = .None,
     @std.Json(omit_empty) check: Option<CheckOutcome> = .None,
     @std.Json(omit_empty) program: Option<ProgramObservation> = .None,
     @std.Json(omit_empty) download: Option<DownloadObservation> = .None,
@@ -310,6 +312,7 @@ fn system_step_kind(step: SystemStep) -> str {
         .setting { .. } => "setting",
         .unit { .. } => "unit",
         .packages { .. } => "packages",
+        .package_lists { .. } => "package_lists",
         .check { .. } => "check",
         .program { .. } => "program",
         .group { .. } => "group",
@@ -324,6 +327,7 @@ fn system_step_target(step: SystemStep) -> str {
         .setting { name, .. } => name.clone(),
         .unit { name, .. } => name.clone(),
         .packages { .. } => "packages",
+        .package_lists { .. } => "package_lists",
         .check { name, .. } => name.clone(),
         .program { name, .. } => name.clone(),
         .group { name, .. } => name.clone(),
@@ -338,6 +342,7 @@ fn system_step_stale(step: SystemStep) -> str {
         .setting { .. } => "setting changed before its change",
         .unit { .. } => "unit state changed before apply",
         .packages { .. } => "package state changed before install",
+        .package_lists { .. } => "apt state changed before refresh",
         .check { .. } => "check outcome changed before apply",
         .program { .. } => "program answer changed before apply",
         .group { .. } => "group state changed before apply",
@@ -359,6 +364,7 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
         .unit { name, enabled, active, restart_on, reload_on, idle, wait } =>
             system_unit_valid(name, enabled, active, restart_on, reload_on, idle, wait)?,
         .packages { names } => system_packages_valid(names)?,
+        .package_lists { .. } => {},
         .check { name, run, equals, contains, lacks, wait } =>
             system_check_valid(name, run, equals, contains, lacks, wait)?,
         .program { name, run, after, user, wait } => system_program_valid(name, run, after, user, wait)?,
@@ -383,7 +389,8 @@ fn system_step_decide(step: SystemStep, observed: SystemObservation,
         .unit { name, enabled, active, restart_on, reload_on, idle, .. } =>
             system_unit_decide(name, enabled, active, restart_on, reload_on,
                 idle == .Some(true), observed, prior),
-        .packages { .. } => system_packages_decide(observed),
+        .packages { .. } => system_packages_decide(observed, prior),
+        .package_lists { .. } => system_package_lists_decide(observed, prior),
         .check { name, wait, .. } => system_check_decide(name, observed, prior, wait),
         .program { name, run, after, user, wait } => system_program_decide(name, run, after, observed, prior, user, wait),
         .group { name, gid, .. } => system_group_decide(name, gid, observed),
@@ -396,18 +403,15 @@ fn system_step_decide(step: SystemStep, observed: SystemObservation,
     move change
 }
 
-fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
-    if raw.len() == 0 || raw.len() > system_declaration_limit() {
-        fail SystemInvalid { reason: "declaration must be 1 byte to ${system_declaration_mib()} MiB" }
-    }
-    let probe: Option<SystemVersion> = try std.json.decode(raw)
-    let .Some(version) = move probe else {
-        fail SystemInvalid { reason: "invalid declaration JSON" }
+// Checks one declaration. source and marks say where its values stand in the YAML file.
+fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = []) -> SystemDeclaration
+    fails { SystemInvalid } {
+    let version: SystemVersion = std.json.decode(raw) catch {
+        bad => fail SystemInvalid { reason: system_yaml_bad(source, marks, bad) }
     }
     if version.version != 2 { fail SystemInvalid { reason: "version must be 2" } }
-    let decoded: Option<SystemDeclaration> = try std.json.decode(raw)
-    let .Some(decl) = move decoded else {
-        fail SystemInvalid { reason: "invalid declaration JSON" }
+    let decl: SystemDeclaration = std.json.decode(raw) catch {
+        bad => fail SystemInvalid { reason: system_yaml_bad(source, marks, bad) }
     }
     if decl.undo_after is .Some(seconds) && (seconds < 30 || seconds > 3600) {
         fail SystemInvalid { reason: "undo_after must be 30 to 3600 seconds" }
@@ -418,6 +422,7 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
     let targets: Vec<str> = []
     let paths: Vec<str> = []
     let pending: Vec<str> = []
+    let packages_seen = false
     let backups: Vec<str> = []
     let waits = 0u64
     for step in decl.steps {
@@ -429,9 +434,13 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
         let kind = system_step_kind(step)
         let unique = if kind == "group" || kind == "user" { "$kind:$target" } else { target.clone() }
         if targets.contains(unique) {
-            fail SystemInvalid { reason: "duplicate target: $target" }
+            if kind != "packages" || !packages_seen {
+                fail SystemInvalid { reason: "duplicate target: $target" }
+            }
+        } else {
+            targets.push(unique)
         }
-        targets.push(unique)
+        if kind == "packages" { packages_seen = true }
         if kind == "file" || kind == "download" || kind == "link" || kind == "line" || kind == "absent" {
             paths.push(target.clone())
             pending.push(system_pending_path(target))
@@ -452,7 +461,6 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
         }
         match step {
             .check { wait, .. } => waits += wait ?? 0,
-            .program { wait, .. } => waits += wait ?? 0,
             .unit { active, wait, .. } => if active is .Some(_) { waits += unit_wait_seconds(wait) },
             _ => {}
         }
@@ -477,6 +485,7 @@ fn system_decode(raw: str) -> SystemDeclaration fails { SystemInvalid } {
     }
     system_units_check(decl.steps)?
     system_programs_check(decl.steps)?
+    system_packages_check(decl.steps)?
     move decl
 }
 
@@ -543,6 +552,7 @@ fn system_action_name(action: SystemAction) -> str {
         .enable_and_restart => "enable_and_restart",
         .enable_and_reload_service => "enable_and_reload_service",
         .install => "install",
+        .refresh => "refresh",
         .run => "run",
         .pending => "pending",
         .review => "review"
@@ -639,6 +649,8 @@ fn system_preview_text(reply: SystemReply) -> str {
             }
         } else if change.kind == "packages" {
             out.push(system_packages_preview(change))
+        } else if change.kind == "package_lists" {
+            out.push(system_package_lists_preview(change))
         } else if change.kind == "check" {
             out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
             if change.action == .pending {
@@ -809,7 +821,7 @@ test "rejects invalid declarations at each boundary" {
     assert (try system_decode(oversized)) is .Err(_)
     let too_big = std.text.repeat("x", system_declaration_limit() + 1u64)
     let rejected_big = try {
-        let _ = system_decode(too_big)?; false
+        let _ = system_declaration_read(too_big)?; false
     } catch { SystemInvalid { reason } => reason.contains("declaration") }
     assert rejected_big
     let edge = std.text.repeat("x", 65536)
@@ -825,9 +837,9 @@ test "declaration size limit fits the largest allowed steps" {
     for i in 0u64..system_steps_limit() {
         steps.push(system_test_file("/etc/f$i", text, "0644"))
     }
-    let raw = std.json.encode(SystemDeclaration { version: 2, steps: move steps })
+    let raw = system_declaration_text(SystemDeclaration { version: 2, steps: move steps })
     assert raw.len() > system_steps_limit() * 65536u64 && raw.len() <= system_declaration_limit()
-    assert system_decode(raw)?.steps.len() == system_steps_limit()
+    assert system_declaration_read(raw)?.steps.len() == system_steps_limit()
 }
 
 test "declarations cannot target Setright's own files or units" {

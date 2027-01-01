@@ -65,12 +65,14 @@ fn system_undo_record_ok(record: SystemUndoRecord) fails { Rejected } {
     for step in record.declaration.steps {
         let kind = system_step_kind(step)
         require(kind != "check" && kind != "program" && kind != "unit" && kind != "packages" &&
-            kind != "download" && kind != "group" && kind != "user",
-            "undo record declaration contains a check, program, unit, packages, download, group or user step")?
+            kind != "package_lists" && kind != "download" && kind != "group" && kind != "user",
+            "undo record declaration contains a check, program, unit, packages, package_lists, download, group or user step")?
         targets.push(system_step_target(step))
     }
     if !record.declaration.steps.is_empty() {
-        let _ = system_decode(std.json.encode(record.declaration)) catch {
+        let raw = std.json.encode(record.declaration)
+        require(raw.len() <= system_declaration_limit(), "undo record declaration is too large")?
+        let _ = system_decode(raw) catch {
             _ => fail Rejected { reason: "undo record declaration is invalid" }
         }
     }
@@ -165,6 +167,7 @@ fn system_undo_build_step(step: SystemStep, change: SystemChange, observed: Syst
         },
         .packages { .. } => fail Rejected { reason: "packages: install cannot be undone" },
         .download { path, .. } => fail Rejected { reason: "$path: download cannot be undone" },
+        .package_lists { .. } => fail Rejected { reason: "package_lists: refresh cannot be undone" },
         .check { .. } => .Skip,
         .program { name, .. } => fail Rejected { reason: "$name: program cannot be undone" },
         .group { name, .. } => fail Rejected { reason: "$name: group change cannot be undone" },
@@ -843,6 +846,13 @@ test "undo record decoding rejects malformed and unsafe records" {
         let rejected = try { let _ = system_undo_decode(item)?; false } catch { Rejected { .. } => true }
         assert rejected
     }
+}
+
+test "an undo record that 0.1.0 wrote is still read" {
+    let raw = "{\"plan\":\"${undo_test_key()}\",\"declaration_digest\":\"${undo_test_digest()}\",\"declaration\":{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"old\\n\",\"mode\":\"0644\",\"replaces\":[\"${undo_test_digest()}\"]},{\"kind\":\"setting\",\"name\":\"net.ipv4.ip_forward\",\"value\":\"0\",\"replaces\":[\"1\"]}]},\"units\":[{\"name\":\"example.service\",\"wait\":20}],\"created_dirs\":[\"/etc/example.d\"]}"
+    let record = system_undo_decode(raw)?
+    assert record.declaration.steps.len() == 2 && record.created_dirs == ["/etc/example.d"] &&
+        record.units == [SystemUndoUnit { name: "example.service", wait: 20 }]
 }
 
 test "undo record accepts steps units and directories up to the step limit" {
@@ -1601,6 +1611,29 @@ test "undo refuses package installs before arming anything" {
         Rejected { reason } => reason.contains("packages")
     }
     assert rejected
+
+    let lists_step = SystemStep.package_lists {}
+    let lists_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64),
+        steps: [lists_step.clone()] }
+    let files = [package_test_lists_file("/etc/apt/sources.list", "deb file:/repo ./")].to_vec()
+    let lists_obs: Vec<SystemObservation> = [package_test_lists_obs(files, "")]
+    let lists_planned = system_plan(lists_decl.clone(), std.json.encode(lists_decl.clone()),
+        "boot-a", lists_obs.clone())
+    assert lists_planned.result == .change_required && lists_planned.changes[0].action == .refresh
+    let lists_key = lists_planned.fingerprint.clone()
+    let (lists_reply, lists_log) = undo_test_apply(undo_test_config(), lists_decl,
+        lists_planned, lists_obs, lists_key)
+    assert lists_reply.result == .review &&
+        lists_reply.reason.contains("package_lists: refresh cannot be undone") &&
+        lists_reply.changes.len() == 1 && lists_log.is_empty()
+
+    let lists_record = SystemUndoRecord { plan: undo_test_key(),
+        declaration_digest: undo_test_digest(),
+        declaration: SystemDeclaration { version: 2, steps: [lists_step] }, units: [] }
+    let lists_rejected = try { system_undo_record_ok(lists_record)?; false } catch {
+        Rejected { reason } => reason.contains("package_lists")
+    }
+    assert lists_rejected
 }
 
 test "undo refuses program runs and pending programs before arming anything" {

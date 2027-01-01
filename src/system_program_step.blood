@@ -12,8 +12,13 @@ enum ProgramCheckOutcome {
 struct ProgramObservation {
     digest: str = "",
     check: ProgramCheckOutcome = .Skipped,
-    @std.Json(omit_empty) user_missing: Option<bool> = .None
+    @std.Json(omit_empty) user_problem: Option<ProgramUserProblem> = .None
 }
+
+// Why the program's user can't run it. An earlier user step can supply an absent
+// account or home folder, and nothing else.
+@derive(Eq, std.Json)
+struct ProgramUserProblem { reason: str, absent: bool }
 
 @derive(Eq)
 struct ProgramAccount {
@@ -26,8 +31,7 @@ struct ProgramAccount {
 @derive(Eq)
 priv enum ProgramUserReady {
     Ready { account: ProgramAccount, setpriv: str },
-    Missing,
-    NoAnswer { reason: str }
+    Problem { problem: ProgramUserProblem }
 }
 
 @derive(Eq)
@@ -124,33 +128,38 @@ fn system_program_account(user: str) -> ProgramAccountLookup needs { std.sys.Fs 
     .Missing
 }
 
+priv fn system_program_user_problem(reason: str, absent: bool) -> ProgramUserReady {
+    .Problem { problem: ProgramUserProblem { reason: reason.clone(), absent } }
+}
+
 fn system_program_user_ready(user: str) -> ProgramUserReady needs { std.sys.Fs, std.os.Libc } {
     let account = match system_program_account(user.clone()) {
         .Found { account } => account,
-        .Missing => return .Missing,
-        .Invalid { reason } => return .NoAnswer { reason: reason }
+        .Missing => return system_program_user_problem("user $user not found", true),
+        .Invalid { reason } => return system_program_user_problem(reason, false)
     }
     if account.uid == 0u64 {
-        return .NoAnswer { reason: "user $user is root" }
+        return system_program_user_problem("user $user is root", false)
     }
     let home = std.sys.Fs.stat(account.home.clone()) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .NotFound {
-                return .NoAnswer { reason: "user $user home directory ${account.home} is missing" }
+                return system_program_user_problem(
+                    "user $user home directory ${account.home} is missing", true)
             }
-            return .NoAnswer {
-                reason: "user $user home directory ${account.home} cannot be inspected: ${system_io_message(kind)}"
-            }
+            return system_program_user_problem(
+                "user $user home directory ${account.home} cannot be inspected: ${system_io_message(kind)}", false)
         }
     }
     if home.kind != .Dir {
-        return .NoAnswer { reason: "user $user home directory ${account.home} is not a directory" }
+        return system_program_user_problem(
+            "user $user home directory ${account.home} is not a directory", false)
     }
     let setpriv = match system_program_trust("/usr/bin/setpriv") {
         .Trusted { resolved } => resolved,
-        .Missing => return .NoAnswer { reason: "program user runner /usr/bin/setpriv is not found" },
+        .Missing => return system_program_user_problem("program user runner /usr/bin/setpriv is not found", false),
         .Untrusted { reason } =>
-            return .NoAnswer { reason: "program user runner /usr/bin/setpriv is untrusted: $reason" }
+            return system_program_user_problem("program user runner /usr/bin/setpriv is untrusted: $reason", false)
     }
     .Ready { account: account, setpriv: setpriv }
 }
@@ -494,41 +503,35 @@ priv fn system_program_inspect_script(script: str) -> ProgramScript
     }
 }
 
-fn system_program_observe_script(run: Vec<str>) -> ProgramObservation
+// What can be known without running the script: its own state and its user's.
+fn system_program_observe_script(run: Vec<str>, user: Option<str>) -> ProgramObservation
     needs { std.sys.Fs, std.os.Libc } {
-    match system_program_inspect_script(run[0].clone()) {
-        .Ok { digest, .. } => ProgramObservation { digest: digest, check: .Skipped },
+    let observation = match system_program_inspect_script(run[0].clone()) {
+        .Ok { digest } => ProgramObservation { digest: digest, check: .Skipped },
         .NoAnswer { digest, reason } =>
             ProgramObservation { digest: digest, check: .NoAnswer { reason: reason } }
     }
+    if user is .Some(name) {
+        if system_program_user_ready(name.clone()) is .Problem { problem } {
+            observation.user_problem = .Some(problem.clone())
+        }
+    }
+    move observation
 }
 
-fn system_program_observe(name: str, run: Vec<str>, after: Vec<str>, user: Option<str>)
+fn system_program_observe(name: str, run: Vec<str>, user: Option<str>)
     -> SystemObserveStep needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     let script = run[0].clone()
     let args: Vec<str> = []
     for i in 1u64..run.len() { args.push(run[i].clone()) }
-    let observation = match system_program_inspect_script(script.clone()) {
-        .NoAnswer { digest, reason } => ProgramObservation {
-            digest: digest, check: .NoAnswer { reason: reason.clone() }
-        },
-        .Ok { digest } => match user {
-            .None => ProgramObservation {
-                digest: digest,
-                check: system_program_check_result(script.clone(), args.clone())
-            },
+    let observation = system_program_observe_script(run, user)
+    if observation.check == .Skipped && observation.user_problem is .None {
+        observation.check = match user {
+            .None => system_program_check_result(script, args),
             .Some(account_name) => match system_program_user_ready(account_name.clone()) {
-                .Missing => ProgramObservation {
-                    digest: digest, check: .Skipped, user_missing: .Some(true)
-                },
-                .NoAnswer { reason } => ProgramObservation {
-                    digest: digest, check: .NoAnswer { reason: reason }
-                },
-                .Ready { account, setpriv } => ProgramObservation {
-                    digest: digest,
-                    check: system_program_check_user_run(script.clone(), args.clone(),
-                        account, setpriv)
-                }
+                .Problem { problem } => .NoAnswer { reason: problem.reason.clone() },
+                .Ready { account, setpriv } =>
+                    system_program_check_user_run(script, args, account, setpriv)
             }
         }
     }
@@ -555,15 +558,12 @@ fn system_program_decide(name: str, run: Vec<str>, after: Vec<str>,
     let change = SystemChange { kind: "program", target: name.clone(),
         user: account.clone(), wait: wait }
     let observation = system_program_observed(observed)
-    if observation.user_missing == .Some(true) && account.len() > 0 {
-        if system_program_user_planned(prior.clone(), account.clone()) {
-            change.action = .pending
-            change.reason = "depends on earlier changes"
-            return change
-        }
-        return system_review(change, "$name: user $account not found")
+    let user_planned = false
+    if observation.user_problem is .Some(problem) {
+        user_planned = problem.absent && system_program_user_planned(prior, account)
+        if !user_planned { return system_review(change, "$name: ${problem.reason}") }
     }
-    if system_program_dependency_changed(run, after, prior) {
+    if user_planned || system_program_dependency_changed(run, after, prior) {
         if observation.check is .NoAnswer { reason } && !system_program_script_written(run, prior) {
             return system_review(change, "$name: $reason")
         }
@@ -615,6 +615,9 @@ test "program declarations validate script paths arguments and after targets" {
         .Some(7200u64))
     let with_wait = r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job"],"wait":1}]}"#
     assert system_decode(with_wait)?.steps.len() == 1
+    // A timed change never runs a program, so its wait doesn't count.
+    let timed = r#"{"version":2,"undo_after":30,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job"],"wait":900}]}"#
+    assert system_decode(timed)?.steps.len() == 1
     let bad: Vec<str> = [
         r#"{"version":2,"steps":[{"kind":"program","name":"job","run":["/usr/bin/job"],"extra":1}]}"#,
         r#"{"version":2,"steps":[{"kind":"program","run":["/usr/bin/job"]}]}"#,
@@ -852,7 +855,8 @@ test "program user names and wait bounds are exact" {
         system_program_obs("abc", .Run { lines: ["one"] }), [], .Some("dev"), .Some(7200u64))
     assert waiting.action == .run && waiting.user == "dev" && waiting.wait == .Some(7200u64)
     let missing_obs = SystemObservation { target: "job", program: .Some(ProgramObservation {
-        digest: "abc", check: .Skipped, user_missing: .Some(true)
+        digest: "abc", check: .Skipped,
+        user_problem: .Some(ProgramUserProblem { reason: "user dev not found", absent: true })
     }) }
     let missing = system_program_decide("job", ["/usr/bin/job"], [], missing_obs.clone(),
         [], .Some("dev"), .Some(60u64))
@@ -864,10 +868,22 @@ test "program user names and wait bounds are exact" {
         pending.user == "dev" && pending.wait == .Some(60u64)
     let corrected_user = SystemChange { kind: "user", target: "dev", action: .correct }
     assert system_program_decide("job", ["/usr/bin/job"], [], missing_obs.clone(),
-        [corrected_user], .Some("dev"), .None).action == .pending
+        [corrected_user.clone()], .Some("dev"), .None).action == .pending
     let done_user = SystemChange { kind: "user", target: "dev", action: .none }
-    assert system_program_decide("job", ["/usr/bin/job"], [], missing_obs,
+    assert system_program_decide("job", ["/usr/bin/job"], [], missing_obs.clone(),
         [done_user], .Some("dev"), .None).action == .review
+    // A change the program waits for doesn't excuse its user.
+    let earlier = SystemChange { kind: "file", target: "/etc/a", action: .create }
+    assert system_program_decide("job", ["/usr/bin/job"], ["/etc/a"], missing_obs.clone(),
+        [earlier.clone()], .Some("dev"), .None).action == .review
+    assert system_program_decide("job", ["/usr/bin/job"], ["/etc/a"], missing_obs,
+        [earlier, corrected_user.clone()], .Some("dev"), .None).action == .pending
+    let root_obs = SystemObservation { target: "job", program: .Some(ProgramObservation {
+        digest: "abc", check: .Skipped,
+        user_problem: .Some(ProgramUserProblem { reason: "user dev is root", absent: false })
+    }) }
+    assert system_program_decide("job", ["/usr/bin/job"], [], root_obs,
+        [corrected_user], .Some("dev"), .None).action == .review
 }
 
 test "program user failure details bound and escape the first stderr line" {
@@ -1013,8 +1029,7 @@ fn system_program_apply(name: str, run: Vec<str>, user: Option<str>, wait: Optio
     match user {
         .None => system_program_apply_root(name, script, args, timeout_ns, log),
         .Some(account_name) => match system_program_user_ready(account_name.clone()) {
-            .Missing => .Review { reason: "$name: user $account_name not found" },
-            .NoAnswer { reason } => .Review { reason: "$name: $reason" },
+            .Problem { problem } => .Review { reason: "$name: ${problem.reason}" },
             .Ready { account, setpriv } =>
                 system_program_apply_user(name, script, args, timeout_ns, log, account, setpriv)
         }

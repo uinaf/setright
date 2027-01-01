@@ -3,36 +3,105 @@
 The `system` binary previews, plans and applies guarded changes to root-owned
 files, system directories, downloaded files, live kernel settings, Debian or
 Ubuntu packages, systemd units, local accounts and groups, checks and programs.
-A trusted operator installs it and runs it as root on Linux; there is no daemon.
-The declaration is one JSON document:
+A trusted operator installs it and runs it as root on Linux; there is no daemon. The declaration is one YAML file:
 
-```json
-{"version":2,"steps":[
- {"kind":"directory","path":"/etc/example.d","mode":"0755"},
- {"kind":"file","path":"/etc/example","text":"one\n","mode":"0644","replaces":["<sha256>"]},
- {"kind":"file","path":"/etc/example.d/10-example","text":"one\n","mode":"0440","test":["/usr/sbin/visudo","-cf","{}"]},
- {"kind":"file","path":"/etc/example.d/20-once","text":"one\n","mode":"0644","once":true},
- {"kind":"line","path":"/etc/default/example","key":"EXAMPLE_FLAG=","line":"EXAMPLE_FLAG=true","replaces":["EXAMPLE_FLAG=false"]},
- {"kind":"absent","path":"/etc/example.old","replaces":["<sha256>"]},
- {"kind":"link","path":"/etc/a","to":"/usr/share/a","replaces":["/usr/share/b"]},
- {"kind":"download","path":"/usr/local/bin/example","url":"https://example.com/example-1.2.tar.gz","sha256":"<archive>","member":"example-1.2/example","file_sha256":"<program>","mode":"0755"},
- {"kind":"download","path":"/usr/local/bin/ours","from":"ours","sha256":"<program>","mode":"0755"},
- {"kind":"setting","name":"net.ipv4.tcp_congestion_control","value":"bbr","replaces":["cubic"]},
- {"kind":"packages","names":["restic","sqlite3"]},
- {"kind":"group","name":"deploy","gid":1500},
- {"kind":"user","name":"deploy","uid":1500,"group":"deploy","groups":["docker"],"home":"/home/deploy","shell":"/bin/bash"},
- {"kind":"unit","name":"example.service","idle":true},
- {"kind":"unit","name":"example.timer","enabled":true,"active":true},
- {"kind":"unit","name":"old.timer","enabled":false,"active":false},
- {"kind":"unit","name":"later.service","enabled":true},
- {"kind":"unit","name":"slow.service","enabled":true,"active":true,"wait":120},
- {"kind":"unit","name":"ssh.service","enabled":true,"active":true,"reload_on":["/etc/default/example"]},
- {"kind":"unit","name":"active.service","active":true},
- {"kind":"unit","name":"backup@home.service","enabled":true,"active":true},
- {"kind":"check","name":"architecture","run":["/usr/bin/dpkg","--print-architecture"],"equals":"amd64"},
- {"kind":"check","name":"service answers","run":["/usr/bin/curl","-fsS","http://127.0.0.1:8080/health"],"wait":60},
- {"kind":"program","name":"example build","run":["/usr/local/sbin/example-build","/etc/default/example"],"after":["/etc/default/example"],"user":"dev","wait":7200}]}
+```yaml
+# Comments are allowed.
+version: 2
+undo_after: 600
+steps:
+  - kind: directory
+    path: /etc/example.d
+    mode: "0755"
+  - kind: file
+    path: /etc/example.d/10-example
+    mode: "0644"
+    text: |
+      one
+      two
+    replaces: [ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff]
+  - kind: file
+    path: /etc/sudoers.d/10-example
+    mode: "0440"
+    text: |
+      deploy ALL=(root) NOPASSWD: /usr/bin/id
+    test: [/usr/sbin/visudo, -cf, "{}"]
+  - kind: file
+    path: /etc/example.d/20-once
+    mode: "0644"
+    text: ""
+    once: true
+  - kind: line
+    path: /etc/default/example
+    key: EXAMPLE_FLAG=
+    line: EXAMPLE_FLAG=true
+    replaces: [EXAMPLE_FLAG=false]
+  - kind: absent
+    path: /etc/example.old
+    replaces: [ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff]
+  - kind: link
+    path: /etc/localtime
+    to: /usr/share/zoneinfo/Etc/UTC
+  - kind: download
+    path: /usr/local/bin/example
+    url: https://example.com/example-1.2.tar.gz
+    sha256: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+    member: example-1.2/example
+    file_sha256: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+    mode: "0755"
+  - kind: download
+    path: /usr/local/bin/ours
+    from: ours
+    sha256: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+    mode: "0755"
+  - kind: setting
+    name: net.ipv4.ip_forward
+    value: "1"
+    replaces: ["0"]
+  - kind: package_lists
+  - kind: packages
+    names: [restic, sqlite3]
+  - kind: group
+    name: deploy
+    gid: 1500
+  - kind: user
+    name: deploy
+    uid: 1500
+    group: deploy
+    groups: [docker]
+    home: /home/deploy
+    shell: /bin/bash
+  - kind: unit
+    name: example.service
+    idle: true
+  - kind: unit
+    name: slow.service
+    enabled: true
+    active: true
+    wait: 120
+    restart_on: [/etc/example.d/10-example]
+    reload_on: [/etc/default/example]
+  - kind: unit
+    name: old.timer
+    enabled: false
+    active: false
+  - kind: check
+    name: service answers
+    run: [/usr/bin/curl, -fsS, "http://127.0.0.1:8080/health"]
+    contains: ["ok: true"]
+    wait: 60
+  - kind: program
+    name: example build
+    run: [/usr/local/sbin/example-build, /etc/default/example]
+    after: [/etc/default/example]
+    user: deploy
+    wait: 300
 ```
+
+The file holds one YAML 1.2 document. Comments are fine. Duplicate keys, anchors,
+aliases, tags, merge keys and JSON files are refused. YAML reads some unquoted
+text as another type, so Setright refuses `mode: 0644` and `value: 1` and asks for
+quotes. Errors name the line and column. Replies are JSON.
 
 Owner is always `root:root`; `version` is `2`; `steps` has 1-128 entries and is
 applied in the order written. `undo_after` is optional and sets the confirmation
@@ -40,7 +109,9 @@ duration in seconds from 30 to 3600, counted from before the first change; it is
 part of the declaration and its fingerprint. All `wait` values together,
 with 20 seconds for a unit that sets `active` without one, must be less than
 `undo_after`. Unknown fields, unknown kinds,
-duplicate targets across kinds, duplicate paths including pending and backup names,
+duplicate targets across kinds (several `packages` steps share target `packages`
+but must name disjoint packages), duplicate paths including pending and backup
+names,
 setting names or unit names, and relative or noncanonical paths are invalid.
 `replaces` is optional.
 For file and `absent` steps it lists lowercase SHA-256 digests of older text
@@ -125,13 +196,32 @@ step because a removed watched path stays missing and would fire on every run.
 `enabled` or `active`, on a timer, and when `false`.
 
 A `packages` step installs named Debian or Ubuntu packages. A declaration may
-have at most one `packages` step. `names` has 1-64 unique Debian package names
-of 1-64 lowercase letters, digits, `+`, `-` or `.`, starting with a letter or
+have several `packages` steps, each with target `packages`; a package name may
+appear in only one of them. `names` has 1-64 unique Debian package names of
+1-64 lowercase letters, digits, `+`, `-` or `.`, starting with a letter or
 digit. Versions, architectures and options are invalid. A package name means
 the package for the machine's own architecture or `all`; rows for other
 architectures do not satisfy it. Every named package must end up installed;
 any installed version is accepted, and this kind never upgrades, downgrades or
-removes a package.
+removes a package. A `packages` step after a `package_lists` step that plans a
+refresh is `pending` when it needs to install packages; its reason names the
+missing packages. Apply simulates it again at its own place with the same
+limits, and its reply record lists the exact versions installed.
+
+A `package_lists` step has no fields and a declaration may have at most one.
+It has target `package_lists` and is `none` when no file under `/etc/apt` or
+`/usr/share/keyrings` changed after the last successful refresh and every
+package named by a later step is known. It is `refresh` otherwise: when a
+watched file changed, when the refresh record is missing, when an earlier step
+in the declaration changes a watched file, or when a later named package is
+unknown to apt. Setright runs `apt-get update` with
+`APT::Update::Error-Mode=any` and writes `/var/lib/setright/apt-refresh` as a
+root-owned `0600` file holding the digest of the watched files after success.
+Setright does not use apt list timestamps to decide, because they keep old
+dates when a source fails and do not advance when nothing changes. A failed
+refresh ends `incomplete`, names the failing source and runs no later step.
+Write keys as `file` steps with ASCII armor (`.asc`) under a watched directory
+and refer to them with `signed-by`; binary keys are unsupported.
 
 A `group` step creates a local group when missing. `name` is 1-32 lowercase
 letters, digits, `_` or `-`, starting with a letter or `_`. `gid` is optional
@@ -224,8 +314,10 @@ shows `reload`, and a service reload shows `reload_service` or
 ` (provided by earlier packages step)` after the action. A `packages` step
 shows `packages: install` (or `none`) followed by one line per package with
 its name, version, architecture and origin when apt gives one, for example
-`  restic 0.14.0-1+b5 amd64 Debian:12.15/oldstable`; a review shows only the
-reason. A `check` step shows its name and action, for example
+`  restic 0.14.0-1+b5 amd64 Debian:12.15/oldstable`; a review or pending
+shows only the reason. A `package_lists` step shows `package_lists: none` or
+`package_lists: refresh`, or `package_lists: review` with a reason. A `check`
+step shows its name and action, for example
 `architecture: none`, or `architecture: pending` followed by `fails now: ...`,
 `checked again after the changes above it` and, when it has a `wait`,
 `waits up to N seconds during apply`, or `architecture: review` with a reason.
@@ -252,14 +344,15 @@ pending folder.
 Results are `current`, `change_required`, `applied`, `stale_plan`, `review`,
 `incomplete` and `invalid_input`. `changes` has one record per declared step in
 order, with `kind` (`directory`, `file`, `download`, `line`, `absent`, `link`,
-`setting`, `packages`, `group`, `user`, `unit`, `check` or `program`), `target`
-and `action`. File and download actions are `none`, `create`, `replace`,
+`setting`, `packages`, `package_lists`, `group`, `user`, `unit`, `check` or
+`program`), `target` and `action`. File and download actions are `none`, `create`, `replace`,
 `correct` or `review`; group actions are `none`, `create` or `review`; user
 actions are `none`, `create`, `correct` or `review`; directory actions are
 `none`, `create`, `correct` or `review`; line actions are `none`, `replace` or
 `review`; absent actions are `none`, `remove` or `review`; link actions are
 `none`, `create`, `replace` or `review`; setting actions are `none`, `set` or
-`review`; `packages` actions are `none`, `install` or `review`; unit actions
+`review`; `packages` actions are `none`, `install`, `pending` or `review`;
+`package_lists` actions are `none`, `refresh` or `review`; unit actions
 are `none`, `reload`, `reload_service`, `enable`, `disable`, `stop`,
 `disable_and_stop`, `start`, `restart`, `enable_and_start`,
 `enable_and_restart`, `enable_and_reload_service` or `review`; check actions
@@ -267,7 +360,11 @@ are `none`, `pending` or `review`; program actions are `none`, `run`, `pending`
 or `review`. A `packages` record has target `packages`
 and a `packages` array of `name`, `version`, `architecture` and, when apt
 reports one, `origin`; it lists the installed packages for `none` and the
-complete simulated install set, dependencies included, for `install`. Unit
+complete simulated install set, dependencies included, for `install`. A
+pending `packages` record has a `reason` naming the packages and no `packages`
+array; apply replaces it with the install record and exact versions. A
+`package_lists` record has target `package_lists`, `action` and, for review, a
+`reason`. Unit
 records also include `"reload":true` when the step reloads before its action
 and `"provided":"packages"` when a missing unit relies on an earlier `packages`
 step; they are omitted otherwise. Group records include `gid` when known. User
@@ -571,9 +668,11 @@ lists and writes one answer file only after apt's bye notification. Setright
 reads the complete simulated set with name, version, architecture and origin
 when apt reports one; a missing, partial, invalid or conflicting hook answer,
 or an answer that does not list every requested missing name in `install` mode,
-stops for `review`. All names installed is `none`. Otherwise it plans `install`,
-and the preview lists every package with its version, dependencies included. It
-stops for `review` when the
+stops for `review`. All names installed is `none`. When an earlier
+`package_lists` step plans a refresh, a missing package is `pending` with a
+reason naming the missing packages instead of simulating old lists. Otherwise
+it plans `install`, and the preview lists every package with its version,
+dependencies included. It stops for `review` when the
 simulation would upgrade, downgrade or remove anything, including an upgrade a
 dependency needs, when it includes a package for another architecture, when a
 name has no candidate, when a package is not authenticated, when a name is held
@@ -583,11 +682,37 @@ names `dpkg --configure -a`. Authentication still uses apt's
 JSON protocol does not carry a trusted flag. The review reason is a plain
 bounded list of the changed packages, removals first, with versions. Installed
 names are not simulated, so an installed version with a newer candidate is left
-alone. The fingerprint covers the whole simulated set. Just before installing,
-Setright simulates the missing names again; any difference stops the run.
-Setright never runs `apt-get update`: the apt lists are part of the observed
-state, so refresh them before planning. A busy dpkg lock before any change is
-`review`.
+alone. The fingerprint covers the whole simulated set and the installed
+package state; a background apt refresh that leaves the simulated set the same
+does not make a plan stale, while one that changes it does. Just before
+installing, Setright simulates the missing names again; any difference stops
+the run. A pending packages step runs the same simulation at its own place
+during apply, with the same limits, and its reply record lists the exact
+versions installed. A busy dpkg lock before any change is `review`.
+
+For `package_lists`, Setright observes the watched files under `/etc/apt` and
+`/usr/share/keyrings` (sources, keys, preferences and apt configuration), the
+refresh record `/var/lib/setright/apt-refresh`, and whether each package named
+by a later `packages` step is known to apt. It compares the watched files with
+the digest recorded at the last successful refresh, also counting earlier
+planned changes to watched paths. A watched path that is not a regular file or
+symlink, or that is too large, stops for `review` naming the path. An invalid
+or unsafe record stops for `review`; a missing record plans `refresh`. Refresh
+runs `apt-get update` with `APT::Update::Error-Mode=any` and treats any `Err:`,
+`E:` or failed-fetch warning line as failure even if apt exits zero. Failure
+names the source from the first matching apt line, capped on a UTF-8 boundary.
+A busy apt lock before any change is `review`; a timeout, kill or failed
+refresh ends `incomplete` with the source named, writes no record and runs no
+later step. After success Setright writes the watched files' digest to
+`/var/lib/setright/apt-refresh` durably and verifies it. Later `packages` steps
+that wait for the refresh are `pending`; in apply their observations are
+rechecked after the refresh rather than treated as stale. A refresh inside the
+run does not make later steps stale. A package_lists recheck binds the marker,
+the watched files except those changed by earlier steps, and unknown packages;
+a change to any of those before apply returns `stale_plan`. With `undo_after`,
+a `package_lists` refresh is not undoable and stops for `review` before any
+change, like packages. Keys are written as `file` steps with ASCII armor
+(`.asc`); binary keys are out of scope.
 `daemon-reload` affects the whole manager, so Setright runs it once for each
 unit step that needs it.
 
@@ -650,7 +775,7 @@ to its text, and its mode must be `0700`, `0750` or `0755`; anything else is
 `invalid_input` before the first change.
 
 With `user`, both the check and the change run as that account. A missing
-account stops for `review`, unless an earlier `user` step plans to create or
+account or home folder stops for `review`, unless an earlier `user` step plans to create or
 correct it, in which case the program is `pending`. The program runs through
 `/usr/bin/setpriv` with the account's uid, gid and `--init-groups` groups, its
 home directory as working directory, and exactly `HOME`, `USER`, `LOGNAME`, the
@@ -812,10 +937,13 @@ reload flag, invocation ID, main process start time, `CanReload`,
 with its watched file paths, presence and change times and its unit-file change
 times. The reload fields count only with `reload_on`, and the failure time and
 unit-file times only for a failed unit, so a timer that fires keeps an approval
-valid; each check's outcome (passed or
-which expectation failed), never its command output; and each program's script
-SHA-256, check outcome and shown lines. Changing the declaration, boot identity
-or any bound observation field changes the fingerprint.
+valid; each package step's installed states, unfinished flag, architecture and
+complete simulated set; each package_lists step's watched file paths and
+digests, refresh record digest and unknown package names; each check's outcome
+(passed or which expectation failed), never its command output; and each
+program's script SHA-256, check outcome and shown lines. Changing the
+declaration, boot identity or any bound observation field changes the
+fingerprint.
 
 `apply` opens `/run/setright-system.lock` without following symlinks, checks
 that it is a root-owned regular file with mode `0600` and one hard link, takes a
@@ -828,8 +956,10 @@ throughout; it does not re-read the declaration during or after publication.
 It observes every step, refuses a mismatched fingerprint as `stale_plan` before
 its first write, and re-observes each step immediately before acting. A fresh
 observation must equal the approved observation, except for the parent recheck
-allowances described in [Decisions](#decisions); checks and programs are
-instead read and checked again at their own place. A passing check is no
+allowances described in [Decisions](#decisions); a package_lists recheck binds
+the refresh record, the watched files except those changed by earlier steps,
+and unknown packages; checks and programs are instead read and checked again
+at their own place. A passing check is no
 change; a failing or unanswered check ends `incomplete`. A file test runs
 again when the file is already correct, before publication on the staged path
 for `{}`, and after publication for the whole-config form with rollback on
@@ -954,7 +1084,7 @@ attempts with no systemd start limit. If the timer fires while apply still
 holds the writer lock, undo cannot take the lock: it exits nonzero with
 `review` naming the busy lock, and the service retries every 2 seconds until
 apply releases the lock, so undo still happens then. A declaration whose
-`wait` values total `undo_after` or more is `invalid_input`. A timer without a record removes itself
+check and unit `wait` values total `undo_after` or more is `invalid_input`. A timer without a record removes itself
 and succeeds. If the apply loop ends `review`, `stale_plan` or `current`, apply
 removes the record and timer and returns no `undo_after`; only `applied` and
 `incomplete` keep them.
@@ -980,6 +1110,7 @@ kinds and plan checks:
 | `program`: run or pending | not undoable: `review` before any change |
 | `packages`: install | not undoable: `review` before any change |
 | `download`: create, replace or correct | not undoable: `review` before any change |
+| `package_lists`: refresh | not undoable: `review` before any change |
 | anything else: removed file or directory, created link, newly enabled, started, stopped or disabled unit, old file not root-owned or not UTF-8, or old mode refused by `file` or `directory` | not undoable: `review` before any change |
 
 Undo steps are in reverse order, so files created by the run are removed before
@@ -1107,7 +1238,15 @@ a candidate changed between plan and apply stops as `stale_plan`; an install
 that would need a removal stops for `review`; a failing postinst ends
 `incomplete` and the next plan names `dpkg --configure -a`; a repeat is
 `current`; and an `idle` service reviews while running and is idle after it
-stops. The existing cases are: fresh apply of a file, link and unit
+stops. The same lab runs the package lists cases against a signed local `file:`
+repository, with the machine's own apt sources present and untouched: a new
+source, its ASCII-armored key and packages install in one run; a background
+apt refresh that leaves the simulated set the same keeps the approval valid,
+while one that changes the set returns `stale_plan`; an unreachable source ends
+`incomplete` naming the source; a watched non-regular path is refused naming
+the path; a missing package file ends `incomplete` with apt's own line; a kill
+after each step resumes cleanly; a second run changes nothing; and the lab
+restores `/etc/apt` and the refresh record before returning. The existing cases are: fresh apply of a file, link and unit
 in one plan, repeat current without changing an invocation ID or link identity,
 new service and timer in one plan, repeat current with the same invocation ID,
 changed unit file, a line edit restarting a watched service, a removed drop-in

@@ -94,7 +94,7 @@ fn system_load_declaration(path: str) -> SystemDeclarationLoad needs { std.sys.F
     let text = std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
         std.Malformed { .. } => return .Invalid { reason: "declaration must be UTF-8" }
     }
-    let decl = system_decode(text) catch {
+    let decl = system_declaration_read(text) catch {
         SystemInvalid { reason } => return .Invalid { reason: move reason }
     }
     .Ok { raw: move text, declaration: move decl, base: system_dirname(path.clone()).clone() }
@@ -274,7 +274,8 @@ fn system_observe_path_step(path: str, max_digest: u64 = 65536) -> SystemObserve
     .Observed { observation: move observation }
 }
 
-fn system_step_observe(step: SystemStep, base: str = "") -> SystemObserveStep
+fn system_step_observe(step: SystemStep, base: str = "",
+    later_packages: Vec<str> = []) -> SystemObserveStep
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
     match step {
         .file { path, text, mode, r#test, once, .. } =>
@@ -287,9 +288,10 @@ fn system_step_observe(step: SystemStep, base: str = "") -> SystemObserveStep
         .setting { name, .. } => system_setting_observe(name),
         .unit { name, restart_on, reload_on, .. } => system_unit_observe(name, restart_on, reload_on),
         .packages { names } => system_packages_observe(names),
+        .package_lists { .. } => system_package_lists_observe(later_packages),
         .check { name, run, equals, contains, lacks, .. } =>
             system_check_observe(name, run, equals, contains, lacks),
-        .program { name, run, after, user, .. } => system_program_observe(name, run, after, user),
+        .program { name, run, user, .. } => system_program_observe(name, run, user),
         .group { name, gid, .. } => system_group_observe(name, gid),
         .user { name, uid, group, groups, home, create_home, .. } =>
             system_user_observe(name, uid, group, groups, home, create_home != .Some(false))
@@ -314,6 +316,7 @@ fn system_step_apply(step: SystemStep, change: SystemChange, fresh: SystemObserv
             system_unit_apply(name, enabled, active, restart_on, reload_on, idle == .Some(true),
                 unit_wait_seconds(wait), change, fresh),
         .packages { .. } => system_packages_apply(change, fresh),
+        .package_lists { .. } => system_package_lists_apply(change, fresh),
         .check { name, .. } => system_check_apply(name, fresh),
         .program { name, run, user, wait, .. } => system_program_apply(name, run, user, wait, fresh),
         .group { name, gid, system, .. } =>
@@ -328,7 +331,8 @@ fn system_observe_all(decl: SystemDeclaration, base: str = "") -> Vec<SystemObse
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } fails { SystemObserveError } {
     let observations: Vec<SystemObservation> = []
     let changes: Vec<SystemChange> = []
-    for step in decl.steps {
+    for i in 0u64..decl.steps.len() {
+        let step = decl.steps[i]
         let target = system_step_target(step)
         let skip_program = match step {
             .program { run, after, .. } => system_program_dependency_changed(run, after, changes),
@@ -336,12 +340,16 @@ fn system_observe_all(decl: SystemDeclaration, base: str = "") -> Vec<SystemObse
         }
         let observation = if skip_program {
             let program = match step {
-                .program { run, .. } => system_program_observe_script(run),
+                .program { run, user, .. } => system_program_observe_script(run, user),
                 _ => ProgramObservation { check: .Skipped }
             }
             SystemObservation { target: target.clone(), program: .Some(move program) }
         } else {
-            match system_step_observe(step, base) {
+            let later = match step {
+                .package_lists { .. } => system_package_later_names(decl.steps, i),
+                _ => []
+            }
+            match system_step_observe(step, base, later) {
                 .Observed { observation } => observation,
                 .Failed { reason } => fail SystemObserveError {
                     target: target.clone(), reason: move reason
