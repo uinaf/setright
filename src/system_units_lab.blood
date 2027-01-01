@@ -5,7 +5,8 @@ struct LabUnits {
     cli_service: str, cli_timer: str, cli_kill_service: str, cli_kill_timer: str,
     owned_service: str, owned_timer: str, kill_reload_service: str, restart_service: str,
     line_service: str, dropin_service: str,
-    unowned_reload: str, restart_failed: str, sshd: str, slow: str, slow_start: str, slow_stop: str
+    unowned_reload: str, restart_failed: str, sshd: str, slow: str, slow_start: str, slow_stop: str,
+    answer_service: str
 }
 
 priv fn lab_installed(units: LabUnits) -> Vec<str> {
@@ -17,7 +18,8 @@ priv fn lab_installed(units: LabUnits) -> Vec<str> {
         units.kill_reload_service.clone(), units.restart_service.clone(),
         units.line_service.clone(), units.dropin_service.clone(),
         units.unowned_reload.clone(), units.restart_failed.clone(), units.sshd.clone(),
-        units.slow.clone(), units.slow_start.clone(), units.slow_stop.clone()
+        units.slow.clone(), units.slow_start.clone(), units.slow_stop.clone(),
+        units.answer_service.clone()
     ]
 }
 
@@ -132,6 +134,9 @@ fn lab_setup(units: LabUnits)
         "[Unit]\nDescription=Setright lab slow start\n\n[Service]\nType=simple\nExecStartPre=/bin/sleep 25\nExecStart=/usr/bin/sleep 300\nRestart=no\n\n[Install]\nWantedBy=multi-user.target\n")?
     std.sys.write_text("$root/${units.slow_stop}",
         "[Unit]\nDescription=Setright lab slow stop\n\n[Service]\nType=simple\nExecStart=/usr/bin/sleep 300\nExecStop=/bin/sleep 5\nRestart=no\n\n[Install]\nWantedBy=multi-user.target\n")?
+    let answer_marker = "/run/${units.answer_service}.ready"
+    std.sys.write_text("$root/${units.answer_service}",
+        "[Unit]\nDescription=Setright lab answer\n\n[Service]\nType=simple\nExecStart=/bin/sh -c 'sleep 5; : > $answer_marker; exec /usr/bin/sleep 300'\nRestart=no\n\n[Install]\nWantedBy=multi-user.target\n")?
     let dropin_dir = "$root/${units.dropin_service}.d"
     require(lab_absent(dropin_dir.clone()), "disposable unit drop-in in use: $dropin_dir")?
     std.sys.Fs.create_dir_mode(dropin_dir.clone(), 493)?
@@ -152,6 +157,7 @@ fn lab_cleanup(units: LabUnits)
     }
     let root = "/etc/systemd/system"
     for name in lab_all_names(units) { lab_remove("$root/$name") }
+    lab_remove("/run/${units.answer_service}.ready")
     lab_remove_tree("$root/${units.dropin_service}.d")
     lab_remove_tree("$root/${units.sshd}.d")
     lab_undo_cleanup()
@@ -1273,6 +1279,29 @@ priv fn lab_unit_control(units: LabUnits, base: str)
     let slow_stop_done = observe_unit(units.slow_stop.clone())?
     require(slow_stop_done.unit_file == "disabled" && slow_stop_done.active == "inactive",
         "slow stop kill: final state")?
+
+    let answer_marker = "/run/${units.answer_service}.ready"
+    lab_remove(answer_marker.clone())
+    let answer_path = "$base/unit-answer-check.json"
+    let answer_decl = SystemDeclaration { version: 2, steps: [
+        .unit { name: units.answer_service.clone(), enabled: .Some(true), active: .Some(true) },
+        system_test_check("answers", ["/bin/sh", "-c", "test -f $answer_marker"],
+            .None, .None, .None, .Some(30))
+    ] }
+    lab_decl(answer_path.clone(), answer_decl)?
+    let answer_plan = lab_cli(["plan", answer_path.clone()], [])?
+    require(answer_plan.result == .change_required &&
+        answer_plan.changes[0].action == .enable_and_start &&
+        answer_plan.changes[1].action == .pending && answer_plan.changes[1].wait == .Some(30),
+        "answer check plan")?
+    let answer_preview = lab_cli_text(["preview", answer_path.clone()], [])?
+    require(answer_preview.contains("waits up to 30 seconds during apply"), "answer check preview")?
+    let answer_applied = lab_cli(["apply", answer_path.clone(), "--plan", lab_key(answer_plan)?],
+        [], [], 60_000_000_000)?
+    require(answer_applied.result == .applied, "answer check apply")?
+    require(std.sys.Fs.exists(answer_marker.clone())?, "answer check marker")?
+    require(lab_ctl(["stop", units.answer_service.clone()]) &&
+        lab_ctl(["disable", units.answer_service.clone()]), "answer check cleanup")?
 }
 
 priv fn lab_line_restart(units: LabUnits, base: str)
@@ -2729,7 +2758,8 @@ pub fn system_units_lab.main()
             sshd: "setright-lab-$token-sshd.service",
             slow: "setright-lab-$token-slow.service",
             slow_start: "setright-lab-$token-slow-start.service",
-            slow_stop: "setright-lab-$token-slow-stop.service"
+            slow_stop: "setright-lab-$token-slow-stop.service",
+            answer_service: "setright-lab-$token-answer.service"
         }
         let base = "/root/setright-system-lab-cli-$token"
         let packages = lab_packages(token.clone(), base.clone())
