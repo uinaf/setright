@@ -151,11 +151,6 @@ priv fn role_ready(mut guest: std.sys.IoChild, path: str)
     fail Failed { reason: "guest boot deadline: $path" }
 }
 
-priv fn role_guest_requests() -> Vec<str> {
-    ["observe", "prepare-empty", "prepare-correct", "prepare-drifted", "prepare-unexpected",
-     "prepare-operator-second", "write-declaration", "timers", "finish"]
-}
-
 priv fn role_ssh_command_args(command: str, no_stdin: bool) -> Vec<str> {
     let args: Vec<str> = ["-F", "/dev/null"]
     if no_stdin { args.push("-n") }
@@ -175,15 +170,13 @@ priv fn role_ssh_command_args(command: str, no_stdin: bool) -> Vec<str> {
     move args
 }
 
-priv fn role_guest_ssh_args(request: str, no_stdin: bool) -> Vec<str> fails { Failed } {
-    let known = false
-    for item in role_guest_requests() { if item == request { known = true } }
-    expect(known, "invalid role guest request")?
-    role_ssh_command_args("sudo -n /trial/role-guest $request", no_stdin)
+priv fn role_guest_ssh_args(role: str, request: str, no_stdin: bool) -> Vec<str> fails { Failed } {
+    expect(role_request_valid(role, request), "invalid role guest request")?
+    role_ssh_command_args("sudo -n /trial/role-guest $role $request", no_stdin)
 }
 
-priv fn role_ssh_args(request: str) -> Vec<str> fails { Failed } {
-    role_guest_ssh_args(request, true)?
+priv fn role_ssh_args(role: str, request: str) -> Vec<str> fails { Failed } {
+    role_guest_ssh_args(role, request, true)?
 }
 
 priv fn role_system_args_valid(program: str, args: Vec<str>) -> bool {
@@ -269,10 +262,10 @@ priv fn role_reply_changed(reply: RoleSystemReply) -> u64 {
     count
 }
 
-priv fn role_guest_put_declaration(declaration: str)
+priv fn role_guest_put_declaration(role: str, declaration: str)
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let cmd = std.sys.command("/usr/bin/ssh")
-    cmd.args = role_guest_ssh_args("write-declaration", false)?
+    cmd.args = role_guest_ssh_args(role, "write-declaration", false)?
     cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
     cmd.timeout_ns = 30_000_000_000
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
@@ -295,10 +288,10 @@ priv fn role_guest_put_declaration(declaration: str)
     expect(output.to_str()? == "ok\n", "unexpected declaration copy reply")?
 }
 
-priv fn role_guest_call(request: str, limit: u64 = 131072) -> str
+priv fn role_guest_call(role: str, request: str, limit: u64 = 131072) -> str
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
     let cmd = std.sys.command("/usr/bin/ssh")
-    cmd.args = role_ssh_args(request)?
+    cmd.args = role_ssh_args(role, request)?
     cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
     cmd.timeout_ns = 30_000_000_000
     let out = std.sys.run_bytes(cmd, limit)?
@@ -310,15 +303,15 @@ priv fn role_guest_call(request: str, limit: u64 = 131072) -> str
     std.text.from_utf8(out.stdout)?
 }
 
-priv fn role_prepare(request: str)
+priv fn role_prepare(role: str, state: str)
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
-    let raw = role_guest_call(request)?
+    let raw = role_guest_call(role, "prepare-$state")?
     expect(raw == "ok\n", "unexpected role preparation reply")?
 }
 
-priv fn role_observe() -> RoleSnapshot
+priv fn role_observe(role: str) -> RoleSnapshot
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
-    let raw = role_guest_call("observe")?
+    let raw = role_guest_call(role, "observe")?
     expect(raw.len() > 1 && raw.ends_with("\n") && raw.split("\n").len() == 2,
         "role snapshot is not one line")?
     let decoded: Option<RoleSnapshot> = try std.json.decode(raw)
@@ -326,9 +319,9 @@ priv fn role_observe() -> RoleSnapshot
     move snapshot
 }
 
-priv fn role_timers() -> str
+priv fn role_timers(role: str) -> str
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
-    role_guest_call("timers", 131072)?
+    role_guest_call(role, "timers", 131072)?
 }
 
 priv fn role_debugfs_raw(disk: str, request: str, limit: u64 = 65536) -> std.sys.BytesOutput
@@ -413,17 +406,19 @@ priv fn role_debugfs_file(disk: str, path: str) -> RoleFile
         mode: meta.mode, nlink: meta.nlink }
 }
 
-priv fn role_disk(disk: str) -> RoleDisk
+priv fn role_disk(role: str, disk: str) -> RoleDisk
     needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failed } {
-    let files: Vec<RoleFile> = [role_debugfs_file(disk, role_auto_path())?,
-        role_debugfs_file(disk, role_routine_path())?]
+    let spec = role_require_spec(role)?
+    let files: Vec<RoleFile> = []
+    for path in spec.files { files.push(role_debugfs_file(disk, path)?) }
     RoleDisk { files }
 }
 
 test "role SSH transport fixes the destination, pins and disposable key" {
-    let args = role_ssh_args("observe")?
+    let args = role_ssh_args("updates", "observe")?
     let n = args.len()
-    assert args[n - 2] == "srbench@127.0.0.1" && args[n - 1] == "sudo -n /trial/role-guest observe"
+    assert args[n - 2] == "srbench@127.0.0.1" &&
+        args[n - 1] == "sudo -n /trial/role-guest updates observe"
     let line = " ${std.text.join(args, " ")} "
     for option in ["-F /dev/null", "-n", "-T", "-p 2221", "-o IdentityFile=/vm/bench", "-o BatchMode=yes",
         "-o StrictHostKeyChecking=yes",
@@ -433,9 +428,13 @@ test "role SSH transport fixes the destination, pins and disposable key" {
         assert line.contains(" $option ")
     }
     for bad in ["", "shell", "observe now", "observe\n", "prepare-empty;id", "../observe"] {
-        let refused: Option<Vec<str>> = try role_ssh_args(bad)
+        let refused: Option<Vec<str>> = try role_ssh_args("updates", bad)
         assert refused is .None
     }
+    let bad_role: Option<Vec<str>> = try role_ssh_args("unknown", "observe")
+    assert bad_role is .None
+    let bad_prep: Option<Vec<str>> = try role_ssh_args("updates", "prepare-fresh")
+    assert bad_prep is .None
 }
 
 test "role key script writes only the disposable keys" {
@@ -500,6 +499,7 @@ test "role system transport accepts only pinned commands and fingerprints" {
     }
     let args = role_system_ssh_args("system", ["plan", decl.clone()])?
     assert args[args.len() - 1] == "sudo -n /trial/system plan $decl"
-    let put = role_guest_ssh_args("write-declaration", false)?
-    assert !put.contains("-n") && put[put.len() - 1] == "sudo -n /trial/role-guest write-declaration"
+    let put = role_guest_ssh_args("updates", "write-declaration", false)?
+    assert !put.contains("-n") &&
+        put[put.len() - 1] == "sudo -n /trial/role-guest updates write-declaration"
 }
