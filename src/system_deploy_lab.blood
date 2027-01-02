@@ -1,0 +1,495 @@
+namespace lab
+
+// Deployment lab: switches a program link and a Compose project using the
+// declarations in docs/system.md, with undo, timer, kills and cleanup.
+
+priv struct DeployApply { reply: SystemReply, key: str }
+
+priv fn deploy_env() -> Vec<str> {
+    ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+     "HOME=/root", "LANG=C", "LC_ALL=C"]
+}
+
+priv fn deploy_doc_block(tag: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let text = std.sys.Fs.read_text("docs/system.md")?
+    let start = "<!-- $tag -->"
+    let end = "<!-- /$tag -->"
+    let out = ""
+    let inside = false
+    let done = false
+    for line in std.text.split(text, "\n") {
+        let trimmed = std.text.trim(line)
+        if !inside {
+            if trimmed == start { inside = true }
+        } else if trimmed == end {
+            done = true
+            break
+        } else if trimmed != "```yaml" && trimmed != "```" {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    require(done && out.len() > 0, "missing docs declaration $tag")?
+    move out
+}
+
+priv fn deploy_script(version: str) -> str {
+    let answer = if version == "3" { "wrong" } else { "$version.0.0" }
+    "#!/bin/sh\nprintf '$answer\\n' > /run/setright-lab-service.answer\nexec /bin/sleep 300\n"
+}
+
+priv fn deploy_program_declaration(block: str, version: str, undo: bool) -> str {
+    let text = block.clone()
+    if version == "1" {
+        text = text.replace("    replaces: [/var/lib/setright-lab-service/bin/example-1.0.0]\n", "")
+        text = text.replace("example-2.0.0", "example-1.0.0")
+    } else if version != "2" {
+        text = text.replace("example-2.0.0", "example-3.0.0")
+        text = text.replace("replaces: [/var/lib/setright-lab-service/bin/example-1.0.0]",
+            "replaces: [/var/lib/setright-lab-service/bin/example-2.0.0]")
+    }
+    if version != "2" {
+        text = text.replace("084507e0cf4cd7964196a0625a3955db5f3f53bea11081fa25af0e3d3a144e61",
+            digest(deploy_script(version)))
+        text = text.replace("equals: \"2.0.0\"", "equals: \"$version.0.0\"")
+    }
+    if !undo { text = text.replace("undo_after: 30\n", "") }
+    move text
+}
+
+priv fn deploy_compose_declaration(block: str, v1_hex: str, app_hex: str, old: str,
+    first: bool) -> str {
+    let text = block.replace(
+        "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "sha256:$v1_hex")
+    text = text.replace(
+        "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "sha256:$app_hex")
+    if first {
+        text = text.replace("    replaces: [cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc]\n", "")
+        text = text.replace("undo_after: 30\n", "")
+    } else {
+        text = text.replace("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", old)
+    }
+    move text
+}
+
+priv fn deploy_step_text(decl: SystemDeclaration, path: str) -> str fails { Rejected } {
+    for step in decl.steps {
+        match step {
+            .file { path: target, text, .. } => if target == path {
+                let .Some(value) = text else { fail Rejected { reason: "missing text for $path" } }
+                return value.clone()
+            },
+            _ => {}
+        }
+    }
+    fail Rejected { reason: "missing file step $path" }
+}
+
+priv fn deploy_install_decl(base: str, name: str, text: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$base/decl/$name.yaml"
+    system_lab_install(path.clone(), text, 384)?
+    move path
+}
+
+priv fn deploy_apply(base: str, decl: str, label: str, timeout_ns: u64 = 60_000_000_000) -> DeployApply
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    let plan = lab_timed_system(base, ["plan", decl.clone()], "$label plan")?
+    require(plan.result == .change_required,
+        "$label: expected change_required, got ${lab_result_name(plan.result)} '${plan.reason}'")?
+    let key = lab_key(plan)?
+    let reply = lab_timed_system(base, ["apply", decl.clone(), "--plan", key.clone()],
+        "$label apply", timeout_ns)?
+    DeployApply { reply: reply, key: key }
+}
+
+priv fn deploy_confirm(base: str, decl: str, key: str, label: str) -> SystemReply
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Rejected } {
+    let reply = lab_timed_system(base, ["confirm", decl.clone(), "--plan", key.clone()],
+        "$label confirm")?
+    move reply
+}
+
+priv fn deploy_wait_answer(want: str, label: str) needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    loop {
+        let raw = std.sys.Fs.read_text("/run/setright-lab-service.answer") catch {
+            std.sys.IoError { .. } => "<missing>",
+            std.Malformed { .. } => "<not UTF-8>"
+        }
+        if raw == "$want\n" { return }
+        require(std.sys.Clock.now() < deadline,
+            "$label: expected answer '$want', got '$raw'")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn deploy_docker(args: Vec<str>, timeout_ns: u64 = 60_000_000_000) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    lab_run("/usr/bin/docker", args, deploy_env(), [], timeout_ns)?
+}
+
+priv fn deploy_docker_ok(args: Vec<str>, label: str)
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let out = deploy_docker(args, 60_000_000_000)?
+    require(out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Code(0),
+        "$label: docker failed with ${out.status}")?
+}
+
+priv fn deploy_docker_output(args: Vec<str>, label: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let out = deploy_docker(args, 60_000_000_000)?
+    require(out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Code(0),
+        "$label: docker failed with ${out.status}")?
+    let text = std.text.from_utf8(out.stdout)?
+    std.text.trim(text).clone()
+}
+
+priv fn deploy_docker_quiet(args: Vec<str>) -> str needs { std.sys.Process } {
+    let out = deploy_docker(args, 30_000_000_000) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    if out.status != .Code(0) || out.timed_out || out.truncated { return "" }
+    let text = std.text.from_utf8(out.stdout) catch { std.Malformed { .. } => return "" }
+    move text
+}
+
+priv fn deploy_write_bytes(path: str, bytes: [u8], mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()),
+        .ReadWriteCreateTrunc, mode)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.set_file_mode(fd, mode)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+// Minimal static x86_64 ELF: no arguments pauses forever, "check" exits 0 or 1.
+priv fn deploy_elf(check_fails: bool) -> Vec<u8> {
+    let total = 186u64
+    let image: Vec<u8> = []
+    for _ in 0u64..total { image.push(0u8) }
+    image[0] = 127
+    image[1] = 69
+    image[2] = 76
+    image[3] = 70
+    elf_put(mut image, 4, 2, 1)
+    elf_put(mut image, 5, 1, 1)
+    elf_put(mut image, 6, 1, 1)
+    elf_put(mut image, 16, 2, 2)
+    elf_put(mut image, 18, 62, 2)
+    elf_put(mut image, 20, 1, 4)
+    elf_put(mut image, 24, 4194424, 8)
+    elf_put(mut image, 32, 64, 8)
+    elf_put(mut image, 52, 64, 2)
+    elf_put(mut image, 54, 56, 2)
+    elf_put(mut image, 56, 1, 2)
+    elf_put(mut image, 64, 1, 4)
+    elf_put(mut image, 68, 5, 4)
+    elf_put(mut image, 72, 0, 8)
+    elf_put(mut image, 80, 4194304, 8)
+    elf_put(mut image, 88, 4194304, 8)
+    elf_put(mut image, 96, total, 8)
+    elf_put(mut image, 104, total, 8)
+    elf_put(mut image, 112, 4096, 8)
+    let code: [u8; 66] = [
+        0x48, 0x8b, 0x04, 0x24, 0x48, 0x83, 0xf8, 0x01, 0x75, 0x20,
+        0x48, 0xc7, 0xc0, 0, 0, 0, 0, 0x48, 0x85, 0xc0, 0x75, 0x0b,
+        0x48, 0xc7, 0xc0, 0x22, 0, 0, 0, 0x0f, 0x05, 0xeb, 0xf5,
+        0x48, 0xc7, 0xc7, 0x01, 0, 0, 0, 0xeb, 0x0f, 0x48, 0xc7,
+        0xc0, if check_fails { 1u8 } else { 0u8 }, 0, 0, 0, 0x48, 0x85, 0xc0, 0x75, 0xeb,
+        0x48, 0x31, 0xff, 0x48, 0xc7, 0xc0, 0x3c, 0, 0, 0, 0x0f, 0x05
+    ]
+    for i in 0u64..code.len() { image[120u64 + i] = code[i] }
+    move image
+}
+
+priv fn deploy_image(base: str, version: str, check_fails: bool) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    let root = "$base/images/v$version"
+    std.sys.Fs.create_dir_mode(root.clone(), 493)?
+    let elf = deploy_elf(check_fails)
+    deploy_write_bytes("$root/app", elf.view_of(), 493)?
+    let tar = "$base/images/v$version.tar"
+    let out = lab_run("/usr/bin/tar", ["-cf", tar.clone(), "-C", root, "app"], deploy_env())?
+    require(out.status == .Code(0) && !out.timed_out && !out.truncated, "image v$version tar")?
+    let tag = "setright-lab-image:v$version"
+    deploy_docker_ok(["import", tar, tag.clone()], "import v$version")?
+    let id = deploy_docker_output(["image", "inspect", "--format", "{{.Id}}", tag], "inspect v$version")?
+    require(id.starts_with("sha256:") && id.len() == 71, "image v$version id: '$id'")?
+    move id
+}
+
+priv fn deploy_hex(image_id: str) -> str {
+    if image_id.starts_with("sha256:") { image_id[7u64..image_id.len()].clone() }
+    else { image_id.clone() }
+}
+
+priv fn deploy_health(container: str, label: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    deploy_docker_output(["inspect", "--format", "{{.State.Health.Status}}", container.clone()], label)?
+}
+
+priv fn deploy_container_id(container: str, label: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    deploy_docker_output(["inspect", "--format", "{{.Id}}", container.clone()], label)?
+}
+
+priv fn deploy_cleanup(base: str) needs { std.sys.Fs, std.sys.Process } {
+    let units = ["setright-lab-service.service", "setright-lab-compose.service"]
+    for unit in units {
+        let _ = lab_ctl(["stop", unit.clone()])
+        let _ = lab_ctl(["disable", unit.clone()])
+        let _ = lab_ctl(["reset-failed", unit.clone()])
+        lab_remove("/etc/systemd/system/$unit")
+    }
+    let compose = "/var/lib/setright-lab-compose/compose.yaml"
+    let _ = deploy_docker_quiet(["compose", "-f", compose, "down", "--remove-orphans", "--volumes"])
+    let ids = deploy_docker_quiet(["ps", "-aq", "--filter",
+        "label=com.docker.compose.project=setright-lab-compose"])
+    for line in std.text.split(ids, "\n") {
+        let id = std.text.trim(line).clone()
+        if id.len() > 0 { let _ = deploy_docker_quiet(["rm", "-f", id]) }
+    }
+    let nets = deploy_docker_quiet(["network", "ls", "-q", "--filter",
+        "label=com.docker.compose.project=setright-lab-compose"])
+    for line in std.text.split(nets, "\n") {
+        let id = std.text.trim(line).clone()
+        if id.len() > 0 { let _ = deploy_docker_quiet(["network", "rm", id]) }
+    }
+    for version in ["1", "2", "3"] {
+        let _ = deploy_docker_quiet(["image", "rm", "-f", "setright-lab-image:v$version"])
+    }
+    lab_remove_tree("/var/lib/setright-lab-service")
+    lab_remove_tree("/var/lib/setright-lab-compose")
+    lab_remove("/run/setright-lab-service.answer")
+    lab_remove("$base/system")
+    lab_remove("$base/system-cut")
+    lab_undo_cleanup()
+}
+
+priv fn deploy_kill_case(base: str, n: u64, decl: str, link: str, v2: str, v3: str,
+    unit: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let label = "kill $n"
+    let plan = lab_timed_system(base, ["plan", decl.clone()], "$label plan")?
+    require(plan.result == .change_required, "$label: expected change_required")?
+    let key = lab_key(plan)?
+    let out = lab_run("$base/system-cut", ["$n", decl.clone(), "--plan", key],
+        ["SETRIGHT_SYSTEM_LAB=1", "PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"],
+        [], 30_000_000_000)?
+    require(out.status == .Signal(9) && out.stdout.is_empty() &&
+        !out.timed_out && !out.truncated, "$label: expected SIGKILL")?
+    require(!lab_absent("/var/lib/setright/undo.json"), "$label: missing undo record")?
+    lab_timed_wait_undo_clean(label)?
+    lab_expect_link(link, v2)?
+    require(lab_absent(v3), "$label: v3 file left")?
+    deploy_wait_answer("2.0.0", label)?
+    lab_timed_wait_unit(unit, "active", label)?
+}
+
+priv fn deploy_program_exercise(base: str, token: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let unit = "setright-lab-service.service"
+    let root = "/var/lib/setright-lab-service"
+    let link = "$root/current"
+    let v1 = "$root/bin/example-1.0.0"
+    let v2 = "$root/bin/example-2.0.0"
+    let v3 = "$root/bin/example-3.0.0"
+    std.sys.Fs.create_dir_mode(root.clone(), 493)?
+    std.sys.Fs.create_dir_mode("$root/bin", 493)?
+    let block = deploy_doc_block("deploy-program")?
+    require(block.contains(digest(deploy_script("2"))),
+        "docs program declaration sha256 does not match the lab script")?
+    for version in ["1", "2", "3"] {
+        system_lab_install("$base/decl/example-$version.0.0", deploy_script(version), 493)?
+    }
+    let v1_path = deploy_install_decl(base, "program-v1",
+        deploy_program_declaration(block, "1", false))?
+    let v2_path = deploy_install_decl(base, "program-v2", block)?
+    let v3_path = deploy_install_decl(base, "program-v3",
+        deploy_program_declaration(block, "3", true))?
+    let v3_plain = deploy_install_decl(base, "program-v3-plain",
+        deploy_program_declaration(block, "3", false))?
+
+    let first = deploy_apply(base, v1_path, "v1")?
+    require(first.reply.result == .applied && !lab_absent(v1.clone()),
+        "v1 first install: ${lab_result_name(first.reply.result)} '${first.reply.reason}'")?
+    require(first.reply.undo_after is .None, "v1 first install must not have undo_after")?
+    deploy_wait_answer("1.0.0", "v1 answer")?
+
+    let v2_apply = deploy_apply(base, v2_path.clone(), "v2")?
+    require(v2_apply.reply.result == .applied, "v2 apply: ${lab_result_name(v2_apply.reply.result)} '${v2_apply.reply.reason}'")?
+    require(v2_apply.reply.undo_after == .Some(30u64), "v2 apply undo_after")?
+    let confirmed = deploy_confirm(base, v2_path, v2_apply.key, "v2")?
+    require(confirmed.result == .applied, "v2 confirm: ${confirmed.reason}")?
+    lab_expect_link(link.clone(), v2.clone())?
+    require(!lab_absent(v1.clone()), "v1 file disappeared before absent")?
+    deploy_wait_answer("2.0.0", "v2 answer")?
+    require(lab_absent("/var/lib/setright/undo.json"), "v2 confirm kept undo record")?
+    let absent_text = system_declaration_text(SystemDeclaration { version: 2, steps: [
+        system_test_absent(v1.clone(), [digest(deploy_script("1"))])
+    ] })
+    let absent_path = deploy_install_decl(base, "program-absent", absent_text)?
+    let absent = deploy_apply(base, absent_path, "absent v1")?
+    require(absent.reply.result == .applied && lab_absent(v1.clone()) &&
+        !lab_absent(v2.clone()), "absent v1 removal")?
+
+    let bad = deploy_apply(base, v3_path.clone(), "v3 bad")?
+    require(bad.reply.result == .incomplete,
+        "v3 bad check: ${lab_result_name(bad.reply.result)} '${bad.reply.reason}'")?
+    lab_expect_link(link.clone(), v3.clone())?
+    deploy_wait_answer("wrong", "v3 answer")?
+    let undone = lab_timed_undo(base, "v3 manual undo")?
+    require(undone.result == .applied, "v3 manual undo: ${undone.reason}")?
+    lab_expect_link(link.clone(), v2.clone())?
+    require(lab_absent(v3.clone()), "v3 file left after undo")?
+    deploy_wait_answer("2.0.0", "v3 manual undo answer")?
+    require(lab_absent("/var/lib/setright/undo.json"), "manual undo kept record")?
+
+    let timer_bad = deploy_apply(base, v3_path.clone(), "v3 timer")?
+    require(timer_bad.reply.result == .incomplete,
+        "v3 timer check: ${lab_result_name(timer_bad.reply.result)} '${timer_bad.reply.reason}'")?
+    lab_timed_wait_undo_clean("v3 timer undo")?
+    lab_expect_link(link.clone(), v2.clone())?
+    require(lab_absent(v3.clone()), "v3 file left after timer undo")?
+    deploy_wait_answer("2.0.0", "v3 timer undo answer")?
+
+    deploy_kill_case(base, 3u64, v3_path.clone(), link.clone(), v2.clone(), v3.clone(), unit.clone())?
+    deploy_kill_case(base, 4u64, v3_path.clone(), link.clone(), v2.clone(), v3.clone(), unit.clone())?
+    deploy_kill_case(base, 5u64, v3_path.clone(), link.clone(), v2.clone(), v3.clone(), unit.clone())?
+
+    let plain = deploy_apply(base, v3_plain, "v3 without undo_after")?
+    require(plain.reply.result == .incomplete,
+        "v3 without undo_after: ${lab_result_name(plain.reply.result)} '${plain.reply.reason}'")?
+    lab_expect_link(link.clone(), v3.clone())?
+    require(!lab_absent(v3.clone()), "v3 without undo_after removed file")?
+    deploy_wait_answer("wrong", "v3 without undo_after answer")?
+    require(lab_absent("/var/lib/setright/undo.json") &&
+        lab_absent("/etc/systemd/system/setright-undo.timer"),
+        "v3 without undo_after armed timer")?
+    let _ = lab_ctl(["stop", unit.clone()])
+}
+
+priv fn deploy_compose_exercise(base: str, token: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected, SystemInvalid } {
+    let unit = "setright-lab-compose.service"
+    let root = "/var/lib/setright-lab-compose"
+    let compose_path = "$root/compose.yaml"
+    std.sys.Fs.create_dir_mode(root.clone(), 493)?
+    let image_v1 = deploy_image(base, "1", false)?
+    let image_v2 = deploy_image(base, "2", false)?
+    let image_v3 = deploy_image(base, "3", true)?
+    let v1_hex = deploy_hex(image_v1)
+    let v2_hex = deploy_hex(image_v2)
+    let v3_hex = deploy_hex(image_v3)
+    let block = deploy_doc_block("deploy-compose")?
+    let v1_text = deploy_compose_declaration(block.clone(), v1_hex.clone(), v1_hex.clone(), "", true)
+    let v1_decl = system_declaration_read(v1_text.clone())?
+    let v1_compose = deploy_step_text(v1_decl, compose_path.clone())?
+    let v2_text = deploy_compose_declaration(block.clone(), v1_hex.clone(), v2_hex.clone(),
+        digest(v1_compose), false)
+    let v2_decl = system_declaration_read(v2_text.clone())?
+    let v2_compose = deploy_step_text(v2_decl, compose_path.clone())?
+    let v3_text = deploy_compose_declaration(block, v1_hex, v3_hex, digest(v2_compose.clone()), false)
+    let v1_path = deploy_install_decl(base, "compose-v1", v1_text)?
+    let v2_path = deploy_install_decl(base, "compose-v2", v2_text)?
+    let v3_path = deploy_install_decl(base, "compose-v3", v3_text)?
+
+    let first = deploy_apply(base, v1_path, "compose v1")?
+    require(first.reply.result == .applied,
+        "compose v1: ${lab_result_name(first.reply.result)} '${first.reply.reason}'")?
+    require(deploy_health("setright-lab-compose-app-1", "compose v1 health")? == "healthy",
+        "compose v1 app not healthy")?
+    let sidecar = deploy_container_id("setright-lab-compose-sidecar-1", "compose sidecar id")?
+
+    let v2_apply = deploy_apply(base, v2_path.clone(), "compose v2")?
+    require(v2_apply.reply.result == .applied,
+        "compose v2: ${lab_result_name(v2_apply.reply.result)} '${v2_apply.reply.reason}'")?
+    let confirmed = deploy_confirm(base, v2_path, v2_apply.key, "compose v2")?
+    require(confirmed.result == .applied, "compose v2 confirm: ${confirmed.reason}")?
+    require(deploy_health("setright-lab-compose-app-1", "compose v2 health")? == "healthy",
+        "compose v2 app not healthy")?
+    require(deploy_container_id("setright-lab-compose-sidecar-1", "compose sidecar v2")? == sidecar,
+        "compose v2 recreated unchanged sidecar")?
+    require(lab_absent("/var/lib/setright/undo.json"), "compose confirm kept record")?
+
+    let v3_apply = deploy_apply(base, v3_path, "compose v3")?
+    require(v3_apply.reply.result == .incomplete,
+        "compose v3: ${lab_result_name(v3_apply.reply.result)} '${v3_apply.reply.reason}'")?
+    require(deploy_container_id("setright-lab-compose-sidecar-1", "compose sidecar v3")? == sidecar,
+        "compose v3 recreated unchanged sidecar")?
+    let undone = lab_timed_undo(base, "compose undo")?
+    require(undone.result == .applied, "compose undo: ${undone.reason}")?
+    lab_expect_file(compose_path, v2_compose, 420)?
+    require(deploy_health("setright-lab-compose-app-1", "compose undo health")? == "healthy",
+        "compose undo app not healthy")?
+    require(deploy_container_id("setright-lab-compose-sidecar-1", "compose sidecar undo")? == sidecar,
+        "compose undo recreated unchanged sidecar")?
+    require(lab_absent("/var/lib/setright/undo.json"), "compose undo kept record")?
+    let _ = lab_ctl(["stop", unit])
+}
+
+fn lab_deploy_exercise(base: str, token: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected, SystemInvalid } {
+    require(std.os.linux() && std.os.current_euid() == .Some(0u32),
+        "deploy lab requires root on Linux")?
+    defer deploy_cleanup(base.clone())
+    deploy_cleanup(base.clone())
+    std.sys.Fs.create_dir_mode("$base/decl", 448)?
+    std.sys.Fs.create_dir_mode("$base/images", 448)?
+    lab_copy_system(base)?
+    let cut = lab_sibling("system-cut")?
+    let _ = std.sys.Fs.copy_file(cut, "$base/system-cut")?
+    system_lab_chmod("$base/system-cut", 493)?
+    deploy_program_exercise(base.clone(), token.clone()) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln("deploy program: $reason"); fail Rejected { reason } }
+        _ => ?
+    }
+    deploy_compose_exercise(base, token) catch {
+        Rejected { reason } => { std.sys.Stdio.eprintln("deploy compose: $reason"); fail Rejected { reason } }
+        _ => ?
+    }
+    std.sys.Stdio.write_out("deploy lab: program link, timer, kills, compose reload and cleanup verified\n")?
+}
+
+test "deployment fixture is a minimal x86_64 ELF" {
+    let good = deploy_elf(false)
+    let bad = deploy_elf(true)
+    assert good.len() == 186 && x86_64_elf(good.view_of()) && x86_64_elf(bad.view_of())
+    assert good[165] == 0 && bad[165] == 1
+}
+
+test "deployment declarations in docs decode" {
+    provide { std.sys.Host } {
+        let program = deploy_doc_block("deploy-program")?
+        let compose = deploy_doc_block("deploy-compose")?
+        assert program.contains(digest(deploy_script("2")))
+        let p = system_declaration_read(program.clone())?
+        let c = system_declaration_read(compose.clone())?
+        assert p.steps.len() == 5 && c.steps.len() == 4
+        assert p.undo_after == .Some(30u64) && c.undo_after == .Some(30u64)
+        let v1 = system_declaration_read(deploy_program_declaration(program.clone(), "1", false))?
+        let v3 = system_declaration_read(deploy_program_declaration(program, "3", true))?
+        assert v1.undo_after is .None && v3.undo_after == .Some(30u64)
+        let h1 = std.text.repeat("1", 64u64)
+        let h2 = std.text.repeat("2", 64u64)
+        let c1 = system_declaration_read(deploy_compose_declaration(compose.clone(), h1.clone(),
+            h1.clone(), "", true))?
+        let text1 = deploy_step_text(c1, "/var/lib/setright-lab-compose/compose.yaml")?
+        let c2 = system_declaration_read(deploy_compose_declaration(compose, h1, h2,
+            digest(text1), false))?
+        assert c2.undo_after == .Some(30u64)
+        let _ = deploy_step_text(c2, "/var/lib/setright-lab-compose/compose.yaml")?
+    }
+}

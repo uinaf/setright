@@ -126,7 +126,7 @@ but must name disjoint packages), duplicate paths including pending and backup
 names,
 setting names or unit names, and relative or noncanonical paths are invalid.
 `replaces` is optional.
-For file and `absent` steps it lists lowercase SHA-256 digests of older text
+For file and `absent` steps it lists lowercase SHA-256 digests of older content
 that may be overwritten or removed. Each file has UTF-8 `text` of at most
 64 KiB, or an encrypted `secret` instead of `text` (see [Secrets](#secrets)),
 and a four-digit octal `mode` such as `"0644"`; setuid, setgid and
@@ -158,8 +158,8 @@ mode, and a mode with setuid, setgid, sticky or group/other write bits stops for
 
 An `absent` step has a unique `path` that follows the file path rules. Its
 optional `replaces` entries are lowercase SHA-256 digests. It removes only a
-listed regular file or an empty root-owned directory, never a symlink or a
-non-empty directory, and never removes recursively.
+listed regular file of at most 512 MiB or an empty root-owned directory, never
+a symlink or a non-empty directory, and never removes recursively.
 
 Each link has a `path` that follows the file path rules, is not reserved, and is
 unique across steps including pending names.
@@ -577,16 +577,18 @@ directory means `none`. A leftover pending sibling of the target path is
 | Existing absent target | Decision |
 | --- | --- |
 | Missing | `none` |
-| Root-owned regular file with one link whose digest is listed in `replaces` | `remove`, showing the removed lines |
+| Root-owned regular file with one link whose digest is listed in `replaces` | `remove`, showing removed lines only for text up to 64 KiB |
 | Root-owned regular file with an unlisted digest | `review` with the digest |
-| Other file owner, hard links, over 64 KiB, unsupported type | `review` |
+| Other file owner, hard links, over 512 MiB, unsupported type | `review` |
 | Root-owned empty directory | `remove` |
 | Non-root-owned or non-empty directory | `review` |
 | Symlink | `review` |
 
-Regular files are read up to 64 KiB. File and line steps stop for review on
-invalid UTF-8; an absent step still removes a listed digest when its bytes are
-not UTF-8 and shows no removed lines.
+File and line steps read up to 64 KiB and stop for review on invalid UTF-8. An
+absent step streams the SHA-256 of a root-owned regular file up to 512 MiB,
+reads text for removed lines only up to 64 KiB, and still removes a listed
+digest when its bytes are not UTF-8 or the file is larger, showing no removed
+lines.
 
 | Existing download target | Decision |
 | --- | --- |
@@ -639,8 +641,9 @@ plan or reply. Publication uses the same hard-link create and rename replace
 paths as files, so a running executable that refuses a write open (`ETXTBSY`)
 is still replaced by rename. `correct` changes owner and mode on the opened
 file with `fchown` then `fchmod`, syncs and reads it back without copying. A
-download cannot be undone, so `undo_after` stops for `review` before any
-change.
+created download can be undone by removing it with its listed digest; a
+replaced or corrected download cannot, so `undo_after` stops for `review`
+before any change and says to put the version in the path.
 | Existing link target | Decision |
 | --- | --- |
 | Missing | `create` without replacing an entry another writer creates first |
@@ -1318,7 +1321,8 @@ rule in place.
 | `program`: can be undone | its script runs with `undo` |
 | `program`: any other | not undoable: `review` before any change |
 | `packages`: install | not undoable: `review` before any change |
-| `download`: create, replace or correct | not undoable: `review` before any change |
+| `download`: create | `absent`, `replaces` = new digest |
+| `download`: replace or correct | not undoable: `review` before any change; the reason says to put the version in the path |
 | `package_lists`: refresh | not undoable: `review` before any change |
 | anything else: removed file or directory, created link, newly enabled, started, stopped or disabled unit, old file not root-owned or not UTF-8, or old mode refused by `file` or `directory` | not undoable: `review` before any change |
 
@@ -1351,6 +1355,129 @@ connection before confirming. While a record exists, any other `apply` stops
 with `review`; `preview` and `plan` still work. If the caller's connection dies
 with a restarted daemon during apply, systemd finishes the queued restart; the
 caller reconnects and confirms only when a fresh plan is current.
+
+## Deploying a service
+
+A release is a declaration made of the steps that already exist. With
+`undo_after`, the old version comes back when the check fails and somebody runs
+`system undo`, or when nobody confirms in time, also after a kill or reboot.
+The caller plans and applies, then on `applied` runs its checks from outside
+and calls `confirm`; on anything else it calls `undo` at once. If the caller
+dies, the timer undoes the change.
+
+Programs put the version in the downloaded path, point one link at it, restart
+the unit on the link, and wait for a health check. A first install has nothing
+to go back to and runs without `undo_after`. A service whose data cannot go
+back to an older version omits `undo_after`; a failed check then ends
+`incomplete`, keeps the new version and waits for a person. A secret change
+cannot be undone, so it is its own run without `undo_after`. The declarations
+below use `setright-lab-*` names because the units lab runs them on a hosted
+runner; use your own paths and names.
+
+<!-- deploy-program -->
+```yaml
+version: 2
+undo_after: 30
+steps:
+  - kind: file
+    path: /etc/systemd/system/setright-lab-service.service
+    mode: "0644"
+    text: |
+      [Unit]
+      Description=Setright lab program deploy
+
+      [Service]
+      Type=simple
+      ExecStart=/var/lib/setright-lab-service/current
+      Restart=no
+
+      [Install]
+      WantedBy=multi-user.target
+  - kind: download
+    path: /var/lib/setright-lab-service/bin/example-2.0.0
+    from: example-2.0.0
+    sha256: 084507e0cf4cd7964196a0625a3955db5f3f53bea11081fa25af0e3d3a144e61
+    mode: "0755"
+  - kind: link
+    path: /var/lib/setright-lab-service/current
+    to: /var/lib/setright-lab-service/bin/example-2.0.0
+    replaces: [/var/lib/setright-lab-service/bin/example-1.0.0]
+  - kind: unit
+    name: setright-lab-service.service
+    enabled: true
+    active: true
+    restart_on: [/var/lib/setright-lab-service/current]
+  - kind: check
+    name: example answers
+    run: [/bin/cat, /run/setright-lab-service.answer]
+    equals: "2.0.0"
+    wait: 5
+```
+<!-- /deploy-program -->
+
+Containers keep pull, recreate, networks, volumes and orphans in Compose.
+Setright writes one compose file with the image pinned by digest and reloads a
+oneshot unit whose start and reload both run `docker compose up -d --wait
+--remove-orphans`; there is no `ExecStop`, so an update never stops everything
+first. The check waits for the health status. The compose file's `replaces`
+lists the old compose content; in the lab below the image and old compose
+digests are filled from locally imported images, and every other byte is what
+runs. A second service left unchanged keeps its container.
+
+<!-- deploy-compose -->
+```yaml
+version: 2
+undo_after: 30
+steps:
+  - kind: file
+    path: /etc/systemd/system/setright-lab-compose.service
+    mode: "0644"
+    text: |
+      [Unit]
+      Description=Setright lab compose deploy
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      WorkingDirectory=/var/lib/setright-lab-compose
+      ExecStart=/usr/bin/docker compose -f /var/lib/setright-lab-compose/compose.yaml up -d --wait --remove-orphans
+      ExecReload=/usr/bin/docker compose -f /var/lib/setright-lab-compose/compose.yaml up -d --wait --remove-orphans
+
+      [Install]
+      WantedBy=multi-user.target
+  - kind: file
+    path: /var/lib/setright-lab-compose/compose.yaml
+    mode: "0644"
+    text: |
+      name: setright-lab-compose
+      services:
+        app:
+          image: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+          restart: "no"
+          command: ["/app"]
+          healthcheck:
+            test: ["CMD", "/app", "check"]
+            interval: 1s
+            timeout: 1s
+            retries: 1
+            start_period: 0s
+        sidecar:
+          image: sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+          restart: "no"
+          command: ["/app"]
+    replaces: [cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc]
+  - kind: unit
+    name: setright-lab-compose.service
+    enabled: true
+    active: true
+    reload_on: [/var/lib/setright-lab-compose/compose.yaml]
+  - kind: check
+    name: compose example healthy
+    run: [/usr/bin/docker, inspect, --format, "{{.State.Health.Status}}", setright-lab-compose-app-1]
+    equals: healthy
+    wait: 5
+```
+<!-- /deploy-compose -->
 
 ## Lab
 
@@ -1435,6 +1562,14 @@ The program undo lab in `src/system_program_undo_lab.blood` has its own root
 lifecycle, retries, kills, and a real `nft` rule in a namespace it creates
 and removes. Its hosted systemd cases cover confirm, reboot stand-in, retry,
 and a timer restoring a cut connection while the host ruleset stays unchanged.
+The deploy lab in `src/system_deploy_lab.blood` runs from the hosted unit lab
+and reads the two declarations in [Deploying a service](#deploying-a-service)
+from this file; only the locally imported image and old compose digests are
+filled in. It covers v1 install, v2 confirmed, old file cleanup with `absent`,
+a bad v3 with manual and timer undo, SIGKILL after download, link and restart,
+a failed check without `undo_after`, and a Compose switch where v3's `--wait`
+fails, undo restores v2 and a sidecar keeps its container ID. It removes its
+units, containers, networks, images and root-owned folders after failure.
 The hosted unit lab in [units.yml](../.github/workflows/units.yml) runs the real
 `system` binary against disposable `setright-lab-*` systemd units, a file and a
 link in a root-owned disposable directory. It also runs the local account cases
@@ -1498,9 +1633,9 @@ file edited while waiting, and pending files placed as apply would leave them
 after a partial write and during a two-link create (the lab cannot hook
 mid-pending). The disposable trial helper
 `system-cut N FILE --plan FINGERPRINT` runs the real apply path and SIGKILLs
-after the Nth completed file, link, setting or unit change before printing a
-reply; it refuses unless `/proc/cmdline` marks the system disposable or it runs
-in the lab.
+after the Nth completed download, file, link, setting or unit change before
+printing a reply; it also runs undo when the timer invokes it, and refuses
+unless `/proc/cmdline` marks the system disposable or it runs in the lab.
 
 The guest boot workflow [boot.yml](../.github/workflows/boot.yml) also runs the
 timed-undo power-cut trial: a root oneshot applies a line change and unit
