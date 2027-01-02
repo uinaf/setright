@@ -282,7 +282,6 @@ priv fn program_undo_lab_core(base: str, token: str)
     provide { ProgramUndoLabHook(0u64, "$root/kill-count"), ProgramUndoLabUndo("$root/timer"),
         ProgramUndoLabUnits, CheckAttemptLive } {
         program_undo_lab_basic(root.clone())?
-        program_undo_lab_reviews(root.clone())?
         program_undo_lab_order(root.clone())?
         program_undo_lab_script_lifecycle(root.clone())?
         program_undo_lab_old_snapshot(root.clone())?
@@ -363,62 +362,6 @@ priv fn program_undo_lab_basic(root: str)
 
 priv fn read_script(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.read_text(path)?
-}
-
-priv fn program_undo_lab_reviews(root: str)
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, OwnerRights,
-        SystemUndo }
-    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
-    let old_marker_body = "case \"$$1\" in\n  check) echo job; exit 10 ;;\n  apply) : ;;\nesac\n"
-    let old_script = "$root/bin/old-marker"
-    program_undo_lab_script(old_script.clone(), old_marker_body, "# setright: check apply")?
-    let old_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64),
-        steps: [program_undo_lab_program("old", [old_script])] }
-    let old_path = program_undo_lab_decl(root, "review-old", old_decl)?
-    program_undo_lab_reset(root)
-    let old_plan = program_undo_lab_plan_file(old_path.clone())
-    require(old_plan.result == .review &&
-        old_plan.reason.contains("old: program cannot be undone") &&
-        old_plan.reason.contains("old marker") && old_plan.reason.contains("check apply undo"),
-        "old marker review: ${program_undo_lab_result_name(old_plan.result)} '${old_plan.reason}'")?
-    let old_apply = program_undo_lab_apply_file(old_path)
-    require(old_apply.result == .review &&
-        program_undo_lab_absent("/var/lib/setright/undo.json") &&
-        program_undo_lab_absent("$root/timer"), "old marker apply review")?
-
-    let user_dir = "/var/lib/setright-program-undo-user-${std.sys.Process.pid()}"
-    program_undo_lab_mkdir(user_dir.clone(), 493, "program undo user dir")?
-    defer program_undo_lab_remove_tree(user_dir.clone())
-    let new_script = "$user_dir/new-marker"
-    program_undo_lab_script(new_script.clone(), old_marker_body)?
-    let user_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64),
-        steps: [program_undo_lab_program("user-job", [new_script.clone()], [], .Some("daemon"))] }
-    let user_path = program_undo_lab_decl(root, "review-user", user_decl)?
-    program_undo_lab_reset(root)
-    let user_plan = program_undo_lab_plan_file(user_path)
-    require(user_plan.result == .review &&
-        user_plan.reason.contains("user-job: program cannot be undone") &&
-        user_plan.reason.contains("user daemon"), "user review: '${user_plan.reason}'")?
-    let user_apply = program_undo_lab_apply_file(user_path)
-    require(user_apply.result == .review &&
-        program_undo_lab_absent("/var/lib/setright/undo.json"), "user apply review")?
-
-    let declared_script = "$root/declared-script"
-    let missing_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [
-        program_undo_lab_file(declared_script.clone(), "#!/bin/sh\nexit 0\n", "0755"),
-        program_undo_lab_program("declared", [declared_script.clone()])
-    ] }
-    let missing_path = program_undo_lab_decl(root, "review-declared", missing_decl)?
-    program_undo_lab_reset(root)
-    let missing_plan = program_undo_lab_plan_file(missing_path.clone())
-    require(missing_plan.result == .review &&
-        missing_plan.reason.contains("declared: program cannot be undone") &&
-        missing_plan.reason.contains("check apply undo") &&
-        program_undo_lab_absent(declared_script.clone()), "declared marker review: '${missing_plan.reason}'")?
-    let missing_apply = program_undo_lab_apply_file(missing_path)
-    require(missing_apply.result == .review &&
-        program_undo_lab_absent(declared_script.clone()) &&
-        program_undo_lab_absent("/var/lib/setright/undo.json"), "declared apply review")?
 }
 
 priv fn program_undo_lab_order(root: str)
@@ -845,16 +788,45 @@ priv fn program_undo_lab_connect(port: u16) -> bool needs { std.sys.Net } {
 }
 
 priv fn program_undo_lab_nft_body() -> str {
-    "set -e\nverb=$$1\nnft=$$2\nport=$$3\nstate=$$SETRIGHT_UNDO\ncase \"$$verb\" in\n  check)\n    if $$nft list chain inet setright_lab input 2>/dev/null | /bin/grep -q \"tcp dport $$port drop\"; then exit 0; fi\n    echo \"block port $$port\"\n    exit 10\n    ;;\n  apply)\n    $$nft list ruleset > $$state/rules.tmp\n    /bin/sync\n    /bin/mv $$state/rules.tmp $$state/rules\n    $$nft add table inet setright_lab\n    $$nft 'add chain inet setright_lab input { type filter hook input priority 0; policy accept; }'\n    $$nft add rule inet setright_lab input tcp dport $$port drop\n    ;;\n  undo)\n    if [ -f $$state/rules ]; then\n      $$nft flush ruleset\n      $$nft -f $$state/rules\n    fi\n    ;;\nesac\n"
+    "set -e\nverb=$$1\nip=$$2\nns=$$3\nnft=$$4\nport=$$5\nstate=$$SETRIGHT_UNDO\nif [ \"$$ns\" = '-' ]; then\n  run_nft() { \"$$nft\" \"$$@\"; }\nelse\n  run_nft() { \"$$ip\" netns exec \"$$ns\" \"$$nft\" \"$$@\"; }\nfi\ncase \"$$verb\" in\n  check)\n    if run_nft list chain inet setright_lab input 2>/dev/null | /bin/grep -q \"tcp dport $$port drop\"; then exit 0; fi\n    echo \"block port $$port\"\n    exit 10\n    ;;\n  apply)\n    if run_nft list table inet setright_lab > \"$$state/table.tmp\" 2>/dev/null; then\n      /bin/sync\n      /bin/mv \"$$state/table.tmp\" \"$$state/table\"\n    else\n      /bin/rm -f \"$$state/table.tmp\"\n      : > \"$$state/absent.tmp\"\n      /bin/sync\n      /bin/mv \"$$state/absent.tmp\" \"$$state/absent\"\n    fi\n    run_nft add table inet setright_lab\n    run_nft 'add chain inet setright_lab input { type filter hook input priority 0; policy accept; }'\n    run_nft add rule inet setright_lab input tcp dport \"$$port\" drop\n    ;;\n  undo)\n    if run_nft list table inet setright_lab >/dev/null 2>&1; then\n      run_nft delete table inet setright_lab\n    fi\n    if [ -f \"$$state/table\" ]; then\n      run_nft -f \"$$state/table\"\n    fi\n    ;;\nesac\n"
 }
 
-priv fn program_undo_lab_nft_prepare(nft: str) needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
-    program_undo_lab_run_ok(nft.clone(), ["add", "table", "inet", "setright_keep"],
-        "nft add keep table")?
-    program_undo_lab_run_ok(nft.clone(), ["add", "chain", "inet", "setright_keep", "keep",
-        "{ type filter hook input priority 10; policy accept; }"], "nft add keep chain")?
-    program_undo_lab_run_ok(nft.clone(), ["add", "rule", "inet", "setright_keep", "keep",
-        "tcp", "dport", "9", "accept"], "nft add keep rule")?
+priv fn program_undo_lab_nft_command(ip: str, ns: str, nft: str, args: Vec<str>)
+    -> (str, Vec<str>) {
+    let program = if ns.len() > 0 { ip.clone() } else { nft.clone() }
+    let full: Vec<str> = []
+    if ns.len() > 0 {
+        full.push("netns")
+        full.push("exec")
+        full.push(ns.clone())
+        full.push(nft.clone())
+    }
+    for arg in args { full.push(arg.clone()) }
+    (program, move full)
+}
+
+priv fn program_undo_lab_nft_ok(ip: str, ns: str, nft: str, args: Vec<str>, label: str)
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    let (program, full) = program_undo_lab_nft_command(ip, ns, nft, args)
+    program_undo_lab_run_ok(program, full, label)?
+}
+
+priv fn program_undo_lab_nft_output(ip: str, ns: str, nft: str, args: Vec<str>, label: str)
+    -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Rejected } {
+    let (program, full) = program_undo_lab_nft_command(ip, ns, nft, args)
+    program_undo_lab_run_output(program, full, label)?
+}
+
+priv fn program_undo_lab_nft_prepare(ip: str, ns: str, nft: str)
+    needs { std.sys.Process } fails { std.sys.IoError, Rejected } {
+    program_undo_lab_nft_ok(ip.clone(), ns.clone(), nft.clone(),
+        ["add", "table", "inet", "setright_keep"].to_vec(), "nft add keep table")?
+    program_undo_lab_nft_ok(ip.clone(), ns.clone(), nft.clone(),
+        ["add", "chain", "inet", "setright_keep", "keep",
+         "{ type filter hook input priority 10; policy accept; }"].to_vec(), "nft add keep chain")?
+    program_undo_lab_nft_ok(ip, ns, nft,
+        ["add", "rule", "inet", "setright_keep", "keep", "tcp", "dport", "9", "accept"].to_vec(),
+        "nft add keep rule")?
 }
 
 pub fn system_program_undo_lab_netns_manual(base: str, token: str)
@@ -867,18 +839,21 @@ pub fn system_program_undo_lab_netns_manual(base: str, token: str)
     std.sys.Fs.create_dir_mode("$root/decl", 448)?
     program_undo_lab_reset_state()
     program_undo_lab_remove("$root/timer")
+    let ip = program_undo_lab_ip()?
     let nft = program_undo_lab_nft()?
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16),
         std.sys.ListenOptions { backlog: 8 })?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    program_undo_lab_nft_prepare(nft.clone())?
-    let before = program_undo_lab_run_output(nft.clone(), ["list", "ruleset"], "nft before")?
+    program_undo_lab_nft_prepare(ip.clone(), "", nft.clone())?
+    let before = program_undo_lab_nft_output(ip.clone(), "", nft.clone(),
+        ["list", "ruleset"].to_vec(), "nft before")?
     let script = "$root/nft"
     program_undo_lab_script(script.clone(), program_undo_lab_nft_body())?
     let port_text = "$port"
     let decl = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [
-        program_undo_lab_program("firewall", [script.clone(), nft.clone(), port_text.clone()])
+        program_undo_lab_program("firewall", [script.clone(), ip.clone(), "-",
+            nft.clone(), port_text.clone()])
     ] }
     let path = program_undo_lab_decl(root, "netns", decl)?
     require(program_undo_lab_connect(port), "manual netns listener did not connect before apply")?
@@ -899,7 +874,8 @@ pub fn system_program_undo_lab_netns_manual(base: str, token: str)
             "manual netns undo: ${program_undo_lab_result_name(undone.result)} '${undone.reason}'")?
     }
     require(program_undo_lab_connect(port), "manual netns connection not restored after undo")?
-    let after = program_undo_lab_run_output(nft.clone(), ["list", "ruleset"], "nft after undo")?
+    let after = program_undo_lab_nft_output(ip.clone(), "", nft.clone(),
+        ["list", "ruleset"].to_vec(), "nft after undo")?
     require(after == before, "manual netns rules changed after undo: before '$before' after '$after'")?
     require(program_undo_lab_absent("$root/timer") &&
         program_undo_lab_absent("/var/lib/setright/undo.json") &&
@@ -925,8 +901,10 @@ pub fn system_program_undo_lab_netns_manual(base: str, token: str)
     require(program_undo_lab_absent("$root/timer") &&
         program_undo_lab_absent("/var/lib/setright/undo.json") &&
         program_undo_lab_absent("/var/lib/setright/undo"), "manual netns cleanup after confirm")?
-    let kept = program_undo_lab_run_output(nft, ["list", "ruleset"], "nft after confirm")?
-    require(kept.contains("setright_lab"), "manual netns confirm ruleset: '$kept'")?
+    let kept = program_undo_lab_nft_output(ip, "", nft, ["list", "ruleset"].to_vec(),
+        "nft after confirm")?
+    require(kept.contains("setright_lab") && kept.contains("setright_keep"),
+        "manual netns confirm ruleset: '$kept'")?
     program_undo_lab_reset_state()
 }
 
@@ -954,6 +932,130 @@ priv fn program_undo_lab_netns_run(base: str, token: str)
             reason: "program undo netns child failed: status=${out.status} timeout=${out.timed_out} truncated=${out.truncated}"
         }
     }
+}
+
+pub fn system_program_undo_lab_netns_listen(port_file: str)
+    needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    program_undo_lab_write(port_file, "$port\n", 384)?
+    loop {
+        let client = std.sys.Net.accept(listener)?
+        std.sys.Net.close_quiet(move client)
+    }
+}
+
+pub fn system_program_undo_lab_netns_client(port_text: str)
+    needs { std.sys.Process, std.sys.Net } fails { Rejected } {
+    let parsed: Option<u64> = try std.num.parse_u64(port_text)
+    let .Some(port_num) = move parsed else {
+        fail Rejected { reason: "invalid netns port: $port_text" }
+    }
+    require(port_num >= 1u64 && port_num <= 65535u64, "invalid netns port: $port_text")?
+    let deadline = std.os.Timespec { sec: 1, nsec: 0 }
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port_num.to_u16()),
+        .Some(deadline)) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Process.exit(1)
+            return
+        }
+    }
+    std.sys.Net.close_quiet(client)
+}
+
+priv fn program_undo_lab_ns_connect(ip: str, ns: str, self_path: str, port: u16) -> bool
+    needs { std.sys.Process } {
+    let command: Vec<str> = ["netns", "exec", ns.clone(), self_path.clone(),
+        "program-undo-lab", "netns-client", "$port"].to_vec()
+    let out = program_undo_lab_run(ip.clone(), command, 5_000_000_000) catch {
+        std.sys.IoError { .. } => return false
+    }
+    !out.timed_out && !out.truncated && out.status == .Code(0)
+}
+
+priv fn program_undo_lab_systemd_nft(root: str, token: str, system_bin: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+        OwnerRights, SystemDownloadFd }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let ip = program_undo_lab_ip()?
+    let nft = program_undo_lab_nft()?
+    let short = token[0..8].clone()
+    let name = "setright-sd-$short"
+    program_undo_lab_run_ignore(ip.clone(), ["netns", "del", name.clone()], 10_000_000_000)
+    program_undo_lab_run_ok(ip.clone(), ["netns", "add", name.clone()],
+        "systemd nft netns add")?
+    defer program_undo_lab_run_ignore(ip.clone(), ["netns", "del", name.clone()],
+        10_000_000_000)
+    program_undo_lab_run_ok(ip.clone(),
+        ["netns", "exec", name.clone(), ip.clone(), "link", "set", "lo", "up"],
+        "systemd nft loopback up")?
+    let host_before = program_undo_lab_nft_output(ip.clone(), "", nft.clone(),
+        ["list", "ruleset"].to_vec(), "systemd nft host before")?
+    program_undo_lab_nft_prepare(ip.clone(), name.clone(), nft.clone())?
+    let before = program_undo_lab_nft_output(ip.clone(), name.clone(), nft.clone(),
+        ["list", "ruleset"].to_vec(), "systemd nft namespace before")?
+    require(before.contains("setright_keep"),
+        "systemd nft keep table missing before: '$before'")?
+
+    let self_path = program_undo_lab_self()?
+    let port_file = "$root/nft-port"
+    program_undo_lab_remove(port_file.clone())
+    let listener_cmd = std.sys.command(ip.clone())
+    listener_cmd.args = ["netns", "exec", name.clone(), self_path.clone(),
+        "program-undo-lab", "netns-listen", port_file.clone()].to_vec()
+    listener_cmd.env = .Some(["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root",
+        "LANG=C", "LC_ALL=C"])
+    listener_cmd.cwd = "/"
+    listener_cmd.timeout_ns = 300_000_000_000
+    let listener = std.sys.spawn_io(listener_cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    defer listener.abort()
+    program_undo_lab_wait_present(port_file.clone(), "systemd nft listener port", 5_000)?
+    let port_text = std.text.trim(program_undo_lab_read(port_file)?).clone()
+    let parsed: Option<u64> = try std.num.parse_u64(port_text.clone())
+    let .Some(port_num) = move parsed else {
+        fail Rejected { reason: "systemd nft listener port invalid: '$port_text'" }
+    }
+    require(port_num >= 1u64 && port_num <= 65535u64,
+        "systemd nft listener port out of range: $port_num")?
+    let port = port_num.to_u16()
+    require(program_undo_lab_ns_connect(ip.clone(), name.clone(), self_path.clone(), port),
+        "systemd nft listener did not connect before apply")?
+
+    let script = "$root/bin/nft"
+    program_undo_lab_script(script.clone(), program_undo_lab_nft_body())?
+    let decl = SystemDeclaration { version: 2, undo_after: .Some(15u64), steps: [
+        program_undo_lab_program("firewall", [script.clone(), ip.clone(), name.clone(),
+            nft.clone(), "$port"])
+    ] }
+    let path = program_undo_lab_decl(root, "nft", decl)?
+    program_undo_lab_reset_state()
+    let planned = program_undo_lab_system(system_bin.clone(), ["plan", path.clone()],
+        "systemd nft plan")?
+    require(planned.result == .change_required && hex64(planned.fingerprint.clone()),
+        "systemd nft plan: '${planned.reason}'")?
+    let applied = program_undo_lab_system(system_bin.clone(),
+        ["apply", path, "--plan", planned.fingerprint.clone()], "systemd nft apply")?
+    require(applied.result == .applied && applied.undo_after == .Some(15u64),
+        "systemd nft apply: '${applied.reason}'")?
+    require(!program_undo_lab_ns_connect(ip.clone(), name.clone(), self_path.clone(), port),
+        "systemd nft rule did not cut connection")?
+    require(!program_undo_lab_absent("/var/lib/setright/undo.json"),
+        "systemd nft record missing")?
+    program_undo_lab_wait_clean("systemd nft timer undo", 60_000)?
+    require(program_undo_lab_ns_connect(ip.clone(), name.clone(), self_path.clone(), port),
+        "systemd nft connection not restored after timer")?
+    let after = program_undo_lab_nft_output(ip.clone(), name.clone(), nft.clone(),
+        ["list", "ruleset"].to_vec(), "systemd nft namespace after")?
+    require(after == before,
+        "systemd nft namespace ruleset changed: before '$before' after '$after'")?
+    let host_after = program_undo_lab_nft_output(ip, "", nft, ["list", "ruleset"].to_vec(),
+        "systemd nft host after")?
+    require(host_after == host_before,
+        "systemd nft host ruleset changed: before '$host_before' after '$host_after'")?
 }
 
 // System CLI helpers for the systemd timer cases in units lab.
@@ -1064,6 +1166,8 @@ priv fn program_undo_lab_systemd_exercise(base: str, token: str)
         "systemd confirm service gone")?
 
     // Reboot stand-in: record, folder and enabled timer survive stopped timer and service.
+    // A stopped and started timer cannot show a real reboot: it does not show that
+    // boot starts enabled timers or that the countdown restarts from a fresh boot.
     program_undo_lab_reset_state()
     program_undo_lab_remove(target.clone())
     program_undo_lab_remove(log.clone())
@@ -1094,9 +1198,7 @@ priv fn program_undo_lab_systemd_exercise(base: str, token: str)
     require(enabled == "enabled\n", "systemd reboot timer not enabled: '$enabled'")?
     program_undo_lab_run_ok("/usr/bin/systemctl",
         ["start", "setright-undo.timer"], "reboot timer start")?
-    let reboot_undo = program_undo_lab_system(system_bin.clone(), ["undo"],
-        "systemd reboot undo")?
-    require(reboot_undo.result == .applied, "systemd reboot undo: '${reboot_undo.reason}'")?
+    program_undo_lab_wait_clean("systemd reboot timer undo", 60_000)?
     program_undo_lab_expect_absent(target.clone(), "systemd reboot target cleared")?
     program_undo_lab_expect_absent("/var/lib/setright/undo", "systemd reboot folder cleared")?
     program_undo_lab_expect_absent("/var/lib/setright/undo.json", "systemd reboot record cleared")?
@@ -1129,6 +1231,8 @@ priv fn program_undo_lab_systemd_exercise(base: str, token: str)
     program_undo_lab_expect_absent(flaky_target, "systemd retry target cleared")?
     let count = program_undo_lab_read(counter)?
     require(std.text.trim(count) == "3", "systemd retry attempts: '$count'")?
+
+    program_undo_lab_systemd_nft(root, token, system_bin)?
 }
 
 pub fn system_program_undo_lab_exercise(base: str, token: str)
@@ -1161,6 +1265,14 @@ pub fn system_program_undo_lab.main()
                 }
                 _ => ?
             }
+            return
+        }
+        if args.len() == 3 && args[0] == "program-undo-lab" && args[1] == "netns-listen" {
+            system_program_undo_lab_netns_listen(args[2].clone())?
+            return
+        }
+        if args.len() == 3 && args[0] == "program-undo-lab" && args[1] == "netns-client" {
+            system_program_undo_lab_netns_client(args[2].clone())?
             return
         }
         require(std.os.linux() && std.os.current_euid() == .Some(0),

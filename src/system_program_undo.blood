@@ -38,86 +38,65 @@ fn system_program_undo_declared(steps: Vec<SystemStep>, before: u64, script: str
 // Why this program cannot be undone under undo_after, or empty when it can.
 fn system_program_undo_problem(step: SystemStep, observed: ProgramObservation,
     declared: Option<str> = .None) -> str {
-    let .program { name, run, user, .. } = step else { return "" }
-    let reasons = ""
+    let .program { name, user, .. } = step else { return "" }
     if user is .Some(account) {
-        reasons.push("program has user $account")
+        return "$name: program cannot be undone: program has user $account"
     }
     let marker_ok = match declared.clone() {
         .Some(text) => system_program_undo_marker(text),
         .None => observed.undoable == .Some(true)
     }
     if !marker_ok {
-        if reasons.len() > 0 { reasons.push("; ") }
-        let old = match declared.clone() {
-            .Some(text) => system_program_marker(text.clone()) && !system_program_undo_marker(text),
-            .None => observed.undoable == .Some(false)
-        }
-        if old {
-            reasons.push("script has the old marker # setright: check apply; it needs # setright: check apply undo")
-        } else {
-            reasons.push("script needs # setright: check apply undo in its first 10 lines")
-        }
+        return "$name: program cannot be undone: script lacks the line # setright: check apply undo"
     }
-    if reasons.len() == 0 { return "" }
-    "$name: program cannot be undone: $reasons"
-}
-
-fn system_program_undo_plan_problem(step: SystemStep, observed: SystemObservation,
-    steps: Vec<SystemStep>, index: u64) -> str {
-    let .program { run, .. } = step else { return "" }
-    let declared = system_program_undo_declared(steps, index, run[0].clone())
-    system_program_undo_problem(step, system_program_observed(observed), declared)
+    ""
 }
 
 struct SystemProgramUndoCopy { copy_path: str, state_dir: str }
 
-fn system_program_undo_private_parents(parents: Vec<ParentObservation>) -> bool {
-    let private_from = system_undo_dir_path()
-    for parent in parents {
-        if parent.kind != .directory || parent.uid != 0 || parent.gid != 0 || !parent.safe {
-            return false
+// True when the undo path is a root-owned 0700 entry of the expected kind under
+// a safe parent, false when it or a parent is absent.
+fn system_program_undo_trust(path: str, kind: EntryKind) -> bool
+    needs { std.sys.Fs, std.os.Libc } fails { SystemUndoError } {
+    let observed = system_undo_observe(path.clone())?
+    let label = if kind == .regular { "program copy" } else { "undo directory" }
+    let bad = "$path: $label is not a root-owned mode 0700 entry under safe parents"
+    if path == system_undo_dir_path() {
+        if observed.parents.is_empty() { fail SystemUndoError { reason: bad.clone() } }
+        for i in 0u64..observed.parents.len() - 1u64 {
+            if !observed.parents[i].safe { fail SystemUndoError { reason: bad.clone() } }
         }
-        if parent.path == private_from || parent.path.starts_with("$private_from/") {
-            if parent.mode != 448u64 { return false }
+        let last = observed.parents[observed.parents.len() - 1u64]
+        if last.kind == .missing { return false }
+        if !last.safe || last.kind != .directory || last.uid != 0 || last.gid != 0 {
+            fail SystemUndoError { reason: bad.clone() }
         }
-    }
-    true
-}
-
-// True when the undo folder exists, false when it is absent.
-fn system_program_undo_base_state() -> bool needs { std.sys.Fs, std.os.Libc }
-    fails { SystemUndoError } {
-    let base = system_program_undo_base_dir()
-    let reason = "$base: undo directory is not root-owned mode 0700"
-    let observed = system_undo_observe(base.clone())?
-    if observed.parents.is_empty() { fail SystemUndoError { reason: reason.clone() } }
-    let last = observed.parents[observed.parents.len() - 1u64]
-    if last.kind == .missing { return false }
-    if last.kind != .directory || last.uid != 0 || last.gid != 0 || !last.safe ||
-        last.mode != 448u64 { fail SystemUndoError { reason: reason.clone() } }
-    for i in 0u64..observed.parents.len() - 1u64 {
-        if !observed.parents[i].safe { fail SystemUndoError { reason: reason.clone() } }
+    } else if system_undo_dir_missing(path.clone(), observed.parents)? {
+        return false
     }
     let entry = observed.entry
     if entry.kind == .missing { return false }
-    if entry.kind != .directory || entry.uid != 0 || entry.gid != 0 || entry.mode != 448u64 {
-        fail SystemUndoError { reason: reason.clone() }
+    let ok = if kind == .directory {
+        entry.kind == .directory && entry.uid == 0 && entry.gid == 0 && entry.mode == 448u64
+    } else {
+        system_undo_meta_ok(entry.clone(), kind, .Some(448u64), 1) &&
+            !(kind == .regular && entry.len > system_program_script_limit())
     }
+    if !ok { fail SystemUndoError { reason: bad } }
     true
 }
 
 fn system_program_undo_ensure_base() needs { std.sys.Fs, std.os.Libc }
     fails { SystemUndoError } {
     let base = system_program_undo_base_dir()
-    if system_program_undo_base_state()? { return }
+    if system_program_undo_trust(base.clone(), .directory)? { return }
     std.sys.Fs.create_dir_mode(base.clone(), 448u32) catch {
         _ => fail SystemUndoError { reason: "$base: cannot create undo directory" }
     }
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(system_undo_dir_path())) catch {
         _ => fail SystemUndoError { reason: "${system_undo_dir_path()}: cannot sync undo directory parent" }
     }
-    if !system_program_undo_base_state()? {
+    if !system_program_undo_trust(base.clone(), .directory)? {
         fail SystemUndoError { reason: "$base: undo directory is not root-owned mode 0700" }
     }
 }
@@ -143,10 +122,8 @@ fn system_program_undo_ensure_folder(index: u64) needs { std.sys.Fs, std.os.Libc
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder.clone())) catch {
         _ => fail SystemUndoError { reason: "$folder: cannot sync undo folder" }
     }
-    let observed = system_undo_observe(state.clone())?
-    if !system_program_undo_private_parents(observed.parents.clone()) ||
-        observed.entry.kind != .directory || observed.entry.uid != 0 || observed.entry.gid != 0 ||
-        observed.entry.mode != 448u64 {
+    if !system_program_undo_trust(folder.clone(), .directory)? ||
+        !system_program_undo_trust(state.clone(), .directory)? {
         fail SystemUndoError { reason: "$state: undo folder is not root-owned mode 0700" }
     }
 }
@@ -179,7 +156,7 @@ fn system_program_undo_prepare(index: u64, script: str, observed_digest: str)
     }
     if !system_program_undo_marker(text.clone()) {
         fail SystemUndoError {
-            reason: "$script: program script needs # setright: check apply undo in its first 10 lines"
+            reason: "$script: program script lacks the line # setright: check apply undo"
         }
     }
     SystemChangeHook.reached()
@@ -196,94 +173,22 @@ fn system_program_undo_prepare(index: u64, script: str, observed_digest: str)
         _ => fail SystemUndoError { reason: "$copy: cannot sync undo folder" }
     }
     SystemChangeHook.reached()
-    let observed = system_undo_observe(copy.clone())?
-    if !system_program_undo_private_parents(observed.parents.clone()) ||
-        observed.entry.kind != .regular || observed.entry.uid != 0 || observed.entry.gid != 0 ||
-        observed.entry.mode != 448u64 || observed.entry.nlink != 1 ||
-        observed.entry.len > system_program_script_limit() {
-        fail SystemUndoError { reason: "$copy: program copy is not a root-owned mode 0700 file" }
-    }
-    let check = std.sys.Fs.read_regular_bounded_nofollow(copy.clone(),
-        system_program_script_limit()) catch {
-        std.sys.IoError { .. } => fail SystemUndoError { reason: "$copy: cannot read program copy" }
-    }
-    if digest(check.view_of()) != observed_digest {
-        fail SystemUndoError { reason: "$copy: program copy digest does not match the script" }
-    }
-    if !system_program_undo_copy_state(index)? {
+    if !system_program_undo_trust(copy.clone(), .regular)? {
         fail SystemUndoError { reason: "$copy: program copy is missing after write" }
     }
     SystemProgramUndoCopy { copy_path: copy, state_dir: system_program_undo_state_dir(index) }
 }
 
-fn system_program_undo_folder_state(index: u64) -> bool needs { std.sys.Fs, std.os.Libc }
-    fails { SystemUndoError } {
-    let folder = system_program_undo_dir(index)
-    let reason = "$folder: undo folder is not root-owned mode 0700"
-    let observed = system_undo_observe(folder.clone())?
-    if !system_program_undo_private_parents(observed.parents.clone()) {
-        fail SystemUndoError { reason: reason.clone() }
-    }
-    let entry = observed.entry
-    if entry.kind == .missing { return false }
-    if entry.kind != .directory || entry.uid != 0 || entry.gid != 0 || entry.mode != 448u64 {
-        fail SystemUndoError { reason: reason.clone() }
-    }
-    true
-}
-
-fn system_program_undo_copy_state(index: u64) -> bool needs { std.sys.Fs, std.os.Libc }
-    fails { SystemUndoError } {
-    let copy = system_program_undo_copy_path(index)
-    let reason = "$copy: program copy is not a root-owned mode 0700 regular file with one link"
-    let observed = system_undo_observe(copy.clone())?
-    if !system_program_undo_private_parents(observed.parents.clone()) {
-        fail SystemUndoError { reason: reason.clone() }
-    }
-    let entry = observed.entry
-    if entry.kind == .missing { return false }
-    if entry.kind != .regular || entry.uid != 0 || entry.gid != 0 || entry.mode != 448u64 ||
-        entry.nlink != 1 || entry.len > system_program_script_limit() {
-        fail SystemUndoError { reason: reason.clone() }
-    }
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(copy.clone(),
-        system_program_script_limit()) catch {
-        std.sys.IoError { .. } => fail SystemUndoError { reason: "$copy: cannot read program copy" }
-    }
-    let text = std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
-        std.Malformed { .. } => fail SystemUndoError { reason: "$copy: program copy is not UTF-8 text" }
-    }
-    if system_program_text_refused(text.clone()) is .Some(reason) {
-        fail SystemUndoError { reason: "$copy: $reason" }
-    }
-    if !system_program_undo_marker(text) {
-        fail SystemUndoError { reason: "$copy: program copy lacks the undo marker" }
-    }
-    true
-}
-
-fn system_program_undo_remove_tree(parent_path: str, leaf: str, parent_mode: u64)
+fn system_program_undo_remove_tree(parent_path: str, leaf: str)
     needs { std.sys.Fs, std.os.Libc } fails { SystemUndoError } {
-    let reason = "$parent_path: undo directory is not root-owned mode 0700"
+    if !system_program_undo_trust(parent_path.clone(), .directory)? {
+        fail SystemUndoError { reason: "$parent_path: undo directory is not root-owned mode 0700" }
+    }
     let observed = system_undo_observe(parent_path.clone())?
     let entry = observed.entry
-    if !system_program_undo_private_parents(observed.parents.clone()) ||
-        entry.kind != .directory || entry.uid != 0 || entry.gid != 0 ||
-        entry.mode != parent_mode {
-        fail SystemUndoError { reason: reason.clone() }
-    }
-    let dir = std.os.DirFd.open_dir_nofollow(parent_path.clone()) catch {
-        _ => fail SystemUndoError { reason: "$parent_path: cannot open undo directory", result: .incomplete }
-    }
+    let dir = system_undo_open_parent(parent_path.clone(), parent_path.clone(),
+        entry.dev, entry.inode, entry.inode_hi)?
     defer std.os.DirFd.close_quiet(move dir)
-    let raw = dir.borrow().fstat() catch {
-        _ => fail SystemUndoError { reason: "$parent_path: cannot inspect undo directory", result: .incomplete }
-    }
-    let meta = std.sys.stat_meta(raw)
-    if meta.kind != .Dir || meta.dev != entry.dev || meta.inode != entry.inode ||
-        meta.inode_hi != entry.inode_hi {
-        fail SystemUndoError { reason: "$parent_path: undo directory changed", result: .incomplete }
-    }
     dir.remove_tree_at_bytes(leaf) catch {
         _ => fail SystemUndoError { reason: "$parent_path/$leaf: cannot remove undo folder", result: .incomplete }
     }
@@ -293,26 +198,26 @@ fn system_program_undo_remove_tree(parent_path: str, leaf: str, parent_mode: u64
 }
 
 fn system_program_undo_cleanup_all() needs { std.sys.Fs, std.os.Libc } fails { SystemUndoError } {
-    if !system_program_undo_base_state()? { return }
-    system_program_undo_remove_tree(system_undo_dir_path(), "undo", 448u64)?
+    if !system_program_undo_trust(system_program_undo_base_dir(), .directory)? { return }
+    system_program_undo_remove_tree(system_undo_dir_path(), "undo")?
 }
 
 fn system_program_undo_program(program: SystemUndoProgram)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, SystemChangeHook } fails { SystemUndoError } {
-    if !system_program_undo_base_state()? { return }
-    if !system_program_undo_folder_state(program.index)? { return }
-    if !system_program_undo_copy_state(program.index)? { return }
+    if !system_program_undo_trust(system_program_undo_base_dir(), .directory)? { return }
+    if !system_program_undo_trust(system_program_undo_dir(program.index), .directory)? { return }
+    let copy = system_program_undo_copy_path(program.index)
+    if !system_program_undo_trust(copy.clone(), .regular)? { return }
     let runner = match system_program_runner(.None) {
         .Problem { problem } => fail SystemUndoError { reason: "${program.name}: ${problem.reason}" },
         .Ready { runner } => runner
     }
-    let copy = system_program_undo_copy_path(program.index)
     let state = system_program_undo_state_dir(program.index)
     let args_run: Vec<str> = [copy.clone()].to_vec()
     for arg in program.args { args_run.push(arg.clone()) }
     SystemChangeHook.reached()
     let result = system_program_run_locked(runner, args_run, "undo",
-        system_program_undo_timeout_ns(program.limit), .Some(state.clone()))
+        system_program_apply_timeout_ns(.Some(program.limit)), .Some(state.clone()))
     let reason = system_program_failure_reason(program.name.clone(), "undo",
         system_program_log_path(), result)
     if reason != "" { fail SystemUndoError { reason: reason.clone(), result: .incomplete } }
@@ -320,7 +225,7 @@ fn system_program_undo_program(program: SystemUndoProgram)
     system_undo_remove(copy, .regular, .Some(448u64), 1)?
     SystemChangeHook.reached()
     let base = system_program_undo_base_dir()
-    system_program_undo_remove_tree(base, "${program.index}", 448u64)?
+    system_program_undo_remove_tree(base, "${program.index}")?
 }
 
 test "program undo marker, user and declared text decisions" {
@@ -331,22 +236,21 @@ test "program undo marker, user and declared text decisions" {
     let undo_obs = ProgramObservation { digest: "a", check: .Clean, undoable: .Some(true) }
     let old_obs = ProgramObservation { digest: "a", check: .Clean, undoable: .Some(false) }
     assert system_program_undo_problem(undo_step.clone(), undo_obs.clone()) == ""
+    let missing_line = "script lacks the line # setright: check apply undo"
     let old_reason = system_program_undo_problem(old_step, old_obs.clone())
-    assert old_reason.contains("job: program cannot be undone") &&
-        old_reason.contains("marker") && old_reason.contains("check apply undo")
+    assert old_reason == "job: program cannot be undone: $missing_line"
     let user_reason = system_program_undo_problem(user_step.clone(), undo_obs.clone())
-    assert user_reason.contains("job: program cannot be undone") &&
-        user_reason.contains("user dev")
+    assert user_reason == "job: program cannot be undone: program has user dev"
     let both = system_program_undo_problem(user_step, old_obs, .None)
-    assert both.contains("user dev") && both.contains("marker")
+    assert both == "job: program cannot be undone: program has user dev"
     let old_text = "#!/bin/sh\n# setright: check apply\n"
     let new_text = "#!/bin/sh\n# setright: check apply undo\n"
     let declared_old = system_program_undo_problem(undo_step.clone(), undo_obs.clone(), .Some(old_text.clone()))
-    assert declared_old.contains("old marker")
+    assert declared_old == "job: program cannot be undone: $missing_line"
     assert system_program_undo_problem(undo_step.clone(), old_obs, .Some(new_text.clone())) == ""
     let missing = system_program_undo_problem(undo_step, undo_obs,
         .Some("#!/bin/sh\nexit 0\n"))
-    assert missing.contains("check apply undo")
+    assert missing == "job: program cannot be undone: $missing_line"
     let steps: Vec<SystemStep> = [
         system_test_file("/usr/local/sbin/job", new_text, "0755"),
         system_test_file("/usr/local/sbin/other", old_text, "0755")
