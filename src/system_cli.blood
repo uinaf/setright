@@ -10,11 +10,11 @@ fn system_usage() -> str {
     "usage: system preview FILE | system plan FILE | system apply FILE --plan FINGERPRINT | system confirm FILE --plan FINGERPRINT | system undo | system --version"
 }
 
-fn system_help_text(platform: SystemPlatform = .linux) -> str {
-    let root_owner = system_platform_root_owner(platform)
-    let lock_path = system_lock_path(platform)
-    let state_dir = system_platform_state_dir(platform)
-    let program_log = system_program_log_path(platform)
+fn system_help_text() -> str {
+    let root_owner = system_root_owner()
+    let lock_path = system_lock_path()
+    let state_dir = system_state_dir()
+    let program_log = system_program_log_path()
     let out = "${system_usage()}\n"
     out.push("A declaration is a YAML file, for example:\n\n${system_declaration_example()}\n")
     out.push("Put modes and other number-like text in quotes. Anchors, aliases, tags, merge keys and JSON files are refused.\n")
@@ -33,17 +33,16 @@ fn system_help_text(platform: SystemPlatform = .linux) -> str {
     out.push("Group and user steps create local groups and users. group has name, optional gid and system; user has name, optional uid, main group, optional groups, home, shell, optional comment, system and create_home (default true). uid and gid may be left out and the system picks one. Extra groups an existing user has are left alone; missing groups are added. Setright never deletes accounts or files and never changes a password; new accounts are locked. A home copies /etc/skel and takes its mode from /etc/login.defs (HOME_MODE, else UMASK, else 0755); it is built in a hidden .NAME.setright-pending sibling, synced and renamed without replacing, and a leftover pending folder is removed and rebuilt. A competing home stops for review. Directory service names or ids stop for review, as do another uid, home, shell, comment or main group, and a home folder owned by someone else. A group from an earlier group or packages step can satisfy a later user step. An account change cannot be undone, so undo_after stops for review before any change.\n")
     out.push("Check steps run a declared absolute program with arguments, require exit 0, and compare trimmed stdout with equals or search it literally for contains and lacks; give at most one of equals and contains. Only read commands may be declared: checks run during plan before approval and again during apply. A failing check with no earlier planned change stops for review; after an earlier change it is pending and checked again there. wait is optional 1 to 900 seconds: plan never waits, and apply waits at the check's own place, retrying a non-zero exit or signal, a failed equals, contains or lacks, or a timeout about every 2 seconds, with each attempt at most 30 seconds and never past wait, until it passes or ends incomplete with the last reason and tried for N seconds. Untrusted, missing, too much output and non-UTF-8 answers end incomplete at once; trust is checked before every attempt, and the recheck before the first change never waits. With undo_after, all waits together must be less than undo_after; a unit with active and no wait counts as 20. Killing during a wait leaves nothing to clean up; the next plan starts from live state and a failing check with nothing left to change is review. Replies never include command output.\n")
     out.push("Program steps run a one-off script only when its own check asks. The script must be trusted UTF-8 text starting with #! with the line # setright: check apply or # setright: check apply undo in its first 10 lines; its shebang interpreter must be trusted too, and Python, env and binaries are refused. Optional user names a local account other than root; check and change run through /usr/bin/setpriv with the account's uid, gid and --init-groups groups, its home as working folder, HOME, USER, LOGNAME, PATH, LC_ALL, LANG and XDG_RUNTIME_DIR when the account owns that folder, and no new privileges or capabilities. A missing account stops for review unless an earlier user step plans to create or correct it; an unreadable or unexecutable script fails its check (setpriv exit 126 or 127) and stops for review with a reason naming the user, exit code and first stderr line. Root and user programs inherit the program lock descriptor. Setright runs SCRIPT check ARGS: exit 0 is none, exit 10 with 1-64 printable UTF-8 stdout lines (at most 8 KiB) is run and shows those lines in preview and reply, and any other answer stops for review. Never print secrets from a check. After names earlier step targets the script depends on; the script's own path counts when an earlier step writes it. A changed dependency makes the program pending without running an old script, and apply checks and applies at its own place. An earlier unnamed step changing the answer ends incomplete and says to name it in after. After apply the check must exit 0. Check timeout is 30 seconds and wait is 1 to 7200 seconds, default 900, limiting apply only; timeout or kill ends incomplete and the next plan starts from the check. Apply output goes to the root-only $program_log log, never the reply; a failed apply names the exit code or signal and log. The line # setright: check apply undo in its first 10 lines makes apply and undo run Setright's own copy with SETRIGHT_UNDO pointing at an empty root-only folder; the script saves state there before changing anything and restores it, and the old # setright: check apply still means cannot be undone. With undo_after, a program that would run or is pending needs the new marker and no user, and apply is limited by the smaller of wait and undo_after. Undo runs programs first in reverse order, keeps the record and timer on failure for retry, and confirm or undo removes a leftover $state_dir/undo folder.\n")
-    let extra = system_platform_help_extra(platform)
+    let extra = system_platform_help_extra()
     if extra.len() > 0 { out.push(extra) }
     out.push("Result values: current, change_required, applied, stale_plan, review, incomplete, invalid_input.\n")
     move out
 }
 
 fn system_root_stop() -> Option<SystemReply> {
-    let platform = system_platform_host()
-    if !system_platform_supported(platform) || std.os.current_euid() != .Some(0) {
+    if (!std.os.linux() && !std.os.macos()) || std.os.current_euid() != .Some(0) {
         return .Some(SystemReply { result: .review,
-            reason: system_platform_root_requirement(platform) })
+            reason: "system requires root on Linux or macOS" })
     }
     .None
 }
@@ -53,27 +52,20 @@ enum SystemPlanState {
     Stop { reply: SystemReply }
 }
 
-fn system_plan_state(declaration: SystemDeclaration, base: str, raw: str,
-    boot_override: Option<str> = .None) -> SystemPlanState
+fn system_plan_state(declaration: SystemDeclaration, base: str, raw: str) -> SystemPlanState
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, OwnerRights } {
-    let platform = system_platform_host()
     let first = system_step_target(declaration.steps[0])
-    let boot = ""
-    if boot_override is .Some(value) {
-        boot = value.clone()
-    } else {
-        boot = system_read_boot(platform) catch {
-            Rejected { reason } => return .Stop { reply: SystemReply {
-                result: .review, reason: "$first: $reason"
-            } }
-        }
+    let boot = system_read_boot() catch {
+        Rejected { reason } => return .Stop { reply: SystemReply {
+            result: .review, reason: "$first: $reason"
+        } }
     }
-    let observations = system_observe_all(declaration, base, platform) catch {
+    let observations = system_observe_all(declaration, base) catch {
         SystemObserveError { target, reason } => return .Stop { reply: SystemReply {
             result: .review, reason: "$target: $reason"
         } }
     }
-    let planned = system_plan(declaration, raw, boot, observations, platform)
+    let planned = system_plan(declaration, raw, boot, observations)
     .Ready { planned: move planned, observations: move observations }
 }
 
@@ -83,7 +75,7 @@ fn system_plan_now(file: str) -> SystemReply
         .Some(reply) => return reply,
         .None => {}
     }
-    let loaded = system_load_declaration(file, system_platform_host())
+    let loaded = system_load_declaration(file)
     let raw = ""
     let base = ""
     let declaration = SystemDeclaration { version: 2, steps: [] }
@@ -140,7 +132,6 @@ fn system_publish_result(mut applied: bool, outcome: SystemPublishOutcome,
 fn system_apply_planned(declaration: SystemDeclaration, base: str, planned: SystemReply,
     observations: Vec<SystemObservation>, expected: str) -> SystemReply
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, SystemChangeHook, UnitSystem, CheckAttempt, SystemDownloadFd, OwnerRights } {
-    let platform = system_platform_host()
     if planned.result == .review { return planned.clone() }
     if planned.fingerprint != expected {
         return system_result(.stale_plan,
@@ -200,9 +191,9 @@ fn system_apply_planned(declaration: SystemDeclaration, base: str, planned: Syst
             prior.push(change.clone())
             continue
         }
-        let unchanged = system_step_rechecked(step, observations[i], fresh, prior, platform)
+        let unchanged = system_step_rechecked(step, observations[i], fresh, prior)
         let actual = if system_owner_pending_account(step, observations[i]) {
-            let next = system_step_decide(step, fresh.clone(), prior.clone(), platform)
+            let next = system_step_decide(step, fresh.clone(), prior.clone())
             if next.action == .review {
                 return system_stop(applied_any, .review, next.reason, reply)
             }
@@ -213,7 +204,7 @@ fn system_apply_planned(declaration: SystemDeclaration, base: str, planned: Syst
             reply.changes[i] = next.clone()
             next
         } else if system_secret_file_apply_pending(step, change.clone()) {
-            let next = system_step_decide(step, fresh.clone(), prior.clone(), platform)
+            let next = system_step_decide(step, fresh.clone(), prior.clone())
             if next.action == .review {
                 return system_stop(applied_any, .review, next.reason, reply)
             }
@@ -229,7 +220,7 @@ fn system_apply_planned(declaration: SystemDeclaration, base: str, planned: Syst
             next
         } else {
             if !unchanged {
-                let fresh_change = system_step_decide(step, fresh, prior, platform)
+                let fresh_change = system_step_decide(step, fresh, prior)
                 return system_changed_stop(applied_any, step, fresh_change, reply)
             }
             change.clone()
@@ -260,7 +251,7 @@ fn system_apply_planned(declaration: SystemDeclaration, base: str, planned: Syst
             let verified = match step {
                 .package_lists { .. } => system_package_lists_verified(after_obs),
                 _ => {
-                    let after_change = system_step_decide(step, after_obs, [], platform)
+                    let after_change = system_step_decide(step, after_obs, [])
                     !system_change_pending(after_change) && after_change.action != .review
                 }
             }
@@ -274,11 +265,10 @@ fn system_apply_planned(declaration: SystemDeclaration, base: str, planned: Syst
     system_result(if applied_any { .applied } else { .current }, "", reply)
 }
 
-fn system_apply_loaded(declaration: SystemDeclaration, base: str, raw: str, expected: str,
-    boot_override: Option<str> = .None) -> SystemReply
+fn system_apply_loaded(declaration: SystemDeclaration, base: str, raw: str, expected: str) -> SystemReply
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, SystemUndo, SystemDownloadFd, OwnerRights } {
     let declaration_digest = digest(raw.clone())
-    match system_plan_state(declaration, base.clone(), raw, boot_override) {
+    match system_plan_state(declaration, base.clone(), raw) {
         .Stop { reply } => reply,
         .Ready { planned, observations } =>
             system_undo_apply(declaration, declaration_digest, planned, observations, expected, base)
@@ -287,7 +277,7 @@ fn system_apply_loaded(declaration: SystemDeclaration, base: str, raw: str, expe
 
 enum SystemLockState { Ready { fd: std.os.Fd }, Stop { reply: SystemReply } }
 
-fn system_lock_ready() -> SystemLockState needs { std.sys.Fs, std.os.Libc, OwnerRights } {
+fn system_lock_ready() -> SystemLockState needs { std.sys.Fs, std.os.Libc } {
     if system_root_stop() is .Some(reply) { return .Stop { reply: reply } }
     match system_lock_step() {
         .Failed { reason } => .Stop { reply: SystemReply { result: .review, reason: move reason } },
@@ -295,7 +285,7 @@ fn system_lock_ready() -> SystemLockState needs { std.sys.Fs, std.os.Libc, Owner
     }
 }
 
-fn system_apply_now(file: str, expected: str, boot_override: Option<str> = .None) -> SystemReply
+fn system_apply_now(file: str, expected: str) -> SystemReply
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, SystemUndo, SystemDownloadFd, OwnerRights } {
     let lock = match system_lock_ready() { .Stop { reply } => return reply, .Ready { fd } => fd }
     defer std.sys.close_quiet(move lock)
@@ -304,21 +294,20 @@ fn system_apply_now(file: str, expected: str, boot_override: Option<str> = .None
         .Some(reason) => return SystemReply { result: .review, reason: move reason },
         .None => {}
     }
-    match system_load_declaration(file, system_platform_host()) {
+    match system_load_declaration(file) {
         .Invalid { reason } => SystemReply { result: .invalid_input, reason: move reason },
-        .Ok { raw, declaration, base } =>
-            system_apply_loaded(declaration, base, raw, expected, boot_override)
+        .Ok { raw, declaration, base } => system_apply_loaded(declaration, base, raw, expected)
     }
 }
 
 fn system_confirm_now(file: str, expected: str) -> SystemReply
-    needs { std.sys.Fs, std.os.Libc, SystemUndo, OwnerRights } {
+    needs { std.sys.Fs, std.os.Libc, SystemUndo } {
     let lock = match system_lock_ready() { .Stop { reply } => return reply, .Ready { fd } => fd }
     defer std.sys.close_quiet(move lock)
     system_confirm_locked(file, expected)
 }
 
-fn system_undo_now() -> SystemReply needs { std.sys.Fs, std.os.Libc, SystemUndo, OwnerRights } {
+fn system_undo_now() -> SystemReply needs { std.sys.Fs, std.os.Libc, SystemUndo } {
     let lock = match system_lock_ready() { .Stop { reply } => return reply, .Ready { fd } => fd }
     defer std.sys.close_quiet(move lock)
     // A killed apply can't remove what it downloaded.
@@ -357,7 +346,7 @@ pub fn system.main() fails { std.sys.IoError } {
             return
         }
         if args == ["--help"] {
-            std.sys.Stdio.write_out(system_help_text(system_platform_host()))?
+            std.sys.Stdio.write_out(system_help_text())?
             return
         }
         if args == ["--version"] {

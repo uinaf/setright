@@ -290,62 +290,15 @@ fn system_declaration_limit() -> u64 { system_steps_limit() * 131_072 }
 
 fn system_declaration_mib() -> u64 { system_declaration_limit() / 1_048_576 }
 
-fn system_lock_path(platform: SystemPlatform = .linux) -> str {
-    system_platform_lock_path(platform)
-}
-
-fn system_target_reserved(target: str, platform: SystemPlatform = .linux) -> bool {
-    system_platform_reserved(target, platform) ||
+fn system_target_reserved(target: str) -> bool {
+    target == system_lock_path() || target == system_program_log_path() ||
+        target == system_program_lock_path() || target == system_undo_dir_path() ||
+        target.starts_with("${system_undo_dir_path()}/") ||
         target == system_undo_timer_path() || target == system_undo_service_path() ||
         target == system_pending_path(system_undo_timer_path()) ||
         target == system_pending_path(system_undo_service_path()) ||
         target == system_undo_wants_path() ||
         target == system_undo_timer_name() || target == system_undo_service_name()
-}
-
-fn system_step_paths(step: SystemStep) -> Vec<str> {
-    let paths: Vec<str> = []
-    match step {
-        .file { path, secret, r#test, .. } => {
-            paths.push(path.clone())
-            match secret {
-                .Some(value) => {
-                    paths.push(value.file.clone())
-                    paths.push(value.key.clone())
-                },
-                .None => {}
-            }
-            match r#test {
-                .Some(list) => if !list.is_empty() { paths.push(list[0].clone()) },
-                .None => {}
-            }
-        },
-        .download { path, .. } | .directory { path, .. } | .line { path, .. } => {
-            paths.push(path.clone())
-        },
-        .absent { path, key, .. } => {
-            paths.push(path.clone())
-            match key {
-                .Some(value) => paths.push(value.clone()),
-                .None => {}
-            }
-        },
-        .link { path, to, replaces } => {
-            paths.push(path.clone())
-            paths.push(to.clone())
-            for old in replaces { paths.push(old.clone()) }
-        },
-        .check { run, .. } | .program { run, .. } => {
-            if !run.is_empty() { paths.push(run[0].clone()) }
-        },
-        .unit { restart_on, reload_on, .. } => {
-            for path in restart_on { paths.push(path.clone()) }
-            for path in reload_on { paths.push(path.clone()) }
-        },
-        .setting { .. } | .packages { .. } | .package_lists { .. } |
-            .group { .. } | .user { .. } => {}
-    }
-    move paths
 }
 
 fn system_parents(path: str) -> Vec<str> {
@@ -444,22 +397,22 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
 }
 
 fn system_step_decide(step: SystemStep, observed: SystemObservation,
-    prior: Vec<SystemChange> = [], platform: SystemPlatform = .linux) -> SystemChange {
+    prior: Vec<SystemChange> = []) -> SystemChange {
     let change = match step {
         .file { path, text, secret, mode, replaces, r#test, once, .. } => match secret {
             .Some(_) => system_secret_file_decide(path, mode, replaces, observed, prior),
             .None => system_file_decide(path, text ?? "", mode, replaces, observed, prior,
-                r#test, once == .Some(true), platform)
+                r#test, once == .Some(true))
         },
         .download { path, url, sha256, member, file_sha256, from, mode, replaces } =>
-            system_download_decide(path, url, sha256, member, file_sha256, from, mode, replaces, observed, prior, platform),
-        .directory { path, mode, .. } => system_directory_decide(path, mode, observed, prior, platform),
-        .line { path, key, line, replaces } => system_line_decide(path, key, line, replaces, observed, platform),
+            system_download_decide(path, url, sha256, member, file_sha256, from, mode, replaces, observed, prior),
+        .directory { path, mode, .. } => system_directory_decide(path, mode, observed, prior),
+        .line { path, key, line, replaces } => system_line_decide(path, key, line, replaces, observed),
         .absent { path, replaces, key } => match key {
             .Some(_) => system_secret_absent_decide(path, replaces, observed),
-            .None => system_absent_decide(path, replaces, observed, platform)
+            .None => system_absent_decide(path, replaces, observed)
         },
-        .link { path, to, replaces } => system_link_decide(path, to, replaces, observed, prior, platform),
+        .link { path, to, replaces } => system_link_decide(path, to, replaces, observed, prior),
         .setting { name, value, replaces } => system_setting_decide(name, value, replaces, observed),
         .unit { name, enabled, active, restart_on, reload_on, idle, .. } =>
             system_unit_decide(name, enabled, active, restart_on, reload_on,
@@ -479,8 +432,7 @@ fn system_step_decide(step: SystemStep, observed: SystemObservation,
 }
 
 // Checks one declaration. source and marks say where its values stand in the YAML file.
-fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = [],
-    platform: SystemPlatform = .linux) -> SystemDeclaration
+fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = []) -> SystemDeclaration
     fails { SystemInvalid } {
     let version: SystemVersion = std.json.decode(raw) catch {
         bad => fail SystemInvalid { reason: system_yaml_bad(source, marks, bad) }
@@ -488,11 +440,6 @@ fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = [],
     if version.version != 2 { fail SystemInvalid { reason: "version must be 2" } }
     let decl: SystemDeclaration = std.json.decode(raw) catch {
         bad => fail SystemInvalid { reason: system_yaml_bad(source, marks, bad) }
-    }
-    if decl.undo_after is .Some(_) {
-        if system_platform_undo_refused(platform) is .Some(reason) {
-            fail SystemInvalid { reason: reason }
-        }
     }
     if decl.undo_after is .Some(seconds) && (seconds < 30 || seconds > 3600) {
         fail SystemInvalid { reason: "undo_after must be 30 to 3600 seconds" }
@@ -507,17 +454,9 @@ fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = [],
     let backups: Vec<str> = []
     let waits = 0u64
     for step in decl.steps {
-        if system_platform_step_refused(step, platform) is .Some(reason) {
-            fail SystemInvalid { reason: reason }
-        }
-        for path in system_step_paths(step) {
-            if system_platform_path_refused(path, platform) is .Some(reason) {
-                fail SystemInvalid { reason: reason }
-            }
-        }
         system_step_valid(step)?
         let target = system_step_target(step)
-        if system_target_reserved(target, platform) {
+        if system_target_reserved(target) {
             fail SystemInvalid { reason: "target is reserved: $target" }
         }
         let kind = system_step_kind(step)
@@ -539,7 +478,7 @@ fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = [],
         } else if kind == "user" {
             match step {
                 .user { home, .. } => {
-                    if system_target_reserved(home, platform) {
+                    if system_target_reserved(home) {
                         fail SystemInvalid { reason: "home is reserved: $home" }
                     }
                     paths.push(home.clone())
@@ -787,13 +726,12 @@ fn system_change_pending(change: SystemChange) -> bool {
          change.pending_removal == .Some(true) || change.backup_removal == .Some(true))
 }
 
-fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observations: Vec<SystemObservation>,
-    platform: SystemPlatform = .linux) -> SystemReply {
+fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observations: Vec<SystemObservation>) -> SystemReply {
     let changes: Vec<SystemChange> = []
     let review_reason = ""
     let pending = false
     for i in 0u64..decl.steps.len() {
-        let change = system_step_decide(decl.steps[i], observations[i], changes, platform)
+        let change = system_step_decide(decl.steps[i], observations[i], changes)
         if change.action == .review {
             if review_reason.len() > 0 { review_reason.push("; ") }
             if change.kind == "unit" {
@@ -863,7 +801,7 @@ test "rejects invalid declarations at each boundary" {
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}],\"steps\":[]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"etc/a\",\"text\":\"x\",\"mode\":\"0644\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/../a\",\"text\":\"x\",\"mode\":\"0644\"}]}",
-        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/run/setright-system.lock\",\"text\":\"x\",\"mode\":\"0644\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"${system_lock_path()}\",\"text\":\"x\",\"mode\":\"0644\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/./a\",\"text\":\"x\",\"mode\":\"0644\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc//a\",\"text\":\"x\",\"mode\":\"0644\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a/\",\"text\":\"x\",\"mode\":\"0644\"}]}",
@@ -938,7 +876,8 @@ test "declaration size limit fits the largest allowed steps" {
 
 test "declarations cannot target Setright's own files or units" {
     let paths = [
-        "/var/lib/setright", "/var/lib/setright/undo.json", "/var/lib/setright/other",
+        system_lock_path(), system_program_log_path(), system_program_lock_path(),
+        system_undo_dir_path(), system_undo_record_path(), "${system_undo_dir_path()}/other",
         "/etc/systemd/system/setright-undo.timer",
         "/etc/systemd/system/setright-undo.service",
         "/etc/systemd/system/.setright-undo.timer.setright-pending",
@@ -950,7 +889,7 @@ test "declarations cannot target Setright's own files or units" {
         let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
         assert !accepted
     }
-    for home in ["/var/lib/setright", "/var/lib/setright/undo.json"] {
+    for home in [system_undo_dir_path(), system_undo_record_path()] {
         let raw = "{\"version\":2,\"steps\":[{\"kind\":\"user\",\"name\":\"app\",\"group\":\"app\",\"home\":\"$home\",\"shell\":\"/bin/sh\"}]}"
         let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
         assert !accepted
@@ -975,7 +914,7 @@ test "paths, parents, pending names and modes are exact" {
     for mode in ["644", "00644", "0664", "0646", "0766", "0466", "2764", "2756", "0648", "064a", "0644 "] {
         assert system_mode_bits(mode) is .None
     }
-    assert system_owner(0, 0) == "root:root" && system_owner(1000, 1000) == "1000:1000"
+    assert system_owner(0, 0) == "${system_root_owner()}" && system_owner(1000, 1000) == "1000:1000"
     assert system_canonical_path("/etc/example.d/10-example")
     assert system_canonical_path("/etc/a")
     for path in ["", "/", "etc/a", "/etc/a/", "//etc/a", "/etc//a", "/etc/./a", "/etc/../a", "/etc/a\n"] {
@@ -1009,23 +948,23 @@ priv fn system_obs_file(step: SystemStep, entry: SystemEntry, text: Option<str>,
 test "the decision table covers every file row and pending rule" {
     let decl = system_test_file("/etc/example.d/10-example", "one\n", "0644")
     let missing = system_step_decide(decl, system_obs_file(decl, SystemEntry {}, .None))
-    assert missing.action == .create && missing.new_mode == "0644" && missing.new_owner == "root:root"
+    assert missing.action == .create && missing.new_mode == "0644" && missing.new_owner == "${system_root_owner()}"
     assert missing.added_lines == ["one"]
 
     let same = system_step_decide(decl, system_obs_file(decl,
         system_obs_entry(.regular, 420, 0, 0, 1, digest("one\n"), 4), .Some("one\n")))
     assert same.action == .none && same.old_mode == "0644" && same.new_mode == "0644"
-    assert same.old_owner == "root:root" && same.new_owner == "root:root"
+    assert same.old_owner == "${system_root_owner()}" && same.new_owner == "${system_root_owner()}"
 
     let mode = system_step_decide(decl, system_obs_file(decl,
         system_obs_entry(.regular, 384, 0, 0, 1, digest("one\n"), 4), .Some("one\n")))
     assert mode.action == .correct && mode.old_mode == "0600" && mode.new_mode == "0644"
-    assert mode.old_owner == "root:root" && mode.new_owner == "root:root"
+    assert mode.old_owner == "${system_root_owner()}" && mode.new_owner == "${system_root_owner()}"
     assert mode.removed_lines.is_empty() && mode.added_lines.is_empty()
 
     let owner = system_step_decide(decl, system_obs_file(decl,
         system_obs_entry(.regular, 420, 1000, 1000, 1, digest("one\n"), 4), .Some("one\n")))
-    assert owner.action == .correct && owner.old_owner == "1000:1000" && owner.new_owner == "root:root"
+    assert owner.action == .correct && owner.old_owner == "1000:1000" && owner.new_owner == "${system_root_owner()}"
 
     let listed = system_test_file(system_step_target(decl), "one\nnew\n", "0644", [digest("one\nold\n")])
     let replaced = system_step_decide(listed, system_obs_file(listed,
@@ -1080,7 +1019,7 @@ test "the decision table covers every file row and pending rule" {
         declared_partial.reason.contains("private prefix")
     let foreign_owner = system_step_decide(decl, system_obs_file(decl, SystemEntry {}, .None,
         system_obs_entry(.regular, 384, 1000, 1000, 1, digest("one\n"), 4), .Some("one\n")))
-    assert foreign_owner.action == .review && foreign_owner.reason.contains("not owned by root:root")
+    assert foreign_owner.action == .review && foreign_owner.reason.contains("not owned by ${system_root_owner()}")
     let pending_link = system_step_decide(decl, system_obs_file(decl, SystemEntry {}, .None,
         system_obs_entry(.symlink, 511, 0, 0, 1, "", 0), .None))
     assert pending_link.action == .review && pending_link.reason.contains("symlink")
@@ -1117,7 +1056,7 @@ test "preview names target, action, values, line changes and escapes controls" {
     let text = system_preview_text(reply)
     assert text.contains("/etc/example.d/10-example: replace")
     assert text.contains("mode: 0600 -> 0644")
-    assert text.contains("owner: 1000:1000 -> root:root")
+    assert text.contains("owner: 1000:1000 -> ${system_root_owner()}")
     assert text.contains("  - old\n")
     assert text.contains("  + one\\tline\n")
     assert text.contains("  + \\\\path\n")
@@ -1131,13 +1070,13 @@ test "preview names target, action, values, line changes and escapes controls" {
     let invalid = system_preview_text(SystemReply { result: .invalid_input, reason: "bad\npath" })
     assert invalid == "invalid_input: bad\\npath\n"
     let refusal = system_preview_text(SystemReply {
-        result: .review, reason: "system requires root on Linux"
+        result: .review, reason: "system requires root on Linux or macOS"
     })
-    assert refusal == "review: system requires root on Linux\n"
+    assert refusal == "review: system requires root on Linux or macOS\n"
     let marker = system_preview_text(SystemReply {
         result: .change_required,
         changes: [SystemChange {
-            kind: "file", target: "/etc/a", action: .replace, new_mode: "0644", new_owner: "root:root",
+            kind: "file", target: "/etc/a", action: .replace, new_mode: "0644", new_owner: "${system_root_owner()}",
             pending_removal: .Some(false), added_lines: ["one"],
             removed_no_newline: .Some(false), added_no_newline: .Some(true)
         }]
@@ -1148,7 +1087,7 @@ test "preview names target, action, values, line changes and escapes controls" {
         system_obs_file(system_test_file("/etc/a", "one\n", "0644"),
             system_obs_entry(.regular, 420, 0, 0, 1, digest("one\n"), 4), .Some("one\n")))
     let current_text = system_preview_text(SystemReply { result: .current, changes: [current] })
-    assert current_text == "/etc/a: none\n  mode: 0644\n  owner: root:root\n"
+    assert current_text == "/etc/a: none\n  mode: 0644\n  owner: ${system_root_owner()}\n"
 }
 
 test "unexpected UTF-8 content appears in preview but not in public JSON" {
@@ -1363,7 +1302,7 @@ test "fingerprint binds each complete unit state" {
 
 test "a later stop after any change is incomplete" {
     let change = SystemChange {
-        kind: "file", target: "/etc/a", action: .create, new_mode: "0644", new_owner: "root:root",
+        kind: "file", target: "/etc/a", action: .create, new_mode: "0644", new_owner: "${system_root_owner()}",
         pending_removal: .Some(false)
     }
     let link = SystemChange { kind: "link", target: "/etc/l", action: .create, new: "/usr/share/a" }
@@ -1404,7 +1343,7 @@ test "links decode with bounded canonical paths and refuse invalid link steps" {
     let bad: Vec<str> = [
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"link\",\"path\":\"etc/l\",\"to\":\"/usr/share/a\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"link\",\"path\":\"/etc/../l\",\"to\":\"/usr/share/a\"}]}",
-        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"link\",\"path\":\"/run/setright-system.lock\",\"to\":\"/usr/share/a\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"link\",\"path\":\"${system_lock_path()}\",\"to\":\"/usr/share/a\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"link\",\"path\":\"/etc/.a.setright-pending\",\"to\":\"/usr/share/a\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/.l.setright-pending\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"link\",\"path\":\"/etc/l\",\"to\":\"/usr/share/a\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"},{\"kind\":\"link\",\"path\":\"/etc/l\",\"to\":\"/usr/share/a\"},{\"kind\":\"link\",\"path\":\"/etc/l\",\"to\":\"/usr/share/b\"}]}",
@@ -1462,7 +1401,7 @@ test "link decisions cover every row and pending recovery" {
 
     let foreign = system_step_decide(decl, system_obs_link(path,
         system_obs_entry(.symlink, 511, 1000, 1000, 1, digest(old), old.len()), .Some(old.clone())))
-    assert foreign.action == .review && foreign.reason.contains("not owned by root:root")
+    assert foreign.action == .review && foreign.reason.contains("not owned by ${system_root_owner()}")
     let bad_parent = ParentObservation {
         path: "/etc", kind: .directory, mode: 511, uid: 0, gid: 0,
         dev: 1, inode: 1, inode_hi: 0, safe: false, reason: "is writable by group or others"
@@ -1514,7 +1453,7 @@ test "link decisions cover every row and pending recovery" {
         system_obs_entry(.symlink, 511, 0, 0, 1, digest(old), old.len()), .Some(old.clone()),
         system_obs_entry(.symlink, 511, 1000, 1000, 1, digest("/usr/share/example/a"), 20),
         .Some("/usr/share/example/a")))
-    assert pending_foreign.action == .review && pending_foreign.reason.contains("not owned by root:root")
+    assert pending_foreign.action == .review && pending_foreign.reason.contains("not owned by ${system_root_owner()}")
 }
 
 test "fingerprint binds complete link observation" {
@@ -1832,7 +1771,7 @@ test "line and absent steps decode with bounded single-line fields" {
     let long = std.text.repeat("k", 1025)
     let bad: Vec<str> = [
         "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"etc/a\",\"key\":\"K=\",\"line\":\"K=1\"}]}",
-        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/run/setright-system.lock\",\"key\":\"K=\",\"line\":\"K=1\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"${system_lock_path()}\",\"key\":\"K=\",\"line\":\"K=1\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"\",\"line\":\"K=1\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K\\n=\",\"line\":\"K=1\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"line\",\"path\":\"/etc/a\",\"key\":\"K=\",\"line\":\"X=1\"}]}",
@@ -1881,7 +1820,7 @@ test "line decisions append, replace, remove and review with exact lines" {
     let replace = system_step_decide(decl, system_obs_file(decl, entry, .Some(old.clone())))
     assert replace.kind == "line" && replace.action == .replace
     assert replace.old_mode == "0644" && replace.new_mode == "0644"
-    assert replace.old_owner == "root:root" && replace.new_owner == "root:root"
+    assert replace.old_owner == "${system_root_owner()}" && replace.new_owner == "${system_root_owner()}"
     assert replace.removed_lines == ["KEY=old"] && replace.added_lines == ["KEY=new"]
     assert replace.pending_removal == .Some(false)
 
@@ -1969,7 +1908,7 @@ test "line decisions append, replace, remove and review with exact lines" {
     let bad_pending = system_step_decide(pending_decl, system_obs_file(pending_decl,
         system_obs_entry(.regular, 420, 0, 0, 1, digest("a\n"), 2), .Some("a\n"),
         system_obs_entry(.regular, 384, 1000, 1000, 1, digest("a\n"), 2), .Some("a\n")))
-    assert bad_pending.action == .review && bad_pending.reason.contains("root:root")
+    assert bad_pending.action == .review && bad_pending.reason.contains("${system_root_owner()}")
 }
 
 test "line edits stop before growing past 64 KiB" {
@@ -2036,7 +1975,7 @@ test "absent decisions remove listed files and empty directories only" {
     let listed = system_step_decide(decl, system_obs_file(decl,
         system_obs_entry(.regular, 420, 0, 0, 1, digest("old\n"), 4), .Some("old\n")))
     assert listed.action == .remove && listed.old_mode == "0644" && listed.new_mode == ""
-    assert listed.old_owner == "root:root" && listed.new_owner == ""
+    assert listed.old_owner == "${system_root_owner()}" && listed.new_owner == ""
     assert listed.removed_lines == ["old"] && listed.removed_no_newline == .Some(false)
     let no_nl = "one\ntwo"
     let no_nl_decl = system_test_absent(path, [digest(no_nl)])
@@ -2121,7 +2060,7 @@ test "line and absent previews and public replies follow file records" {
     let change = system_step_decide(decl, system_obs_file(decl,
         system_obs_entry(.regular, 420, 0, 0, 1, digest(old), old.len()), .Some(old)))
     let line_preview = system_preview_text(SystemReply { result: .change_required, changes: [change.clone()] })
-    assert line_preview == "$path: replace\n  mode: 0644 -> 0644\n  owner: root:root -> root:root\n  - KEY=old\n  + KEY=new\n"
+    assert line_preview == "$path: replace\n  mode: 0644 -> 0644\n  owner: ${system_root_owner()} -> ${system_root_owner()}\n  - KEY=old\n  + KEY=new\n"
     let line_json = std.json.encode(system_public_reply(SystemReply {
         result: .change_required, changes: [change]
     }))
@@ -2144,7 +2083,7 @@ test "line and absent previews and public replies follow file records" {
     let absent = system_step_decide(absent_decl, system_obs_file(absent_decl,
         system_obs_entry(.regular, 420, 0, 0, 1, digest("old\n"), 4), .Some("old\n")))
     let absent_preview = system_preview_text(SystemReply { result: .change_required, changes: [absent.clone()] })
-    assert absent_preview == "/etc/example.old: remove\n  mode: 0644\n  owner: root:root\n  - old\n"
+    assert absent_preview == "/etc/example.old: remove\n  mode: 0644\n  owner: ${system_root_owner()}\n  - old\n"
     let absent_json = std.json.encode(system_public_reply(SystemReply {
         result: .change_required, changes: [absent]
     }))
@@ -2226,7 +2165,7 @@ test "mixed step order is respected in plans" {
     assert reply.changes[2].kind == "link" && reply.changes[2].action == .create
     assert reply.changes[3].kind == "file" && reply.changes[3].action == .create
     let preview = system_preview_text(reply)
-    let expected = "example.timer: enable_and_start\nnet.ipv4.tcp_congestion_control: set\n  - cubic\n  + bbr\n/etc/a: create\n  + /usr/share/a\n/etc/f: create\n  mode: (missing) -> 0644\n  owner: (missing) -> root:root\n  + one\n"
+    let expected = "example.timer: enable_and_start\nnet.ipv4.tcp_congestion_control: set\n  - cubic\n  + bbr\n/etc/a: create\n  + /usr/share/a\n/etc/f: create\n  mode: (missing) -> 0644\n  owner: (missing) -> ${system_root_owner()}\n  + one\n"
     assert preview == expected
 }
 

@@ -57,8 +57,7 @@ fn system_io_message(kind: std.sys.IoKind) -> str {
     }
 }
 
-fn system_load_declaration(path: str, platform: SystemPlatform = .linux)
-    -> SystemDeclarationLoad needs { std.sys.Fs, std.os.Libc } {
+fn system_load_declaration(path: str) -> SystemDeclarationLoad needs { std.sys.Fs, std.os.Libc } {
     if path.len() == 0 || path.len() > 1024 {
         return .Invalid { reason: "declaration path must be 1 to 1024 bytes" }
     }
@@ -98,8 +97,12 @@ fn system_load_declaration(path: str, platform: SystemPlatform = .linux)
     let text = std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
         std.Malformed { .. } => return .Invalid { reason: "declaration must be UTF-8" }
     }
-    let decl = system_declaration_read(text, platform) catch {
+    let decl = system_declaration_read(text) catch {
         SystemInvalid { reason } => return .Invalid { reason: move reason }
+    }
+    match system_platform_refused(decl, system_platform_host()) {
+        .Some(reason) => return .Invalid { reason: reason },
+        .None => {}
     }
     // Files named by `from` lie next to the declaration, also when its path is relative.
     let full = if path.starts_with("/") { path.clone() } else {
@@ -108,11 +111,6 @@ fn system_load_declaration(path: str, platform: SystemPlatform = .linux)
         }
     }
     .Ok { raw: move text, declaration: move decl, base: system_dirname(full).clone() }
-}
-
-fn system_read_boot(platform: SystemPlatform = .linux) -> str
-    needs { std.sys.Fs, std.sys.Process } fails { Rejected } {
-    system_platform_boot_read(platform)?
 }
 
 fn system_entry_kind(kind: std.sys.FileKind) -> EntryKind {
@@ -314,7 +312,7 @@ fn system_step_observe(step: SystemStep, base: str = "",
         .packages { names } => system_packages_observe(names),
         .package_lists { .. } => system_package_lists_observe(later_packages),
         .check { name, run, equals, contains, lacks, .. } =>
-            system_check_observe(name, run, equals, contains, lacks, system_platform_host()),
+            system_check_observe(name, run, equals, contains, lacks),
         .program { name, run, user, .. } => system_program_observe(name, run, user),
         .group { name, gid, .. } => system_group_observe(name, gid),
         .user { name, uid, group, groups, home, create_home, .. } =>
@@ -357,8 +355,7 @@ fn system_step_apply(step: SystemStep, change: SystemChange, fresh: SystemObserv
     }
 }
 
-fn system_observe_all(decl: SystemDeclaration, base: str = "",
-    platform: SystemPlatform = .linux) -> Vec<SystemObservation>
+fn system_observe_all(decl: SystemDeclaration, base: str = "") -> Vec<SystemObservation>
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, OwnerRights } fails { SystemObserveError } {
     let observations: Vec<SystemObservation> = []
     let changes: Vec<SystemChange> = []
@@ -371,8 +368,7 @@ fn system_observe_all(decl: SystemDeclaration, base: str = "",
         }
         let observation = if skip_program {
             let program = match step {
-                .program { run, user, .. } => system_program_observe_script(run,
-                    system_program_runner(user, platform)),
+                .program { run, user, .. } => system_program_observe_script(run, system_program_runner(user)),
                 _ => ProgramObservation { check: .Skipped }
             }
             SystemObservation { target: target.clone(), program: .Some(move program) }
@@ -388,7 +384,7 @@ fn system_observe_all(decl: SystemDeclaration, base: str = "",
                 }
             }
         }
-        let change = system_step_decide(step, observation.clone(), changes, platform)
+        let change = system_step_decide(step, observation.clone(), changes)
         observations.push(observation)
         changes.push(change)
     }
@@ -409,18 +405,17 @@ fn system_open_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys
     move fd
 }
 
-fn system_lock() -> std.os.Fd needs { std.sys.Fs, std.os.Libc, OwnerRights }
+fn system_lock() -> std.os.Fd needs { std.sys.Fs, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Rejected } {
-    let platform = system_platform_host()
-    system_platform_runtime_prepare(platform)?
-    let path = system_lock_path(platform)
+    system_lock_state_prepare()?
+    let path = system_lock_path()
     let fd = system_open_lock(path)?
     errdefer std.sys.close_quiet(move fd)
     let raw = fd.fstat()?
     let meta = std.sys.stat_meta(raw)
     require(meta.kind == .File, "lock is not a regular file")?
     require(std.sys.stat_uid(raw) == 0 && std.sys.stat_gid(raw) == 0,
-        "lock is not owned by ${system_platform_root_owner(platform)}")?
+        "lock is not owned by ${system_root_owner()}")?
     require(meta.nlink == 1, "lock has multiple hard links")?
     require((meta.mode & 4095u16) == 384u16, "lock mode is not 0600")?
     let path_stat = std.sys.Fs.lstat(path)?
@@ -430,13 +425,11 @@ fn system_lock() -> std.os.Fd needs { std.sys.Fs, std.os.Libc, OwnerRights }
     move fd
 }
 
-fn system_lock_step() -> SystemLockStep needs { std.sys.Fs, std.os.Libc, OwnerRights } {
+fn system_lock_step() -> SystemLockStep needs { std.sys.Fs, std.os.Libc } {
     let lock = system_lock() catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock {
-                return .Failed {
-                    reason: "another system apply holds ${system_lock_path(system_platform_host())}"
-                }
+                return .Failed { reason: "another system apply holds ${system_lock_path()}" }
             }
             return .Failed { reason: "cannot use system lock: ${system_io_message(kind)}" }
         },

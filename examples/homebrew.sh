@@ -1,58 +1,56 @@
 #!/bin/sh
 # setright: check apply
-# Install declared Homebrew formulae as the Homebrew prefix owner.
+# Install and keep declared Homebrew formulae current as the Homebrew prefix owner.
 # Setright runs this script as: homebrew.sh check|apply FORMULA...
 set -eu
 
 brew=/opt/homebrew/bin/brew
-mode=${1:-}
-if [ "$#" -lt 1 ]; then
-  echo "usage: $0 check|apply FORMULA..." >&2
+usage="usage: $0 check|apply FORMULA..."
+if [ "$#" -lt 2 ]; then
+  echo "$usage" >&2
   exit 2
 fi
+mode=$1
 shift
-if [ "$#" -lt 1 ]; then
-  echo "usage: $0 check|apply FORMULA..." >&2
-  exit 2
-fi
-
-export HOMEBREW_NO_AUTO_UPDATE=1
-export HOMEBREW_NO_INSTALL_CLEANUP=1
-
-installed=$("$brew" as-brew-user list --formula -1 2>/dev/null) || installed=""
-missing=""
-for formula in "$@"; do
-  present=0
-  for name in $installed; do
-    if [ "$name" = "$formula" ]; then
-      present=1
-      break
-    fi
-  done
-  if [ "$present" -eq 0 ]; then
-    missing="$missing $formula"
-  fi
-done
-
 case "$mode" in
-  check)
-    if [ -z "$missing" ]; then
-      exit 0
-    fi
-    for formula in $missing; do
-      echo "install $formula"
-    done
-    exit 10
-    ;;
-  apply)
-    if [ -z "$missing" ]; then
-      exit 0
-    fi
-    # Formula names are simple tokens, so word splitting is intended here.
-    "$brew" as-brew-user install --yes $missing
-    ;;
+  check|apply) ;;
   *)
-    echo "usage: $0 check|apply FORMULA..." >&2
+    echo "$usage" >&2
     exit 2
     ;;
 esac
+
+"$brew" as-brew-user update --quiet
+installed=$("$brew" as-brew-user list --formula -1)
+outdated=$("$brew" as-brew-user outdated --formula --quiet)
+
+missing=""
+upgrading=""
+for formula in "$@"; do
+  if ! printf '%s\n' "$installed" | grep -qxF "$formula"; then
+    missing="${missing:+$missing }$formula"
+  elif printf '%s\n' "$outdated" | grep -qxF "$formula"; then
+    upgrading="${upgrading:+$upgrading }$formula"
+  fi
+done
+
+if [ "$mode" = check ]; then
+  if [ -z "$missing" ] && [ -z "$upgrading" ]; then
+    exit 0
+  fi
+  for formula in $missing; do
+    echo "install $formula"
+  done
+  for formula in $upgrading; do
+    echo "upgrade $formula"
+  done
+  exit 10
+fi
+
+# Formula names are simple tokens, so word splitting is intended here.
+if [ -n "$missing" ]; then
+  "$brew" as-brew-user install --formula $missing
+fi
+if [ -n "$upgrading" ]; then
+  "$brew" as-brew-user upgrade --formula $upgrading
+fi
