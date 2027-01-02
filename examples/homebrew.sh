@@ -32,9 +32,11 @@ outdated=$("$brew" as-brew-user outdated --formula --quiet)
 missing=""
 upgrading=""
 for formula in "$@"; do
-  if ! printf '%s\n' "$installed" | grep -qxF -e "$formula"; then
+  # Both lists omit the official core tap only. Keep the declared name for brew.
+  name=${formula#homebrew/core/}
+  if ! printf '%s\n' "$installed" | grep -qxF -e "$name"; then
     missing="${missing:+$missing }$formula"
-  elif printf '%s\n' "$outdated" | grep -qxF -e "$formula"; then
+  elif printf '%s\n' "$outdated" | grep -qxF -e "$name"; then
     upgrading="${upgrading:+$upgrading }$formula"
   fi
 done
