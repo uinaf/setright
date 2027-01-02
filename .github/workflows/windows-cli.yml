@@ -47,3 +47,45 @@ jobs:
           Set-Content .lab\input.yml "version: 2`nsteps:`n  - kind: typo`n" -NoNewline
           Refusal 'line 3, column 11: kind: expected a known kind' @('plan','.lab\input.yml')
           Refusal 'usage: system plan FILE' @('undo')
+      - name: Run a trusted check and refuse unsafe scripts
+        shell: pwsh
+        run: |
+          $root = New-Item -ItemType Directory -Path "C:\setright-$([guid]::NewGuid())"
+          try {
+            icacls $root.FullName /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+            if ($LASTEXITCODE) { throw 'fixture permissions' }
+            icacls $root.FullName /setowner '*S-1-5-32-544'
+            if ($LASTEXITCODE) { throw 'fixture owner' }
+            $script = Join-Path $root.FullName 'check me.ps1'
+            $marker = Join-Path $root.FullName 'ran'
+            Set-Content -LiteralPath $script -Value @(
+              '[IO.File]::WriteAllText("$PSScriptRoot\ran", "yes")'
+              '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)'
+              '[Console]::WriteLine($args[0])'
+            )
+            icacls $script /setowner '*S-1-5-32-544'
+            if ($LASTEXITCODE) { throw 'script owner' }
+            function Check($expected, $reason, $ran, $extra = '') {
+              if (Test-Path $marker) { Remove-Item $marker }
+              $yaml = "version: 2`nsteps:`n  - kind: check`n    name: probe`n    run: ['$script', 'private result']`n    equals: '$expected'`n$extra"
+              Set-Content .lab\input.yml $yaml -NoNewline
+              $json = & .lab\system.exe plan .lab\input.yml
+              $reply = $json | ConvertFrom-Json
+              Write-Output $json
+              if ($LASTEXITCODE -or !$reply -or $json.Contains('private result') -or (Test-Path $marker) -ne $ran) { throw 'unexpected execution or output' }
+              if (!$reason) {
+                if ($reply.result -ne 'current' -or $reply.changes[0].action -ne 'none') { throw 'not current' }
+              } elseif ($reply.reason -notlike "*$reason*" -or $reply.result -ne $(if ($extra) { 'invalid_input' } else { 'review' })) { throw "expected $reason" }
+            }
+            Check 'private result' '' $true
+            Check 'different' 'equals' $true
+            Check 'private result' 'unit' $false "  - kind: unit`n    name: example.service`n    enabled: true`n"
+            New-Item -ItemType HardLink -Path "$root\second.ps1" -Target $script | Out-Null
+            Check 'private result' 'link' $false
+            Remove-Item -LiteralPath "$root\second.ps1"
+            icacls $script /grant '*S-1-5-32-545:M'
+            if ($LASTEXITCODE) { throw 'unsafe ACL' }
+            Check 'private result' 'acl' $false
+          } finally {
+            Remove-Item -LiteralPath $root.FullName -Recurse -Force
+          }
