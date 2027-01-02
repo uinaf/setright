@@ -33,12 +33,18 @@ fn make_fixture() needs { std.sys.Fs, std.os.Libc, Win, std.sys.Stdio } fails { 
     if result != .Some(true) { std.sys.Stdio.eprintln("fixture unavailable") }
 }
 
-fn trusted(sid: u64) -> bool needs { Win } {
-    // The private fixture allows only LocalSystem and BUILTIN\Administrators.
-    sid != 0 && (Win.known(sid, 22) != 0 || Win.known(sid, 26) != 0)
+fn trusted(sid: u64) -> bool needs { Win, std.Unsafe } {
+    if sid == 0 { return false }
+    if Win.known(sid, 22) != 0 || Win.known(sid, 26) != 0 { return true }
+    // TrustedInstaller: S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464.
+    let words = std.ffi.Ptr<u32>.from_raw(sid)
+    words.read_at(0) == 0x00000601u32 && words.read_at(1) == 0x05000000u32 &&
+        words.read_at(2) == 80 && words.read_at(3) == 956008885u32 &&
+        words.read_at(4) == 3418522649u32 && words.read_at(5) == 1831038044u32 &&
+        words.read_at(6) == 1853292631u32 && words.read_at(7) == 2271478464u32
 }
 
-fn validate(handle: u64) -> str needs { Win, std.Unsafe } {
+fn validate(handle: u64, ancestor: bool) -> str needs { Win, std.Unsafe } {
     // FileAttributeTagInfo contains two little-endian DWORDs.
     let info = 0u64
     if Win.attributes(handle, 9, mut info, 8) == 0 { return "attributes" }
@@ -59,34 +65,79 @@ fn validate(handle: u64) -> str needs { Win, std.Unsafe } {
         let entry = 0u64
         if Win.ace(acl, i, mut entry) == 0 || entry == 0 { return "ace" }
         let header = std.ffi.Ptr<u16>.from_raw(entry)
-        if header.read_at(0u64) != 0 || header.read_at(1u64) < 16 { return "unsupported ace" }
-        if !trusted(entry + 8u64) { return "acl" }
+        let flags = header.read_at(0u64)
+        if (flags & 255u16) != 0 || header.read_at(1u64) < 16 { return "unsupported ace" }
+        if (flags & 0x0800u16) != 0 || trusted(entry + 8u64) { continue }
+        // Read/execute and synchronize. Only distant ancestors may allow sibling creation.
+        let allowed = if ancestor { 0xa01200afu32 } else { 0xa01200a9u32 }
+        let mask = std.ffi.Ptr<u32>.from_raw(entry).read_at(1)
+        if (mask & ~allowed) != 0 { return "acl" }
     }
     "accepted"
 }
 
-fn inspect(path: str) -> str needs { std.os.Libc, std.sys.Fs, Win, std.Unsafe } fails { std.os.Errno } {
-    let dir = std.os.DirFd.open_dir_nofollow(".")?
-    defer std.os.DirFd.close_quiet(move dir)
-    let fd = dir.open_at_bytes(path, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
+fn walk(dir: std.os.DirFd, parts: Vec<str>, i: u64)
+    -> str needs { std.os.Libc, std.sys.Fs, Win, std.Unsafe } fails { std.os.Errno } {
+    let ancestor = i + 1 < parts.len()
+    let parent = std.os.with_win32_handle(dir.borrow(), { h => validate(h, ancestor) }) ?? "handle"
+    if parent != "accepted" { return "parent $i: $parent" }
+    if ancestor {
+        let next = dir.open_dir_at_nofollow(parts[i])?
+        defer std.os.DirFd.close_quiet(move next)
+        return walk(next, parts, i + 1)?
+    }
+    let fd = dir.open_at_bytes(parts[i], std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
     defer std.sys.close_quiet(move fd)
-    let result = std.os.with_win32_handle(fd.borrow(), { handle => validate(handle) }) ?? "handle"
+    let result = std.os.with_win32_handle(fd.borrow(), { handle => validate(handle, false) }) ?? "handle"
     if result != "accepted" { return result }
     let meta = std.sys.stat_meta(fd.fstat()?)
-    if meta.kind != .File || meta.nlink != 1 || meta.len == 0 { return "shape" }
+    if meta.nlink != 1 { return "links: ${meta.nlink}" }
+    if meta.kind != .File || meta.len == 0 { return "shape" }
     "accepted"
+}
+
+fn interpreter() -> str { "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" }
+
+fn inspect(path: str, shell: bool) -> str needs { std.os.Libc, std.sys.Fs, Win, std.Unsafe }
+    fails { std.os.Errno } {
+    if shell && path != interpreter() { return "interpreter" }
+    if !path.starts_with("C:\\") || path.len() < 4 || path.len() > 260 { return "path" }
+    let parts: Vec<str> = []
+    let relative = path[3..path.len()].clone()
+    for part in std.text.split(relative, "\\") {
+        if part == "" || part.ends_with(".") || part.ends_with(" ") ||
+            part.contains(":") || part.contains("/") || part.contains("~") { return "path" }
+        parts.push(part.clone())
+    }
+    let root = std.os.DirFd.open_dir_nofollow("C:\\")?
+    defer std.os.DirFd.close_quiet(move root)
+    walk(root, parts, 0)?
 }
 
 pub fn system.main() fails { std.os.Errno } {
     provide { std.sys.Host, std.os.Libc, std.Unsafe, Win } {
         if std.os.args() == ["fixture"] { make_fixture()?; return }
-        let cases = ["regular", "writable", "foreign", "linked", "tagged"]
-        let expected = ["accepted", "acl", "owner", "open", "reparse"]
+        let args = std.os.args()
+        if args.len() != 1 { std.sys.Process.exit(2); return }
+        let base = args[0]
+        let cases = ["regular", "writable", "foreign", "linked", "tagged", "private\\ok.ps1",
+            "unsafe\\ok.ps1", "foreign-dir\\ok.ps1", "junction\\ok.ps1", "unsafe\\private\\ok.ps1",
+            "private\\..\\regular", "regular:stream", "alias~1", "hard"]
+        let expected = ["accepted", "acl", "owner", "open", "reparse", "accepted",
+            "parent 2: acl", "parent 2: owner", "open", "parent 2: acl",
+            "path", "path", "path", "links: 2"]
         let failed = false
         for i in 0u64..cases.len() {
-            let result = inspect(cases[i]) catch { std.os.Errno { .. } => "open" }
+            let result = inspect("$base\\${cases[i]}", false) catch { std.os.Errno { .. } => "open" }
             std.sys.Stdio.eprintln("${cases[i]}: $result")
             if result != expected[i] { failed = true }
+        }
+        for path in [interpreter(), "$base\\powershell.exe", "C:\\Windows\\System32\\cmd.exe"] {
+            let result = inspect(path, true) catch { std.os.Errno { code } => "open: $code" }
+            std.sys.Stdio.eprintln("$path: $result")
+            if path == interpreter() {
+                if result != "accepted" { failed = true }
+            } else if result != "interpreter" { failed = true }
         }
         if failed { std.sys.Process.exit(1) }
     }
