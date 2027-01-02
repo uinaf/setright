@@ -6,16 +6,22 @@ struct SystemUndoError { reason: str, result: SystemResult = .review }
 struct SystemUndoUnit { name: str, wait: u64, @std.Json(omit_empty) reload: Option<bool> = .None }
 
 @derive(Eq, std.Json)
+struct SystemUndoProgram {
+    index: u64, name: str, args: Vec<str>, limit: u64
+}
+
+@derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
 struct SystemUndoRecord {
     plan: str, declaration_digest: str, declaration: SystemDeclaration, units: Vec<SystemUndoUnit>,
-    created_dirs: Vec<str> = []
+    created_dirs: Vec<str> = [],
+    @std.Json(omit_empty) programs: Vec<SystemUndoProgram> = []
 }
 
 struct SystemUndoPlan { reply: SystemReply, digest: str }
 
 @derive(Eq)
-enum SystemUndoPiece { Step { step: SystemStep }, Unit { name: str, wait: u64 }, UnitReload { name: str, wait: u64 }, Directory { path: str }, Skip }
+enum SystemUndoPiece { Step { step: SystemStep }, Unit { name: str, wait: u64 }, UnitReload { name: str, wait: u64 }, Program { name: str, args: Vec<str>, wait: Option<u64> }, Directory { path: str }, Skip }
 
 service SystemUndo {
     fn timer_install(seconds: u64) fails { SystemUndoError }
@@ -91,6 +97,24 @@ fn system_undo_record_ok(record: SystemUndoRecord) fails { Rejected } {
             "undo record created directory is invalid: $path")?
         dirs_seen.push(path.clone())
     }
+    require(record.programs.len() <= system_steps_limit(), "undo record has too many programs")?
+    let indexes: Vec<u64> = []
+    for program in record.programs {
+        let args_ok = program.args.len() <= system_program_run_limit() - 1u64
+        if args_ok {
+            for arg in program.args {
+                require(system_program_text_valid(arg, system_program_text_limit()),
+                    "undo record program argument is invalid: ${program.name}")?
+            }
+        } else {
+            fail Rejected { reason: "undo record program has too many arguments: ${program.name}" }
+        }
+        require(program.index < system_steps_limit() && !indexes.contains(program.index) &&
+            system_program_text_valid(program.name, system_program_name_limit()) &&
+            program.limit >= 1u64 && program.limit <= system_program_wait_max(),
+            "undo record program is invalid: ${program.name}")?
+        indexes.push(program.index)
+    }
 }
 
 fn system_undo_decode(raw: str) -> SystemUndoRecord fails { Rejected } {
@@ -112,8 +136,8 @@ fn system_undo_old_file(path: str, observed: SystemObservation, new_digest: str)
     return .file { path: path.clone(), text: old_text.clone(), mode: old_mode, replaces: [new_digest.clone()] }
 }
 
-fn system_undo_build_step(step: SystemStep, change: SystemChange, observed: SystemObservation)
-    -> SystemUndoPiece fails { Rejected } {
+fn system_undo_build_step(step: SystemStep, change: SystemChange, observed: SystemObservation,
+    declared: Option<str> = .None) -> SystemUndoPiece fails { Rejected } {
     if system_step_owner_declared(step) {
         fail Rejected { reason: "${change.target}: change with owner or group cannot be undone" }
     }
@@ -174,7 +198,16 @@ fn system_undo_build_step(step: SystemStep, change: SystemChange, observed: Syst
         .download { path, .. } => fail Rejected { reason: "$path: download cannot be undone" },
         .package_lists { .. } => fail Rejected { reason: "package_lists: refresh cannot be undone" },
         .check { .. } => .Skip,
-        .program { name, .. } => fail Rejected { reason: "$name: program cannot be undone" },
+        .program { name, run, wait, .. } => {
+            require(action == .run || action == .pending,
+                "$name: program change cannot be undone")?
+            let problem = system_program_undo_problem(step, system_program_observed(observed),
+                declared)
+            if problem != "" { fail Rejected { reason: problem } }
+            let args: Vec<str> = []
+            for k in 1u64..run.len() { args.push(run[k].clone()) }
+            return .Program { name: name.clone(), args: move args, wait: wait }
+        },
         .group { name, .. } => fail Rejected { reason: "$name: group change cannot be undone" },
         .user { name, .. } => fail Rejected { reason: "$name: user change cannot be undone" }
     }
@@ -192,20 +225,30 @@ fn system_undo_build(declaration: SystemDeclaration, declaration_digest: str,
     let steps: Vec<SystemStep> = []
     let units: Vec<SystemUndoUnit> = []
     let created_dirs: Vec<str> = []
+    let programs: Vec<SystemUndoProgram> = []
     for k in 0u64..declaration.steps.len() {
         let i = declaration.steps.len() - 1u64 - k
-        match system_undo_build_step(declaration.steps[i], planned.changes[i], observations[i])? {
+        let declared: Option<str> = match declaration.steps[i] {
+            .program { run, .. } => system_program_undo_declared(declaration.steps, i, run[0].clone()),
+            _ => .None
+        }
+        match system_undo_build_step(declaration.steps[i], planned.changes[i], observations[i],
+            declared)? {
             .Step { step } => steps.push(step),
             .Unit { name, wait } => units.push(SystemUndoUnit { name: name, wait: wait }),
             .UnitReload { name, wait } => units.push(SystemUndoUnit { name: name, wait: wait,
                 reload: .Some(true) }),
+            .Program { name, args, wait } => programs.push(SystemUndoProgram {
+                index: i, name: name, args: move args,
+                limit: system_program_undo_limit_seconds(wait, declaration.undo_after)
+            }),
             .Directory { path } => created_dirs.push(path),
             .Skip => {}
         }
     }
     SystemUndoRecord { plan: key.clone(), declaration_digest: declaration_digest.clone(),
         declaration: SystemDeclaration { version: 2, steps: move steps }, units: move units,
-        created_dirs: move created_dirs }
+        created_dirs: move created_dirs, programs: move programs }
 }
 
 fn system_undo_program_ok(path: str, observed: SystemObservation) -> str {
@@ -1641,17 +1684,41 @@ test "undo refuses package installs before arming anything" {
     assert lists_rejected
 }
 
-test "undo refuses program runs and pending programs before arming anything" {
+test "undo refuses program runs and pending programs unless the new marker is present" {
     let step = SystemStep.program { name: "job", run: ["/usr/bin/job"] }
     let decl = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [step.clone()] }
     let obs: Vec<SystemObservation> = [SystemObservation { target: "job",
-        program: .Some(ProgramObservation { digest: "abc", check: .Run { lines: ["one"] } }) }]
+        program: .Some(ProgramObservation { digest: "abc", check: .Run { lines: ["one"] },
+            undoable: .Some(false) }) }]
     let planned = system_plan(decl.clone(), std.json.encode(decl.clone()), "boot-a", obs.clone())
-    assert planned.result == .change_required && planned.changes[0].action == .run
-    let key = planned.fingerprint.clone()
-    let (reply, log) = undo_test_apply(undo_test_config(), decl, planned, obs, key)
+    assert planned.result == .review && planned.changes[0].action == .review &&
+        planned.reason.contains("job: program cannot be undone") &&
+        planned.reason.contains("old marker")
+    let key = "0000000000000000000000000000000000000000000000000000000000000000"
+    let review_cfg = undo_test_config()
+    review_cfg.apply_reply = SystemReply { result: .review,
+        reason: "job: program cannot be undone", changes: [planned.changes[0].clone()] }
+    let (reply, log) = undo_test_apply(review_cfg, decl, planned, obs, key)
     assert reply.result == .review && reply.reason.contains("job: program cannot be undone") &&
-        reply.changes.len() == 1 && log.is_empty()
+        reply.changes.len() == 1 && log == ["apply_planned"]
+
+    let user_step: SystemStep = .program { name: "job", run: ["/usr/bin/job"], user: .Some("dev") }
+    let user_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [user_step] }
+    let user_obs: Vec<SystemObservation> = [SystemObservation { target: "job",
+        program: .Some(ProgramObservation { digest: "abc", check: .Run { lines: ["one"] },
+            undoable: .Some(true) }) }]
+    let user_plan = system_plan(user_decl, std.json.encode(user_decl), "boot-a", user_obs)
+    assert user_plan.result == .review && user_plan.reason.contains("user dev")
+
+    let allowed_obs: Vec<SystemObservation> = [SystemObservation { target: "job",
+        program: .Some(ProgramObservation { digest: "abc", check: .Run { lines: ["one"] },
+            undoable: .Some(true) }) }]
+    let allowed = system_plan(decl.clone(), std.json.encode(decl.clone()), "boot-a",
+        allowed_obs.clone())
+    assert allowed.result == .change_required && allowed.changes[0].action == .run
+    let allowed_record = undo_test_build(decl, allowed_obs)?
+    assert allowed_record.programs == [SystemUndoProgram { index: 0, name: "job", args: [],
+        limit: 30 }]
 
     let file = system_test_file("/etc/a", "x\n", "0644")
     let pending_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64),
@@ -1659,16 +1726,11 @@ test "undo refuses program runs and pending programs before arming anything" {
     let pending_obs: Vec<SystemObservation> = [
         system_obs_file(file, SystemEntry {}, .None),
         SystemObservation { target: "job", program: .Some(ProgramObservation { digest: "abc",
-            check: .Skipped }) }
+            check: .Skipped, undoable: .Some(false) }) }
     ]
     let pending_plan = system_plan(pending_decl.clone(), std.json.encode(pending_decl.clone()),
         "boot-a", pending_obs.clone())
-    assert pending_plan.result == .change_required && pending_plan.changes[1].action == .pending
-    let pending_key = pending_plan.fingerprint.clone()
-    let (pending_reply, pending_log) = undo_test_apply(undo_test_config(), pending_decl,
-        pending_plan, pending_obs, pending_key)
-    assert pending_reply.result == .review &&
-        pending_reply.reason.contains("job: program cannot be undone") && pending_log.is_empty()
+    assert pending_plan.result == .review && pending_plan.reason.contains("old marker")
 
     let record = SystemUndoRecord { plan: undo_test_key(), declaration_digest: undo_test_digest(),
         declaration: SystemDeclaration { version: 2, steps: [step] }, units: [] }

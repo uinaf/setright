@@ -1,0 +1,109 @@
+namespace lab
+
+// Programs that can be undone. The script keeps its own saved state under
+// SETRIGHT_UNDO; Setright keeps one private folder per program step.
+
+fn system_program_undo_base_dir() -> str { "${system_undo_dir_path()}/undo" }
+
+fn system_program_undo_dir(index: u64) -> str {
+    "${system_program_undo_base_dir()}/$index"
+}
+
+fn system_program_undo_state_dir(index: u64) -> str {
+    "${system_program_undo_dir(index)}/state"
+}
+
+fn system_program_undo_copy_path(index: u64) -> str {
+    "${system_program_undo_dir(index)}/script"
+}
+
+fn system_program_undo_limit_seconds(wait: Option<u64>, undo_after: Option<u64>) -> u64 {
+    let seconds = wait ?? system_program_wait_default()
+    match undo_after {
+        .Some(deadline) => if seconds < deadline { seconds } else { deadline },
+        .None => seconds
+    }
+}
+
+// The text of the latest earlier file step that writes this script, if any.
+fn system_program_undo_declared(steps: Vec<SystemStep>, before: u64, script: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0u64..before {
+        let .file { path, text, .. } = steps[i] else { continue }
+        if path == script { found = .Some(text.clone()) }
+    }
+    found
+}
+
+// Why this program cannot be undone under undo_after, or empty when it can.
+fn system_program_undo_problem(step: SystemStep, observed: ProgramObservation,
+    declared: Option<str> = .None) -> str {
+    let .program { name, run, user, .. } = step else { return "" }
+    let reasons = ""
+    if user is .Some(account) {
+        reasons.push("program has user $account")
+    }
+    let marker_ok = match declared.clone() {
+        .Some(text) => system_program_undo_marker(text),
+        .None => observed.undoable == .Some(true)
+    }
+    if !marker_ok {
+        if reasons.len() > 0 { reasons.push("; ") }
+        let old = match declared.clone() {
+            .Some(text) => system_program_marker(text.clone()) && !system_program_undo_marker(text),
+            .None => observed.undoable == .Some(false)
+        }
+        if old {
+            reasons.push("script has the old marker # setright: check apply; it needs # setright: check apply undo")
+        } else {
+            reasons.push("script needs # setright: check apply undo in its first 10 lines")
+        }
+    }
+    if reasons.len() == 0 { return "" }
+    "$name: program cannot be undone: $reasons"
+}
+
+fn system_program_undo_plan_problem(step: SystemStep, observed: SystemObservation,
+    steps: Vec<SystemStep>, index: u64) -> str {
+    let .program { run, .. } = step else { return "" }
+    let declared = system_program_undo_declared(steps, index, run[0].clone())
+    system_program_undo_problem(step, system_program_observed(observed), declared)
+}
+
+test "program undo marker, user and declared text decisions" {
+    let run: Vec<str> = ["/usr/local/sbin/job"].to_vec()
+    let undo_step: SystemStep = .program { name: "job", run: run.clone() }
+    let old_step: SystemStep = .program { name: "job", run: run.clone() }
+    let user_step: SystemStep = .program { name: "job", run: run.clone(), user: .Some("dev") }
+    let undo_obs = ProgramObservation { digest: "a", check: .Clean, undoable: .Some(true) }
+    let old_obs = ProgramObservation { digest: "a", check: .Clean, undoable: .Some(false) }
+    assert system_program_undo_problem(undo_step.clone(), undo_obs.clone()) == ""
+    let old_reason = system_program_undo_problem(old_step, old_obs.clone())
+    assert old_reason.contains("job: program cannot be undone") &&
+        old_reason.contains("marker") && old_reason.contains("check apply undo")
+    let user_reason = system_program_undo_problem(user_step.clone(), undo_obs.clone())
+    assert user_reason.contains("job: program cannot be undone") &&
+        user_reason.contains("user dev")
+    let both = system_program_undo_problem(user_step, old_obs, .None)
+    assert both.contains("user dev") && both.contains("marker")
+    let old_text = "#!/bin/sh\n# setright: check apply\n"
+    let new_text = "#!/bin/sh\n# setright: check apply undo\n"
+    let declared_old = system_program_undo_problem(undo_step.clone(), undo_obs.clone(), .Some(old_text.clone()))
+    assert declared_old.contains("old marker")
+    assert system_program_undo_problem(undo_step.clone(), old_obs, .Some(new_text.clone())) == ""
+    let missing = system_program_undo_problem(undo_step, undo_obs,
+        .Some("#!/bin/sh\nexit 0\n"))
+    assert missing.contains("check apply undo")
+    let steps: Vec<SystemStep> = [
+        system_test_file("/usr/local/sbin/job", new_text, "0755"),
+        system_test_file("/usr/local/sbin/other", old_text, "0755")
+    ]
+    assert system_program_undo_declared(steps.clone(), 2, "/usr/local/sbin/job") == .Some(new_text)
+    assert system_program_undo_declared(steps, 2, "/usr/local/sbin/other") == .Some(old_text)
+    assert system_program_undo_declared(steps, 2, "/usr/bin/missing") is .None
+    assert system_program_undo_limit_seconds(.None, .None) == 900
+    assert system_program_undo_limit_seconds(.Some(300), .None) == 300
+    assert system_program_undo_limit_seconds(.Some(300), .Some(30)) == 30
+    assert system_program_undo_limit_seconds(.None, .Some(120)) == 120
+    assert system_program_undo_limit_seconds(.Some(7200), .Some(3600)) == 3600
+}
