@@ -1,0 +1,106 @@
+namespace lab
+
+// Isolated Windows runner only. No arbitrary paths or payloads.
+priv extern service Swap {
+    fn replace(target: u64, staged: u64, backup: u64, flags: u32, exclude: u64, reserved: u64)
+        -> i32 = "ReplaceFileW"
+    fn last() -> u32 = "GetLastError"
+    fn sddl(sd: u64, revision: u32, sections: u32, mut text: u64, mut len: u32)
+        -> i32 = "ConvertSecurityDescriptorToStringSecurityDescriptorW"
+}
+
+struct Rejected { reason: str }
+
+fn require(ok: bool, reason: str) fails { Rejected } {
+    if !ok { fail Rejected { reason: reason.clone() } }
+}
+
+priv fn descriptor(handle: u64) -> str needs { WindowsFiles, Swap, std.Unsafe } fails { std.Malformed } {
+    let owner = 0u64
+    let group = 0u64
+    let dacl = 0u64
+    let sacl = 0u64
+    let sd = 0u64
+    if WindowsFiles.security(handle, 1, 7, mut owner, mut group, mut dacl, mut sacl, mut sd) != 0 ||
+        sd == 0 { return "" }
+    defer { let _ = WindowsFiles.free(sd) }
+    let text = 0u64
+    let len = 0u32
+    if Swap.sddl(sd, 1, 7, mut text, mut len) == 0 || text == 0 { return "" }
+    defer { let _ = WindowsFiles.free(text) }
+    let units: Vec<u16> = []
+    for i in 0u64..len.to_u64() {
+        let unit = std.ffi.Ptr<u16>.from_raw(text).read_at(i)
+        if unit == 0 { break }
+        units.push(unit)
+    }
+    std.utf16.utf16_to_utf8_strict(units.view_of())?
+}
+
+priv fn inspect_fixture(path: str, expected: str) -> str
+    needs { WindowsFiles, Swap, std.Unsafe, std.sys.Fs, std.os.Libc }
+    fails { Rejected, std.sys.IoError, std.Malformed } {
+    windows_check_trust(path)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let value = std.os.with_win32_handle(fd.borrow(), { h => descriptor(h)? }) ?? ""
+    require(value != "", "security descriptor unavailable")?
+    require(std.sys.Fs.read_text(path)? == expected, "unexpected content")?
+    value
+}
+
+priv fn wide(path: str) -> u64 needs { WindowsFiles, std.Unsafe } fails { Rejected } {
+    let ptr = WindowsFiles.alloc(0x40, (path.len() + 1) * 2)
+    require(ptr != 0, "allocation")?
+    let chars = std.ffi.MutPtr<u16>.from_raw(ptr)
+    for i in 0u64..path.len() { chars.write_at(i, path.byte(i).to_u16()) }
+    ptr
+}
+
+priv fn trial(args: Vec<str>) needs { WindowsFiles, Swap, std.Unsafe, std.sys.Fs, std.os.Libc, std.sys.Stdio }
+    fails { Rejected, std.sys.IoError, std.Malformed } {
+    require(args.len() >= 2 && args[0].starts_with("C:\\setright-replace-") &&
+        args[0].len() == 56 && windows_script_path("${args[0]}\\live.ps1"), "outside fixture")?
+    let root = args[0]
+    let target = "$root\\live.ps1"
+    let restore = args[1] == "restore"
+    let staged = if restore { "$root\\saved.ps1" } else { "$root\\next.ps1" }
+    let backup = if restore { "$root\\retired.ps1" } else { "$root\\saved.ps1" }
+    let before = if restore { "new" } else { "old" }
+    let after = if restore { "old" } else { "new" }
+    let original = inspect_fixture(target, before)?
+    if args[1] == "snapshot" { std.sys.Stdio.write_out("$original\n")?; return }
+    require(args.len() == 3 && (restore || args[1] == "publish" || args[1] == "control"), "mode")?
+    require(original == args[2], "unexpected permissions")?
+    let proposed = inspect_fixture(staged, after)?
+    if args[1] != "control" { require(proposed == original, "staged permissions differ")? }
+    let missing = try {
+        let _ = std.sys.Fs.lstat(backup)?
+        false
+    } catch { std.sys.IoError { kind, .. } => kind == .NotFound }
+    require(missing, "backup occupied")?
+    let a = wide(target)?
+    defer { let _ = WindowsFiles.free(a) }
+    let b = wide(staged)?
+    defer { let _ = WindowsFiles.free(b) }
+    let c = wide(backup)?
+    defer { let _ = WindowsFiles.free(c) }
+    if Swap.replace(a, b, c, 0, 0, 0) == 0 {
+        fail Rejected { reason: "ReplaceFileW error ${Swap.last()}" }
+    }
+    let live = inspect_fixture(target, after)?
+    let saved = inspect_fixture(backup, before)?
+    require(saved == original, "backup permissions changed")?
+    require(live == original, "replacement permissions changed")?
+    std.sys.Stdio.write_out("verified ${args[1]} and backup\n")?
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, std.os.Libc, WindowsFiles, Swap, std.Unsafe } {
+        trial(std.os.args()) catch {
+            Rejected { reason } => { std.sys.Stdio.write_out("refused: $reason\n")?; std.sys.Process.exit(2) },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: move path },
+            std.Malformed { at } => fail std.Malformed { at: at }
+        }
+    }
+}
