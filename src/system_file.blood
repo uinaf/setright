@@ -560,7 +560,8 @@ fn system_file_restored_ok(observed: SystemObserved, old: SystemEntry, old_text:
 }
 
 fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change: SystemChange,
-    fresh: SystemObservation) -> SystemPublishOutcome
+    fresh: SystemObservation, secret: bool = false, private_bits: u64 = 384u64)
+    -> SystemPublishOutcome
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, OwnerRights, SystemChangeHook } {
     let owner = fresh.owner.clone()
     let uid = match owner.clone() { .Some(obs) => obs.uid, .None => 0u64 }
@@ -572,23 +573,26 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
         .Some(obs) if obs.place == .owner =>
             system_owner_publish_in_owner(obs, fresh.parents.clone(), path.clone()) {
                 dir => system_file_publish_at(dir, path.clone(), text.clone(), mode.clone(),
-                    r#test.clone(), change.clone(), fresh.clone(), uid, gid, initial_gid)
+                    r#test.clone(), change.clone(), fresh.clone(), uid, gid, initial_gid,
+                    secret, private_bits)
             },
         _ =>
             system_owner_publish_in_root(fresh.parents.clone(), path.clone()) {
                 dir => system_file_publish_at(dir, path.clone(), text.clone(), mode.clone(),
-                    r#test.clone(), change.clone(), fresh.clone(), uid, gid, initial_gid)
+                    r#test.clone(), change.clone(), fresh.clone(), uid, gid, initial_gid,
+                    secret, private_bits)
             }
     }
 }
 
 fn system_file_publish_at(dir: std.os.DirFd, path: str, text: str, mode: str,
     r#test: Vec<str>, change: SystemChange, fresh: SystemObservation,
-    uid: u64, gid: u64, initial_gid: u64) -> SystemPublishOutcome
+    uid: u64, gid: u64, initial_gid: u64, secret: bool = false, private_bits: u64 = 384u64)
+    -> SystemPublishOutcome
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, OwnerRights, SystemChangeHook } {
     try {
         system_file_publish_at_core(dir, path.clone(), text, mode, r#test, change, fresh,
-            uid, gid, initial_gid)?
+            uid, gid, initial_gid, secret, private_bits)?
     } catch {
         std.sys.IoError { kind, .. } => .Incomplete {
             reason: "$path: publication failed: ${system_io_message(kind)}"
@@ -600,7 +604,8 @@ fn system_file_publish_at(dir: std.os.DirFd, path: str, text: str, mode: str,
 
 fn system_file_publish_at_core(dir: std.os.DirFd, path: str, text: str, mode: str,
     r#test: Vec<str>, change: SystemChange, fresh: SystemObservation,
-    uid: u64, gid: u64, initial_gid: u64) -> SystemPublishOutcome
+    uid: u64, gid: u64, initial_gid: u64, secret: bool = false, private_bits: u64 = 384u64)
+    -> SystemPublishOutcome
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, OwnerRights, SystemChangeHook }
     fails { std.sys.IoError, std.os.Errno, Rejected } {
     let target = path.clone()
@@ -631,7 +636,7 @@ fn system_file_publish_at_core(dir: std.os.DirFd, path: str, text: str, mode: st
     }
     if change.action == .none {
         if change.pending_removal == .Some(true) {
-            system_unlink_verified(dir, pending_name, fresh.pending)?
+            system_unlink_verified(dir, pending_name, fresh.pending, 65536, secret)?
         }
         if change.backup_removal == .Some(true) {
             let expected_backup = system_file_observation_backup(fresh.clone())
@@ -641,13 +646,14 @@ fn system_file_publish_at_core(dir: std.os.DirFd, path: str, text: str, mode: st
         return .Applied
     }
     if change.pending_removal == .Some(true) {
-        system_unlink_verified(dir, pending_name, fresh.pending)?
+        system_unlink_verified(dir, pending_name, fresh.pending, 65536, secret)?
     }
     let initial_uid = match std.os.current_euid() {
         .Some(value) => value.to_u64(),
         .None => 0u64
     }
-    let fd = match system_pending_open(dir, pending_name.clone(), initial_uid, initial_gid) {
+    let fd = match system_pending_open(dir, pending_name.clone(), initial_uid, initial_gid,
+        private_bits) {
         .Ready { fd, .. } => fd,
         .Exists => return .Review {
             reason: "$target: pending file $pending_path already exists"
@@ -665,7 +671,7 @@ fn system_file_publish_at_core(dir: std.os.DirFd, path: str, text: str, mode: st
     SystemChangeHook.reached()
     let mode_bits = system_mode_bits(mode) ?? 0u64
     let staged = match system_pending_finish(dir, pending_name.clone(), fd, text.len(),
-        digest(text), mode_bits, 65536, uid, gid) {
+        digest(text), mode_bits, 65536, uid, gid, private_bits) {
         .Ok { entry } => entry,
         .Review { reason } | .Incomplete { reason } =>
             return .Incomplete { reason: "$target: $reason" }
@@ -681,7 +687,16 @@ fn system_file_publish_at_core(dir: std.os.DirFd, path: str, text: str, mode: st
         }
     }
     let late = system_observe_entry(dir, target_name)?
-    if late.entry != fresh.entry || late.text != fresh.text {
+    let target_same = if !secret {
+        late.entry == fresh.entry && late.text == fresh.text
+    } else if !system_entry_meta_equal(late.entry, fresh.entry) {
+        false
+    } else if fresh.entry.kind == .missing {
+        late.entry.kind == .missing
+    } else {
+        late.text == .Some(text.clone())
+    }
+    if !target_same {
         system_unlink_verified(dir, pending_name, staged)?
         dir.borrow_dir().sync()?
         return .Stale { reason: "$target: target changed before publication" }
@@ -839,8 +854,8 @@ fn system_file_apply(path: str, text: str, mode: str, change: SystemChange,
 
 priv fn system_file_test_step(path: str, text: str, mode: str,
     r#test: Option<Vec<str>> = .None, once: Option<bool> = .None, replaces: Vec<str> = []) -> SystemStep {
-    .file { path: path.clone(), text: text.clone(), mode: mode.clone(), replaces: replaces.clone(),
-        r#test: r#test.clone(), once: once }
+    .file { path: path.clone(), text: .Some(text.clone()), mode: mode.clone(),
+        replaces: replaces.clone(), r#test: r#test.clone(), once: once }
 }
 
 test "file test, once and special mode declarations decode exactly" {
@@ -1060,7 +1075,7 @@ test "file test undo restores the old file without a test and keeps special mode
     match piece {
         .Step { step: restore } => match restore {
             .file { path: restore_path, text, mode, replaces, r#test, once } => {
-                assert restore_path == path && text == old_text && mode == "4750" &&
+                assert restore_path == path && text == .Some(old_text.clone()) && mode == "4750" &&
                     replaces == [digest("new\n")] && r#test is .None && once is .None
             },
             _ => assert false

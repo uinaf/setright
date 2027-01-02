@@ -19,7 +19,10 @@ struct SystemDeclaration {
 @std.Json(tag: "kind", deny_unknown_fields)
 enum SystemStep {
     file {
-        path: str, text: str, mode: str,
+        path: str,
+        @std.Json(omit_empty) text: Option<str> = .None,
+        @std.Json(omit_empty) secret: Option<SystemSecret> = .None,
+        mode: str,
         @std.Json(omit_empty) replaces: Vec<str> = [],
         @std.Json(omit_empty) r#test: Option<Vec<str>> = .None,
         @std.Json(omit_empty) once: Option<bool> = .None,
@@ -42,7 +45,8 @@ enum SystemStep {
         @std.Json(omit_empty) group: Option<str> = .None
     },
     line { path: str, key: str, @std.Json(omit_empty) line: Option<str> = .None, @std.Json(omit_empty) replaces: Vec<str> = [] },
-    absent { path: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
+    absent { path: str, @std.Json(omit_empty) replaces: Vec<str> = [],
+        @std.Json(omit_empty) key: Option<str> = .None },
     link { path: str, to: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
     setting { name: str, value: str, @std.Json(omit_empty) replaces: Vec<str> = [] },
     unit {
@@ -156,7 +160,8 @@ struct SystemObservation {
     @std.Json(omit_empty) user: Option<UserObservation> = .None,
     @std.Json(omit_empty) backup: Option<SystemEntry> = .None,
     @std.Json(omit_empty) backup_text: Option<str> = .None,
-    @std.Json(omit_empty) owner: Option<OwnerObservation> = .None
+    @std.Json(omit_empty) owner: Option<OwnerObservation> = .None,
+    @std.Json(omit_empty) secret: Option<SecretObservation> = .None
 }
 
 @derive(Eq, std.Json)
@@ -185,6 +190,9 @@ struct SystemChange {
     @std.Json(omit_empty) once: Option<bool> = .None,
     @std.Json(omit_empty) backup_path: str = "",
     @std.Json(omit_empty) backup_removal: Option<bool> = .None,
+    @std.Json(omit_empty) old_keyed: str = "",
+    @std.Json(omit_empty) new_keyed: str = "",
+    @std.Json(omit_empty) secret: Option<bool> = .None,
     @std.Json(omit_empty) removed_lines: Vec<str> = [],
     @std.Json(omit_empty) added_lines: Vec<str> = [],
     @std.Json(omit_empty) removed_no_newline: Option<bool> = .None,
@@ -362,14 +370,24 @@ fn system_step_stale(step: SystemStep) -> str {
 
 fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
     match step {
-        .file { path, text, mode, replaces, r#test, owner, group, .. } =>
-            system_file_valid(path, text, mode, replaces, r#test, owner, group)?,
+        .file { path, text, secret, mode, replaces, r#test, once, owner, group } => {
+            match (text, secret) {
+                (.Some(_), .Some(_)) =>
+                    fail SystemInvalid { reason: "file takes text or secret, not both: $path" },
+                (.None, .None) =>
+                    fail SystemInvalid { reason: "file requires text or secret: $path" },
+                (.Some(value), .None) =>
+                    system_file_valid(path, value, mode, replaces, r#test, owner, group)?,
+                (.None, .Some(value)) =>
+                    system_secret_file_valid(path, value, mode, replaces, r#test, once, owner, group)?
+            }
+        },
         .download { path, url, sha256, member, file_sha256, from, mode, replaces } =>
             system_download_valid(path, url, sha256, member, file_sha256, from, mode, replaces)?,
         .directory { path, mode, owner, group } =>
             system_directory_valid(path, mode, owner, group)?,
         .line { path, key, line, replaces } => system_line_valid(path, key, line, replaces)?,
-        .absent { path, replaces } => system_absent_valid(path, replaces)?,
+        .absent { path, replaces, key } => system_secret_absent_valid(path, replaces, key)?,
         .link { path, to, replaces } => system_link_valid(path, to, replaces)?,
         .setting { name, value, replaces } => system_setting_valid(name, value, replaces)?,
         .unit { name, enabled, active, restart_on, reload_on, idle, wait } =>
@@ -388,13 +406,21 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
 fn system_step_decide(step: SystemStep, observed: SystemObservation,
     prior: Vec<SystemChange> = []) -> SystemChange {
     let change = match step {
-        .file { path, text, mode, replaces, r#test, once, .. } =>
-            system_file_decide(path, text, mode, replaces, observed, prior, r#test, once == .Some(true)),
+        .file { path, text, secret, mode, replaces, r#test, once, .. } => {
+            match secret {
+                .Some(value) => system_secret_file_decide(path, value, mode, replaces, observed, prior),
+                .None => system_file_decide(path, text ?? "", mode, replaces, observed, prior,
+                    r#test, once == .Some(true))
+            }
+        },
         .download { path, url, sha256, member, file_sha256, from, mode, replaces } =>
             system_download_decide(path, url, sha256, member, file_sha256, from, mode, replaces, observed, prior),
         .directory { path, mode, .. } => system_directory_decide(path, mode, observed, prior),
         .line { path, key, line, replaces } => system_line_decide(path, key, line, replaces, observed),
-        .absent { path, replaces } => system_absent_decide(path, replaces, observed),
+        .absent { path, replaces, key } => match key {
+            .Some(key_path) => system_secret_absent_decide(path, replaces, observed),
+            .None => system_absent_decide(path, replaces, observed)
+        },
         .link { path, to, replaces } => system_link_decide(path, to, replaces, observed, prior),
         .setting { name, value, replaces } => system_setting_decide(name, value, replaces, observed),
         .unit { name, enabled, active, restart_on, reload_on, idle, .. } =>
@@ -621,6 +647,8 @@ fn system_preview_text(reply: SystemReply) -> str {
             if change.pending_removal == .Some(true) {
                 out.push("  remove pending: ${system_escape(change.pending_path)}\n")
             }
+        } else if (change.kind == "file" || change.kind == "absent") && change.secret == .Some(true) {
+            out.push(system_secret_preview(change))
         } else if change.kind == "file" || change.kind == "directory" ||
             change.kind == "line" || change.kind == "absent" {
             out.push("${system_escape(change.target)}: ${system_action_name(change.action)}\n")
@@ -750,6 +778,12 @@ fn system_public_reply(reply: SystemReply) -> SystemReply {
                 copy.removed_no_newline = .Some(false)
                 copy.added_no_newline = .Some(false)
             }
+        }
+        if copy.secret == .Some(true) {
+            copy.removed_lines = []
+            copy.added_lines = []
+            copy.removed_no_newline = .None
+            copy.added_no_newline = .None
         }
         copy.owner_uid = .None
         copy.owner_gid = .None
@@ -2160,7 +2194,8 @@ test "a unit changed before its turn stays stale and named even for a review sta
 }
 
 priv fn system_test_file(path: str, text: str, mode: str, replaces: Vec<str> = []) -> SystemStep {
-    .file { path: path.clone(), text: text.clone(), mode: mode.clone(), replaces: replaces.clone() }
+    .file { path: path.clone(), text: .Some(text.clone()), mode: mode.clone(),
+        replaces: replaces.clone() }
 }
 
 priv fn system_test_link(path: str, to: str, replaces: Vec<str> = []) -> SystemStep {
@@ -2176,7 +2211,7 @@ priv fn system_test_line(path: str, key: str, line: Option<str> = .None, replace
 }
 
 priv fn system_test_absent(path: str, replaces: Vec<str> = []) -> SystemStep {
-    .absent { path: path.clone(), replaces: replaces.clone() }
+    .absent { path: path.clone(), replaces: replaces.clone(), key: .None }
 }
 
 priv fn system_test_setting(name: str, value: str, replaces: Vec<str> = []) -> SystemStep {

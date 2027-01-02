@@ -284,14 +284,21 @@ fn system_observe_path_step(path: str, max_digest: u64 = 65536) -> SystemObserve
 }
 
 fn system_step_observe(step: SystemStep, base: str = "",
-    later_packages: Vec<str> = []) -> SystemObserveStep
+    later_packages: Vec<str> = [], prior: Vec<SystemChange> = []) -> SystemObserveStep
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, OwnerRights } {
     match step {
-        .file { path, text, mode, r#test, once, owner, group, .. } => {
-            if owner is .Some(_) || group is .Some(_) {
-                system_owner_file_observe(path, text, mode, r#test, once == .Some(true), owner, group)
-            } else {
-                system_file_observe(path, text, mode, r#test, once == .Some(true))
+        .file { path, text, secret, mode, r#test, once, owner, group, .. } => {
+            match secret {
+                .Some(value) =>
+                    system_secret_file_observe(path, value, mode, owner, group, prior),
+                .None => {
+                    let value = text ?? ""
+                    if owner is .Some(_) || group is .Some(_) {
+                        system_owner_file_observe(path, value, mode, r#test, once == .Some(true), owner, group)
+                    } else {
+                        system_file_observe(path, value, mode, r#test, once == .Some(true))
+                    }
+                }
             }
         },
         .download { path, url, sha256, member, file_sha256, from, .. } =>
@@ -305,7 +312,10 @@ fn system_step_observe(step: SystemStep, base: str = "",
         },
         .link { path, .. } |
             .line { path, .. } => system_observe_path_step(path),
-        .absent { path, .. } => system_absent_observe(path),
+        .absent { path, key, .. } => match key {
+            .Some(key_path) => system_secret_absent_observe(path, key_path),
+            .None => system_absent_observe(path)
+        },
         .setting { name, .. } => system_setting_observe(name),
         .unit { name, restart_on, reload_on, .. } => system_unit_observe(name, restart_on, reload_on),
         .packages { names } => system_packages_observe(names),
@@ -323,14 +333,19 @@ fn system_step_apply(step: SystemStep, change: SystemChange, fresh: SystemObserv
     base: str = "")
     -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem, SystemChangeHook, SystemDownloadFd, OwnerRights } {
     match step {
-        .file { path, text, mode, r#test, .. } =>
-            system_file_step_apply(path, text, mode, r#test, change, fresh),
+        .file { path, text, secret, mode, r#test, .. } => match secret {
+            .Some(value) => system_secret_file_apply(path, value, mode, change, fresh),
+            .None => system_file_step_apply(path, text ?? "", mode, r#test, change, fresh)
+        },
         .download { path, url, sha256, member, file_sha256, from, mode, .. } =>
             system_download_apply(path, url, sha256, member, file_sha256, from, mode,
                 change, fresh, base),
         .directory { path, mode, .. } => system_directory_apply(path, mode, change, fresh),
         .line { path, key, line, replaces } => system_line_apply(path, key, line, replaces, change, fresh),
-        .absent { path, .. } => system_absent_apply(path, fresh),
+        .absent { path, key, .. } => match key {
+            .Some(key_path) => system_secret_absent_apply(path, key_path, fresh),
+            .None => system_absent_apply(path, fresh)
+        },
         .link { path, to, .. } => system_link_apply(path, to, change, fresh),
         .setting { name, value, .. } => system_setting_apply(name, value, fresh),
         .unit { name, enabled, active, restart_on, reload_on, idle, wait } =>
@@ -370,7 +385,7 @@ fn system_observe_all(decl: SystemDeclaration, base: str = "") -> Vec<SystemObse
                 .package_lists { .. } => system_package_later_names(decl.steps, i),
                 _ => []
             }
-            match system_step_observe(step, base, later) {
+            match system_step_observe(step, base, later, changes.clone()) {
                 .Observed { observation } => observation,
                 .Failed { reason } => fail SystemObserveError {
                     target: target.clone(), reason: move reason
@@ -431,10 +446,13 @@ fn system_lock_step() -> SystemLockStep needs { std.sys.Fs, std.os.Libc } {
 }
 
 fn system_unlink_verified(dir: std.os.DirFd, pending_name: str, expected: SystemEntry,
-    max_digest: u64 = 65536)
+    max_digest: u64 = 65536, secret: bool = false)
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let now = system_observe_entry(dir, pending_name, false, max_digest)?
-    require(now.entry == expected, "pending changed")?
+    let same = if secret {
+        system_entry_meta_equal(now.entry, expected)
+    } else { now.entry == expected }
+    require(same, "pending changed")?
     dir.unlink_at_bytes(pending_name, 0)?
 }
 
@@ -451,17 +469,18 @@ enum SystemPendingOpen {
 }
 
 fn system_pending_open(dir: std.os.DirFd, pending_name: str, uid: u64 = 0,
-    gid: u64 = 0) -> SystemPendingOpen
+    gid: u64 = 0, mode_bits: u64 = 384u64) -> SystemPendingOpen
     needs { std.sys.Fs, std.os.Libc } {
     let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL |
         std.os.O_CLOEXEC | std.os.o_nofollow()
-    let fd = dir.open_at_bytes(pending_name, flags, 384u32) catch {
+    let initial = mode_bits.to_u32()
+    let fd = dir.open_at_bytes(pending_name, flags, initial) catch {
         std.os.Errno { code } => {
             if code == std.os.EEXIST { return .Exists }
             return .Failed { reason: "cannot create pending file" }
         }
     }
-    std.sys.set_file_mode(fd, 384u32) catch {
+    std.sys.set_file_mode(fd, initial) catch {
         std.sys.IoError { kind, .. } => {
             std.sys.close_quiet(move fd)
             return .Failed { reason: "cannot set pending mode: ${system_io_message(kind)}" }
@@ -475,7 +494,7 @@ fn system_pending_open(dir: std.os.DirFd, pending_name: str, uid: u64 = 0,
     }
     let meta = std.sys.stat_meta(raw)
     if meta.kind != .File || meta.nlink != 1 || meta.len != 0 ||
-        (meta.mode & 4095u16) != 384u16 || std.sys.stat_uid(raw).to_u64() != uid ||
+        (meta.mode & 4095u16) != mode_bits.to_u16() || std.sys.stat_uid(raw).to_u64() != uid ||
         std.sys.stat_gid(raw).to_u64() != gid {
         std.sys.close_quiet(move fd)
         return .Failed { reason: "unexpected pending metadata" }
@@ -485,7 +504,7 @@ fn system_pending_open(dir: std.os.DirFd, pending_name: str, uid: u64 = 0,
 
 fn system_pending_finish(dir: std.os.DirFd, pending_name: str, fd: std.os.Fd,
     expected_len: u64, expected_digest: str, mode_bits: u64, max_digest: u64,
-    uid: u64 = 0, gid: u64 = 0) -> SystemStaged
+    uid: u64 = 0, gid: u64 = 0, initial_bits: u64 = 384u64) -> SystemStaged
     needs { std.sys.Fs, std.os.Libc } {
     std.sys.Fs.sync(fd, .Stable) catch {
         std.sys.IoError { kind, .. } => return .Review {
@@ -497,7 +516,8 @@ fn system_pending_finish(dir: std.os.DirFd, pending_name: str, fd: std.os.Fd,
     }
     let meta0 = std.sys.stat_meta(raw0)
     if meta0.kind != .File || meta0.nlink != 1 || meta0.len != expected_len ||
-        (meta0.mode & 4095u16) != 384u16 || std.sys.stat_uid(raw0).to_u64() != uid ||
+        (meta0.mode & 4095u16) != initial_bits.to_u16() ||
+        std.sys.stat_uid(raw0).to_u64() != uid ||
         std.sys.stat_gid(raw0).to_u64() != gid {
         return .Incomplete { reason: "unexpected pending metadata" }
     }

@@ -128,7 +128,8 @@ setting names or unit names, and relative or noncanonical paths are invalid.
 `replaces` is optional.
 For file and `absent` steps it lists lowercase SHA-256 digests of older text
 that may be overwritten or removed. Each file has UTF-8 `text` of at most
-64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid and
+64 KiB, or an encrypted `secret` instead of `text` (see [Secrets](#secrets)),
+and a four-digit octal `mode` such as `"0644"`; setuid, setgid and
 sticky bits such as `"2755"` and `"4750"` are allowed when declared, while
 group/other write bits are invalid. The basename is at most 230 bytes so its
 hidden pending and backup siblings fit a Linux name. A file step may set
@@ -925,6 +926,65 @@ can hide a restart or reload after an interrupted run. A running unit with
 keeps the main process and invocation ID; a unit without `CanReload=yes` is
 refused with `review` in any plan that uses `reload_on`.
 
+## Secrets
+
+A file step can write one secret decrypted from an encrypted fnox file instead
+of `text`:
+
+```yaml
+  - kind: file
+    path: /etc/app/token
+    secret:
+      file: /etc/app/keys.fnox.toml
+      name: APP_TOKEN
+      key: /root/.config/sops/age/keys.txt
+    mode: "0600"
+    owner: app
+```
+
+- `secret` stands in place of `text`; exactly one is required. `file` and `key`
+  follow the path rules and `name` is `[A-Za-z_][A-Za-z0-9_]{0,127}`. With
+  `secret`, `once` and `test` are refused, the mode may not give others any
+  access, and `replaces` takes only `keyed:<64 hex>` entries. `owner`, `group`
+  and both places work as for other file steps. The bytes written are exactly
+  what the tool prints, including its last newline; the secret is the whole
+  file, never joined with text.
+- An `absent` step with `key: PATH` removes a secret file: its `replaces` entries
+  are keyed digests and its lines are hidden.
+- Setright runs `/usr/local/bin/fnox -c FILE get NAME --no-daemon
+  --non-interactive` as root before rights are dropped, under program trust and
+  the bounded runner, with `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `LC_ALL=C`,
+  `HOME=/nonexistent` and `FNOX_AGE_KEY_FILE=KEY`, working folder `/`, a 30
+  second timeout and 64 KiB output limit. Stderr is dropped and never shown. A
+  `default` in the encrypted file makes fnox succeed when decrypting fails, so
+  do not put one there.
+- FILE and KEY must be regular root-owned files with one link under safe
+  parents; KEY must not be accessible to group or others. Each check names the
+  file in its reason. A missing, wrong, unreadable or malformed key or file, a
+  missing, untrusted or failing tool, a timeout, too much output, non-UTF-8
+  output and empty output stop for `review` before any change; a failing tool
+  names its exit status and never its output.
+- If an earlier step changes FILE or brings fnox, the step is `pending` with
+  that reason and apply decrypts at its turn; a failure there ends `incomplete`.
+  A key is never delivered by a declaration, so a missing key is always
+  `review`.
+- A keyed digest is `keyed:` followed by HMAC-SHA-256 with key = SHA-256 of the
+  KEY file bytes over `setright.secret.v1\0PATH\0VALUE`. Plan, preview and reply
+  carry old and new keyed digests, mode and owner, never the secret, its lines,
+  its length or a plain digest; the plan fingerprint binds keyed digests for the
+  target, pending file and source instead of plaintext or plain digests.
+- The pending file is private from its first byte (`0600`, or the declared mode
+  if narrower) and never wider than declared. There is no backup file. Kill
+  recovery uses the same pending rules as other files, and `restart_on` and
+  `reload_on` work because it is a file step.
+- With `undo_after`, a secret that would change or is pending stops for
+  `review` before any change; an unchanged secret is allowed and never enters
+  the undo record.
+- A `check` or `program` run on a secret file can print it. Check output is
+  never shown; program output goes to its root-only log, but lines a program's
+  own check prints appear in the plan. An ordinary `file`, `line` or `absent`
+  step without `key` on a secret file shows its lines.
+
 ## Publication and pending files
 
 Each file, `download` and each `line` edit is published through a hidden
@@ -1003,9 +1063,10 @@ the mode, syncs and reads back. Directories have no pending file.
 A plan fingerprint is SHA-256 over the exact declaration bytes, the Linux boot
 identity (`/proc/sys/kernel/random/boot_id`) and the complete observation: every
 parent's kind, owner, mode and identity; every target's kind, owner, mode, link
-count, identity, length and content digest, with an absent directory recording
-whether it is occupied; every file, line and download pending entry and any file
-backup entry and text; every file test outcome when it runs (passed or which
+count, identity, length and content digest (keyed digests for secret steps),
+with an absent directory recording whether it is occupied; every file, line and
+download pending entry and any file backup entry and text (keyed digests for
+secret pending entries); every file test outcome when it runs (passed or which
 failure), never its command output; each download's source state, trusted tools
 and source digest; every link's kind, owner, identity and exact link text
 (bound as a digest) including its pending entry; each setting's path, parent
