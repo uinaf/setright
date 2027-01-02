@@ -356,8 +356,8 @@ priv fn program_undo_lab_basic(root: str)
     require(plain.result == .applied && plain.undo_after is .None,
         "plain apply: ${program_undo_lab_result_name(plain.result)} '${plain.reason}'")?
     let plain_text = program_undo_lab_read(plain_log.clone())?
-    require(plain_text.contains("apply $script ") && plain_text.contains("none"),
-        "plain log: '$plain_text'")?
+    require(plain_text.contains("apply $script \n") &&
+        !plain_text.contains("/var/lib/setright/undo"), "plain log: '$plain_text'")?
     program_undo_lab_expect_absent("/var/lib/setright/undo.json", "plain record")?
 }
 
@@ -369,7 +369,7 @@ priv fn program_undo_lab_reviews(root: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, OwnerRights,
         SystemUndo }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
-    let old_marker_body = "case \"$$1\" in\n  check) exit 10 ;;\n  apply) : ;;\nesac\n"
+    let old_marker_body = "case \"$$1\" in\n  check) echo job; exit 10 ;;\n  apply) : ;;\nesac\n"
     let old_script = "$root/bin/old-marker"
     program_undo_lab_script(old_script.clone(), old_marker_body, "# setright: check apply")?
     let old_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64),
@@ -386,16 +386,19 @@ priv fn program_undo_lab_reviews(root: str)
         program_undo_lab_absent("/var/lib/setright/undo.json") &&
         program_undo_lab_absent("$root/timer"), "old marker apply review")?
 
-    let new_script = "$root/bin/new-marker"
+    let user_dir = "/var/lib/setright-program-undo-user-${std.sys.Process.pid()}"
+    program_undo_lab_mkdir(user_dir.clone(), 493, "program undo user dir")?
+    defer program_undo_lab_remove_tree(user_dir.clone())
+    let new_script = "$user_dir/new-marker"
     program_undo_lab_script(new_script.clone(), old_marker_body)?
     let user_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64),
-        steps: [program_undo_lab_program("user-job", [new_script.clone()], [], .Some("nobody"))] }
+        steps: [program_undo_lab_program("user-job", [new_script.clone()], [], .Some("daemon"))] }
     let user_path = program_undo_lab_decl(root, "review-user", user_decl)?
     program_undo_lab_reset(root)
     let user_plan = program_undo_lab_plan_file(user_path)
     require(user_plan.result == .review &&
         user_plan.reason.contains("user-job: program cannot be undone") &&
-        user_plan.reason.contains("user nobody"), "user review: '${user_plan.reason}'")?
+        user_plan.reason.contains("user daemon"), "user review: '${user_plan.reason}'")?
     let user_apply = program_undo_lab_apply_file(user_path)
     require(user_apply.result == .review &&
         program_undo_lab_absent("/var/lib/setright/undo.json"), "user apply review")?
@@ -937,6 +940,9 @@ priv fn program_undo_lab_netns_run(base: str, token: str)
     program_undo_lab_run_ok(ip.clone(), ["netns", "add", name.clone()], "netns add")?
     defer program_undo_lab_run_ignore(ip.clone(), ["netns", "del", name.clone()],
         10_000_000_000)
+    program_undo_lab_run_ok(ip.clone(),
+        ["netns", "exec", name.clone(), ip.clone(), "link", "set", "lo", "up"],
+        "netns loopback up")?
     let self_path = program_undo_lab_self()?
     let command: Vec<str> = ["netns", "exec", name.clone(), self_path.clone(),
         "program-undo-lab", "netns-manual", base.clone(), token.clone()]
@@ -1148,7 +1154,13 @@ pub fn system_program_undo_lab.main()
             return
         }
         if args.len() == 4 && args[0] == "program-undo-lab" && args[1] == "netns-manual" {
-            system_program_undo_lab_netns_manual(args[2].clone(), args[3].clone())?
+            system_program_undo_lab_netns_manual(args[2].clone(), args[3].clone()) catch {
+                Rejected { reason } => {
+                    std.sys.Stdio.eprintln("program undo netns child: $reason")
+                    fail Rejected { reason: reason }
+                }
+                _ => ?
+            }
             return
         }
         require(std.os.linux() && std.os.current_euid() == .Some(0),
@@ -1159,8 +1171,20 @@ pub fn system_program_undo_lab.main()
         defer program_undo_lab_remove_tree(base.clone())
         program_undo_lab_reset_state()
         defer program_undo_lab_cleanup(base.clone())
-        program_undo_lab_core(base.clone(), token.clone())?
-        program_undo_lab_netns_run(base, token)?
+        program_undo_lab_core(base.clone(), token.clone()) catch {
+            Rejected { reason } => {
+                std.sys.Stdio.eprintln("program undo core: $reason")
+                fail Rejected { reason: reason }
+            }
+            _ => ?
+        }
+        program_undo_lab_netns_run(base, token) catch {
+            Rejected { reason } => {
+                std.sys.Stdio.eprintln("program undo netns: $reason")
+                fail Rejected { reason: reason }
+            }
+            _ => ?
+        }
         std.sys.Stdio.write_out("system program undo lab: copy, state, limits, retries, kills, nft namespace undo and confirm verified\n")?
     }
 }
