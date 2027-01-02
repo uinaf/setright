@@ -128,7 +128,8 @@ setting names or unit names, and relative or noncanonical paths are invalid.
 `replaces` is optional.
 For file and `absent` steps it lists lowercase SHA-256 digests of older text
 that may be overwritten or removed. Each file has UTF-8 `text` of at most
-64 KiB and a four-digit octal `mode` such as `"0644"`; setuid, setgid and
+64 KiB, or an encrypted `secret` instead of `text` (see [Secrets](#secrets)),
+and a four-digit octal `mode` such as `"0644"`; setuid, setgid and
 sticky bits such as `"2755"` and `"4750"` are allowed when declared, while
 group/other write bits are invalid. The basename is at most 230 bytes so its
 hidden pending and backup siblings fit a Linux name. A file step may set
@@ -925,6 +926,67 @@ can hide a restart or reload after an interrupted run. A running unit with
 keeps the main process and invocation ID; a unit without `CanReload=yes` is
 refused with `review` in any plan that uses `reload_on`.
 
+## Secrets
+
+A file step can write one secret decrypted from an encrypted fnox file instead
+of `text`:
+
+```yaml
+  - kind: file
+    path: /etc/app/token
+    secret:
+      file: /etc/app/keys.fnox.toml
+      name: APP_TOKEN
+      key: /root/.config/sops/age/keys.txt
+    mode: "0600"
+    owner: app
+```
+
+Setright decrypts the value on the machine with `/usr/local/bin/fnox`, as root,
+and writes it with the ordinary file step.
+
+- **The secret is the whole file.** `secret` replaces `text`. The file gets
+  exactly what fnox prints, including its last newline. To store a config with
+  several secrets, encrypt the whole config as one value.
+- **`name`** is a letter or `_`, then up to 127 letters, digits or `_`.
+- **`file` and `key`** are regular root-owned files with one link under safe
+  parents. Nobody but root may read `key`.
+- **`mode`** gives others no access. `once` and `test` are refused.
+- **Before any change,** a problem with the key, the encrypted file or fnox stops
+  for `review`. So does an empty value, one over 64 KiB, one that isn't UTF-8 and
+  a run over 30 seconds. The reason names the file, never what fnox printed.
+- **An earlier step may bring `file` or fnox.** The step is then `pending` and
+  decrypts at its turn. A failure there ends `incomplete`. A link, folder or
+  wrong owner at `path` still stops the plan. The key is never brought by a
+  declaration.
+- **`undo_after`** stops for `review` if the secret would change or is pending.
+
+**What a plan shows.** Setright replaces each secret with a keyed digest right
+after reading it. Plan, preview, reply and fingerprint only ever see that digest,
+mode and owner. It is `keyed:` and the HMAC-SHA-256 of
+`setright.secret.v1\0PATH\0VALUE`, with the SHA-256 of the key file as key. Anyone
+could guess a short secret from a plain digest. Guessing from this one needs the
+age key, and whoever has that can decrypt the secret anyway.
+
+**Replacing and removing.** Other content in the file stops for `review`, and the
+reason gives its keyed digest. List that in `replaces` to approve it. An `absent`
+step with `key: PATH` removes a secret file the same way.
+
+**Where plain text can be.** In the file, and in its pending file until that goes
+live or the next run removes it after an interruption. The pending file starts as
+`0600`.
+
+**Limits**
+
+- A `default` in the encrypted file makes fnox succeed when decrypting fails.
+  Don't set one there.
+- Besides `file`, fnox reads only what an `import` in it names. Setright doesn't
+  check those files.
+- An ordinary `file`, `line` or `absent` step without `key` shows the lines of a
+  file that holds a secret.
+- A `program` can print a secret it reads. Its output goes to the root-only log,
+  but the lines its own check prints appear in the plan.
+
 ## Publication and pending files
 
 Each file, `download` and each `line` edit is published through a hidden
@@ -1003,9 +1065,10 @@ the mode, syncs and reads back. Directories have no pending file.
 A plan fingerprint is SHA-256 over the exact declaration bytes, the Linux boot
 identity (`/proc/sys/kernel/random/boot_id`) and the complete observation: every
 parent's kind, owner, mode and identity; every target's kind, owner, mode, link
-count, identity, length and content digest, with an absent directory recording
-whether it is occupied; every file, line and download pending entry and any file
-backup entry and text; every file test outcome when it runs (passed or which
+count, identity, length and content digest (keyed digests for secret steps),
+with an absent directory recording whether it is occupied; every file, line and
+download pending entry and any file backup entry and text (keyed digests for
+secret pending entries); every file test outcome when it runs (passed or which
 failure), never its command output; each download's source state, trusted tools
 and source digest; every link's kind, owner, identity and exact link text
 (bound as a digest) including its pending entry; each setting's path, parent
