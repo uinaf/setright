@@ -862,7 +862,7 @@ a `user`; otherwise apply stops for `review` before any change.
 - **`SCRIPT apply ARGS`** gets `SETRIGHT_UNDO`, the path of an empty folder only
   root can read. Before its first change the script saves there what it needs to
   go back, completely or not at all: write, sync, rename. Without `undo_after`
-  the variable isn't set.
+  the variable isn't set and the script saves nothing.
 - **`SCRIPT undo ARGS`** gets the same folder and puts the old state back. It
   exits 0 only when that worked. If nothing was saved, nothing was changed: exit
   0 and leave everything alone. It may be killed and run again.
@@ -885,12 +885,14 @@ check)
   echo 'block port 8080'
   exit 10 ;;
 apply)
-  echo "$empty" >"$old.tmp"
-  if nft list tables | grep -qx 'table inet example'
-  then nft list table inet example >>"$old.tmp"; fi
-  sync
-  mv "$old.tmp" "$old"
-  sync
+  if [ -n "$SETRIGHT_UNDO" ]; then
+    echo "$empty" >"$old.tmp"
+    if nft list tables | grep -qx 'table inet example'
+    then nft list table inet example >>"$old.tmp"; fi
+    sync
+    mv "$old.tmp" "$old"
+    sync
+  fi
   nft -f - <<END ;;
 $empty
 table inet example {
@@ -1295,6 +1297,7 @@ rule in place.
 - **Just before a program runs,** Setright copies its script to
   `/var/lib/setright/undo/`. Without a copy the script never ran and is skipped.
 - **A program runs no longer than `undo_after`,** even with a longer `wait`.
+  `wait` doesn't limit its undo script, which has 5 minutes for each attempt.
 - **If an undo script fails,** the rest is still undone, and the service tries
   that script again. The reply names the program and its log, never its output.
 - **If Setright itself is killed during `apply`,** the script goes on, and undo
@@ -1325,21 +1328,23 @@ rule in place.
 Undo steps are in reverse order, so files created by the run are removed before
 the directories that contain them.
 
-Under the writer lock `undo` removes the timer and undo folder when no record
-exists. Otherwise it first undoes the programs, then removes pending siblings of recorded path targets except directories through
-their verified parent when they are root-owned with at most two links, stopping
-for `review` if one is foreign. It then plans and applies the restore steps;
-already restored is fine. If another change touched a file since approval
-(`review`), it stops before touching any service, keeps the record and fails
-loudly. When the record names any unit, undo runs `daemon-reload` once. It then
-runs `reset-failed` and restarts or reloads every recorded unit, even after one
-fails, and verifies that each is active, needs no reload and, for a reload,
-keeps its invocation ID. Units that recovered leave the record, so a retry
-restarts or reloads only the failed ones and doesn't cut connections again. After all units recover, undo removes the directories the run created,
-deepest first, each only when it is still a root-owned empty directory through a
-safe parent. A missing directory is fine; a non-empty one stays and undo
-succeeds. Any other cleanup failure keeps the record and timer. Finally undo
-deletes the record and then removes the timer. Undo is safe to kill and retry.
+Without a record, `undo` only removes the timer and the undo folder. After the
+programs it removes pending siblings of recorded path targets, except
+directories, through their verified parent when they are root-owned with at most
+two links, stopping for `review` if one is foreign. It then plans and applies
+the restore steps; already restored is fine. If another change touched a file
+since approval (`review`), it stops before touching any service, keeps the
+record and fails loudly. When the record names any unit, undo runs
+`daemon-reload` once. It then runs `reset-failed` and restarts or reloads every
+recorded unit, even after one fails, and verifies that each is active, needs no
+reload and, for a reload, keeps its invocation ID. Units that recovered leave
+the record, so a retry restarts or reloads only the failed ones and doesn't cut
+connections again. After all units recover, undo removes the directories the run
+created, deepest first, each only when it is still a root-owned empty directory
+through a safe parent. A missing directory is fine; a non-empty one stays and
+undo succeeds. Any other cleanup failure keeps the record and timer. Finally
+undo deletes the record and then removes the timer. Undo is safe to kill and
+retry.
 
 `confirm` under the lock requires a waiting record with the given key, the same
 declaration bytes that were applied, and a fresh plan that is `current`. It deletes the record and then
