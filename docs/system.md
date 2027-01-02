@@ -20,8 +20,8 @@ review and pending rules.
   parent); the program wrapper locks with `/usr/bin/lockf`.
 - Boot identity comes from `/usr/sbin/sysctl -n kern.bootsessionuuid`.
 - `unit`, `setting`, `packages`, `package_lists`, `group`, `user`, a file or
-  directory `owner` or `group`, `secret`, a program `user` and `undo_after` are
-  `invalid_input`.
+  directory `owner` or `group`, `secret`, a program `user`, a download `member` and
+  `undo_after` are `invalid_input`.
 
 `examples/homebrew.sh` is a `program` script that keeps declared Homebrew
 formulae installed and current through `brew as-brew-user`. The macOS root lab

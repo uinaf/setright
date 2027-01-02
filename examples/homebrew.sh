@@ -20,7 +20,10 @@ case "$mode" in
     ;;
 esac
 
-"$brew" as-brew-user update --quiet
+# The check runs right before apply, so apply works on the list that was approved.
+if [ "$mode" = check ]; then
+  "$brew" as-brew-user update --quiet
+fi
 installed=$("$brew" as-brew-user list --formula -1)
 outdated=$("$brew" as-brew-user outdated --formula --quiet)
 
