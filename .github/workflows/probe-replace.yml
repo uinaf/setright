@@ -27,7 +27,7 @@ jobs:
           Expand-Archive .lab\blood.zip .lab\compiler
           $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
           Copy-Item src/system_windows_trust.blood,probe/replace.blood .lab/proof/src/
-          $manifest.Replace('"CheckTokenMembership"', '"CheckTokenMembership", "ReplaceFileW", "GetLastError", "ConvertSecurityDescriptorToStringSecurityDescriptorW"') -replace '(?m)^    deps:.*$', '' | Set-Content .lab/proof/package.blood -NoNewline
+          $manifest.Replace('"CheckTokenMembership"', '"CheckTokenMembership", "ReplaceFileW", "GetLastError", "ConvertSecurityDescriptorToStringSecurityDescriptorW", "SetSecurityInfo", "GetSecurityDescriptorControl"') -replace '(?m)^    deps:.*$', '' | Set-Content .lab/proof/package.blood -NoNewline
           Set-Location .lab/proof
           & ../compiler/bin/blood.exe --db ../proof-store build lab.main -o ../replace.exe
           if ($LASTEXITCODE) { throw 'build' }
@@ -70,6 +70,10 @@ jobs:
               $approved = & .lab\replace.exe $root snapshot
               if ($LASTEXITCODE -or !$approved) { throw "snapshot: $approved" }
               Write-Output "$case before=$original"
+              if ($case -eq 'protected' -and $approved -notmatch 'D:[^(]*P') { throw 'protected fixture' }
+              if ($case -eq 'inherited' -and ($approved -match 'D:[^(]*P' -or $approved -notmatch '\(A;[^;]*ID[^;]*;')) {
+                throw 'inherited fixture'
+              }
               if ($case -eq 'different-owner') {
                 icacls $next /setowner '*S-1-5-18'
                 if ($LASTEXITCODE -or (Security $next) -ceq $original) { throw 'control owner' }
@@ -83,25 +87,53 @@ jobs:
                 AssertFile $saved old $original
                 continue
               }
-              Set-Acl -LiteralPath $next -AclObject (Get-Acl -LiteralPath $live)
-              AssertFile $next new $original
-              $native = & .lab\replace.exe $root stage
-              if ($LASTEXITCODE) { throw "stage: $native" }
-              Write-Output "Set-Acl: native live=$approved staged=$native PowerShell staged=$(Security $next)"
-              if ($native -cne $approved) {
-                # Recreate the fixture with the same operations that constructed the original.
-                Remove-Item -LiteralPath $next
-                [IO.File]::WriteAllText($next,'new')
-                icacls $next /setowner '*S-1-5-32-544'
-                if ($LASTEXITCODE) { throw 'fixture stage owner' }
-                if ($case -eq 'protected') {
-                  icacls $next /inheritance:d /grant '*S-1-5-32-545:R'
-                  if ($LASTEXITCODE) { throw 'fixture stage ACL' }
-                }
-                $native = & .lab\replace.exe $root stage
-                Write-Output "fresh fixture staged=$native"
-                if ($LASTEXITCODE -or $native -cne $approved) { throw 'native descriptors differ' }
+              if ($case -eq 'protected') {
+                Set-Acl -LiteralPath $next -AclObject (Get-Acl -LiteralPath $live)
                 AssertFile $next new $original
+                $reorderedAcl = Get-Acl -LiteralPath $next
+                $reordered = & .lab\replace.exe $root stage
+                if ($LASTEXITCODE -or $reordered -ceq $approved) { throw "Set-Acl order: $reordered" }
+                Write-Output "protected Set-Acl native staged=$reordered"
+                Invoke-Proof publish 2 'refused: staged permissions differ'
+                AssertFile $live old $original
+                AssertFile $next new $original
+                if ((Test-Path $saved) -or (Test-Path "$root\retired.ps1")) { throw 'publish refusal wrote backup' }
+              } else {
+                icacls $next /inheritance:d /grant '*S-1-5-32-545:R'
+                if ($LASTEXITCODE) { throw 'inherited stage setup' }
+                $staged = & .lab\replace.exe $root stage
+                if ($LASTEXITCODE -or $staged -ceq $approved) { throw "inherited stage setup: $staged" }
+                Write-Output "inherited protected stage=$staged"
+              }
+              Invoke-Proof copy 0 'verified native copy'
+              $native = & .lab\replace.exe $root stage
+              if ($LASTEXITCODE -or $native -cne $approved) { throw 'native descriptors differ' }
+              AssertFile $next new $original
+              Write-Output "$case copy native=$native PowerShell=$(Security $next)"
+              if ($case -eq 'protected') {
+                Set-Acl -LiteralPath $live -AclObject $reorderedAcl
+                AssertFile $live old $original
+                $drifted = & .lab\replace.exe $root snapshot
+                Write-Output "live order drift native=$drifted PowerShell=$original"
+                if ($LASTEXITCODE -or $drifted -ceq $approved) { throw 'live order drift' }
+                Invoke-Proof copy 2 'refused: unexpected permissions'
+                Invoke-Proof publish 2 'refused: unexpected permissions'
+                AssertFile $live old $original
+                $still = & .lab\replace.exe $root snapshot
+                if ($LASTEXITCODE -or $still -cne $drifted) { throw 'live changed on refusal' }
+                AssertFile $next new $original
+                $staged = & .lab\replace.exe $root stage
+                if ($LASTEXITCODE -or $staged -cne $approved) { throw 'staged changed on refusal' }
+                if ((Test-Path $saved) -or (Test-Path "$root\retired.ps1")) { throw 'refusal wrote backup' }
+                Remove-Item -LiteralPath $live -Force
+                [IO.File]::WriteAllText($live,'old')
+                icacls $live /setowner '*S-1-5-32-544'
+                if ($LASTEXITCODE) { throw 'restored live owner' }
+                icacls $live /inheritance:d /grant '*S-1-5-32-545:R'
+                if ($LASTEXITCODE) { throw 'restored live ACL' }
+                AssertFile $live old $original
+                $restored = & .lab\replace.exe $root snapshot
+                if ($LASTEXITCODE -or $restored -cne $approved) { throw 'restored fixture order' }
               }
               [IO.File]::WriteAllText($live,'operator')
               Invoke-Proof publish 2 'refused: unexpected content'
