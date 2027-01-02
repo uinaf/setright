@@ -1,16 +1,75 @@
 namespace lab
 
-fn system_directory_valid(path: str, mode: str) fails { SystemInvalid } {
+fn system_directory_valid(path: str, mode: str, owner: Option<str> = .None,
+    group: Option<str> = .None) fails { SystemInvalid } {
     if !system_canonical_path(path) { fail SystemInvalid { reason: "invalid directory path: $path" } }
     if system_mode_bits(mode) is .None { fail SystemInvalid { reason: "invalid directory mode for $path: $mode" } }
+    system_owner_valid(path, mode, owner, group)?
 }
 
 fn system_directory_decide(path: str, mode: str, observed: SystemObservation,
     prior: Vec<SystemChange> = []) -> SystemChange {
     let change = SystemChange { kind: "directory", target: path.clone() }
+    let owner_obs = observed.owner.clone()
+    let entry = observed.entry.clone()
+    if owner_obs is .Some(obs) {
+        match system_owner_check(obs.clone(), path.clone(), prior.clone()) {
+            .Ready => {},
+            .Pending { reason } => {
+                change.action = .pending
+                change.reason = reason
+                return change
+            },
+            .Review { reason } => return system_review(change, reason)
+        }
+        let parent_reason = system_owner_parent_review(path.clone(), observed.parents.clone(),
+            prior.clone(), obs.clone())
+        if parent_reason is .Some(reason) { return system_review(change, reason) }
+        let new_owner = system_owner_desired_label(obs.clone())
+        if entry.kind != .missing {
+            change.old_mode = system_octal4(entry.mode)
+            change.old_owner = system_owner_label(.Some(obs.clone()), entry.uid, entry.gid)
+        }
+        if entry.kind == .missing || entry.kind == .directory {
+            change.new_mode = mode.clone()
+            change.new_owner = new_owner.clone()
+            change.owner_uid = .Some(obs.uid)
+            change.owner_gid = .Some(obs.gid)
+        }
+        match entry.kind {
+            .missing => { change.action = .create },
+            .directory => {
+                let owner_place = obs.place == .owner
+                if owner_place {
+                    if entry.uid != obs.uid {
+                        return system_review(change,
+                            "$path: directory is owned by ${change.old_owner}, not $new_owner")
+                    }
+                } else if entry.uid != obs.uid {
+                    if entry.uid == 0u64 && obs.uid != 0u64 {
+                        if observed.occupied {
+                            return system_review(change, "$path: root-owned directory has entries")
+                        }
+                    } else {
+                        return system_review(change,
+                            "$path: directory is owned by ${change.old_owner}, not $new_owner")
+                    }
+                } else if entry.uid == 0u64 && entry.gid != obs.gid && observed.occupied {
+                    return system_review(change, "$path: root-owned directory has entries")
+                }
+                let wanted = system_mode_bits(mode) ?? 0u64
+                let mode_ok = (entry.mode & 4095u64) == wanted
+                let owner_ok = entry.uid == obs.uid && entry.gid == obs.gid
+                change.action = if mode_ok && owner_ok { .none } else { .correct }
+            },
+            .symlink => return system_review(change, "$path: symlink"),
+            .regular => return system_review(change, "$path: regular file, not a directory"),
+            .other => return system_review(change, "$path: unsupported entry type")
+        }
+        return change
+    }
     let parent_reason = system_path_parent_review(path, observed.parents, prior)
     if parent_reason is .Some(reason) { return system_review(change, reason) }
-    let entry = observed.entry
     if entry.kind != .missing {
         change.old_mode = system_octal4(entry.mode)
         change.old_owner = system_owner(entry.uid, entry.gid)
@@ -49,30 +108,58 @@ fn system_entry_from_stat(raw: std.sys.CStat) -> SystemEntry {
 }
 
 fn system_directory_publish(path: str, mode: str, change: SystemChange, fresh: SystemObservation)
-    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc }
+    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc, OwnerRights, std.sys.Process,
+        SystemChangeHook } {
+    let owner = fresh.owner.clone()
+    let uid = match owner.clone() { .Some(obs) => obs.uid, .None => 0u64 }
+    let gid = match owner.clone() { .Some(obs) => obs.gid, .None => 0u64 }
+    match owner {
+        .Some(obs) if obs.place == .owner =>
+            system_owner_publish_in_owner(obs, fresh.parents.clone(), path.clone()) {
+                dir => system_directory_publish_at(dir, path.clone(), mode.clone(), change.clone(),
+                    fresh.clone(), uid, gid)
+            },
+        _ =>
+            system_owner_publish_in_root(fresh.parents.clone(), path.clone()) {
+                dir => system_directory_publish_at(dir, path.clone(), mode.clone(), change.clone(),
+                    fresh.clone(), uid, gid)
+            }
+    }
+}
+
+fn system_directory_publish_at(dir: std.os.DirFd, path: str, mode: str, change: SystemChange,
+    fresh: SystemObservation, uid: u64, gid: u64) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.os.Libc, OwnerRights, SystemChangeHook } {
+    try {
+        system_directory_publish_at_core(dir, path.clone(), mode, change, fresh, uid, gid)?
+    } catch {
+        std.sys.IoError { kind, .. } => .Incomplete {
+            reason: "$path: publication failed: ${system_io_message(kind)}"
+        },
+        std.os.Errno { .. } => .Incomplete { reason: "$path: publication metadata failed" },
+        Rejected { reason } => .Incomplete { reason: "$path: $reason" }
+    }
+}
+
+fn system_directory_publish_at_core(dir: std.os.DirFd, path: str, mode: str, change: SystemChange,
+    fresh: SystemObservation, uid: u64, gid: u64) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.os.Libc, OwnerRights, SystemChangeHook }
     fails { std.sys.IoError, std.os.Errno, Rejected } {
     let target_name = system_basename(path).clone()
-    let parent = system_dirname(path).clone()
-    let dir = std.os.DirFd.open_dir_nofollow(parent)?
-    defer std.os.DirFd.close_quiet(move dir)
-    let last = fresh.parents[fresh.parents.len() - 1u64]
-    let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
-    require(dir_meta.dev == last.dev && dir_meta.inode == last.inode &&
-        dir_meta.inode_hi == last.inode_hi, "parent changed")?
     let mode_bits = system_mode_bits(mode) ?? 0u64
     let opened = if change.action == .create {
-        dir.mkdir_at_bytes(target_name, mode_bits.to_u32()) catch {
+        dir.mkdir_at_bytes(target_name.clone(), mode_bits.to_u32()) catch {
             std.os.Errno { code } => if code == std.os.EEXIST {
                 return .Review { reason: "$path: competing writer created the target; plan again" }
             } else { fail std.os.Errno { code: code } }
         }
-        dir.open_dir_at_nofollow(target_name)?
+        dir.open_dir_at_nofollow(target_name.clone())?
     } else {
-        let late = system_observe_entry(dir, target_name)?
+        let late = system_observe_entry(dir, target_name.clone())?
         if late.entry != fresh.entry {
             return .Stale { reason: "$path: target changed before publication" }
         }
-        dir.open_dir_at_nofollow(target_name) catch {
+        dir.open_dir_at_nofollow(target_name.clone()) catch {
             std.os.Errno { code } => {
                 if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP {
                     return .Stale { reason: "$path: target changed before publication" }
@@ -84,31 +171,60 @@ fn system_directory_publish(path: str, mode: str, change: SystemChange, fresh: S
     defer std.os.DirFd.close_quiet(move opened)
     let before = system_entry_from_stat(opened.borrow().fstat()?)
     if change.action == .create {
-        require(before.kind == .directory && before.uid == 0 && before.gid == 0,
+        let current_uid = match std.os.current_euid() {
+            .Some(value) => value.to_u64(),
+            .None => 0u64
+        }
+        require(before.kind == .directory && before.uid == current_uid,
             "unexpected directory metadata")?
     } else if before != fresh.entry {
         return .Stale { reason: "$path: target changed before publication" }
     }
-    std.os.fchmod(opened.borrow_dir().raw_fd(), mode_bits.to_u32())?
+    SystemChangeHook.reached()
+    let changing_root_owned = change.action == .correct && before.uid == 0 &&
+        (before.uid != uid || before.gid != gid)
+    if changing_root_owned {
+        match system_owner_dir_occupied(dir, target_name.clone()) {
+            .Some(false) => {},
+            .Some(true) => return .Review { reason: "$path: root-owned directory has entries" },
+            .None => return .Incomplete { reason: "$path: cannot list directory before owner change" }
+        }
+        std.os.fchmod(opened.borrow_dir().raw_fd(), mode_bits.to_u32())?
+        match system_owner_dir_occupied(dir, target_name.clone()) {
+            .Some(false) => {},
+            .Some(true) => {
+                std.os.fchmod(opened.borrow_dir().raw_fd(), before.mode.to_u32())?
+                opened.borrow_dir().sync()?
+                return .Review { reason: "$path: root-owned directory has entries" }
+            },
+            .None => return .Incomplete { reason: "$path: cannot list directory before owner change" }
+        }
+        SystemChangeHook.reached()
+        if !system_owner_chown_raw(opened.borrow_dir().raw_fd(), uid, gid, before.uid, before.gid) {
+            return .Incomplete { reason: "$path: cannot set directory owner" }
+        }
+    } else {
+        std.os.fchmod(opened.borrow_dir().raw_fd(), mode_bits.to_u32())?
+        if !system_owner_chown_raw(opened.borrow_dir().raw_fd(), uid, gid, before.uid, before.gid) {
+            return .Incomplete { reason: "$path: cannot set directory owner" }
+        }
+    }
     opened.borrow_dir().sync()?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    dir.borrow_dir().sync()?
     let after = system_entry_from_stat(opened.borrow().fstat()?)
-    require(after.mode == mode_bits && after.uid == 0 && after.gid == 0 &&
-        after.kind == .directory, "published directory metadata")?
+    require(after.mode == mode_bits && after.uid == uid && after.gid == gid &&
+        after.kind == .directory && after.dev == before.dev && after.inode == before.inode &&
+        after.inode_hi == before.inode_hi, "published directory metadata")?
     let seen = system_observe_entry(dir, target_name)?
     require(seen.entry == after, "published directory changed")?
+    SystemChangeHook.reached()
     .Applied
 }
 
 fn system_directory_apply(path: str, mode: str, change: SystemChange, fresh: SystemObservation)
-    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc } {
-    system_directory_publish(path, mode, change, fresh) catch {
-        std.sys.IoError { kind, .. } => return .Incomplete {
-            reason: "$path: publication failed: ${system_io_message(kind)}"
-        },
-        std.os.Errno { .. } => return .Incomplete { reason: "$path: publication metadata failed" },
-        Rejected { reason } => return .Incomplete { reason: "$path: $reason" }
-    }
+    -> SystemPublishOutcome needs { std.sys.Fs, std.os.Libc, OwnerRights, std.sys.Process,
+        SystemChangeHook } {
+    system_directory_publish(path, mode, change, fresh)
 }
 
 fn system_directory_undo(path: str, action: SystemAction, observed: SystemObservation)
@@ -161,7 +277,7 @@ fn system_parent_group_review(change: SystemChange, parents: Vec<ParentObservati
         (change.action == .replace || change.action == .correct))
     if !publishes || parents.is_empty() { return .None }
     let parent = parents[parents.len() - 1u64]
-    if (parent.mode & 1024u64) == 0u64 || parent.gid == 0 { return .None }
+    if (parent.mode & 1024u64) == 0u64 || (parent.uid == 0 && parent.gid == 0) { return .None }
     .Some("${change.target}: parent ${parent.path} gives new entries its own group (setgid)")
 }
 
@@ -204,7 +320,9 @@ fn system_step_rechecked(step: SystemStep, approved: SystemObservation, fresh: S
     prior: Vec<SystemChange>) -> bool {
     match step {
         .file { r#test, .. } => {
-            if system_path_recheck(approved.clone(), fresh.clone(), prior.clone()) { return true }
+            if system_owner_or_path_recheck(approved.clone(), fresh.clone(), prior.clone()) {
+                return true
+            }
             let .Some(list) = r#test else { return false }
             if list.is_empty() { return false }
             let .Some(outcome) = approved.check else { return false }
@@ -213,10 +331,11 @@ fn system_step_rechecked(step: SystemStep, approved: SystemObservation, fresh: S
             }
             let expected = approved.clone()
             expected.check = fresh.check.clone()
-            system_path_recheck(expected, fresh, prior)
+            system_owner_or_path_recheck(expected, fresh, prior)
         },
         .download { .. } => system_download_rechecked(approved, fresh, prior),
-        .link { .. } | .line { .. } | .absent { .. } | .directory { .. } =>
+        .directory { .. } => system_owner_or_path_recheck(approved, fresh, prior),
+        .link { .. } | .line { .. } | .absent { .. } =>
             system_path_recheck(approved, fresh, prior),
         .package_lists { .. } => system_package_lists_recheck(approved, fresh, prior),
         .group { .. } | .user { .. } => system_account_rechecked(step, approved, fresh, prior),

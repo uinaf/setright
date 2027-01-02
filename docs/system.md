@@ -1,7 +1,7 @@
 # Guarded system steps
 
 The `system` binary previews, plans and applies guarded changes to root-owned
-files, system directories, downloaded files, live kernel settings, Debian or
+and local user-owned files, system directories, downloaded files, live kernel settings, Debian or
 Ubuntu packages, systemd units, local accounts and groups, checks and programs.
 A trusted operator installs it and runs it as root on Linux; there is no daemon.
 The declaration is one YAML file:
@@ -72,6 +72,13 @@ steps:
     groups: [docker]
     home: /home/deploy
     shell: /bin/bash
+  - kind: file
+    path: /home/deploy/app.conf
+    mode: "0640"
+    text: |
+      listen=127.0.0.1:8080
+    owner: deploy
+    group: deploy
   - kind: unit
     name: example.service
     idle: true
@@ -104,7 +111,11 @@ aliases, tags, merge keys and JSON files are refused. YAML reads some unquoted
 text as another type, so Setright refuses `mode: 0644` and `value: 1` and asks for
 quotes. Errors name the line and column. Replies are JSON.
 
-Owner is always `root:root`; `version` is `2`; `steps` has 1-128 entries and is
+Owner and group default to `root:root`; a `file` or `directory` step may set
+optional `owner` and `group` local account and group names using the same name
+rules as user and group steps. `owner` alone means that account's main group;
+`group` alone means root with that group, and setuid or setgid modes are refused
+when either field is set. `version` is `2`; `steps` has 1-128 entries and is
 applied in the order written. `undo_after` is optional and sets the confirmation
 duration in seconds from 30 to 3600, counted from before the first change; it is
 part of the declaration and its fingerprint. All `wait` values together,
@@ -131,6 +142,9 @@ Each `directory` step has a unique `path` that follows the file path rules and a
 four-digit octal `mode` with the same restrictions as files. It creates only the
 last path component; the parent must already exist or be created by an earlier
 `directory` step.
+
+With `owner` or `group`, where a `file` or `directory` step lies decides whose
+rights Setright uses; see [Files of another user](#files-of-another-user).
 
 A `line` step has a `path` that follows the file path rules and is unique across
 steps. `key` is a literal prefix and `line` must start with it; both are single
@@ -292,7 +306,8 @@ system --version
 `--version` prints the release version, or `0.0.0` for a build without one.
 
 `preview` prints target, action, old/new mode and owner, and removed/added
-lines. It escapes backslash as `\\`, tab/CR/LF as `\t`, `\r`, `\n`, other C0
+lines. Owner names come from local accounts and groups when known and fall back
+to numeric ids; public plan, preview and reply never include internal owner ids. It escapes backslash as `\\`, tab/CR/LF as `\t`, `\r`, `\n`, other C0
 and DEL as `\xHH`, and C1 controls U+0080-U+009F as `\xHH`. A line without a
 trailing newline adds a literal `\ No newline at end of file` marker. Review
 reasons name the target; unexpected content adds its SHA-256 digest for
@@ -491,6 +506,54 @@ test.
 | Root-owned directory with another mode | `correct` the mode |
 | Other owner, symlink, regular file, other type | `review` |
 | Unsafe parent, or missing parent without an earlier directory step | `review` |
+
+### Files of another user
+
+These rules hold for a `file` or `directory` step with `owner` or `group`.
+
+- **Root's place:** every parent passes the root safety rule. Setright works as
+  root and sets owner and group on the open file before it goes live.
+- **The owner's place:** it starts at the first parent that belongs to the
+  declared owner. Parents above it pass the root safety rule. From there on,
+  every parent is a real directory of the same owner, and not writable by
+  everybody unless it is sticky.
+- **Rights in the owner's place:** Setright reads and writes with the owner's
+  user and main group and no other groups, and opens each folder from the one
+  above it. Swapped files, links and pipes only reach what the owner could reach
+  alone.
+- **One call stays root:** giving an open file or folder of the owner a declared
+  group that the owner isn't in.
+- **Getting root back:** it happens before the next step, also after an error.
+  If Setright can't change between root and the owner, it exits with 101. If it
+  still has root's capabilities as the owner, it exits with 102. Both print one
+  line to stderr.
+- **Review:** anything else among the parents, such as a link or a folder of a
+  third user. So is a new entry in a setgid folder, unless that folder is
+  `root:root`.
+- **Limit:** a folder that the owner mounted through FUSE can make Setright
+  wait, because the owner answers its reads.
+
+| What is there | Decision |
+| --- | --- |
+| Nothing | `create` with the declared owner and group |
+| Declared content with right owner, group and mode | `none` |
+| Declared content with right owner but another mode or group | `correct` |
+| Listed content with right owner | `replace` by rename |
+| Root-owned file with declared or listed content, in root's place | `replace` by rename with the new owner |
+| Root-owned empty directory, in root's place | `correct` owner, group and mode |
+| Root-owned directory with entries | `review` |
+| Any other owner, or unlisted file content | `review` |
+
+- **Missing account, group or home folder:** `pending` when an earlier `user` or
+  `group` step creates it, otherwise `review`. At its turn apply looks again and
+  may only create, never replace.
+- **Pending file after an interruption:** the next plan recognises it and the
+  next run removes it. In the owner's place it must be a regular file of the
+  owner with one link. In root's place it must be a private prefix or exact copy
+  of the declared text, owned by root or as declared. Anything else is `review`.
+- **`test`** is refused with an owner other than root: it runs as root, and the
+  owner could change the file meanwhile. `once` works in both places.
+- **`undo_after`** stops for `review` before any change.
 
 For a `line` step, the target must already exist as a root-owned regular file
 with one link, at most 64 KiB, valid UTF-8 and an accepted mode; otherwise

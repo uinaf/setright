@@ -1,0 +1,1389 @@
+namespace lab
+
+priv extern service OwnerFd {
+    fn fchown(fd: i32, owner: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown"
+    fn setgroups(size: std.ffi.CSize, @ptr list: [u32]) -> i32 fails { std.os.Errno } = "setgroups"
+    fn setegid(gid: u32) -> i32 fails { std.os.Errno } = "setegid"
+    fn seteuid(uid: u32) -> i32 fails { std.os.Errno } = "seteuid"
+    fn getgroups(size: i32, @ptr mut list: [u32]) -> i32 fails { std.os.Errno } = "getgroups"
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat"
+}
+
+service OwnerRights {
+    fn groups() -> Option<Vec<u32>>
+    fn drop(uid: u64, gid: u64) -> bool
+    fn restore(old: Vec<u32>) -> bool
+    fn chown(fd: i32, expected_uid: u64, uid: u32, gid: u32) -> bool
+}
+
+layer OwnerLive: OwnerRights needs { OwnerFd, std.sys.Process, std.os.Libc } {
+    fn groups() -> Option<Vec<u32>> {
+        // Size 0 only asks how many there are.
+        let none: Vec<u32> = [0u32]
+        let total = OwnerFd.getgroups(0, mut none.slice_mut(0u64, 1u64)) catch {
+            std.os.Errno { .. } => return .None
+        }
+        if total < 0 { return .None }
+        let room = total.to_u64() + 1u64
+        let probe: Vec<u32> = Vec.filled(room, 0u32)
+        let count = OwnerFd.getgroups(room.to_i32(), mut probe.slice_mut(0u64, room)) catch {
+            std.os.Errno { .. } => return .None
+        }
+        if count != total { return .None }
+        let kept: Vec<u32> = Vec.with_capacity(count.to_u64())
+        for i in 0u64..count.to_u64() { kept.push(probe[i]) }
+        .Some(move kept)
+    }
+    fn drop(uid: u64, gid: u64) -> bool {
+        let empty: Vec<u32> = Vec.new()
+        try {
+            OwnerFd.setgroups(std.ffi.CSize.from_u64(0u64), empty.view_of())?
+            OwnerFd.setegid(gid.to_u32())?
+            OwnerFd.seteuid(uid.to_u32())?
+            true
+        } catch { std.os.Errno { .. } => false }
+    }
+    fn restore(old: Vec<u32>) -> bool {
+        try {
+            OwnerFd.seteuid(0)?
+            OwnerFd.setegid(0)?
+            OwnerFd.setgroups(std.ffi.CSize.from_u64(old.len()), old.view_of())?
+            true
+        } catch { std.os.Errno { .. } => false }
+    }
+    fn chown(fd: i32, expected_uid: u64, uid: u32, gid: u32) -> bool {
+        let st: std.sys.CStat = std.sys.zero_stat()
+        let _ = OwnerFd.fstat(fd, mut st) catch { std.os.Errno { .. } => return false }
+        let meta = std.sys.stat_meta(st)
+        let kind = system_entry_kind(meta.kind)
+        if std.sys.stat_uid(st).to_u64() != expected_uid { return false }
+        if !((kind == .regular && meta.nlink == 1) || kind == .directory) { return false }
+        let .Some(me) = std.os.current_euid() else { return false }
+        if me == 0u32 {
+            return try { OwnerFd.fchown(fd, uid, gid)?; true } catch { std.os.Errno { .. } => false }
+        }
+        // With the owner's rights, only the group of the owner's own entry may change.
+        if expected_uid != me.to_u64() || uid != 4294967295u32 { return false }
+        let root = try { OwnerFd.seteuid(0)?; true } catch { std.os.Errno { .. } => false }
+        if !root { return false }
+        let changed = try { OwnerFd.fchown(fd, 4294967295u32, gid)?; true } catch {
+            std.os.Errno { .. } => false
+        }
+        let back = try { OwnerFd.seteuid(me)?; true } catch { std.os.Errno { .. } => false }
+        if !back { system_owner_end(101) }
+        changed
+    }
+}
+
+// Files and folders owned by local users and groups. Root's place works as
+// root; the owner's place drops effective rights to the owner and works
+// relative to a verified parent directory handle.
+
+@derive(Copy, Eq, std.Json)
+enum OwnerPlace { root, owner, review }
+
+@derive(Eq, std.Json)
+struct OwnerUser { id: u64, name: str }
+
+@derive(Eq, std.Json)
+struct OwnerGroupName { id: u64, name: str }
+
+@derive(Eq, std.Json)
+struct OwnerObservation {
+    owner_name: str = "",
+    group_name: str = "",
+    owner_exists: bool = true,
+    owner_remote: bool = false,
+    group_exists: bool = true,
+    group_remote: bool = false,
+    owner_uid: u64 = 0,
+    owner_main_gid: u64 = 0,
+    group_gid: u64 = 0,
+    ready: bool = false,
+    uid: u64 = 0,
+    gid: u64 = 0,
+    place: OwnerPlace = .root,
+    place_reason: str = "",
+    users: Vec<OwnerUser> = [],
+    groups: Vec<OwnerGroupName> = []
+}
+
+@derive(Eq)
+enum OwnerCheck { Ready, Pending { reason: str }, Review { reason: str } }
+
+enum OwnerLookupOutcome { Ok { owner: OwnerObservation }, Failed { reason: str } }
+
+fn system_owner_valid(path: str, mode: str, owner: Option<str>, group: Option<str>)
+    fails { SystemInvalid } {
+    if owner is .Some(_) || group is .Some(_) {
+        let bits = system_mode_bits(mode) ?? 0u64
+        if (bits & 3072u64) != 0u64 {
+            fail SystemInvalid {
+                reason: "set-id mode is not allowed with owner or group for $path: $mode"
+            }
+        }
+    }
+    if owner is .Some(name) && !system_account_name_valid(name) {
+        fail SystemInvalid { reason: "invalid owner for $path: ${system_escape(name)}" }
+    }
+    if group is .Some(name) && !system_account_name_valid(name) {
+        fail SystemInvalid { reason: "invalid group for $path: ${system_escape(name)}" }
+    }
+}
+
+priv fn system_owner_lookup(local: AccountLocal, owner_name: str, group_name: str) -> OwnerLookupOutcome
+    needs { std.sys.Process } {
+    let obs = OwnerObservation {
+        owner_name: owner_name.clone(), group_name: group_name.clone(),
+        owner_exists: owner_name.len() == 0, group_exists: group_name.len() == 0
+    }
+    if owner_name.len() > 0 {
+        let found = false
+        for entry in local.passwd {
+            if entry.name == owner_name {
+                obs.owner_exists = true
+                obs.owner_uid = entry.uid
+                obs.owner_main_gid = entry.gid
+                found = true
+                break
+            }
+        }
+        if !found {
+            match system_accounts_getent("passwd", owner_name.clone()) {
+                .Found { .. } => { obs.owner_remote = true },
+                .NotFound => {},
+                .Failed { reason } => return .Failed { reason: move reason }
+            }
+        }
+    }
+    if group_name.len() > 0 {
+        let found = false
+        for entry in local.groups {
+            if entry.name == group_name {
+                obs.group_exists = true
+                obs.group_gid = entry.gid
+                found = true
+                break
+            }
+        }
+        if !found {
+            match system_accounts_getent("group", group_name.clone()) {
+                .Found { .. } => { obs.group_remote = true },
+                .NotFound => {},
+                .Failed { reason } => return .Failed { reason: move reason }
+            }
+        }
+    }
+    obs.ready = obs.owner_exists && obs.group_exists && !obs.owner_remote && !obs.group_remote
+    if obs.ready {
+        obs.uid = obs.owner_uid
+        if group_name.len() > 0 { obs.gid = obs.group_gid }
+        else if owner_name.len() > 0 { obs.gid = obs.owner_main_gid }
+    }
+    .Ok { owner: move obs }
+}
+
+fn system_owner_remember_user(mut owner: OwnerObservation, id: u64, name: str) {
+    for item in owner.users {
+        if item.id == id { return }
+    }
+    owner.users.push(OwnerUser { id: id, name: name.clone() })
+}
+
+fn system_owner_remember_group(mut owner: OwnerObservation, id: u64, name: str) {
+    for item in owner.groups {
+        if item.id == id { return }
+    }
+    owner.groups.push(OwnerGroupName { id: id, name: name.clone() })
+}
+
+fn system_owner_fill_names(owner: OwnerObservation, local: AccountLocal,
+    observed: SystemObservation) -> OwnerObservation {
+    let filled = owner.clone()
+    let uids: Vec<u64> = [0u64, filled.uid, filled.owner_uid]
+    let gids: Vec<u64> = [0u64, filled.gid, filled.group_gid, filled.owner_main_gid]
+    for parent in observed.parents {
+        if !uids.contains(parent.uid) { uids.push(parent.uid) }
+        if !gids.contains(parent.gid) { gids.push(parent.gid) }
+    }
+    for entry in [observed.entry.clone(), observed.pending.clone()] {
+        if !uids.contains(entry.uid) { uids.push(entry.uid) }
+        if !gids.contains(entry.gid) { gids.push(entry.gid) }
+    }
+    match observed.backup {
+        .Some(entry) => {
+            if !uids.contains(entry.uid) { uids.push(entry.uid) }
+            if !gids.contains(entry.gid) { gids.push(entry.gid) }
+        },
+        .None => {}
+    }
+    for entry in local.passwd {
+        if uids.contains(entry.uid) {
+            system_owner_remember_user(mut filled, entry.uid, entry.name.clone())
+        }
+    }
+    for entry in local.groups {
+        if gids.contains(entry.gid) {
+            system_owner_remember_group(mut filled, entry.gid, entry.name.clone())
+        }
+    }
+    if filled.owner_exists && filled.owner_name.len() > 0 {
+        system_owner_remember_user(mut filled, filled.owner_uid, filled.owner_name.clone())
+    }
+    if filled.group_exists && filled.group_name.len() > 0 {
+        system_owner_remember_group(mut filled, filled.group_gid, filled.group_name.clone())
+    }
+    move filled
+}
+
+fn system_owner_label(owner: Option<OwnerObservation>, uid: u64, gid: u64) -> str {
+    let .Some(obs) = owner else { return system_owner(uid, gid) }
+    let user = if uid == 0 { "root" } else { "$uid" }
+    let group = if gid == 0 { "root" } else { "$gid" }
+    let user_name = user.clone()
+    let group_name = group.clone()
+    for item in obs.users {
+        if item.id == uid { user_name = item.name.clone() }
+    }
+    for item in obs.groups {
+        if item.id == gid { group_name = item.name.clone() }
+    }
+    "$user_name:$group_name"
+}
+
+fn system_owner_desired_label(owner: OwnerObservation) -> str {
+    system_owner_label(.Some(owner.clone()), owner.uid, owner.gid)
+}
+
+fn system_owner_prior_user_created(prior: Vec<SystemChange>, name: str) -> bool {
+    if name.len() == 0 { return false }
+    for change in prior {
+        if change.kind == "user" && change.target == name && change.action == .create {
+            return true
+        }
+    }
+    false
+}
+
+fn system_owner_prior_user_home(prior: Vec<SystemChange>, path: str, owner: OwnerObservation) -> bool {
+    if owner.owner_name.len() == 0 { return false }
+    for change in prior {
+        if change.kind == "user" && change.target == owner.owner_name &&
+            change.home == path && change.create_home == .Some(true) &&
+            (change.action == .create || change.action == .correct) {
+            if change.uid is .Some(value) && value != owner.uid { continue }
+            return true
+        }
+    }
+    false
+}
+
+fn system_owner_prior_directory_fresh(prior: Vec<SystemChange>, path: str,
+    right: ParentObservation, owner: OwnerObservation) -> bool {
+    for change in prior {
+        if change.kind != "directory" || change.target != path || change.action != .create {
+            continue
+        }
+        let .Some(bits) = system_mode_bits(change.new_mode) else { continue }
+        let uid = change.owner_uid ?? 0u64
+        let gid = change.owner_gid ?? 0u64
+        if right.kind != .directory || right.mode != bits || right.uid != uid ||
+            right.gid != gid || !right.safe || right.reason != "" {
+            continue
+        }
+        if uid == 0 { return true }
+        if uid == owner.uid { return true }
+    }
+    false
+}
+
+fn system_owner_parent_created_fresh(prior: Vec<SystemChange>, path: str,
+    right: ParentObservation, owner: OwnerObservation) -> bool {
+    if system_owner_prior_directory_fresh(prior.clone(), path, right.clone(), owner.clone()) {
+        return true
+    }
+    if owner.owner_name.len() > 0 {
+        if system_owner_prior_user_home(prior, path, owner.clone()) {
+            return right.kind == .directory && right.uid == owner.uid &&
+                right.gid == owner.owner_main_gid && right.safe && right.reason == ""
+        }
+    }
+    false
+}
+
+fn system_step_owner_declared(step: SystemStep) -> bool {
+    match step {
+        .file { owner, group, .. } | .directory { owner, group, .. } =>
+            owner is .Some(_) || group is .Some(_),
+        _ => false
+    }
+}
+
+fn system_owner_pending_account(step: SystemStep, approved: SystemObservation) -> bool {
+    if !system_step_owner_declared(step) { return false }
+    match approved.owner {
+        .Some(obs) => !obs.ready,
+        .None => false
+    }
+}
+
+priv fn system_owner_parent_corrected(prior: Vec<SystemChange>, left: ParentObservation,
+    right: ParentObservation) -> bool {
+    if left.kind != .directory || right.kind != .directory || left.path != right.path ||
+        left.dev != right.dev || left.inode != right.inode || left.inode_hi != right.inode_hi ||
+        !right.safe || right.reason != "" {
+        return false
+    }
+    for change in prior {
+        if change.kind != "directory" || change.target != left.path ||
+            change.action != .correct {
+            continue
+        }
+        let .Some(old_bits) = system_mode_bits(change.old_mode) else { continue }
+        let .Some(new_bits) = system_mode_bits(change.new_mode) else { continue }
+        if left.mode != old_bits || right.mode != new_bits { continue }
+        if change.owner_uid is .Some(uid) && change.owner_gid is .Some(gid) {
+            if right.uid == uid && right.gid == gid &&
+                (left.uid == 0u64 || left.uid == uid) {
+                return true
+            }
+        } else if change.old_owner == "root:root" && change.new_owner == "root:root" &&
+            left.uid == 0u64 && left.gid == 0u64 && right.uid == 0u64 && right.gid == 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+fn system_owner_recheck_parents(approved: Vec<ParentObservation>, fresh: Vec<ParentObservation>,
+    prior: Vec<SystemChange>, owner: OwnerObservation) -> Option<Vec<ParentObservation>> {
+    if approved.len() != fresh.len() { return .None }
+    let out: Vec<ParentObservation> = []
+    for i in 0u64..approved.len() {
+        let left = approved[i]
+        let right = fresh[i]
+        if left == right {
+            out.push(left.clone())
+            continue
+        }
+        if left.path != right.path { return .None }
+        if left.kind == .missing && right.kind == .directory {
+            if system_owner_parent_created_fresh(prior, left.path.clone(), right.clone(),
+                owner) {
+                out.push(right.clone())
+                continue
+            }
+            return .None
+        }
+        if system_owner_parent_corrected(prior, left, right) {
+            out.push(right.clone())
+            continue
+        }
+        if left.kind == .directory && right.kind == .directory &&
+            left.uid == owner.uid && right.uid == owner.uid &&
+            left.mode == right.mode && left.gid == right.gid &&
+            left.dev == right.dev && left.inode == right.inode &&
+            left.inode_hi == right.inode_hi &&
+            right.safe && right.reason == "" {
+            out.push(right.clone())
+            continue
+        }
+        return .None
+    }
+    .Some(move out)
+}
+
+fn system_owner_observation_recheck(approved: SystemObservation, fresh: SystemObservation,
+    prior: Vec<SystemChange>) -> bool {
+    let .Some(planned) = approved.owner else { return false }
+    let .Some(actual) = fresh.owner else { return false }
+    if approved.target != fresh.target || planned.owner_name != actual.owner_name ||
+        planned.group_name != actual.group_name || actual.place == .review {
+        return false
+    }
+    if planned.owner_remote || planned.group_remote || actual.owner_remote || actual.group_remote {
+        return false
+    }
+    if !planned.ready {
+        if !actual.ready || !actual.owner_exists || !actual.group_exists { return false }
+        if !planned.owner_exists {
+            if !system_owner_prior_user_created(prior.clone(), planned.owner_name.clone()) {
+                return false
+            }
+        } else if planned.owner_uid != actual.owner_uid ||
+            planned.owner_main_gid != actual.owner_main_gid {
+            return false
+        }
+        if !planned.group_exists {
+            if !system_account_prior_group_created(prior.clone(), planned.group_name.clone()) {
+                return false
+            }
+        } else if planned.group_gid != actual.group_gid {
+            return false
+        }
+        if approved.entry.kind != .missing || approved.pending.kind != .missing ||
+            approved.backup is .Some(_) || approved.text is .Some(_) ||
+            approved.pending_text is .Some(_) || approved.backup_text is .Some(_) ||
+            approved.check is .Some(_) || approved.occupied ||
+            fresh.entry.kind != .missing || fresh.pending.kind != .missing ||
+            fresh.backup is .Some(_) || fresh.text is .Some(_) ||
+            fresh.pending_text is .Some(_) || fresh.backup_text is .Some(_) ||
+            fresh.check is .Some(_) || fresh.occupied {
+            return false
+        }
+    } else {
+        if !actual.ready || planned.owner_exists != actual.owner_exists ||
+            planned.group_exists != actual.group_exists ||
+            planned.owner_uid != actual.owner_uid || planned.owner_main_gid != actual.owner_main_gid ||
+            planned.group_gid != actual.group_gid || planned.uid != actual.uid ||
+            planned.gid != actual.gid {
+            return false
+        }
+    }
+    let patched = match system_owner_recheck_parents(approved.parents.clone(),
+        fresh.parents.clone(), prior, actual.clone()) {
+        .Some(parents) => parents,
+        .None => return false
+    }
+    let expected = approved.clone()
+    expected.owner = .Some(actual.clone())
+    expected.parents = move patched
+    expected == fresh
+}
+
+fn system_owner_or_path_recheck(approved: SystemObservation, fresh: SystemObservation,
+    prior: Vec<SystemChange>) -> bool {
+    if approved.owner is .Some(_) || fresh.owner is .Some(_) {
+        return system_owner_observation_recheck(approved, fresh, prior)
+    }
+    system_path_recheck(approved, fresh, prior)
+}
+
+fn system_owner_chown_raw(raw_fd: i32, uid: u64, gid: u64, from_uid: u64, from_gid: u64) -> bool
+    needs { OwnerRights, std.os.Libc } {
+    if from_uid == uid && from_gid == gid { return true }
+    let want_uid = if from_uid == uid { 4294967295u32 } else { uid.to_u32() }
+    let want_gid = if from_gid == gid { 4294967295u32 } else { gid.to_u32() }
+    OwnerRights.chown(raw_fd, from_uid, want_uid, want_gid)
+}
+
+fn system_owner_walk_publish(dir: std.os.DirFd, below: Vec<ParentObservation>, at: u64,
+    target: str, work: std.os.DirFd -> SystemPublishOutcome) -> SystemPublishOutcome
+    needs { std.os.Libc } {
+    if at == below.len() { return work(dir) }
+    let parent = below[at]
+    let name = system_basename(parent.path.clone())
+    let child = dir.borrow_dir().open_dir_at_nofollow(name) catch {
+        std.os.Errno { .. } => return .Stale {
+            reason: "$target: parent ${parent.path} changed before publication"
+        }
+    }
+    defer std.os.DirFd.close_quiet(move child)
+    let raw = child.borrow().fstat() catch {
+        std.os.Errno { .. } => return .Stale {
+            reason: "$target: parent ${parent.path} changed before publication"
+        }
+    }
+    let meta = std.sys.stat_meta(raw)
+    let current = ParentObservation {
+        path: parent.path.clone(), kind: system_entry_kind(meta.kind),
+        mode: (meta.mode & 4095u16).to_u64(),
+        uid: std.sys.stat_uid(raw).to_u64(), gid: std.sys.stat_gid(raw).to_u64(),
+        dev: meta.dev, inode: meta.inode, inode_hi: meta.inode_hi,
+        safe: true, reason: ""
+    }
+    if current != parent {
+        return .Stale { reason: "$target: parent ${parent.path} changed before publication" }
+    }
+    system_owner_walk_publish(child, below, at + 1u64, target.clone(), work)
+}
+
+fn system_owner_publish_in_owner(owner: OwnerObservation, parents: Vec<ParentObservation>,
+    target: str, work: std.os.DirFd -> SystemPublishOutcome) -> SystemPublishOutcome
+    needs { std.os.Libc, std.sys.Fs, OwnerRights, std.sys.Process } {
+    let boundary: Option<u64> = .None
+    for i in 0u64..parents.len() {
+        if parents[i].kind == .directory && parents[i].uid == owner.uid {
+            boundary = .Some(i)
+            break
+        }
+    }
+    let .Some(index) = boundary else {
+        return .Incomplete { reason: "$target: owner folder was not observed" }
+    }
+    let parent = parents[index]
+    let anchor = std.os.DirFd.open_dir_nofollow(parent.path.clone()) catch {
+        std.os.Errno { .. } => return .Stale {
+            reason: "$target: owner folder ${parent.path} changed before publication"
+        }
+    }
+    let raw = anchor.borrow().fstat() catch {
+        std.os.Errno { .. } => {
+            std.os.DirFd.close_quiet(move anchor)
+            return .Stale { reason: "$target: owner folder ${parent.path} changed before publication" }
+        }
+    }
+    let meta = std.sys.stat_meta(raw)
+    if system_entry_kind(meta.kind) != .directory || meta.dev != parent.dev ||
+        meta.inode != parent.inode || meta.inode_hi != parent.inode_hi ||
+        (meta.mode & 4095u16).to_u64() != parent.mode ||
+        std.sys.stat_uid(raw).to_u64() != parent.uid ||
+        std.sys.stat_gid(raw).to_u64() != parent.gid {
+        std.os.DirFd.close_quiet(move anchor)
+        return .Stale { reason: "$target: owner folder ${parent.path} changed before publication" }
+    }
+    let below: Vec<ParentObservation> = []
+    for i in index + 1u64..parents.len() { below.push(parents[i].clone()) }
+    system_owner_run(owner.uid, owner.owner_main_gid, move anchor) {
+        anchor_dir => system_owner_walk_publish(anchor_dir, below.clone(), 0u64,
+            target.clone(), work)
+    }
+}
+
+fn system_owner_publish_in_root(parents: Vec<ParentObservation>, target: str,
+    work: std.os.DirFd -> SystemPublishOutcome) -> SystemPublishOutcome
+    needs { std.os.Libc } {
+    if parents.is_empty() { return .Incomplete { reason: "$target: parent was not observed" } }
+    let parent = parents[parents.len() - 1u64]
+    let dir = std.os.DirFd.open_dir_nofollow(parent.path.clone()) catch {
+        std.os.Errno { .. } => return .Incomplete {
+            reason: "$target: cannot open parent ${parent.path}"
+        }
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let raw = dir.borrow().fstat() catch {
+        std.os.Errno { .. } => return .Incomplete {
+            reason: "$target: cannot inspect parent ${parent.path}"
+        }
+    }
+    let meta = std.sys.stat_meta(raw)
+    if system_entry_kind(meta.kind) != .directory || meta.dev != parent.dev ||
+        meta.inode != parent.inode || meta.inode_hi != parent.inode_hi {
+        return .Incomplete { reason: "$target: parent ${parent.path} changed before publication" }
+    }
+    work(dir)
+}
+
+fn system_owner_prior_directory_created(prior: Vec<SystemChange>, path: str,
+    owner: OwnerObservation) -> bool {
+    for change in prior {
+        if change.kind == "directory" && change.target == path && change.action == .create &&
+            system_mode_bits(change.new_mode) is .Some(_) {
+            let uid = change.owner_uid ?? 0u64
+            if uid == 0 { return true }
+            if owner.ready && uid == owner.uid { return true }
+        }
+    }
+    false
+}
+
+fn system_owner_parent_created(prior: Vec<SystemChange>, path: str,
+    owner: OwnerObservation) -> bool {
+    if system_owner_prior_directory_created(prior, path, owner) { return true }
+    system_owner_prior_user_home(prior, path, owner)
+}
+
+fn system_owner_check(owner: OwnerObservation, target: str, prior: Vec<SystemChange>) -> OwnerCheck {
+    if owner.owner_remote {
+        return .Review { reason: "$target: owner ${owner.owner_name} comes from a directory service" }
+    }
+    if owner.group_remote {
+        return .Review { reason: "$target: group ${owner.group_name} comes from a directory service" }
+    }
+    if !owner.owner_exists {
+        if system_owner_prior_user_created(prior, owner.owner_name.clone()) {
+            return .Pending {
+                reason: "$target: owner ${owner.owner_name} does not exist yet; an earlier user step creates it"
+            }
+        }
+        return .Review { reason: "$target: owner ${owner.owner_name} does not exist" }
+    }
+    if !owner.group_exists {
+        if system_account_prior_group_created(prior, owner.group_name.clone()) {
+            return .Pending {
+                reason: "$target: group ${owner.group_name} does not exist yet; an earlier group step creates it"
+            }
+        }
+        return .Review { reason: "$target: group ${owner.group_name} does not exist" }
+    }
+    if owner.place == .review {
+        return .Review { reason: owner.place_reason.clone() }
+    }
+    .Ready
+}
+
+priv fn system_owner_world_writable(mode: u64) -> bool {
+    (mode & 2u64) != 0u64 && (mode & 512u64) == 0u64
+}
+
+fn system_owner_parent_review(target: str, parents: Vec<ParentObservation>,
+    prior: Vec<SystemChange>, owner: OwnerObservation) -> Option<str> {
+    let boundary: Option<u64> = .None
+    if owner.place == .owner {
+        for i in 0u64..parents.len() {
+            let parent = parents[i]
+            if parent.kind == .directory && parent.uid == owner.uid {
+                boundary = .Some(i)
+                break
+            }
+        }
+        if boundary is .None {
+            return .Some("$target: owner folder was not observed")
+        }
+    }
+    for i in 0u64..parents.len() {
+        let parent = parents[i]
+        if parent.kind == .missing {
+            if !system_owner_parent_created(prior, parent.path.clone(), owner) {
+                return .Some("$target: parent ${parent.path} is missing")
+            }
+            continue
+        }
+        let inside = match boundary { .Some(index) => i >= index, .None => false }
+        if inside {
+            if parent.kind != .directory {
+                let what = if parent.kind == .symlink { "is a symlink" } else { "is not a real directory" }
+                return .Some("$target: parent ${parent.path} $what")
+            }
+            if parent.uid != owner.uid {
+                return .Some("$target: parent ${parent.path} is not owned by ${owner.owner_name}")
+            }
+            if system_owner_world_writable(parent.mode) {
+                return .Some("$target: parent ${parent.path} is writable by others without the sticky bit")
+            }
+        } else if !parent.safe {
+            return .Some("$target: parent ${parent.path} ${parent.reason}")
+        }
+    }
+    .None
+}
+
+// Rights: keep the real and saved ids at root, drop only effective ids and
+// supplementary groups, and always restore them before returning.
+
+priv fn system_owner_end(code: u8) needs { std.sys.Process, std.os.Libc } {
+    if code == 101u8 {
+        std.os.write_stderr("setright: cannot change between root and the owner; stopped\n")
+    } else if code == 102u8 {
+        std.os.write_stderr("setright: effective capabilities remain; stopped\n")
+    }
+    std.sys.Process.exit(code)
+}
+
+priv fn system_owner_groups() -> Vec<u32> needs { OwnerRights, std.sys.Process, std.os.Libc } {
+    match OwnerRights.groups() {
+        .Some(kept) => move kept,
+        .None => { system_owner_end(101); Vec.new() }
+    }
+}
+
+priv fn system_owner_restore(old: Vec<u32>) needs { OwnerRights, std.sys.Process, std.os.Libc } {
+    if !OwnerRights.restore(old) { system_owner_end(101) }
+}
+
+priv fn system_owner_caps_empty() -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in text.split("\n") {
+        if line.starts_with("CapEff:") {
+            let value = line[7u64..line.len()].trim()
+            if value.len() == 0 { return false }
+            for i in 0u64..value.len() {
+                if value.byte(i) != 48u8 { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+fn system_owner_run<T>(uid: u64, gid: u64, move anchor: std.os.DirFd, work: std.os.DirFd -> T) -> T
+    needs { OwnerRights, std.sys.Process, std.os.Libc, std.sys.Fs } {
+    let old = system_owner_groups()
+    defer std.os.DirFd.close_quiet(move anchor)
+    let dropped = OwnerRights.drop(uid, gid)
+    if !dropped { system_owner_end(101) }
+    defer system_owner_restore(old)
+    if !system_owner_caps_empty() { system_owner_end(102) }
+    work(anchor)
+}
+
+priv fn system_parent_missing(path: str) -> ParentObservation {
+    ParentObservation {
+        path: path.clone(), kind: .missing, mode: 0, uid: 0, gid: 0,
+        dev: 0, inode: 0, inode_hi: 0, safe: false, reason: "is missing"
+    }
+}
+
+priv fn system_owner_dir_occupied(dir: std.os.DirFd, name: str) -> Option<bool>
+    needs { std.os.Libc } {
+    let child = dir.borrow_dir().open_dir_at_nofollow(name) catch {
+        std.os.Errno { .. } => return .None
+    }
+    defer std.os.DirFd.close_quiet(move child)
+    let entries = child.borrow_dir().list_dir() catch { std.os.Errno { .. } => return .None }
+    .Some(entries.len() > 0)
+}
+
+priv fn system_owner_occupied_path(path: str) -> Option<bool> needs { std.os.Libc } {
+    let parent = system_dirname(path.clone()).clone()
+    let name = system_basename(path).clone()
+    let dir = std.os.DirFd.open_dir_nofollow(parent) catch {
+        std.os.Errno { .. } => return .None
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    system_owner_dir_occupied(dir, name)
+}
+
+priv fn system_owner_observe_entries(dir: std.os.DirFd, target: str, mut parents: Vec<ParentObservation>,
+    max_digest: u64, directory: bool, desired_uid: u64) -> SystemObserveStep
+    needs { std.sys.Fs, std.os.Libc } {
+    let target_name = system_basename(target)
+    let target_obs = system_observe_entry(dir, target_name.clone(), false, max_digest) catch {
+        std.sys.IoError { kind, .. } => return .Failed {
+            reason: "cannot observe as owner: ${system_io_message(kind)}"
+        },
+        std.os.Errno { .. } => return .Failed { reason: "cannot observe metadata as owner" },
+        Rejected { reason } => return .Failed { reason: reason.clone() }
+    }
+    let occupied = if directory && target_obs.entry.kind == .directory &&
+        target_obs.entry.uid == desired_uid {
+        match system_owner_dir_occupied(dir, target_name) {
+            .Some(value) => value,
+            .None => return .Failed { reason: "cannot list owner directory" }
+        }
+    } else { false }
+    let pending_obs = system_observe_entry(dir, system_pending_name(target.clone()), false,
+        max_digest) catch {
+        std.sys.IoError { kind, .. } => return .Failed {
+            reason: "cannot observe pending file as owner: ${system_io_message(kind)}"
+        },
+        std.os.Errno { .. } => return .Failed { reason: "cannot observe pending metadata as owner" },
+        Rejected { reason } => return .Failed { reason: reason.clone() }
+    }
+    let backup_obs = system_observe_entry(dir, system_file_backup_name(target.clone())) catch {
+        std.sys.IoError { kind, .. } => return .Failed {
+            reason: "cannot observe backup file as owner: ${system_io_message(kind)}"
+        },
+        std.os.Errno { .. } => return .Failed { reason: "cannot observe backup metadata as owner" },
+        Rejected { reason } => return .Failed { reason: reason.clone() }
+    }
+    let backup: Option<SystemEntry> = if backup_obs.entry.kind == .missing {
+        .None
+    } else { .Some(backup_obs.entry) }
+    .Observed { observation: SystemObservation {
+        target: target.clone(), parents: parents.clone(), entry: target_obs.entry,
+        occupied: occupied, text: target_obs.text, pending: pending_obs.entry,
+        pending_text: pending_obs.text, backup: backup, backup_text: backup_obs.text
+    } }
+}
+
+priv fn system_owner_walk_below(dir: std.os.DirFd, target: str, parent_paths: Vec<str>,
+    at: u64, desired_uid: u64, mut parents: Vec<ParentObservation>, max_digest: u64,
+    directory: bool) -> SystemObserveStep
+    needs { std.sys.Fs, std.os.Libc } {
+    if at == parent_paths.len() {
+        return system_owner_observe_entries(dir, target, mut parents, max_digest, directory,
+            desired_uid)
+    }
+    let parent_path = parent_paths[at]
+    let name = system_basename(parent_path)
+    let child = dir.borrow_dir().open_dir_at_nofollow(name) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT {
+                let p = system_parent_missing(parent_path.clone())
+                parents.push(p)
+                for i in at + 1u64..parent_paths.len() {
+                    parents.push(system_parent_missing(parent_paths[i].clone()))
+                }
+                return .Observed { observation: SystemObservation {
+                    target: target.clone(), parents: parents.clone()
+                } }
+            }
+            if code == std.os.ELOOP {
+                return .Failed { reason: "parent $parent_path is a symlink" }
+            }
+            if code == std.os.ENOTDIR {
+                return .Failed { reason: "parent $parent_path is not a directory" }
+            }
+            return .Failed { reason: "parent $parent_path cannot be opened by the owner" }
+        }
+    }
+    defer std.os.DirFd.close_quiet(move child)
+    let raw = child.borrow().fstat() catch {
+        std.os.Errno { .. } => return .Failed { reason: "cannot inspect parent $parent_path" }
+    }
+    let observed = system_parent_obs(parent_path.clone(), raw)
+    if observed.kind != .directory {
+        return .Failed { reason: "parent $parent_path is not a directory" }
+    }
+    if observed.uid != desired_uid {
+        return .Failed { reason: "parent $parent_path is not owned by the owner" }
+    }
+    if system_owner_world_writable(observed.mode) {
+        return .Failed {
+            reason: "parent $parent_path is writable by others without the sticky bit"
+        }
+    }
+    let valid = ParentObservation {
+        path: observed.path.clone(), kind: observed.kind, mode: observed.mode,
+        uid: observed.uid, gid: observed.gid, dev: observed.dev, inode: observed.inode,
+        inode_hi: observed.inode_hi, safe: true, reason: ""
+    }
+    parents.push(valid)
+    system_owner_walk_below(child, target, parent_paths, at + 1u64, desired_uid,
+        mut parents, max_digest, directory)
+}
+
+fn system_owner_observe_path(path: str, owner_name: Option<str>, group_name: Option<str>,
+    directory: bool, max_digest: u64 = 65536) -> SystemObserveStep
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, OwnerRights } {
+    let local = match system_accounts_read_local() {
+        .Some(local) => local,
+        .None => return .Failed { reason: "cannot read local accounts" }
+    }
+    let own = match owner_name { .Some(name) => name.clone(), .None => "" }
+    let grp = match group_name { .Some(name) => name.clone(), .None => "" }
+    let owner = match system_owner_lookup(local, own, grp) {
+        .Ok { owner } => owner,
+        .Failed { reason } => return .Failed { reason: move reason }
+    }
+    if !owner.ready {
+        let parents = system_observe_parents(path.clone()) catch {
+            std.os.Errno { .. } => return .Failed { reason: "cannot observe metadata" }
+        }
+        let base = SystemObservation { target: path.clone(), parents: move parents }
+        let filled = system_owner_fill_names(owner, local, base.clone())
+        base.owner = .Some(filled)
+        return .Observed { observation: move base }
+    }
+    if owner.uid != 0u64 {
+        let parent_paths = system_parents(path.clone())
+        let observed_parents: Vec<ParentObservation> = []
+        let boundary: Option<u64> = .None
+        let review_reason = ""
+        let i = 0u64
+        while i < parent_paths.len() && boundary is .None && review_reason == "" {
+            let pp = parent_paths[i]
+            let parent = system_observe_parent(pp.clone()) catch {
+                std.os.Errno { .. } => return .Failed { reason: "cannot observe metadata" }
+            }
+            if parent.kind != .missing && parent.uid == owner.uid {
+                if parent.kind == .directory {
+                    if system_owner_world_writable(parent.mode) {
+                        review_reason = "$path: parent ${parent.path} is writable by others without the sticky bit"
+                        observed_parents.push(parent)
+                        break
+                    }
+                    let valid = ParentObservation {
+                        path: parent.path.clone(), kind: parent.kind, mode: parent.mode,
+                        uid: parent.uid, gid: parent.gid, dev: parent.dev, inode: parent.inode,
+                        inode_hi: parent.inode_hi, safe: true, reason: ""
+                    }
+                    observed_parents.push(valid)
+                    boundary = .Some(i)
+                    break
+                }
+                let what = if parent.kind == .symlink { "is a symlink" }
+                    else if parent.kind == .regular { "is a regular file, not a directory" }
+                    else { "is not a real directory" }
+                review_reason = "$path: parent ${parent.path} $what"
+                observed_parents.push(parent)
+                break
+            }
+            if parent.kind == .missing {
+                observed_parents.push(parent)
+                for j in i + 1u64..parent_paths.len() {
+                    let next = system_observe_parent(parent_paths[j].clone()) catch {
+                        std.os.Errno { .. } => return .Failed { reason: "cannot observe metadata" }
+                    }
+                    observed_parents.push(next)
+                }
+                break
+            }
+            if !parent.safe {
+                review_reason = "$path: parent ${parent.path} ${parent.reason}"
+                observed_parents.push(parent)
+                break
+            }
+            observed_parents.push(parent)
+            i += 1u64
+        }
+        if review_reason != "" {
+            let base = SystemObservation {
+                target: path.clone(), parents: observed_parents
+            }
+            let filled = system_owner_fill_names(owner, local, base.clone())
+            filled.place = .review
+            filled.place_reason = review_reason
+            base.owner = .Some(filled)
+            return .Observed { observation: move base }
+        }
+        if boundary is .Some(index) {
+            let last = observed_parents[observed_parents.len() - 1u64]
+            let anchor = std.os.DirFd.open_dir_nofollow(last.path.clone()) catch {
+                std.os.Errno { .. } => return .Failed { reason: "cannot open owner folder ${last.path}" }
+            }
+            let raw = anchor.borrow().fstat() catch {
+                std.os.Errno { .. } => {
+                    std.os.DirFd.close_quiet(move anchor)
+                    return .Failed { reason: "cannot inspect owner folder ${last.path}" }
+                }
+            }
+            let meta = std.sys.stat_meta(raw)
+            if meta.dev != last.dev || meta.inode != last.inode || meta.inode_hi != last.inode_hi {
+                std.os.DirFd.close_quiet(move anchor)
+                return .Failed { reason: "owner folder ${last.path} changed" }
+            }
+            let below: Vec<str> = []
+            for j in index + 1u64..parent_paths.len() { below.push(parent_paths[j].clone()) }
+            let owner_ready = owner.clone()
+            owner_ready.place = .owner
+            owner_ready.place_reason = ""
+            let walk_parents = observed_parents.clone()
+            let outcome = system_owner_run(owner.uid, owner.owner_main_gid, move anchor) {
+                anchor_dir => system_owner_walk_below(anchor_dir, path.clone(), below.clone(), 0u64,
+                    owner_ready.uid, mut walk_parents, max_digest, directory)
+            }
+            match outcome {
+                .Failed { reason } => return .Failed { reason: move reason },
+                .Observed { observation } => {
+                    let obs = observation
+                    let filled = system_owner_fill_names(owner_ready, local, obs.clone())
+                    obs.owner = .Some(filled)
+                    return .Observed { observation: move obs }
+                }
+            }
+        }
+    }
+    let observed = system_observe_path(path.clone(), max_digest) catch {
+        std.sys.IoError { kind, .. } => return .Failed {
+            reason: "cannot observe: ${system_io_message(kind)}"
+        },
+        std.os.Errno { .. } => return .Failed { reason: "cannot observe metadata" },
+        Rejected { reason } => return .Failed { reason: reason.clone() }
+    }
+    if directory && observed.entry.kind == .directory {
+        let occupied = match system_owner_occupied_path(path.clone()) {
+            .Some(value) => value,
+            .None => return .Failed { reason: "cannot list directory" }
+        }
+        observed.occupied = occupied
+    }
+    let filled = system_owner_fill_names(owner, local, observed.clone())
+    observed.owner = .Some(filled)
+    .Observed { observation: move observed }
+}
+
+fn system_owner_file_observed_correct(text: str, mode: str, once: bool,
+    observed: SystemObservation, owner: OwnerObservation) -> bool {
+    let entry = observed.entry.clone()
+    if entry.kind != .regular { return false }
+    let link_window = if owner.place == .owner {
+        false
+    } else { system_file_link_window(text.clone(), mode.clone(), observed.clone(), owner.uid, owner.gid) }
+    let backup_same = system_file_backup_same(observed.clone(), entry.clone())
+    if entry.nlink != 1 && !link_window && !backup_same { return false }
+    if once { return true }
+    if entry.uid != owner.uid || entry.gid != owner.gid || entry.len > 65536 { return false }
+    let .Some(old_text) = observed.text else { return false }
+    if old_text != text { return false }
+    let wanted = system_mode_bits(mode) ?? 0u64
+    (entry.mode & 4095u64) == wanted
+}
+
+fn system_owner_file_observe(path: str, text: str, mode: str, r#test: Option<Vec<str>>,
+    once: bool, owner_name: Option<str>, group_name: Option<str>) -> SystemObserveStep
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, OwnerRights } {
+    let base = match system_owner_observe_path(path.clone(), owner_name, group_name, false) {
+        .Observed { observation } => observation,
+        .Failed { reason } => return .Failed { reason: move reason }
+    }
+    let .Some(test_list) = r#test else { return .Observed { observation: move base } }
+    if test_list.is_empty() { return .Observed { observation: move base } }
+    let .Some(owner) = base.owner.clone() else { return .Observed { observation: move base } }
+    if !owner.ready || owner.place == .owner { return .Observed { observation: move base } }
+    let program = test_list[0].clone()
+    match system_program_trust(program.clone()) {
+        ProgramTrust.Missing => base.check = .Some(.CouldNotStart { missing: true }),
+        ProgramTrust.Untrusted { reason } =>
+            base.check = .Some(.Untrusted { reason: reason.clone() }),
+        ProgramTrust.Trusted { .. } => {
+            if system_owner_file_observed_correct(text, mode, once, base.clone(), owner) {
+                base.check = .Some(system_file_test_command(program, test_list, path.clone()))
+            }
+        }
+    }
+    .Observed { observation: move base }
+}
+
+fn system_owner_directory_observe(path: str, owner_name: Option<str>, group_name: Option<str>)
+    -> SystemObserveStep needs { std.sys.Fs, std.os.Libc, std.sys.Process, OwnerRights } {
+    system_owner_observe_path(path, owner_name, group_name, true, 65536)
+}
+
+priv fn owner_test_user(owner: Option<str>, group: Option<str>) -> OwnerObservation {
+    let owner_name = match owner { .Some(name) => name.clone(), .None => "" }
+    let group_name = match group { .Some(name) => name.clone(), .None => "" }
+    let obs = OwnerObservation {
+        owner_name: owner_name.clone(), group_name: group_name.clone(),
+        owner_exists: true, group_exists: true, ready: true,
+        users: [OwnerUser { id: 0u64, name: "root" },
+            OwnerUser { id: 1000u64, name: "alice" },
+            OwnerUser { id: 1001u64, name: "bob" }],
+        groups: [OwnerGroupName { id: 0u64, name: "root" },
+            OwnerGroupName { id: 2000u64, name: "staff" },
+            OwnerGroupName { id: 2001u64, name: "users" }]
+    }
+    if owner_name == "alice" { obs.uid = 1000u64 }
+    if owner_name == "bob" { obs.uid = 1001u64 }
+    if group_name == "staff" { obs.gid = 2000u64 }
+    if group_name == "users" { obs.gid = 2001u64 }
+    if owner_name == "alice" && group_name.len() == 0 { obs.gid = 1000u64 }
+    if owner_name == "bob" && group_name.len() == 0 { obs.gid = 1001u64 }
+    obs
+}
+
+priv fn owner_test_parent(path: str, uid: u64, gid: u64, mode: u64) -> ParentObservation {
+    ParentObservation {
+        path: path.clone(), kind: .directory, mode: mode, uid: uid, gid: gid,
+        dev: 1u64, inode: 1u64, inode_hi: 0u64,
+        safe: uid == 0u64 && (mode & 18u64) == 0u64,
+        reason: if uid == 0u64 && (mode & 18u64) == 0u64 { "" } else { "is not owned by root" }
+    }
+}
+
+priv fn owner_test_file_step(path: str, text: str, mode: str, owner: Option<str>,
+    group: Option<str>) -> SystemStep {
+    .file { path: path.clone(), text: text.clone(), mode: mode.clone(),
+        owner: owner.clone(), group: group.clone() }
+}
+
+priv fn owner_test_dir_step(path: str, mode: str, owner: Option<str>,
+    group: Option<str>) -> SystemStep {
+    .directory { path: path.clone(), mode: mode.clone(), owner: owner.clone(),
+        group: group.clone() }
+}
+
+priv fn owner_test_obs(target: str, entry: SystemEntry, text: Option<str>,
+    parents: Vec<ParentObservation>, owner: OwnerObservation) -> SystemObservation {
+    SystemObservation {
+        target: target.clone(), parents: parents.clone(), entry: entry.clone(), text: text.clone(),
+        owner: .Some(owner.clone())
+    }
+}
+
+test "owner and group declarations decode and validate names" {
+    let good = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/srv/app/a\",\"text\":\"x\\n\",\"mode\":\"0640\",\"owner\":\"alice\",\"group\":\"staff\"},{\"kind\":\"directory\",\"path\":\"/srv/app\",\"mode\":\"0750\",\"owner\":\"alice\"},{\"kind\":\"file\",\"path\":\"/srv/b\",\"text\":\"x\\n\",\"mode\":\"0644\",\"group\":\"staff\"}]}"
+    let decl = system_decode(good)?
+    assert decl.steps[0] == owner_test_file_step("/srv/app/a", "x\n", "0640",
+        .Some("alice"), .Some("staff"))
+    assert decl.steps[1] == owner_test_dir_step("/srv/app", "0750", .Some("alice"), .None)
+    assert decl.steps[2] == owner_test_file_step("/srv/b", "x\n", "0644", .None,
+        .Some("staff"))
+    let bad: Vec<str> = [
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/srv/a\",\"text\":\"x\",\"mode\":\"0644\",\"owner\":\"Alice\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/srv/a\",\"text\":\"x\",\"mode\":\"0644\",\"owner\":\"a/b\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/srv/a\",\"text\":\"x\",\"mode\":\"0644\",\"owner\":\"\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/srv/a\",\"mode\":\"0755\",\"group\":\"Bad\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/srv/a\",\"text\":\"x\",\"mode\":\"0644\",\"owner\":\"alice\",\"owner\":\"bob\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/srv/a\",\"text\":\"x\",\"mode\":\"4750\",\"owner\":\"alice\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/srv/a\",\"mode\":\"2755\",\"group\":\"staff\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/srv/a\",\"text\":\"x\",\"mode\":\"0644\",\"owner\":\"alice\",\"test\":[\"/bin/true\"]}]}"
+    ]
+    for raw in bad {
+        let accepted = try { let _ = system_decode(raw)?; true } catch { SystemInvalid { .. } => false }
+        assert !accepted
+    }
+}
+
+test "world-writable owner folders without sticky are refused" {
+    let owner = owner_test_user(.Some("alice"), .Some("staff"))
+    owner.place = .owner
+    owner.place_reason = ""
+    let step = owner_test_file_step("/srv/app/a", "one\n", "0640", .Some("alice"),
+        .Some("staff"))
+    let root_parent = owner_test_parent("/srv", 0u64, 0u64, 493u64)
+    let empty = SystemEntry {}
+    let world = owner_test_parent("/srv/app", 1000u64, 1000u64, 511u64)
+    let boundary = system_step_decide(step, owner_test_obs("/srv/app/a", empty.clone(), .None,
+        [root_parent.clone(), world], owner.clone()))
+    assert boundary.action == .review && boundary.reason.contains("writable by others")
+    let top = owner_test_parent("/srv/app", 1000u64, 1000u64, 448u64)
+    let below_world = owner_test_parent("/srv/app/w", 1000u64, 1000u64, 511u64)
+    let below = system_step_decide(step, owner_test_obs("/srv/app/w/a", empty.clone(), .None,
+        [root_parent.clone(), top, below_world], owner.clone()))
+    assert below.action == .review && below.reason.contains("writable by others")
+    let sticky = owner_test_parent("/srv/app", 1000u64, 1000u64, 1023u64)
+    let allowed = system_step_decide(step, owner_test_obs("/srv/app/a", empty, .None,
+        [root_parent, sticky], owner))
+    assert allowed.action == .create
+}
+
+test "file owner decisions cover root and owner places" {
+    let owner = owner_test_user(.Some("alice"), .Some("staff"))
+    let step = owner_test_file_step("/srv/app/a", "one\n", "0640", .Some("alice"),
+        .Some("staff"))
+    let root_parent = owner_test_parent("/srv", 0u64, 0u64, 493u64)
+    let owner_parent = owner_test_parent("/srv/app", 1000u64, 1000u64, 448u64)
+    let empty = SystemEntry {}
+    let declared = system_obs_entry(.regular, 416u64, 1000u64, 2000u64, 1u64,
+        digest("one\n"), 4u64)
+    let root_file = system_obs_entry(.regular, 420u64, 0u64, 0u64, 1u64,
+        digest("one\n"), 4u64)
+    let foreign = system_obs_entry(.regular, 420u64, 1001u64, 2001u64, 1u64,
+        digest("one\n"), 4u64)
+
+    let root_owner = owner.clone()
+    root_owner.place = .root
+    let root_obs: Vec<ParentObservation> = [root_parent.clone()]
+    let missing = system_step_decide(step, owner_test_obs("/srv/app/a", empty.clone(), .None,
+        root_obs.clone(), root_owner.clone()))
+    assert missing.action == .create && missing.new_owner == "alice:staff" &&
+        missing.owner_uid == .Some(1000u64) && missing.owner_gid == .Some(2000u64)
+    let root_replace = system_step_decide(step, owner_test_obs("/srv/app/a", root_file.clone(),
+        .Some("one\n"), root_obs.clone(), root_owner.clone()))
+    assert root_replace.action == .replace && root_replace.new_owner == "alice:staff" &&
+        root_replace.old_owner == "root:root" && root_replace.added_lines == [] &&
+        root_replace.removed_lines == [] && root_replace.owner_uid == .Some(1000u64)
+    let right = system_step_decide(step, owner_test_obs("/srv/app/a", declared.clone(),
+        .Some("one\n"), root_obs.clone(), root_owner.clone()))
+    assert right.action == .none && right.old_owner == "alice:staff" &&
+        right.new_owner == "alice:staff"
+    let wrong_mode = system_obs_entry(.regular, 384u64, 1000u64, 2000u64, 1u64,
+        digest("one\n"), 4u64)
+    assert system_step_decide(step, owner_test_obs("/srv/app/a", wrong_mode,
+        .Some("one\n"), root_obs.clone(), root_owner.clone())).action == .correct
+    assert system_step_decide(step, owner_test_obs("/srv/app/a", foreign.clone(),
+        .Some("one\n"), root_obs, root_owner)).reason.contains("owned by bob:users")
+
+    let owner_place = owner.clone()
+    owner_place.place = .owner
+    owner_place.place_reason = ""
+    let owner_obs: Vec<ParentObservation> = [root_parent.clone(), owner_parent.clone()]
+    let owner_create = system_step_decide(step, owner_test_obs("/srv/app/a", empty.clone(),
+        .None, owner_obs.clone(), owner_place.clone()))
+    assert owner_create.action == .create && owner_create.new_owner == "alice:staff"
+    assert system_step_decide(step, owner_test_obs("/srv/app/a", declared.clone(),
+        .Some("one\n"), owner_obs.clone(), owner_place.clone())).action == .none
+    assert system_step_decide(step, owner_test_obs("/srv/app/a", wrong_mode,
+        .Some("one\n"), owner_obs.clone(), owner_place.clone())).action == .correct
+    assert system_step_decide(step, owner_test_obs("/srv/app/a", root_file.clone(),
+        .Some("one\n"), owner_obs.clone(), owner_place.clone())).action == .review
+    assert system_step_decide(step, owner_test_obs("/srv/app/a", foreign,
+        .Some("one\n"), owner_obs.clone(), owner_place.clone())).action == .review
+    let unexpected = system_obs_entry(.regular, 416u64, 1000u64, 2000u64, 1u64,
+        digest("other\n"), 6u64)
+    let other = system_step_decide(step, owner_test_obs("/srv/app/a", unexpected,
+        .Some("other\n"), owner_obs.clone(), owner_place.clone()))
+    assert other.action == .review && other.reason.contains("unexpected content")
+
+    let once_step: SystemStep = .file { path: "/srv/app/a", text: "one\n", mode: "0640",
+        once: .Some(true), owner: .Some("alice"), group: .Some("staff") }
+    let once = system_step_decide(once_step, owner_test_obs("/srv/app/a", root_file,
+        .Some("one\n"), owner_obs, owner_place))
+    assert once.action == .none && once.once == .Some(true)
+
+    let group_only = owner_test_user(.None, .Some("staff"))
+    let group_step = owner_test_file_step("/srv/g", "one\n", "0640", .None, .Some("staff"))
+    let group_root = owner_test_obs("/srv/g", root_file, .Some("one\n"),
+        [root_parent.clone()], group_only)
+    let group_change = system_step_decide(group_step, group_root)
+    assert group_change.action == .correct && group_change.old_owner == "root:root" &&
+        group_change.new_owner == "root:staff" && group_change.owner_gid == .Some(2000u64)
+
+    let bad_parent = ParentObservation { safe: false, reason: "is writable by group or others",
+        ..root_parent.clone() }
+    let root_owner2 = owner.clone()
+    root_owner2.place = .root
+    assert system_step_decide(step, owner_test_obs("/srv/app/a", empty.clone(), .None,
+        [bad_parent], root_owner2)).action == .review
+    let third_parent = owner_test_parent("/srv/app", 1001u64, 1001u64, 448u64)
+    let root_owner3 = owner.clone()
+    root_owner3.place = .root
+    assert system_step_decide(step, owner_test_obs("/srv/app/a", empty, .None,
+        [root_parent.clone(), third_parent], root_owner3)).action == .review
+}
+
+test "missing accounts, homes and pending files follow owner rules" {
+    let root_parent = owner_test_parent("/srv", 0u64, 0u64, 493u64)
+    let file_step = owner_test_file_step("/srv/app/a", "one\n", "0644", .Some("bob"), .None)
+    let missing = owner_test_user(.Some("bob"), .None)
+    missing.owner_exists = false
+    missing.owner_name = "bob"
+    missing.ready = false
+    let root_obs = owner_test_obs("/srv/app/a", SystemEntry {}, .None,
+        [root_parent.clone()], missing.clone())
+    let review = system_step_decide(file_step, root_obs)
+    assert review.action == .review && review.reason.contains("owner bob does not exist")
+    let prior_user = SystemChange { kind: "user", target: "bob", action: .create,
+        uid: .Some(1001u64), home: "/home/bob", create_home: .Some(true) }
+    let pending = system_step_decide(file_step, owner_test_obs("/srv/app/a", SystemEntry {},
+        .None, [root_parent.clone()], missing.clone()), [prior_user])
+    assert pending.action == .pending && pending.reason.contains("does not exist yet")
+    let group_missing = owner_test_user(.Some("alice"), .Some("staff"))
+    group_missing.group_exists = false
+    group_missing.ready = false
+    let group_step = owner_test_file_step("/srv/a", "one\n", "0644", .Some("alice"),
+        .Some("staff"))
+    assert system_step_decide(group_step, owner_test_obs("/srv/a", SystemEntry {}, .None,
+        [root_parent.clone()], group_missing.clone())).action == .review
+    let prior_group = SystemChange { kind: "group", target: "staff", action: .create }
+    assert system_step_decide(group_step, owner_test_obs("/srv/a", SystemEntry {}, .None,
+        [root_parent.clone()], group_missing), [prior_group]).action == .pending
+
+    let ready_owner = owner_test_user(.Some("alice"), .None)
+    let owner_ready = ready_owner.clone()
+    let missing_parent = ParentObservation { path: "/home/alice",
+        kind: .missing, ..owner_test_parent("/home/alice", 0, 0, 0) }
+    missing_parent.safe = false
+    missing_parent.reason = "is missing"
+    let home_file = owner_test_file_step("/home/alice/a", "one\n", "0644",
+        .Some("alice"), .None)
+    let missing_obs = owner_test_obs("/home/alice/a", SystemEntry {}, .None,
+        [owner_test_parent("/home", 0, 0, 493), missing_parent.clone()], owner_ready)
+    assert system_step_decide(home_file, missing_obs.clone()).action == .review
+    let user_home = SystemChange { kind: "user", target: "alice", action: .create,
+        uid: .Some(1000u64), home: "/home/alice", create_home: .Some(true) }
+    assert system_step_decide(home_file, missing_obs, [user_home]).action == .create
+    let dir_step = owner_test_dir_step("/srv/app", "0750", .Some("alice"), .None)
+    let prior_dir = SystemChange { kind: "directory", target: "/srv/app", action: .create,
+        new_mode: "0750", new_owner: "alice:alice", owner_uid: .Some(1000u64),
+        owner_gid: .Some(1000u64) }
+    let dir_owner = owner_test_user(.Some("alice"), .None)
+    dir_owner.place = .root
+    let missing_dir_parent = ParentObservation { path: "/srv/app", kind: .missing,
+        ..owner_test_parent("/srv/app", 0, 0, 0) }
+    let dir_obs = owner_test_obs("/srv/app/sub", SystemEntry {}, .None,
+        [root_parent.clone(), missing_dir_parent.clone()], dir_owner.clone())
+    assert system_step_decide(dir_step, dir_obs.clone()).action == .review
+    assert system_step_decide(dir_step, dir_obs, [prior_dir]).action == .create
+
+    let pending_file = system_obs_entry(.regular, 384u64, 0u64, 0u64, 1u64,
+        digest("one"), 3u64)
+    let root_pending = owner_test_user(.Some("alice"), .None)
+    root_pending.place = .root
+    let pending_obs = SystemObservation {
+        target: "/srv/a", parents: [root_parent.clone()], entry: SystemEntry {},
+        pending: pending_file.clone(), pending_text: .Some("one")
+    }
+    pending_obs.owner = .Some(root_pending.clone())
+    let step = owner_test_file_step("/srv/a", "one\n", "0644", .Some("alice"), .None)
+    let cleanup = system_step_decide(step, pending_obs)
+    assert cleanup.action == .create && cleanup.pending_removal == .Some(true) &&
+        system_change_pending(cleanup)
+    let wrong_pending = system_obs_entry(.regular, 384u64, 1001u64, 1001u64, 1u64,
+        digest("one"), 3u64)
+    let wrong_obs = SystemObservation {
+        target: "/srv/a", parents: [root_parent.clone()], entry: SystemEntry {},
+        pending: wrong_pending, pending_text: .Some("one"), owner: .Some(root_pending)
+    }
+    assert system_step_decide(step, wrong_obs).action == .review
+
+    let owner_place = owner_test_user(.Some("alice"), .None)
+    owner_place.place = .owner
+    let owner_parent = owner_test_parent("/srv/app", 1000u64, 1000u64, 448u64)
+    let owned_pending = system_obs_entry(.regular, 384u64, 1000u64, 1000u64, 1u64,
+        digest(""), 0u64)
+    let owner_pending = SystemObservation {
+        target: "/srv/app/a", parents: [root_parent.clone(), owner_parent.clone()],
+        entry: SystemEntry {}, pending: owned_pending.clone(), pending_text: .Some("")
+    }
+    owner_pending.owner = .Some(owner_place.clone())
+    let owner_step = owner_test_file_step("/srv/app/a", "one\n", "0644", .Some("alice"), .None)
+    let owner_cleanup = system_step_decide(owner_step, owner_pending)
+    assert owner_cleanup.action == .create && owner_cleanup.pending_removal == .Some(true)
+    let root_pending_owner = SystemObservation {
+        target: "/srv/app/a", parents: [owner_test_parent("/srv", 0, 0, 493),
+            owner_parent], entry: SystemEntry {}, pending: pending_file,
+        pending_text: .Some("one")
+    }
+    root_pending_owner.owner = .Some(owner_place)
+    assert system_step_decide(owner_step, root_pending_owner).action == .review
+}
+
+test "directory owner decisions split root and owner places and occupied folders" {
+    let root_parent = owner_test_parent("/srv", 0u64, 0u64, 493u64)
+    let owner_parent = owner_test_parent("/srv/app", 1000u64, 1000u64, 448u64)
+    let dir_step = owner_test_dir_step("/srv/app", "0750", .Some("alice"), .Some("staff"))
+    let root_owner = owner_test_user(.Some("alice"), .Some("staff"))
+    root_owner.place = .root
+    let empty_root = SystemEntry {}
+    let root_dir = system_obs_entry(.directory, 493u64, 0u64, 0u64, 0u64, "", 0u64)
+    let create = system_step_decide(dir_step, owner_test_obs("/srv/app", empty_root,
+        .None, [root_parent.clone()], root_owner.clone()))
+    assert create.action == .create && create.new_owner == "alice:staff" &&
+        create.owner_uid == .Some(1000u64)
+    let correct = system_step_decide(dir_step, owner_test_obs("/srv/app", root_dir.clone(),
+        .None, [root_parent.clone()], root_owner.clone()))
+    assert correct.action == .correct && correct.old_owner == "root:root" &&
+        correct.new_owner == "alice:staff"
+    let occupied_obs = owner_test_obs("/srv/app", root_dir.clone(), .None,
+        [root_parent.clone()], root_owner.clone())
+    occupied_obs.occupied = true
+    let occupied = system_step_decide(dir_step, occupied_obs)
+    assert occupied.action == .review && occupied.reason.contains("root-owned directory has entries")
+    let root_default = owner_test_user(.None, .None)
+    root_default.place = .root
+    let mode_obs = owner_test_obs("/srv/app", root_dir.clone(), .None,
+        [root_parent.clone()], root_default.clone())
+    mode_obs.occupied = true
+    assert system_step_decide(owner_test_dir_step("/srv/app", "0700", .None, .None),
+        mode_obs).action == .correct
+    let group_owner = owner_test_user(.None, .Some("staff"))
+    group_owner.place = .root
+    let group_empty = owner_test_obs("/srv/app", root_dir.clone(), .None,
+        [root_parent.clone()], group_owner.clone())
+    group_empty.occupied = false
+    let group_correct = system_step_decide(owner_test_dir_step("/srv/app", "0750", .None,
+        .Some("staff")), group_empty)
+    assert group_correct.action == .correct && group_correct.new_owner == "root:staff"
+    let group_occupied = owner_test_obs("/srv/app", root_dir, .None,
+        [root_parent], group_owner)
+    group_occupied.occupied = true
+    assert system_step_decide(owner_test_dir_step("/srv/app", "0750", .None,
+        .Some("staff")), group_occupied).action == .review
+
+    let owner_place = owner_test_user(.Some("alice"), .Some("staff"))
+    owner_place.place = .owner
+    let place_parents = [owner_test_parent("/srv", 0, 0, 493), owner_parent.clone(),]
+    let owned_dir = system_obs_entry(.directory, 488u64, 1000u64, 2000u64, 0u64, "", 0u64)
+    let owned_obs = owner_test_obs("/srv/app/sub", owned_dir, .None,
+        [place_parents[0].clone(), owner_parent], owner_place.clone())
+    owned_obs.occupied = true
+    assert system_step_decide(owner_test_dir_step("/srv/app/sub", "0750",
+        .Some("alice"), .Some("staff")), owned_obs).action == .none
+    let root_owned = system_obs_entry(.directory, 448u64, 0u64, 0u64, 0u64, "", 0u64)
+    let place: Vec<ParentObservation> = [owner_test_parent("/srv", 0, 0, 493),
+        owner_test_parent("/srv/app", 1000u64, 1000u64, 448u64)]
+    assert system_step_decide(owner_test_dir_step("/srv/app/sub", "0750",
+        .Some("alice"), .Some("staff")), owner_test_obs("/srv/app/sub", root_owned,
+        .None, place, owner_place)).action == .review
+}
+
+test "owner steps refuse undo, show names in preview and hide internal ids" {
+    let step = owner_test_file_step("/srv/app/a", "one\n", "0640", .Some("alice"),
+        .Some("staff"))
+    let owner = owner_test_user(.Some("alice"), .Some("staff"))
+    let root_owner = owner.clone()
+    root_owner.place = .root
+    let parent = owner_test_parent("/srv", 0, 0, 493)
+    let create = system_step_decide(step, owner_test_obs("/srv/app/a", SystemEntry {},
+        .None, [parent], root_owner))
+    let preview = system_preview_text(SystemReply {
+        result: .change_required, changes: [create.clone()]
+    })
+    assert preview.contains("/srv/app/a: create\n") &&
+        preview.contains("owner: (missing) -> alice:staff\n")
+    let public = system_public_reply(SystemReply {
+        result: .change_required, changes: [create.clone()]
+    })
+    let json = std.json.encode(public)
+    assert json.contains("\"new_owner\":\"alice:staff\"") &&
+        !json.contains("\"owner_uid\"") && !json.contains("\"owner_gid\"")
+    let refused = try {
+        let _ = system_undo_build_step(step, create.clone(), SystemObservation {
+            target: "/srv/app/a", owner: .Some(owner)
+        })?; ""
+    } catch { Rejected { reason } => reason.clone() }
+    assert refused.contains("owner or group cannot be undone")
+}

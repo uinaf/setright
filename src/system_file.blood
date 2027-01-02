@@ -154,7 +154,8 @@ fn system_file_test_valid(path: str, r#test: Option<Vec<str>>) fails { SystemInv
 }
 
 fn system_file_valid(path: str, text: str, mode: str, replaces: Vec<str>,
-    r#test: Option<Vec<str>>) fails { SystemInvalid } {
+    r#test: Option<Vec<str>>, owner: Option<str> = .None, group: Option<str> = .None)
+    fails { SystemInvalid } {
     if !system_canonical_path(path) {
         fail SystemInvalid { reason: "invalid file path: $path" }
     }
@@ -170,6 +171,11 @@ fn system_file_valid(path: str, text: str, mode: str, replaces: Vec<str>,
         }
     }
     system_file_test_valid(path, r#test)?
+    system_owner_valid(path, mode, owner, group)?
+    // The test runs as root, and the owner could change the file while it does.
+    if r#test is .Some(_) && owner is .Some(name) && name != "root" {
+        fail SystemInvalid { reason: "test is not allowed with an owner other than root: $path" }
+    }
 }
 
 fn system_file_backup_name(path: str) -> str {
@@ -247,33 +253,43 @@ fn system_file_change(target: str) -> SystemChange {
     }
 }
 
-fn system_file_review(target: str, entry: SystemEntry, reason: str) -> SystemChange {
+fn system_file_review(target: str, entry: SystemEntry, reason: str,
+    owner: Option<OwnerObservation> = .None) -> SystemChange {
     let change = system_file_change(target)
     if entry.kind != .missing {
         change.old_mode = system_octal4(entry.mode)
-        change.old_owner = system_owner(entry.uid, entry.gid)
+        change.old_owner = system_owner_label(owner, entry.uid, entry.gid)
     }
-    system_review(change, reason)
+    let reviewed = system_review(change, reason)
+    if owner is .Some(obs) && obs.ready {
+        reviewed.owner_uid = .Some(obs.uid)
+        reviewed.owner_gid = .Some(obs.gid)
+    }
+    reviewed
 }
 
-fn system_link_window_same(target: SystemEntry, pending: SystemEntry, mode: str) -> bool {
+fn system_link_window_same(target: SystemEntry, pending: SystemEntry, mode: str,
+    uid: u64 = 0u64, gid: u64 = 0u64) -> bool {
     if target.kind != .regular || pending.kind != .regular { return false }
     if target.nlink != 2 || pending.nlink != 2 { return false }
     if target.dev != pending.dev || target.inode != pending.inode ||
         target.inode_hi != pending.inode_hi { return false }
-    if target.uid != 0 || target.gid != 0 || pending.uid != 0 || pending.gid != 0 { return false }
+    if target.uid != uid || target.gid != gid || pending.uid != uid || pending.gid != gid { return false }
     let wanted = system_mode_bits(mode) ?? 0u64
     (target.mode & 4095u64) == wanted && (pending.mode & 4095u64) == wanted
 }
 
 fn system_pending_entry_review(target: str, pending_path: str, pending: SystemEntry,
-    mode: str, limit: u64, limit_text: str) -> Option<str> {
+    mode: str, limit: u64, limit_text: str, uid: u64 = 0u64, gid: u64 = 0u64,
+    root_leftover: bool = false) -> Option<str> {
     if pending.kind == .symlink { return .Some("$target: pending file $pending_path is a symlink") }
     if pending.kind != .regular {
         return .Some("$target: pending file $pending_path is not a regular file")
     }
-    if pending.uid != 0 || pending.gid != 0 {
-        return .Some("$target: pending file $pending_path is not owned by root:root")
+    let root_owned = pending.uid == 0 && pending.gid == 0
+    if (pending.uid != uid || pending.gid != gid) && !(root_leftover && root_owned) {
+        let label = if uid == 0 && gid == 0 { "root:root" } else { "$uid:$gid" }
+        return .Some("$target: pending file $pending_path is not owned by $label")
     }
     if pending.nlink != 1 {
         return .Some("$target: pending file $pending_path has multiple hard links")
@@ -289,8 +305,9 @@ fn system_pending_entry_review(target: str, pending_path: str, pending: SystemEn
     .None
 }
 
-fn system_file_link_window(text: str, mode: str, observed: SystemObservation) -> bool {
-    if !system_link_window_same(observed.entry.clone(), observed.pending.clone(), mode) {
+fn system_file_link_window(text: str, mode: str, observed: SystemObservation,
+    uid: u64 = 0u64, gid: u64 = 0u64) -> bool {
+    if !system_link_window_same(observed.entry.clone(), observed.pending.clone(), mode, uid, gid) {
         return false
     }
     let .Some(target_text) = observed.text else { return false }
@@ -303,18 +320,47 @@ fn system_file_decide(path: str, text: str, mode: str, replaces: Vec<str>,
     r#test: Option<Vec<str>> = .None, once: bool = false) -> SystemChange {
     let target = path.clone()
     let new_mode = mode.clone()
-    let new_owner = "root:root"
+    let owner_obs = observed.owner.clone()
+    let desired_uid = match owner_obs.clone() { .Some(obs) => obs.uid, .None => 0u64 }
+    let desired_gid = match owner_obs.clone() { .Some(obs) => obs.gid, .None => 0u64 }
+    let new_owner = match owner_obs.clone() {
+        .Some(obs) => system_owner_desired_label(obs),
+        .None => "root:root"
+    }
     let test_list = match r#test { .Some(list) => list.clone(), .None => [] }
     let has_test = test_list.len() > 0
     let needs_backup = system_file_needs_backup(test_list.clone())
-    let parent_reason = system_path_parent_review(target, observed.parents, prior)
-    if parent_reason is .Some(reason) {
-        return system_file_review(target, observed.entry, reason)
+    if owner_obs is .Some(obs) {
+        match system_owner_check(obs.clone(), target.clone(), prior.clone()) {
+            .Ready => {},
+            .Pending { reason } => {
+                let pending = system_file_change(target.clone())
+                pending.action = .pending
+                pending.reason = reason
+                return pending
+            },
+            .Review { reason } => {
+                return system_file_review(target, observed.entry.clone(), reason, owner_obs.clone())
+            }
+        }
     }
-    let link_window = system_file_link_window(text, mode, observed)
-    let backup_same = system_file_backup_same(observed.clone(), observed.entry)
+    let parent_reason = match owner_obs.clone() {
+        .Some(obs) => system_owner_parent_review(target.clone(), observed.parents.clone(),
+            prior.clone(), obs),
+        .None => system_path_parent_review(target.clone(), observed.parents.clone(), prior.clone())
+    }
+    if parent_reason is .Some(reason) {
+        return system_file_review(target, observed.entry.clone(), reason, owner_obs.clone())
+    }
+    let owner_place_owner = match owner_obs.clone() {
+        .Some(obs) => obs.place == .owner,
+        .None => false
+    }
+    let link_window = system_file_link_window(text.clone(), mode.clone(), observed.clone(),
+        desired_uid, desired_gid)
+    let backup_same = system_file_backup_same(observed.clone(), observed.entry.clone())
     let entry = observed.entry.clone()
-    let change = system_file_change(target)
+    let change = system_file_change(target.clone())
     if has_test { change.r#test = test_list.clone() }
     if once { change.once = .Some(true) }
     match entry.kind {
@@ -327,68 +373,104 @@ fn system_file_decide(path: str, text: str, mode: str, replaces: Vec<str>,
         },
         .regular => {
             if entry.nlink != 1 && !link_window && !backup_same {
-                return system_file_review(target, entry, "$target: has multiple hard links")
+                return system_file_review(target, entry,
+                    "$target: has multiple hard links", owner_obs.clone())
             }
             if once {
+                let held_owner = system_owner_label(owner_obs.clone(), entry.uid, entry.gid)
                 change.action = .none
                 change.old_mode = system_octal4(entry.mode)
                 change.new_mode = system_octal4(entry.mode)
-                change.old_owner = system_owner(entry.uid, entry.gid)
-                change.new_owner = system_owner(entry.uid, entry.gid)
+                change.old_owner = held_owner.clone()
+                change.new_owner = held_owner.clone()
             } else {
                 if entry.len > 65536 {
-                    return system_file_review(target, entry, "$target: existing file exceeds 64 KiB")
+                    return system_file_review(target, entry,
+                        "$target: existing file exceeds 64 KiB", owner_obs.clone())
                 }
                 let .Some(old_text) = observed.text else {
-                    return system_file_review(target, entry, "$target: existing file is not valid UTF-8")
+                    return system_file_review(target, entry,
+                        "$target: existing file is not valid UTF-8", owner_obs.clone())
                 }
                 let old_mode = system_octal4(entry.mode)
-                let old_owner = system_owner(entry.uid, entry.gid)
+                let old_owner = system_owner_label(owner_obs.clone(), entry.uid, entry.gid)
                 let wanted_mode = system_mode_bits(mode) ?? 0u64
                 let mode_ok = (entry.mode & 4095u64) == wanted_mode
-                let owner_ok = entry.uid == 0 && entry.gid == 0
-                if old_text == text {
-                    change.action = if mode_ok && owner_ok { .none } else { .correct }
-                    change.old_mode = old_mode
-                    change.new_mode = new_mode.clone()
-                    change.old_owner = old_owner
-                    change.new_owner = new_owner.clone()
-                } else if replaces.contains(entry.digest) {
+                let gid_ok = entry.gid == desired_gid
+                let declared = old_text == text
+                let listed = replaces.contains(entry.digest)
+                let unexpected = "$target: unexpected content sha256=${entry.digest}; add it to replaces to approve"
+                let root_replace = owner_obs is .Some(_) && !owner_place_owner &&
+                    entry.uid != desired_uid && entry.uid == 0u64
+                if owner_obs is .Some(_) && entry.uid != desired_uid && !root_replace {
+                    return system_file_review(target, entry,
+                        "$target: file is owned by $old_owner, not $new_owner",
+                        owner_obs.clone())
+                }
+                if declared && !root_replace {
+                    change.action = if mode_ok && entry.uid == desired_uid && gid_ok {
+                        .none
+                    } else { .correct }
+                } else if declared || listed {
                     change.action = .replace
-                    change.old_mode = old_mode
-                    change.new_mode = new_mode.clone()
-                    change.old_owner = old_owner
-                    change.new_owner = new_owner.clone()
-                    let (removed, added, removed_no_newline, added_no_newline) = system_diff(old_text, text)
-                    change.removed_lines = move removed
-                    change.added_lines = move added
-                    change.removed_no_newline = .Some(removed_no_newline)
-                    change.added_no_newline = .Some(added_no_newline)
                 } else {
                     let (removed, added, removed_no_newline, added_no_newline) = system_diff(old_text, text)
-                    let review = system_file_review(target, entry,
-                        "$target: unexpected content sha256=${entry.digest}; add it to replaces to approve")
+                    let review = system_file_review(target, entry, unexpected, owner_obs.clone())
                     review.removed_lines = move removed
                     review.added_lines = move added
                     review.removed_no_newline = .Some(removed_no_newline)
                     review.added_no_newline = .Some(added_no_newline)
                     return review
                 }
+                change.old_mode = old_mode
+                change.new_mode = new_mode.clone()
+                change.old_owner = old_owner
+                change.new_owner = new_owner.clone()
+                if !declared {
+                    let (removed, added, removed_no_newline, added_no_newline) = system_diff(old_text, text)
+                    change.removed_lines = move removed
+                    change.added_lines = move added
+                    change.removed_no_newline = .Some(removed_no_newline)
+                    change.added_no_newline = .Some(added_no_newline)
+                }
             }
         },
-        .symlink => return system_file_review(target, entry, "$target: symlink"),
-        .directory => return system_file_review(target, entry, "$target: directory, not a regular file"),
-        .other => return system_file_review(target, entry, "$target: unsupported file type")
+        .symlink => return system_file_review(target, entry, "$target: symlink", owner_obs.clone()),
+        .directory => return system_file_review(target, entry,
+            "$target: directory, not a regular file", owner_obs.clone()),
+        .other => return system_file_review(target, entry,
+            "$target: unsupported file type", owner_obs.clone())
     }
     let pending_entry = observed.pending.clone()
     if pending_entry.kind != .missing {
-        let pending_path = system_pending_path(path)
+        let pending_path = system_pending_path(path.clone())
         if link_window {
             change.pending_path = pending_path
             change.pending_removal = .Some(true)
+        } else if owner_place_owner {
+            let .Some(obs) = owner_obs.clone() else {
+                return system_review(change, "$target: owner state was not observed")
+            }
+            if pending_entry.kind == .symlink {
+                return system_review(change, "$target: pending file $pending_path is a symlink")
+            }
+            if pending_entry.kind != .regular {
+                return system_review(change, "$target: pending file $pending_path is not a regular file")
+            }
+            if pending_entry.uid != obs.uid {
+                return system_review(change,
+                    "$target: pending file $pending_path is not owned by ${obs.owner_name}")
+            }
+            if pending_entry.nlink != 1 {
+                return system_review(change,
+                    "$target: pending file $pending_path has multiple hard links")
+            }
+            change.pending_path = pending_path
+            change.pending_removal = .Some(true)
         } else {
-            let pending_reason = system_pending_entry_review(target, pending_path.clone(),
-                pending_entry.clone(), mode, 65536, "64 KiB")
+            let pending_reason = system_pending_entry_review(target.clone(), pending_path.clone(),
+                pending_entry.clone(), mode, 65536, "64 KiB", desired_uid, desired_gid,
+                desired_uid != 0 || desired_gid != 0)
             if pending_reason is .Some(reason) { return system_review(change, reason) }
             let pending_mode = pending_entry.mode & 4095u64
             let wanted_mode = system_mode_bits(mode) ?? 0u64
@@ -440,6 +522,9 @@ fn system_file_decide(path: str, text: str, mode: str, replaces: Vec<str>,
     let backup = system_file_observation_backup(observed.clone())
     if backup.kind != .missing {
         let backup_path = system_file_backup_path(target.clone())
+        if owner_place_owner {
+            return system_review(change, "$target: backup file $backup_path exists")
+        }
         if backup_same {
             if change.action == .none || change.action == .pending {
                 change.backup_path = backup_path
@@ -460,6 +545,10 @@ fn system_file_decide(path: str, text: str, mode: str, replaces: Vec<str>,
             return system_review(change, "$target: backup file $backup_path exists")
         }
     }
+    if owner_obs is .Some(obs) {
+        change.owner_uid = .Some(obs.uid)
+        change.owner_gid = .Some(obs.gid)
+    }
     move change
 }
 
@@ -472,22 +561,56 @@ fn system_file_restored_ok(observed: SystemObserved, old: SystemEntry, old_text:
 
 fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change: SystemChange,
     fresh: SystemObservation) -> SystemPublishOutcome
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.sys.IoError, std.os.Errno, Rejected } {
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, OwnerRights, SystemChangeHook } {
+    let owner = fresh.owner.clone()
+    let uid = match owner.clone() { .Some(obs) => obs.uid, .None => 0u64 }
+    let gid = match owner.clone() { .Some(obs) => obs.gid, .None => 0u64 }
+    let main_gid = match owner.clone() { .Some(obs) => obs.owner_main_gid, .None => 0u64 }
+    let owner_place = match owner.clone() { .Some(obs) => obs.place == .owner, .None => false }
+    let initial_gid = if owner_place { main_gid } else { 0u64 }
+    match owner {
+        .Some(obs) if obs.place == .owner =>
+            system_owner_publish_in_owner(obs, fresh.parents.clone(), path.clone()) {
+                dir => system_file_publish_at(dir, path.clone(), text.clone(), mode.clone(),
+                    r#test.clone(), change.clone(), fresh.clone(), uid, gid, initial_gid)
+            },
+        _ =>
+            system_owner_publish_in_root(fresh.parents.clone(), path.clone()) {
+                dir => system_file_publish_at(dir, path.clone(), text.clone(), mode.clone(),
+                    r#test.clone(), change.clone(), fresh.clone(), uid, gid, initial_gid)
+            }
+    }
+}
+
+fn system_file_publish_at(dir: std.os.DirFd, path: str, text: str, mode: str,
+    r#test: Vec<str>, change: SystemChange, fresh: SystemObservation,
+    uid: u64, gid: u64, initial_gid: u64) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, OwnerRights, SystemChangeHook } {
+    try {
+        system_file_publish_at_core(dir, path.clone(), text, mode, r#test, change, fresh,
+            uid, gid, initial_gid)?
+    } catch {
+        std.sys.IoError { kind, .. } => .Incomplete {
+            reason: "$path: publication failed: ${system_io_message(kind)}"
+        },
+        std.os.Errno { .. } => .Incomplete { reason: "$path: publication metadata failed" },
+        Rejected { reason } => .Incomplete { reason: "$path: $reason" }
+    }
+}
+
+fn system_file_publish_at_core(dir: std.os.DirFd, path: str, text: str, mode: str,
+    r#test: Vec<str>, change: SystemChange, fresh: SystemObservation,
+    uid: u64, gid: u64, initial_gid: u64) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, OwnerRights, SystemChangeHook }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
     let target = path.clone()
     let target_name = system_basename(target).clone()
-    let parent = system_dirname(target).clone()
-    let pending_name = system_pending_name(target)
-    let pending_path = system_join(parent, pending_name)
+    let pending_name = system_pending_name(target.clone())
+    let pending_path = system_join(system_dirname(target.clone()), pending_name.clone())
     let backup_name = system_file_backup_name(target.clone())
     let backup_path = system_file_backup_path(target.clone())
     let has_placeholder = system_file_has_placeholder(r#test.clone())
     let needs_backup = system_file_needs_backup(r#test.clone())
-    let dir = std.os.DirFd.open_dir_nofollow(parent)?
-    defer std.os.DirFd.close_quiet(move dir)
-    let last = fresh.parents[fresh.parents.len() - 1u64]
-    let dir_meta = std.sys.stat_meta(dir.borrow().fstat()?)
-    require(dir_meta.dev == last.dev && dir_meta.inode == last.inode &&
-        dir_meta.inode_hi == last.inode_hi, "parent changed")?
     if change.action == .pending {
         let outcome = system_file_test_run(r#test.clone(), target.clone())
         if outcome != .Passed {
@@ -503,7 +626,7 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
             system_unlink_verified(dir, backup_name, expected_backup)?
             removed = true
         }
-        if removed { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))? }
+        if removed { dir.borrow_dir().sync()? }
         return .Applied
     }
     if change.action == .none {
@@ -514,13 +637,17 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
             let expected_backup = system_file_observation_backup(fresh.clone())
             system_unlink_verified(dir, backup_name, expected_backup)?
         }
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        dir.borrow_dir().sync()?
         return .Applied
     }
     if change.pending_removal == .Some(true) {
         system_unlink_verified(dir, pending_name, fresh.pending)?
     }
-    let fd = match system_pending_open(dir, pending_name.clone()) {
+    let initial_uid = match std.os.current_euid() {
+        .Some(value) => value.to_u64(),
+        .None => 0u64
+    }
+    let fd = match system_pending_open(dir, pending_name.clone(), initial_uid, initial_gid) {
         .Ready { fd, .. } => fd,
         .Exists => return .Review {
             reason: "$target: pending file $pending_path already exists"
@@ -528,30 +655,38 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
         .Failed { reason } => return .Incomplete { reason: "$target: $reason" }
     }
     defer std.sys.close_quiet(move fd)
+    SystemChangeHook.reached()
+    if !system_owner_chown_raw(fd.borrow().raw_fd(), uid, gid, initial_uid, initial_gid) {
+        return .Incomplete { reason: "$target: cannot set pending owner" }
+    }
+    SystemChangeHook.reached()
     let payload = std.bytes.of_str(text)
     std.sys.Fs.write_all(fd, payload.view_of())?
+    SystemChangeHook.reached()
     let mode_bits = system_mode_bits(mode) ?? 0u64
     let staged = match system_pending_finish(dir, pending_name.clone(), fd, text.len(),
-        digest(text), mode_bits, 65536) {
+        digest(text), mode_bits, 65536, uid, gid) {
         .Ok { entry } => entry,
         .Review { reason } | .Incomplete { reason } =>
             return .Incomplete { reason: "$target: $reason" }
     }
+    SystemChangeHook.reached()
     if has_placeholder {
         let outcome = system_file_test_run(r#test.clone(), pending_path.clone())
         if outcome != .Passed {
             let reason = system_file_test_reason(target.clone(), outcome)
             system_unlink_verified(dir, pending_name.clone(), staged.clone())?
-            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+            dir.borrow_dir().sync()?
             return .Review { reason: move reason }
         }
     }
     let late = system_observe_entry(dir, target_name)?
     if late.entry != fresh.entry || late.text != fresh.text {
         system_unlink_verified(dir, pending_name, staged)?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        dir.borrow_dir().sync()?
         return .Stale { reason: "$target: target changed before publication" }
     }
+    SystemChangeHook.reached()
     let backup_entry = SystemEntry {}
     if needs_backup && change.action != .create {
         if fresh.backup is .None {
@@ -565,10 +700,10 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
             }
             if !linked_backup {
                 system_unlink_verified(dir, pending_name.clone(), staged.clone())?
-                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+                dir.borrow_dir().sync()?
                 return .Review { reason: "$target: backup file $backup_path already exists" }
             }
-            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+            dir.borrow_dir().sync()?
             let made = system_observe_entry(dir, backup_name.clone())?
             require(made.entry.kind == .regular && made.entry.nlink == 2 &&
                 made.entry.dev == fresh.entry.dev && made.entry.inode == fresh.entry.inode &&
@@ -578,12 +713,13 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
                 made.entry.digest == fresh.entry.digest && made.text == fresh.text,
                 "backup changed")?
             backup_entry = made.entry
+            SystemChangeHook.reached()
         } else {
             let expected_backup = system_file_observation_backup(fresh.clone())
             let now_backup = system_observe_entry(dir, backup_name.clone())?
             if now_backup.entry != expected_backup || now_backup.text != fresh.backup_text {
                 system_unlink_verified(dir, pending_name.clone(), staged.clone())?
-                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+                dir.borrow_dir().sync()?
                 return .Stale { reason: "$target: backup changed before publication" }
             }
             backup_entry = now_backup.entry
@@ -592,16 +728,16 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
     // The target was observed immediately before publication. The last
     // observation and link or rename cannot be one atomic step; the gap is small.
     let published = system_publish_pending(dir, target_name.clone(), pending_name.clone(),
-        pending_path.clone(), target.clone(), parent.clone(), staged.clone(),
-        change.action == .create)?
+        staged.clone(), change.action == .create)?
     match published {
         .Published => {}
         .Exists => {
             system_unlink_verified(dir, pending_name, staged)?
-            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+            dir.borrow_dir().sync()?
             return .Review { reason: "$target: competing writer created the target; plan again" }
         }
     }
+    SystemChangeHook.reached()
     let published_entry = staged.clone()
     if r#test.len() > 0 && !has_placeholder {
         let outcome = system_file_test_run(r#test.clone(), target.clone())
@@ -620,9 +756,9 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
                     return .Incomplete { reason: "$reason; new file removal failed" }
                 }
                 let synced = try {
-                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+                    dir.borrow_dir().sync()?
                     true
-                } catch { std.sys.IoError { .. } => false }
+                } catch { std.os.Errno { .. } => false }
                 if !synced {
                     return .Incomplete { reason: "$reason; new file removal sync failed" }
                 }
@@ -636,9 +772,9 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
             if !restored_rename { restore_error = "old file restore failed" }
             if restore_error == "" {
                 let synced = try {
-                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+                    dir.borrow_dir().sync()?
                     true
-                } catch { std.sys.IoError { .. } => false }
+                } catch { std.os.Errno { .. } => false }
                 if !synced { restore_error = "old file restore sync failed" }
             }
             if restore_error == "" {
@@ -677,9 +813,9 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
                 }
             }
             let synced = try {
-                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+                dir.borrow_dir().sync()?
                 true
-            } catch { std.sys.IoError { .. } => false }
+            } catch { std.os.Errno { .. } => false }
             if !synced {
                 return .Incomplete { reason: "$target: backup removal sync failed" }
             }
@@ -690,21 +826,14 @@ fn system_file_publish(path: str, text: str, mode: str, r#test: Vec<str>, change
 
 fn system_file_step_apply(path: str, text: str, mode: str, r#test: Option<Vec<str>>,
     change: SystemChange, fresh: SystemObservation) -> SystemPublishOutcome
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, OwnerRights, SystemChangeHook } {
     let test_list = match r#test { .Some(list) => list.clone(), .None => [] }
-    let outcome = system_file_publish(path, text, mode, test_list, change, fresh) catch {
-        std.sys.IoError { kind, .. } => return .Incomplete {
-            reason: "$path: publication failed: ${system_io_message(kind)}"
-        },
-        std.os.Errno { .. } => return .Incomplete { reason: "$path: publication metadata failed" },
-        Rejected { reason } => return .Incomplete { reason: "$path: $reason" }
-    }
-    move outcome
+    system_file_publish(path, text, mode, test_list, change, fresh)
 }
 
 fn system_file_apply(path: str, text: str, mode: str, change: SystemChange,
     fresh: SystemObservation) -> SystemPublishOutcome
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, OwnerRights, SystemChangeHook } {
     system_file_step_apply(path, text, mode, .None, change, fresh)
 }
 
