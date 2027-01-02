@@ -846,30 +846,24 @@ or exit-code fields.
 
 Setright reads the script before running it. It must pass the same trust rule as
 a check program, be UTF-8 text starting with `#!`, and contain either
-`# setright: check apply` or `# setright: check apply undo` within its first 10
-lines; otherwise the plan stops for `review` and the script never runs. The old
-marker stays valid and means the program cannot be undone. A binary or other
-non-text file is refused. The shebang interpreter must be an absolute canonical
-path and pass the trust rule too. `env` and every interpreter whose name starts
-with `python` are refused. When an earlier `file` step writes the script, the
-same rules apply to its text, and its mode must be `0700`, `0750` or `0755`;
-anything else is `invalid_input` before the first change.
+`# setright: check apply` or `# setright: check apply undo` in its first 10
+lines; otherwise the plan stops for `review`. The old marker means the
+program cannot be undone. A binary or other non-text file is
+refused. The shebang interpreter must be an absolute canonical path and pass
+the trust rule too. `env` and every interpreter whose name starts with `python`
+are refused. When an earlier `file` step writes the script, the same rules apply
+to its text, and its mode must be `0700`, `0750` or `0755`; anything else is
+`invalid_input` before the first change.
 
-**Undo marker.** With `undo_after`, a program that would run or is pending needs
-`# setright: check apply undo` and no `user`; otherwise plan stops for `review`
-before any change and says which rule failed. A script written by an earlier
-`file` step is checked by its declared text.
-
-- **Apply.** `SCRIPT apply ARGS` gets `SETRIGHT_UNDO=DIR`, an empty root-only
-  folder. Before its first change the script saves what undo needs there,
-  completely or not at all: write, sync, rename. Without `undo_after` the
-  variable is not set.
-- **Undo.** `SCRIPT undo ARGS` gets the same folder. It puts the saved state
-  back and exits 0 only when it is back. Nothing saved means nothing changed:
-  exit 0. It may be killed and run again.
-- **Copy.** With `undo_after`, apply runs Setright's own copy of the script, so
-  `$0` is not the declared path. `SCRIPT check ARGS` still runs the declared
-  path.
+With `undo_after`, a program that would run or is pending needs
+`# setright: check apply undo` and no `user`, else apply reviews before any
+change; a declared script is checked by its earlier `file` text, and no
+marker is `invalid_input`. `SCRIPT apply ARGS` gets empty root-only
+`SETRIGHT_UNDO=DIR`, saves state there atomically (write, sync, rename) before
+the first change, and without `undo_after` it is unset; `SCRIPT undo ARGS`
+restores state and exits 0 only when it is back (nothing saved means exit 0;
+it may be killed and run again). Both run Setright's own copy, so `$0` is not
+the declared path; `check` runs the declared path.
 
 With `user`, both the check and the change run as that account. A missing
 account or home folder stops for `review`, unless earlier steps plan to create
@@ -919,9 +913,7 @@ its caller without close-on-exec; Setright opens its own descriptors
 close-on-exec except that lock and does not close caller descriptors. Do not
 leave processes running; start services through systemd. Scripts run with umask
 022.
-Setright never shows apply output. With `undo_after`, a program that would run
-or is pending is allowed only with the undo marker and no `user`; see
-**Undo marker** above.
+Setright never shows apply output.
 
 `restart_on` and `reload_on` name targets of earlier file, line, link or download steps
 on a service unit. The unit restarts, or reloads its service process, when one
@@ -1189,38 +1181,23 @@ and succeeds. If the apply loop ends `review`, `stale_plan` or `current`, apply
 removes the record and timer and returns no `undo_after`; only `applied` and
 `incomplete` keep them.
 
-The record holds the plan key, restore steps in reverse order, unit names with
-their restart wait, the paths of directories the run created, and each program
-step's index, name, arguments and time limit. It holds old file contents, so
-keep the directory and file private. Undo reuses the ordinary kinds and plan
-checks:
+The record holds the plan key, restore steps in reverse order, unit waits,
+created directories and each program's details. It holds old file contents,
+so keep the directory and file private. Undo reuses the ordinary
+kinds and plan checks:
 
 - **Before the change.** With `undo_after`, apply removes any leftover
-  `/var/lib/setright/undo/` when it arms. At a program's turn, after its check
-  asks, it creates `/var/lib/setright/undo/N/` (`0700`) with an empty `state/`
-  (`0700`), and last, atomically, a `script` copy (`0700`, synced, folder
-  synced). The copy's digest must be the observed one and its text must have
-  the marker. The copy exists exactly when apply may have run. Apply's limit is
-  the smaller of `wait` and `undo_after`.
-- **Programs first.** Undo runs recorded programs first, in reverse order,
-  before pending cleanup, files and units. A missing copy is skipped. Otherwise
-  the copy runs with `undo` under the same runner, lock, environment and log as
-  apply. Exit 0 removes the copy first, then folder N durably, so a half-removed
-  folder counts as done.
-- **Failure.** A failed program undo is remembered; the rest still runs, and
-  the record and timer stay for the service to retry. The reply names the
-  program, its exit and the log, never its output. Programs that recovered are
-  skipped on retry.
-- **Confirm and trust.** Confirm deletes the record, then the timer, then the
-  undo folder; a folder without a record is removed by the next arm or undo.
-  The undo folder and its copy are checked root-owned, `0700`, and no links
-  before use.
-- **Limits.** Setright cannot judge what the script saves; a script that
-  restores too little is the script's bug. If Setright itself is killed during
-  `apply`, the script goes on and keeps the program lock; undo waits for it.
-  Rules other programs add while waiting for confirmation are theirs: a script
-  that restores a complete snapshot removes them. Saving and restoring only its
-  own table or rules is better.
+  `/var/lib/setright/undo/`, saves each script, and limits apply to the
+  smaller of `wait` and `undo_after`.
+- **Programs first.** Undo runs programs before pending cleanup, files, units
+  and directories, in reverse order; missing copies are skipped.
+- **Failure.** A failed program undo is remembered and the rest runs; the
+  record and timer stay for retry. The reply names the program, exit and log,
+  never output, and joins it with later file, unit or directory failure.
+- **Confirm and limits.** Confirm removes record, timer and folder; undo
+  without a record removes a leftover folder. Setright cannot judge what a
+  script saves; a killed apply holds the lock until the script ends, so undo
+  waits. Save and restore only your own table or rules.
 
 | Change | Undo |
 | --- | --- |
@@ -1236,33 +1213,35 @@ checks:
 | `check`: pass or pending | not a restore step: skipped in the undo record; a failing check keeps apply `incomplete` and a fresh plan not `current`, so `confirm` refuses |
 | `program`: none | not a change: skipped in the undo record |
 | `program`: new marker, no `user` | run or pending kept in reverse order |
-| `program`: old marker, missing marker or `user` | not undoable: `review` before any change |
+| `program`: old marker or `user` | not undoable: `review` before any change |
 | `packages`: install | not undoable: `review` before any change |
 | `download`: create, replace or correct | not undoable: `review` before any change |
 | `package_lists`: refresh | not undoable: `review` before any change |
 | anything else: removed file or directory, created link, newly enabled, started, stopped or disabled unit, old file not root-owned or not UTF-8, or old mode refused by `file` or `directory` | not undoable: `review` before any change |
 
-Example script:
+Example firewall script with its own nft table:
 
 ```sh
 #!/bin/sh
 # setright: check apply undo
-set -e
-verb=$1
-state=$SETRIGHT_UNDO
-case "$verb" in
-  check)
-    /bin/grep -q '^blocked' /etc/example/rules || { echo block; exit 10; }
-    ;;
-  apply)
-    /bin/cp /etc/example/rules "$state/old.tmp"
-    /bin/sync
-    /bin/mv "$state/old.tmp" "$state/old"
-    echo blocked >> /etc/example/rules
-    ;;
-  undo)
-    [ ! -f "$state/old" ] || /bin/cp "$state/old" /etc/example/rules
-    ;;
+port=443 state=$SETRIGHT_UNDO
+run() { /usr/sbin/nft "$@"; }
+case "$1" in
+check)
+  run list chain inet setright input 2>/dev/null |
+    grep -q "tcp dport $port drop"
+  [ $? -eq 0 ] && exit 0
+  echo "block port $port"; exit 10 ;;
+apply)
+  run list table inet setright >"$state/tmp" 2>/dev/null ||
+    { rm -f "$state/tmp"; : >"$state/tmp"; }
+  sync; mv "$state/tmp" "$state/table"
+  run add table inet setright
+  run 'add chain inet setright input { type filter hook input priority 0; }'
+  run add rule inet setright input tcp dport "$port" drop ;;
+undo)
+  run delete table inet setright 2>/dev/null || true
+  [ ! -s "$state/table" ] || run -f "$state/table" ;;
 esac
 ```
 
@@ -1270,10 +1249,10 @@ Undo steps are in reverse order, so files created by the run are removed before
 the directories that contain them.
 
 Under the writer lock `undo` removes the timer and undo folder when no record
-exists. Otherwise it first runs recorded programs in reverse order, then removes
-pending siblings of recorded path targets except directories through their
-verified parent when they are root-owned with at most two links, stopping for
-`review` if one is foreign. It then plans and applies the restore steps;
+exists. Otherwise it first runs recorded programs in reverse order, then
+removes pending siblings of recorded path targets except directories through
+their verified parent when they are root-owned with at most two links, stopping
+for `review` if one is foreign. It then plans and applies the restore steps;
 already restored is fine. If another change touched a file since approval
 (`review`), it stops before touching any service, keeps the record and fails
 loudly. When the record names any unit, undo runs `daemon-reload` once. It then
@@ -1376,11 +1355,10 @@ kills at every download completion point for URL archive, direct URL, from and
 correct steps followed by a fresh plan and apply, and cleanup of the staging
 folder.
 The program undo lab in `src/system_program_undo_lab.blood` has its own root
-`main` for a lease without systemd. It checks copy and state modes, limits,
-old snapshots, script creation and replacement, hand edits, failures and
-retries, kills at each point, and a real `nft` rule inside a network namespace
-it creates and removes. `system_program_undo_lab_exercise` is called from the
-hosted unit lab for systemd timer confirm, reboot stand-in and retry cases.
+`main` for a lease without systemd: copy trust, limits, old snapshots, script
+lifecycle, retries, kills, and a real `nft` rule in a namespace it creates
+and removes. Its hosted systemd cases cover confirm, reboot stand-in, retry,
+and a timer restoring a cut connection while the host ruleset stays unchanged.
 The hosted unit lab in [units.yml](../.github/workflows/units.yml) runs the real
 `system` binary against disposable `setright-lab-*` systemd units, a file and a
 link in a root-owned disposable directory. It also runs the local account cases
