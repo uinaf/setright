@@ -1,0 +1,119 @@
+name: Windows replacement probe
+on:
+  push:
+    branches: [probe/windows-replace]
+permissions:
+  contents: read
+jobs:
+  replace:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build isolated fixture
+        shell: pwsh
+        run: |
+          $manifest = Get-Content package.blood -Raw
+          if ($manifest -notmatch '(?m)^\s+toolchain:\s*"([0-9.]+)"\s*$') { throw 'toolchain' }
+          $version = $Matches[1]
+          $archive = "blood-$version-windows-x86_64.zip"
+          $line = Get-Content .github/blood.sha256 | Where-Object { $_.EndsWith("  $archive") }
+          if (!$line) { throw 'digest' }
+          New-Item -ItemType Directory .lab\proof\src | Out-Null
+          curl.exe -fsSL --proto '=https' --retry 2 -o .lab\blood.zip "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
+          if ((Get-FileHash .lab\blood.zip -Algorithm SHA256).Hash -ne $line.Split(' ')[0]) { throw 'digest mismatch' }
+          Expand-Archive .lab\blood.zip .lab\compiler
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          Copy-Item src/system_windows_trust.blood,probe/replace.blood .lab/proof/src/
+          $manifest.Replace('"CheckTokenMembership"', '"CheckTokenMembership", "ReplaceFileW", "GetLastError", "ConvertSecurityDescriptorToStringSecurityDescriptorW"') -replace '(?m)^    deps:.*$', '' | Set-Content .lab/proof/package.blood -NoNewline
+          Set-Location .lab/proof
+          & ../compiler/bin/blood.exe --db ../proof-store build lab.main -o ../replace.exe
+          if ($LASTEXITCODE) { throw 'build' }
+      - name: Compare owner, group, DACL, inheritance and recovery
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Security($path) {
+            (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]'Owner,Group,Access')
+          }
+          function AssertFile($path, $text, $security) {
+            if ([IO.File]::ReadAllText($path) -cne $text -or (Security $path) -cne $security) { throw "unexpected state: $path" }
+          }
+          function Invoke-Proof($mode, $status, $expected) {
+            $reply = & .lab\replace.exe $root $mode $approved
+            Write-Output "$mode [$LASTEXITCODE] $reply"
+            if ($LASTEXITCODE -ne $status -or $reply -cne $expected) { throw "expected $expected" }
+          }
+          foreach ($case in 'different-owner','protected','inherited') {
+            $root = (New-Item -ItemType Directory -Path "C:\setright-replace-$([guid]::NewGuid())").FullName
+            try {
+              icacls $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+              if ($LASTEXITCODE) { throw 'directory ACL' }
+              icacls $root /setowner '*S-1-5-32-544'
+              if ($LASTEXITCODE) { throw 'directory owner' }
+              $live = "$root\live.ps1"
+              $next = "$root\next.ps1"
+              $saved = "$root\saved.ps1"
+              [IO.File]::WriteAllText($live,'old')
+              [IO.File]::WriteAllText($next,'new')
+              foreach ($file in $live,$next) {
+                icacls $file /setowner '*S-1-5-32-544'
+                if ($LASTEXITCODE) { throw 'file owner' }
+              }
+              if ($case -ne 'inherited') {
+                icacls $live /inheritance:d /grant '*S-1-5-32-545:R'
+                if ($LASTEXITCODE) { throw 'explicit read permission' }
+              }
+              $original = Security $live
+              $approved = & .lab\replace.exe $root snapshot
+              if ($LASTEXITCODE -or !$approved) { throw "snapshot: $approved" }
+              Write-Output "$case before=$original"
+              if ($case -eq 'different-owner') {
+                icacls $next /setowner '*S-1-5-18'
+                if ($LASTEXITCODE -or (Security $next) -ceq $original) { throw 'control owner' }
+                Invoke-Proof publish 2 'refused: staged permissions differ'
+                AssertFile $live old $original
+                $result = & .lab\replace.exe $root control $approved
+                $code = $LASTEXITCODE
+                Write-Output "native control [$code] $result after=$(Security $live)"
+                if ($code -notin 0,2 -or [IO.File]::ReadAllText($live) -cne 'new') { throw 'native control failed' }
+                AssertFile $saved old $original
+                continue
+              }
+              Set-Acl -LiteralPath $next -AclObject (Get-Acl -LiteralPath $live)
+              AssertFile $next new $original
+              [IO.File]::WriteAllText($live,'operator')
+              Invoke-Proof publish 2 'refused: unexpected content'
+              AssertFile $live operator $original
+              [IO.File]::WriteAllText($live,'old')
+              icacls $live /grant '*S-1-5-11:R'
+              if ($LASTEXITCODE) { throw 'permission drift' }
+              $drift = Security $live
+              Invoke-Proof publish 2 'refused: unexpected permissions'
+              AssertFile $live old $drift
+              Set-Acl -LiteralPath $live -AclObject (Get-Acl -LiteralPath $next)
+              [IO.File]::WriteAllText($saved,'evidence')
+              Invoke-Proof publish 2 'refused: backup occupied'
+              if ([IO.File]::ReadAllText($saved) -cne 'evidence') { throw 'backup overwritten' }
+              Remove-Item -LiteralPath $saved
+              Invoke-Proof publish 0 'verified publish and backup'
+              AssertFile $live new $original
+              AssertFile $saved old $original
+              if (Test-Path $next) { throw 'staging remains' }
+              [IO.File]::WriteAllText($live,'operator')
+              Invoke-Proof restore 2 'refused: unexpected content'
+              AssertFile $live operator $original
+              AssertFile $saved old $original
+              [IO.File]::WriteAllText($live,'new')
+              Invoke-Proof restore 0 'verified restore and backup'
+              AssertFile $live old $original
+              AssertFile "$root\retired.ps1" new $original
+              Write-Output "$case restored=$(Security $live)"
+            } finally {
+              Remove-Item -LiteralPath $root -Force -Recurse
+              if (Test-Path $root) { throw 'cleanup' }
+              Write-Output "$case cleaned"
+            }
+          }
