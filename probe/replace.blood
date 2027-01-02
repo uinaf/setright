@@ -5,6 +5,9 @@ priv extern service Swap {
     fn replace(target: u64, staged: u64, backup: u64, flags: u32, exclude: u64, reserved: u64)
         -> i32 = "ReplaceFileW"
     fn last() -> u32 = "GetLastError"
+    fn control(sd: u64, mut flags: u16, mut revision: u32) -> i32 = "GetSecurityDescriptorControl"
+    fn set(handle: u64, kind: u32, sections: u32, owner: u64, group: u64,
+        dacl: u64, sacl: u64) -> u32 = "SetSecurityInfo"
     fn sddl(sd: u64, revision: u32, sections: u32, mut text: u64, mut len: u32)
         -> i32 = "ConvertSecurityDescriptorToStringSecurityDescriptorW"
 }
@@ -15,7 +18,7 @@ fn require(ok: bool, reason: str) fails { Rejected } {
     if !ok { fail Rejected { reason: reason.clone() } }
 }
 
-priv fn descriptor(handle: u64) -> str needs { WindowsFiles, Swap, std.Unsafe } fails { std.Malformed } {
+priv fn descriptor(handle: u64, sections: u32 = 7) -> str needs { WindowsFiles, Swap, std.Unsafe } fails { std.Malformed } {
     let owner = 0u64
     let group = 0u64
     let dacl = 0u64
@@ -24,9 +27,13 @@ priv fn descriptor(handle: u64) -> str needs { WindowsFiles, Swap, std.Unsafe } 
     if WindowsFiles.security(handle, 1, 7, mut owner, mut group, mut dacl, mut sacl, mut sd) != 0 ||
         sd == 0 { return "" }
     defer { let _ = WindowsFiles.free(sd) }
+    render(sd, sections)?
+}
+
+priv fn render(sd: u64, sections: u32) -> str needs { WindowsFiles, Swap, std.Unsafe } fails { std.Malformed } {
     let text = 0u64
     let len = 0u32
-    if Swap.sddl(sd, 1, 7, mut text, mut len) == 0 || text == 0 { return "" }
+    if Swap.sddl(sd, 1, sections, mut text, mut len) == 0 || text == 0 { return "" }
     defer { let _ = WindowsFiles.free(text) }
     let units: Vec<u16> = []
     for i in 0u64..len.to_u64() {
@@ -57,6 +64,46 @@ priv fn wide(path: str) -> u64 needs { WindowsFiles, std.Unsafe } fails { Reject
     ptr
 }
 
+priv struct FixtureFile { path: str, permissions: str }
+
+priv fn copy_permissions(source: FixtureFile, stage: FixtureFile)
+    needs { WindowsFiles, Swap, std.Unsafe } fails { Rejected, std.Malformed } {
+    let a = wide(source.path)?
+    defer { let _ = WindowsFiles.free(a) }
+    let b = wide(stage.path)?
+    defer { let _ = WindowsFiles.free(b) }
+    // OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT. Only the stage gets WRITE_DAC.
+    let live = WindowsFiles.open(a, 0x20080, 1, 0, 3, 0x00200000, 0)
+    require(live != std.u64.MAX, "source handle")?
+    defer { let _ = WindowsFiles.close(live) }
+    let next = WindowsFiles.open(b, 0x60080, 0, 0, 3, 0x00200000, 0)
+    require(next != std.u64.MAX, "stage handle")?
+    defer { let _ = WindowsFiles.close(next) }
+    let identity = descriptor(live, 3)?
+    require(identity != "" && descriptor(next, 3)? == identity, "owner or group mismatch")?
+    require(descriptor(next)? == stage.permissions, "stage changed")?
+    let owner = 0u64
+    let group = 0u64
+    let acl = 0u64
+    let audit = 0u64
+    let sd = 0u64
+    require(WindowsFiles.security(live, 1, 7, mut owner, mut group, mut acl, mut audit, mut sd) == 0 &&
+        sd != 0, "read descriptor")?
+    defer { let _ = WindowsFiles.free(sd) }
+    let flags = 0u16
+    let revision = 0u32
+    require(acl != 0 && Swap.control(sd, mut flags, mut revision) != 0 && (flags & 4u16) != 0,
+        "missing discretionary access list")?
+    // Pass the original ACL intact. Never enumerate and reassemble its entries.
+    let protection = if (flags & 0x1000u16) != 0 { 0x80000000u32 } else { 0x20000000u32 }
+    require(render(sd, 7)? == source.permissions, "unexpected permissions")?
+    let error = Swap.set(next, 1, protection | 4u32, 0, 0, acl, 0)
+    require(error == 0, "SetSecurityInfo error $error")?
+    let actual = descriptor(next)?
+    require(actual == source.permissions, "native copy mismatch: $actual")?
+    require(descriptor(live)? == source.permissions, "source permissions changed")?
+}
+
 priv fn trial(args: Vec<str>) needs { WindowsFiles, Swap, std.Unsafe, std.sys.Fs, std.os.Libc, std.sys.Stdio }
     fails { Rejected, std.sys.IoError, std.Malformed } {
     require(args.len() >= 2 && args[0].starts_with("C:\\setright-replace-") &&
@@ -75,9 +122,16 @@ priv fn trial(args: Vec<str>) needs { WindowsFiles, Swap, std.Unsafe, std.sys.Fs
         std.sys.Stdio.write_out("$value\n")?
         return
     }
-    require(args.len() == 3 && (restore || args[1] == "publish" || args[1] == "control"), "mode")?
+    require(args.len() == 3 && (restore || args[1] == "publish" || args[1] == "control" || args[1] == "copy"), "mode")?
     require(original == args[2], "unexpected permissions")?
     let proposed = inspect_fixture(staged, after)?
+    if args[1] == "copy" {
+        copy_permissions(FixtureFile { path: target.clone(), permissions: original.clone() },
+            FixtureFile { path: staged.clone(), permissions: move proposed })?
+        require(inspect_fixture(staged, after)? == original, "reopened permissions differ")?
+        std.sys.Stdio.write_out("verified native copy\n")?
+        return
+    }
     if args[1] != "control" { require(proposed == original, "staged permissions differ")? }
     let missing = try {
         let _ = std.sys.Fs.lstat(backup)?
