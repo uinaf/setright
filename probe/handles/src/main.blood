@@ -1,19 +1,68 @@
 namespace lab
 
-fn inspect(path: str) -> bool needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+priv extern service Win {
+    fn attributes(handle: u64, class: u32, mut info: u64, size: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn security(handle: u64, object_type: u32, info: u32, mut owner: u64, mut group: u64,
+        mut dacl: u64, mut sacl: u64, mut descriptor: u64) -> u32 = "GetSecurityInfo"
+    fn free(ptr: u64) -> u64 = "LocalFree"
+    fn ace(acl: u64, index: u32, mut entry: u64) -> i32 = "GetAce"
+    fn known(sid: u64, kind: u32) -> i32 = "IsWellKnownSid"
+}
+
+fn trusted(sid: u64) -> bool needs { Win } {
+    // The private fixture allows only LocalSystem and BUILTIN\Administrators.
+    sid != 0 && (Win.known(sid, 22) != 0 || Win.known(sid, 26) != 0)
+}
+
+fn validate(handle: u64) -> str needs { Win, std.Unsafe } {
+    // FileAttributeTagInfo contains two little-endian DWORDs.
+    let info = 0u64
+    if Win.attributes(handle, 9, mut info, 8) == 0 { return "attributes" }
+    if (info & 1024u64) != 0 || (info >> 32u64) != 0 { return "reparse" }
+    let owner = 0u64
+    let group = 0u64
+    let acl = 0u64
+    let sacl = 0u64
+    let sd = 0u64
+    if Win.security(handle, 1, 5, mut owner, mut group, mut acl, mut sacl, mut sd) != 0 ||
+        sd == 0 { return "security" }
+    defer { let _ = Win.free(sd) }
+    if !trusted(owner) { return "owner" }
+    if acl == 0 { return "null acl" }
+    let count = std.ffi.Ptr<u16>.from_raw(acl).read_at(2u64).to_u32()
+    if count == 0 { return "empty acl" }
+    for i in 0u32..count {
+        let entry = 0u64
+        if Win.ace(acl, i, mut entry) == 0 || entry == 0 { return "ace" }
+        let header = std.ffi.Ptr<u16>.from_raw(entry)
+        if header.read_at(0u64) != 0 || header.read_at(1u64) < 16 { return "unsupported ace" }
+        if !trusted(entry + 8u64) { return "acl" }
+    }
+    "accepted"
+}
+
+fn inspect(path: str) -> str needs { std.os.Libc, std.sys.Fs, Win, std.Unsafe } fails { std.os.Errno } {
     let dir = std.os.DirFd.open_dir_nofollow(".")?
     defer std.os.DirFd.close_quiet(move dir)
     let fd = dir.open_at_bytes(path, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
     defer std.sys.close_quiet(move fd)
+    let result = std.os.with_win32_handle(fd.borrow(), { handle => validate(handle) }) ?? "handle"
+    if result != "accepted" { return result }
     let meta = std.sys.stat_meta(fd.fstat()?)
-    meta.kind == .File && meta.nlink == 1 && meta.len > 0
+    if meta.kind != .File || meta.nlink != 1 || meta.len == 0 { return "shape" }
+    "accepted"
 }
 
 pub fn system.main() fails { std.os.Errno } {
-    provide { std.sys.Host, std.os.Libc } {
-        if !inspect("package.blood")? { std.sys.Process.exit(1) }
-        let linked = inspect("linked") catch { std.os.Errno { .. } => false }
-        if linked { std.sys.Process.exit(2) }
-        std.sys.Stdio.eprintln("regular file accepted; link refused")
+    provide { std.sys.Host, std.os.Libc, std.Unsafe, Win } {
+        let cases = ["regular", "writable", "foreign", "linked", "compressed"]
+        let expected = ["accepted", "acl", "owner", "open", "reparse"]
+        let failed = false
+        for i in 0u64..cases.len() {
+            let result = inspect(cases[i]) catch { std.os.Errno { .. } => "open" }
+            std.sys.Stdio.eprintln("${cases[i]}: $result")
+            if result != expected[i] { failed = true }
+        }
+        if failed { std.sys.Process.exit(1) }
     }
 }
