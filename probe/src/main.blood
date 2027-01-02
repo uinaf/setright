@@ -1,0 +1,457 @@
+namespace probe
+
+priv extern service WinAdvapi {
+    fn GetSecurityInfo(handle: u64, object_type: u32, security_info: u32,
+        mut owner: u64, mut group: u64, mut dacl: u64, mut sacl: u64,
+        mut descriptor: u64) -> u32 = "GetSecurityInfo"
+    fn GetAce(pacl: u64, index: u32, mut pace: u64) -> i32 = "GetAce"
+    fn EqualSid(a: u64, b: u64) -> i32 = "EqualSid"
+    fn ConvertSidToStringSidW(sid: u64, mut text: u64) -> i32 = "ConvertSidToStringSidW"
+    fn LocalFree(ptr: u64) -> u64 = "LocalFree"
+    fn OpenProcessToken(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    fn GetTokenInformation(token: u64, class: u32, mut info: u32, len: u32,
+        mut out_len: u32) -> i32 = "GetTokenInformation"
+}
+
+priv extern service WinKernel {
+    fn SetHandleInformation(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+    fn CloseHandle(handle: u64) -> i32 = "CloseHandle"
+}
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+fn exit_name(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "code=$code",
+        .Signal { number } => "signal=$number",
+        .Unknown => "unknown"
+    }
+}
+
+fn run_command(program: str, move args: Vec<str>, timeout_ns: u64, limit: u64)
+    -> Option<std.sys.BytesOutput> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = timeout_ns
+    match try std.sys.run_bytes(cmd, limit) {
+        .Ok(out) => .Some(move out),
+        .Err(e) => {
+            say("RUN_ERROR kind=${e.kind} path=${e.path}")
+            .None
+        }
+    }
+}
+
+fn show_output(label: str, out: std.sys.BytesOutput) needs { std.sys.Stdio } {
+    say("$label STATUS=${exit_name(out.status)} TIMED_OUT=${out.timed_out} TRUNCATED=${out.truncated} ELAPSED_MS=${out.elapsed_ms}")
+    say("$label STDOUT_LEN=${out.stdout.len()} STDOUT_HEX=${std.enc.hex_str(out.stdout.view_of())}")
+    say("$label STDOUT_LOSSY_BEGIN")
+    say(std.text.from_utf8_lossy(out.stdout.view_of()))
+    say("$label STDOUT_LOSSY_END")
+    say("$label STDERR_LEN=${out.stderr.len()} STDERR_HEX=${std.enc.hex_str(out.stderr.view_of())}")
+    say("$label STDERR_LOSSY_BEGIN")
+    say(std.text.from_utf8_lossy(out.stderr.view_of()))
+    say("$label STDERR_LOSSY_END")
+}
+
+fn powershell() -> str { "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" }
+
+fn ps_args(script: str) -> Vec<str> {
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script.clone()]
+}
+
+fn read_byte(addr: u64, offset: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr<u8>.from_raw(addr).read_at(offset)
+}
+
+fn read_u16(addr: u64, offset: u64) -> u16 needs { std.Unsafe } {
+    let lo = read_byte(addr, offset).to_u64()
+    let hi = read_byte(addr, offset + 1u64).to_u64()
+    (lo | (hi << 8u64)).to_u16()
+}
+
+fn read_u32(addr: u64, offset: u64) -> u32 needs { std.Unsafe } {
+    let b0 = read_byte(addr, offset).to_u64()
+    let b1 = read_byte(addr, offset + 1u64).to_u64()
+    let b2 = read_byte(addr, offset + 2u64).to_u64()
+    let b3 = read_byte(addr, offset + 3u64).to_u64()
+    (b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)).to_u32()
+}
+
+fn sid_text(sid: u64) -> str needs { std.Unsafe, WinAdvapi } {
+    if sid == 0u64 { return "<null-sid>" }
+    let text: u64 = 0u64
+    let ok = WinAdvapi.ConvertSidToStringSidW(sid, mut text)
+    if ok == 0 || text == 0u64 { return "<convert-failed>" }
+    let units: Vec<u16> = Vec.new()
+    let i = 0u64
+    while i < 256u64 {
+        let unit = read_u16(text, i * 2u64)
+        if unit == 0u16 { break }
+        units.push(unit)
+        i += 1u64
+    }
+    let result = std.utf16.utf16_to_utf8_strict(units.view_of()) catch {
+        std.Malformed { .. } => "<bad-utf16>"
+    }
+    let _ = WinAdvapi.LocalFree(text)
+    move result
+}
+
+fn mode_security(path: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, WinAdvapi, std.os.Libc } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => { say("SECURITY_OPEN_ERROR kind=${e.kind} path=${e.path}"); return }
+    }
+    defer std.sys.close_quiet(move fd)
+    let acl = std.os.BorrowedFd.has_extended_acl(fd.borrow()) catch {
+        std.os.Errno { code } => { say("HAS_EXTENDED_ACL_ERROR code=$code"); false }
+    }
+    say("SECURITY path=$path has_extended_acl=$acl")
+    let done = std.os.with_win32_handle(fd.borrow(), { handle =>
+        let owner: u64 = 0u64
+        let group: u64 = 0u64
+        let dacl: u64 = 0u64
+        let sacl: u64 = 0u64
+        let sd: u64 = 0u64
+        let err = WinAdvapi.GetSecurityInfo(handle, 1u32, 5u32,
+            mut owner, mut group, mut dacl, mut sacl, mut sd)
+        say("GET_SECURITY_INFO err=$err handle=$handle owner_ptr=$owner dacl_ptr=$dacl sd_ptr=$sd")
+        if err == 0u32 {
+            say("OWNER_SID=${sid_text(owner)}")
+            if dacl != 0u64 {
+                let acl_size = read_u16(dacl, 2u64)
+                let ace_count = read_u16(dacl, 4u64)
+                say("ACL size=$acl_size ace_count=$ace_count")
+                for i in 0u32..ace_count.to_u32() {
+                    let ace: u64 = 0u64
+                    let got = WinAdvapi.GetAce(dacl, i, mut ace)
+                    if got == 0 || ace == 0u64 {
+                        say("ACE $i get_ace_failed=$got")
+                    } else {
+                        let ace_type = read_byte(ace, 0u64)
+                        let ace_flags = read_byte(ace, 1u64)
+                        let ace_size = read_u16(ace, 2u64)
+                        let mask = read_u32(ace, 4u64)
+                        let simple = ace_type == 0u8 || ace_type == 1u8 || ace_type == 2u8
+                        if simple {
+                            let sid = ace + 8u64
+                            let is_owner = WinAdvapi.EqualSid(owner, sid) != 0
+                            say("ACE $i type=$ace_type flags=$ace_flags size=$ace_size mask=0x${std.enc.hex_str([mask.to_u8(), (mask >> 8u32).to_u8(), (mask >> 16u32).to_u8(), (mask >> 24u32).to_u8()])} sid=${sid_text(sid)} equals_owner=$is_owner")
+                        } else {
+                            say("ACE $i type=$ace_type flags=$ace_flags size=$ace_size mask=0x${std.enc.hex_str([mask.to_u8(), (mask >> 8u32).to_u8(), (mask >> 16u32).to_u8(), (mask >> 24u32).to_u8()])} sid=<object-ace>")
+                        }
+                    }
+                }
+            }
+            let _ = WinAdvapi.LocalFree(sd)
+        }
+        true
+    })
+    if done is .None { say("WITH_HANDLE=NONE") }
+}
+
+fn is_elevated() -> Option<bool> needs { WinAdvapi, WinKernel } {
+    let token: u64 = 0u64
+    let ok = WinAdvapi.OpenProcessToken(18446744073709551615u64, 8u32, mut token)
+    if ok == 0 || token == 0u64 { return .None }
+    let info: u32 = 0u32
+    let out_len: u32 = 0u32
+    let got = WinAdvapi.GetTokenInformation(token, 20u32, mut info, 4u32, mut out_len)
+    let _ = WinKernel.CloseHandle(token)
+    if got == 0 { return .None }
+    .Some(info != 0u32)
+}
+
+fn mode_elevated() needs { std.sys.Stdio, WinAdvapi, WinKernel } {
+    let elevated = is_elevated()
+    match elevated {
+        .Some(flag) => say("TOKEN_ELEVATION=$flag"),
+        .None => say("TOKEN_ELEVATION=unavailable")
+    }
+    let euid = std.os.current_euid()
+    match euid {
+        .Some(uid) => say("CURRENT_EUID=$uid"),
+        .None => say("CURRENT_EUID=none")
+    }
+}
+
+fn mode_run(args: Vec<str>, timeout_ns: u64)
+    needs { std.sys.Process, std.sys.Stdio } {
+    if args.len() < 1 {
+        say("USAGE run PROGRAM [ARGS...]")
+        return
+    }
+    let program = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    for i in 1u64..args.len() { rest.push(args[i].clone()) }
+    let out = run_command(program, move rest, timeout_ns, 65536)
+    match out {
+        .Some(result) => show_output("RUN", result),
+        .None => {}
+    }
+}
+
+fn mode_args_tests(script: str) needs { std.sys.Process, std.sys.Stdio } {
+    let args = [
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script.clone(),
+        "a b", r#"a"b"#, r#"a\"#, "%PATH%", "$$HOME", r#"a\b\"#, r#""quoted""#, ""
+    ]
+    let out = run_command(powershell(), args.to_vec(), 30000000000, 65536)
+    match out {
+        .Some(result) => show_output("ARGS", result),
+        .None => {}
+    }
+}
+
+fn mode_lock_try(target: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let got = std.sys.Fs.try_lock_path(target) catch {
+        e => { say("LOCK_TRY_ERROR kind=${e.kind} path=${e.path}"); return }
+    }
+    match got {
+        .Some(lock) => { say("LOCK_TRY=some"); lock.release() }
+        .None => say("LOCK_TRY=none")
+    }
+}
+
+fn mode_lock_try_file(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch {
+        e => { say("LOCK_FILE_OPEN_ERROR kind=${e.kind} path=${e.path}"); return }
+    }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+        e => {
+            if e.kind == .WouldBlock {
+                say("LOCK_FILE_TRY=busy")
+            } else {
+                say("LOCK_FILE_TRY_ERROR kind=${e.kind} path=${e.path}")
+            }
+            return
+        }
+    }
+    say("LOCK_FILE_TRY=acquired")
+    std.sys.Fs.lock(fd, .Unlock) catch {
+        e => { say("LOCK_FILE_UNLOCK_ERROR kind=${e.kind} path=${e.path}") }
+    }
+}
+
+fn mode_lock_hold(target: str, ready: str, ms: u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let lock = std.sys.Fs.lock_path(target) catch {
+        e => { say("LOCK_HOLD_ERROR kind=${e.kind} path=${e.path}"); return }
+    }
+    std.sys.write_text(ready, "${std.sys.Process.pid()}") catch {
+        e => { say("READY_ERROR kind=${e.kind} path=${e.path}") }
+    }
+    say("LOCK_HOLD acquired pid=${std.sys.Process.pid()}")
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    lock.release()
+    say("LOCK_HOLD released")
+}
+
+fn mode_lock_hold_child(target: str, ready: str, ms: u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let lock = std.sys.Fs.lock_path(target) catch {
+        e => { say("LOCK_HOLD_CHILD_ERROR kind=${e.kind} path=${e.path}"); return }
+    }
+    let cmd = std.sys.command(powershell())
+    cmd.args = ["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    }) catch {
+        e => { say("SPAWN_ERROR kind=${e.kind} path=${e.path}"); lock.release(); return }
+    }
+    std.sys.write_text(ready, "${std.sys.Process.pid()} ${child.pid()}") catch {
+        e => { say("READY_ERROR kind=${e.kind} path=${e.path}") }
+    }
+    say("LOCK_HOLD_CHILD acquired parent=${std.sys.Process.pid()} child=${child.pid()}")
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    child.abort()
+    lock.release()
+}
+
+fn mode_lock_handle_child(lockfile: str, ready: str, ms: u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, WinKernel } {
+    let fd = std.sys.Fs.open(lockfile, .ReadWriteCreateNoFollow) catch {
+        e => { say("LOCK_OPEN_ERROR kind=${e.kind} path=${e.path}"); return }
+    }
+    let marked = std.os.with_win32_handle(fd.borrow(), { handle =>
+        let ok = WinKernel.SetHandleInformation(handle, 1u32, 1u32)
+        say("SET_HANDLE_INFORMATION ok=$ok handle=$handle")
+        ok != 0
+    })
+    if marked != .Some(true) { say("HANDLE_MARK_FAILED"); std.sys.close_quiet(move fd); return }
+    std.sys.Fs.lock(fd, .Exclusive) catch {
+        e => { say("LOCK_ERROR kind=${e.kind} path=${e.path}"); std.sys.close_quiet(move fd); return }
+    }
+    let cmd = std.sys.command(powershell())
+    cmd.args = ["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    }) catch {
+        e => { say("SPAWN_ERROR kind=${e.kind} path=${e.path}"); std.sys.close_quiet(move fd); return }
+    }
+    std.sys.write_text(ready, "${std.sys.Process.pid()} ${child.pid()}") catch {
+        e => { say("READY_ERROR kind=${e.kind} path=${e.path}") }
+    }
+    say("LOCK_HANDLE_CHILD acquired parent=${std.sys.Process.pid()} child=${child.pid()}")
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    child.abort()
+    std.sys.close_quiet(move fd)
+}
+
+fn mode_kill_timeout(script: str, pidfile: str, ms: u64)
+    needs { std.sys.Process, std.sys.Stdio } {
+    let args = ps_args(script)
+    args.push(pidfile.clone())
+    let cmd = std.sys.command(powershell())
+    cmd.args = move args
+    cmd.timeout_ns = ms * 1000000u64
+    match try std.sys.run_bytes(cmd, 65536) {
+        .Ok(out) => {
+            show_output("KILL_TIMEOUT", out)
+            say("PIDFILE=$pidfile")
+        }
+        .Err(e) => say("RUN_ERROR kind=${e.kind} path=${e.path}")
+    }
+}
+
+fn mode_kill_orphan(script: str, pidfile: str, ms: u64)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let args = ps_args(script)
+    args.push(pidfile.clone())
+    let cmd = std.sys.command(powershell())
+    cmd.args = move args
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    }) catch {
+        e => { say("SPAWN_ERROR kind=${e.kind} path=${e.path}"); return }
+    }
+    say("KILL_ORPHAN parent=${std.sys.Process.pid()} child=${child.pid()} pidfile=$pidfile")
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    child.abort()
+}
+
+fn kind_name(kind: std.sys.FileKind) -> str {
+    match kind {
+        .File => "File",
+        .Dir => "Dir",
+        .Symlink => "Symlink",
+        .Other => "Other"
+    }
+}
+
+fn mode_inspect(path: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    say("INSPECT input=$path")
+    say("PATH has_win_prefix=${std.path.has_win_prefix(path)} verbatim=${std.path.win_is_verbatim_path(path)}")
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            let id = st.file_id()
+            say("LSTAT kind=${kind_name(st.kind)} len=${st.len} nlink=${st.nlink} mode=0x${std.enc.hex_str([(st.mode >> 8u16).to_u8(), st.mode.to_u8()])} inode=${st.inode}")
+            match id {
+                .Some(fid) => say("STAT_FILE_ID dev=${fid.dev} low=${fid.low} high=${fid.high}"),
+                .None => say("STAT_FILE_ID none")
+            }
+        }
+        .Err(e) => say("LSTAT_ERROR kind=${e.kind} path=${e.path}")
+    }
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => say("STAT kind=${kind_name(st.kind)} len=${st.len} nlink=${st.nlink} inode=${st.inode}"),
+        .Err(e) => say("STAT_ERROR kind=${e.kind} path=${e.path}")
+    }
+    match try std.sys.Fs.resolve(path) {
+        .Ok(resolved) => say("RESOLVE=$resolved"),
+        .Err(e) => say("RESOLVE_ERROR kind=${e.kind} path=${e.path}")
+    }
+    match try std.sys.Fs.exists(path) {
+        .Ok(flag) => say("EXISTS=$flag"),
+        .Err(e) => say("EXISTS_ERROR kind=${e.kind} path=${e.path}")
+    }
+    match try std.sys.Fs.read_link(path) {
+        .Ok(target) => say("READ_LINK=$target"),
+        .Err(e) => say("READ_LINK_ERROR kind=${e.kind} path=${e.path}")
+    }
+    let raw = std.os.lstat_bytes(std.bytes.of_str(path)) catch {
+        std.os.Errno { code } => {
+            say("RAW_LSTAT_ERROR code=$code")
+            return
+        }
+    }
+    let meta = std.sys.stat_meta(raw)
+    say("RAW_LSTAT kind=${kind_name(meta.kind)} len=${meta.len} nlink=${meta.nlink} mode=0x${std.enc.hex_str([(meta.mode >> 8u16).to_u8(), meta.mode.to_u8()])} uid=${std.sys.stat_uid(raw)} gid=${std.sys.stat_gid(raw)} flags=${std.sys.stat_flags(raw)}")
+}
+
+fn mode_open_read(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => { say("OPEN_ERROR kind=${e.kind} path=${e.path}"); return }
+    }
+    defer std.sys.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    let n = std.sys.Fs.read_some_max(fd, mut bytes, 256) catch {
+        e => { say("READ_ERROR kind=${e.kind} path=${e.path}"); return }
+    }
+    say("OPEN_READ n=$n hex=${std.enc.hex_str(bytes.view_of())} text_begin")
+    say(std.text.from_utf8_lossy(bytes.view_of()))
+    say("OPEN_READ text_end")
+}
+
+fn parse_ms(args: Vec<str>, index: u64) -> u64 {
+    if args.len() > index {
+        return std.num.parse_u64(args[index]) catch {
+            std.Malformed { .. } => 30000u64,
+            std.Overflow => 30000u64
+        }
+    }
+    30000u64
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe, WinAdvapi, WinKernel } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            say("USAGE probe MODE ...")
+            return
+        }
+        let mode = args[0].clone()
+        if mode == "security" && args.len() >= 2 {
+            mode_security(args[1].clone())
+        } else if mode == "elevated" {
+            mode_elevated()
+        } else if mode == "run" && args.len() >= 2 {
+            let rest: Vec<str> = Vec.new()
+            for i in 1u64..args.len() { rest.push(args[i].clone()) }
+            mode_run(rest, 30000000000u64)
+        } else if mode == "run-timeout" && args.len() >= 3 {
+            let rest: Vec<str> = Vec.new()
+            for i in 2u64..args.len() { rest.push(args[i].clone()) }
+            let ms = std.num.parse_u64(args[1].clone()) catch {
+                std.Malformed { .. } => 30000u64,
+                std.Overflow => 30000u64
+            }
+            mode_run(rest, ms * 1000000u64)
+        } else if mode == "args-tests" && args.len() >= 2 {
+            mode_args_tests(args[1].clone())
+        } else if mode == "lock-try" && args.len() >= 2 {
+            mode_lock_try(args[1].clone())
+        } else if mode == "lock-try-file" && args.len() >= 2 {
+            mode_lock_try_file(args[1].clone())
+        } else if mode == "lock-hold" && args.len() >= 3 {
+            mode_lock_hold(args[1].clone(), args[2].clone(), parse_ms(args, 3u64))
+        } else if mode == "lock-hold-child" && args.len() >= 3 {
+            mode_lock_hold_child(args[1].clone(), args[2].clone(), parse_ms(args, 3u64))
+        } else if mode == "lock-handle-child" && args.len() >= 3 {
+            mode_lock_handle_child(args[1].clone(), args[2].clone(), parse_ms(args, 3u64))
+        } else if mode == "kill-timeout" && args.len() >= 3 {
+            mode_kill_timeout(args[1].clone(), args[2].clone(), parse_ms(args, 3u64))
+        } else if mode == "kill-orphan" && args.len() >= 3 {
+            mode_kill_orphan(args[1].clone(), args[2].clone(), parse_ms(args, 3u64))
+        } else if mode == "inspect" && args.len() >= 2 {
+            mode_inspect(args[1].clone())
+        } else if mode == "open-read" && args.len() >= 2 {
+            mode_open_read(args[1].clone())
+        } else {
+            say("UNKNOWN_MODE $mode")
+        }
+    }
+}

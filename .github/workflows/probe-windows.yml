@@ -1,0 +1,402 @@
+name: Probe Windows
+on:
+  push:
+    branches:
+      - probe/windows
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Windows compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content package.blood -Raw
+          if ($manifest -notmatch '(?m)^\s+toolchain:\s*"([0-9.]+)"\s*$') { throw 'toolchain version missing' }
+          $version = $Matches[1]
+          $archive = "blood-$version-windows-x86_64.zip"
+          # From the v0.0.30 release SHA256SUMS.txt.
+          $digest = 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec'
+          New-Item -ItemType Directory -Force .lab\compiler | Out-Null
+          & curl.exe -fsSL --proto '=https' --retry 2 -o .lab\blood.zip "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
+          if ($LASTEXITCODE -ne 0) { throw "download failed: $LASTEXITCODE" }
+          $actual = (Get-FileHash .lab\blood.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Output "BLOOD_ARCHIVE=$archive EXPECTED=$digest ACTUAL=$actual"
+          if ($actual -ne $digest) { throw "digest mismatch: $actual" }
+          Expand-Archive -Path .lab\blood.zip -DestinationPath .lab\compiler -Force
+          $env:PATH = "$PWD\.lab\compiler\bin;$env:PATH"
+          & .lab\compiler\bin\blood.exe --version
+          Write-Output "BLOOD_VERSION_EXIT=$LASTEXITCODE"
+      - name: Q1 check, test and build the repository
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $blood = "$PWD\.lab\compiler\bin\blood.exe"
+          if (Test-Path 'C:\Program Files\LLVM\bin') { $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH" }
+          foreach ($tool in @('clang', 'lld-link', 'link', 'cl')) {
+            $cmd = Get-Command $tool -ErrorAction SilentlyContinue
+            Write-Output "TOOL $tool = $(if ($cmd) { $cmd.Source } else { 'missing' })"
+          }
+          Write-Output "PS_VERSION=$($PSVersionTable.PSVersion) OS=$([Environment]::OSVersion.VersionString)"
+          Write-Output '=== Q1 blood check root'
+          $out = & $blood --db .lab/store check 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Output $_ }
+          Write-Output "Q1_CHECK_EXIT=$code"
+          Write-Output '=== Q1 blood test root'
+          $out = & $blood --db .lab/store test 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Output $_ }
+          Write-Output "Q1_TEST_EXIT=$code"
+          Write-Output '=== Q1 blood build system.main'
+          $out = & $blood --db .lab/store build system.main -o .lab\system.exe 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Output $_ }
+          Write-Output "Q1_BUILD_EXIT=$code"
+          Write-Output '=== Q1 blood check probe'
+          Push-Location probe
+          $out = & $blood --db ..\.lab\probe-store check 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Output $_ }
+          Write-Output "Q1_PROBE_CHECK_EXIT=$code"
+          Write-Output '=== Q1 blood build probe.main'
+          $out = & $blood --db ..\.lab\probe-store build probe.main -o ..\.lab\probe.exe 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Output $_ }
+          Write-Output "Q1_PROBE_BUILD_EXIT=$code"
+          Pop-Location
+          if (Test-Path .lab\probe.exe) { Write-Output ''; Write-Output 'PROBE_EXE_PRESENT=1' } else { Write-Output 'PROBE_EXE_PRESENT=0' }
+      - name: Q2 foreign security functions on an open handle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $blood = "$PWD\.lab\compiler\bin\blood.exe"
+          $probe = "$PWD\.lab\probe.exe"
+          Write-Output '=== Q2 manifest ffi list'
+          Get-Content probe\package.blood
+          Write-Output '=== Q2 std symbols near handles and ACLs'
+          & $blood map --sig 'std.os.with_win32_handle' 2>&1 | ForEach-Object { Write-Output $_ }
+          & $blood map --sig 'std.os.BorrowedFd.has_extended_acl' 2>&1 | ForEach-Object { Write-Output $_ }
+          if (Test-Path $probe) {
+            Write-Output '=== Q2 Blood probe security on powershell.exe'
+            & $probe security 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' 2>&1 | ForEach-Object { Write-Output $_ }
+            Write-Output "Q2_PROBE_EXIT=$LASTEXITCODE"
+          } else {
+            Write-Output 'Q2_PROBE_MISSING'
+          }
+          Write-Output '=== Q2 icacls powershell.exe'
+          & icacls 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' 2>&1 | ForEach-Object { Write-Output $_ }
+      - name: Q3 trust rule on normal Windows paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File probe\scripts\trust.ps1 2>&1 | ForEach-Object { Write-Output $_ }
+          Write-Output "Q3_EXIT=$LASTEXITCODE"
+      - name: Q4 protected ProgramData folder in one CreateDirectoryW call
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+          $root = 'C:\ProgramData\setright-probe'
+          if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Write-Output '=== Q4 new folder with protected SYSTEM/Administrators DACL'
+          & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File probe\scripts\create-dir.ps1 -Path "$root\new" 2>&1 | ForEach-Object { Write-Output $_ }
+          Write-Output '=== Q4 icacls new folder'
+          & icacls "$root\new" 2>&1 | ForEach-Object { Write-Output $_ }
+          Write-Output '=== Q4 existing folder owned by an ordinary local user'
+          $existing = "$root\existing"
+          New-Item -ItemType Directory -Force $existing | Out-Null
+          Set-Content -LiteralPath "$existing\seed.txt" -Value 'seed' -Encoding ascii
+          $user = 'setrightprobe'
+          & net.exe user $user 'Probe!Pass12345' /add /y 2>&1 | ForEach-Object { Write-Output $_ }
+          & icacls $existing /setowner $user 2>&1 | ForEach-Object { Write-Output $_ }
+          Write-Output '--- before CreateDirectoryW'
+          $before = Get-Acl -LiteralPath $existing
+          Write-Output "BEFORE OWNER_SID=$($before.GetOwner([System.Security.Principal.SecurityIdentifier]).Value) PROTECTED=$($before.AreAccessRulesProtected) SDDL=$($before.Sddl)"
+          & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File probe\scripts\create-dir.ps1 -Path $existing 2>&1 | ForEach-Object { Write-Output $_ }
+          Write-Output '--- after CreateDirectoryW'
+          $after = Get-Acl -LiteralPath $existing
+          Write-Output "AFTER OWNER_SID=$($after.GetOwner([System.Security.Principal.SecurityIdentifier]).Value) PROTECTED=$($after.AreAccessRulesProtected) SDDL=$($after.Sddl)"
+          Write-Output "ACL_UNCHANGED=$($before.Sddl -eq $after.Sddl)"
+          & icacls $existing 2>&1 | ForEach-Object { Write-Output $_ }
+          & net.exe user $user /delete 2>&1 | ForEach-Object { Write-Output $_ }
+          Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+      - name: Q5 std file lock across processes and kills
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $probe = "$PWD\.lab\probe.exe"
+          $root = Join-Path $env:RUNNER_TEMP 'sr-probe\lock'
+          if (Test-Path $root) { Remove-Item -Recurse -Force $root }
+          New-Item -ItemType Directory -Force $root | Out-Null
+          function Wait-File([string]$path, [int]$seconds = 10) {
+            $deadline = (Get-Date).AddSeconds($seconds)
+            while (-not (Test-Path -LiteralPath $path) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+            Test-Path -LiteralPath $path
+          }
+          function Alive([int]$id) {
+            $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+            [bool]$p
+          }
+          if (-not (Test-Path $probe)) { Write-Output 'Q5_PROBE_MISSING'; exit 0 }
+          Write-Output '=== Q5 holder, second refused, release, kill'
+          $target = "$root\state"
+          $ready = "$root\ready1.txt"
+          $p = Start-Process -FilePath $probe -ArgumentList @('lock-hold', $target, $ready, '1500') -PassThru
+          $ok = Wait-File $ready
+          Write-Output "HOLDER_READY=$ok HOLDER_PID=$($p.Id)"
+          & $probe lock-try $target 2>&1 | ForEach-Object { Write-Output $_ }
+          $p.WaitForExit()
+          & $probe lock-try $target 2>&1 | ForEach-Object { Write-Output $_ }
+          Write-Output '=== Q5 lock gone after holder is killed'
+          $ready2 = "$root\ready2.txt"
+          $target2 = "$root\state2"
+          $p2 = Start-Process -FilePath $probe -ArgumentList @('lock-hold', $target2, $ready2, '30000') -PassThru
+          $ok = Wait-File $ready2
+          & $probe lock-try $target2 2>&1 | ForEach-Object { Write-Output $_ }
+          Stop-Process -Id $p2.Id -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Milliseconds 500
+          Write-Output "KILLED_HOLDER_ALIVE=$(Alive $p2.Id)"
+          & $probe lock-try $target2 2>&1 | ForEach-Object { Write-Output $_ }
+          Write-Output '=== Q5 child with std lock_path handle'
+          $ready3 = "$root\ready3.txt"
+          $target3 = "$root\state3"
+          $p3 = Start-Process -FilePath $probe -ArgumentList @('lock-hold-child', $target3, $ready3, '30000') -PassThru
+          $ok = Wait-File $ready3
+          $pids = (Get-Content -LiteralPath $ready3 -Raw).Trim() -split '\s+'
+          Write-Output "CHILD_HOLDER_READY=$ok PIDS=$($pids -join ',')"
+          $child3 = if ($pids.Count -gt 1) { [int]$pids[1] } else { 0 }
+          Stop-Process -Id $p3.Id -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Milliseconds 800
+          Write-Output "BLOOD_ALIVE=$(Alive $p3.Id) CHILD_ALIVE=$(if ($child3) { Alive $child3 } else { $false })"
+          & $probe lock-try $target3 2>&1 | ForEach-Object { Write-Output $_ }
+          if ($child3) { Stop-Process -Id $child3 -Force -ErrorAction SilentlyContinue }
+          Start-Sleep -Milliseconds 500
+          & $probe lock-try $target3 2>&1 | ForEach-Object { Write-Output $_ }
+          Write-Output '=== Q5 child with explicitly inheritable lock handle'
+          $ready4 = "$root\ready4.txt"
+          $lockfile = "$root\direct.lock"
+          $p4 = Start-Process -FilePath $probe -ArgumentList @('lock-handle-child', $lockfile, $ready4, '30000') -PassThru
+          $ok = Wait-File $ready4
+          if ($ok) {
+            $pids4 = (Get-Content -LiteralPath $ready4 -Raw).Trim() -split '\s+'
+            Write-Output "HANDLE_CHILD_READY=$ok PIDS=$($pids4 -join ',')"
+            $child4 = if ($pids4.Count -gt 1) { [int]$pids4[1] } else { 0 }
+            Stop-Process -Id $p4.Id -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 800
+            Write-Output "BLOOD_ALIVE=$(Alive $p4.Id) CHILD_ALIVE=$(if ($child4) { Alive $child4 } else { $false })"
+            & $probe lock-try-file $lockfile 2>&1 | ForEach-Object { Write-Output $_ }
+            if ($child4) { Stop-Process -Id $child4 -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Milliseconds 500
+            & $probe lock-try-file $lockfile 2>&1 | ForEach-Object { Write-Output $_ }
+          } else {
+            Write-Output 'HANDLE_CHILD_READY=False'
+            if (-not $p4.HasExited) { Stop-Process -Id $p4.Id -Force -ErrorAction SilentlyContinue }
+          }
+          Get-Process -Name probe -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+      - name: Q6 kill at time limit and hard kill of Blood
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $probe = "$PWD\.lab\probe.exe"
+          $script = "$PWD\probe\scripts\kill-tree.ps1"
+          $root = Join-Path $env:RUNNER_TEMP 'sr-probe\kill'
+          if (Test-Path $root) { Remove-Item -Recurse -Force $root }
+          New-Item -ItemType Directory -Force $root | Out-Null
+          function Wait-File([string]$path, [int]$seconds = 10) {
+            $deadline = (Get-Date).AddSeconds($seconds)
+            while (-not (Test-Path -LiteralPath $path) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+            Test-Path -LiteralPath $path
+          }
+          function Alive([int]$id) {
+            $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+            [bool]$p
+          }
+          if (-not (Test-Path $probe)) { Write-Output 'Q6_PROBE_MISSING'; exit 0 }
+          Write-Output '=== Q6 kill at time limit'
+          $pidfile = "$root\timeout-pids.txt"
+          & $probe kill-timeout $script $pidfile 8000 2>&1 | ForEach-Object { Write-Output $_ }
+          Write-Output "Q6_TIMEOUT_EXIT=$LASTEXITCODE"
+          $pids = (Get-Content -LiteralPath $pidfile -Raw).Trim() -split '\s+'
+          $parent = [int]$pids[0]; $child = [int]$pids[1]
+          Write-Output "TIMEOUT_PIDS parent=$parent child=$child parent_alive=$(Alive $parent) child_alive=$(Alive $child)"
+          Stop-Process -Id $parent -Force -ErrorAction SilentlyContinue
+          Stop-Process -Id $child -Force -ErrorAction SilentlyContinue
+          Write-Output '=== Q6 kill parent Blood hard'
+          $pidfile2 = "$root\orphan-pids.txt"
+          $bp = Start-Process -FilePath $probe -ArgumentList @('kill-orphan', $script, $pidfile2, '60000') -PassThru
+          $ok = Wait-File $pidfile2
+          Write-Output "ORPHAN_READY=$ok BLOOD_PID=$($bp.Id)"
+          if ($ok) {
+            $pids2 = (Get-Content -LiteralPath $pidfile2 -Raw).Trim() -split '\s+'
+            $parent2 = [int]$pids2[0]; $child2 = [int]$pids2[1]
+            Write-Output "ORPHAN_BEFORE parent=$parent2 child=$child2 parent_alive=$(Alive $parent2) child_alive=$(Alive $child2)"
+            Stop-Process -Id $bp.Id -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 1000
+            Write-Output "HARD_KILL blood_alive=$(Alive $bp.Id) parent_alive=$(Alive $parent2) child_alive=$(Alive $child2)"
+            Stop-Process -Id $parent2 -Force -ErrorAction SilentlyContinue
+            Stop-Process -Id $child2 -Force -ErrorAction SilentlyContinue
+          } else {
+            Stop-Process -Id $bp.Id -Force -ErrorAction SilentlyContinue
+            Write-Output 'HARD_KILL no_pidfile'
+          }
+          Get-Process -Name probe -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+      - name: Q7 boot identity and clock correction
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $probe = "$PWD\.lab\probe.exe"
+          $reg = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters'
+          function Show-Boot([string]$label) {
+            $id = (Get-ItemProperty -Path $reg -Name BootId).BootId
+            $bt = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+            $tick = [Environment]::TickCount64
+            $now = Get-Date
+            Write-Output "$label BOOT_ID=$id BOOT_TIME=$($bt.ToString('o')) NOW=$($now.ToString('o')) TICK_MS=$tick"
+            return @($id, $bt, $tick, $now)
+          }
+          $a = Show-Boot 'BEFORE'
+          $beforeNow = Get-Date
+          $moved = 'not-run'
+          $changed = $false
+          try {
+            $set = Set-Date -Date $beforeNow.AddHours(1) -ErrorAction Stop
+            $changed = $true
+            Write-Output "SET_DATE_FORWARD=$($set.ToString('o'))"
+            Start-Sleep -Seconds 1
+            $b = Show-Boot 'AFTER_FORWARD'
+            Write-Output "BOOT_TIME_MOVED=$($b[1] -ne $a[1]) BOOT_ID_CHANGED=$($b[0] -ne $a[0]) TICK_MS_DELTA=$([int64]$b[2] - [int64]$a[2])"
+          } catch {
+            Write-Output "SET_DATE_ERROR=$($_.Exception.Message)"
+          } finally {
+            if ($changed) {
+              try {
+                $r = Set-Date -Date $beforeNow -ErrorAction Stop
+                Write-Output "SET_DATE_RESTORE=$($r.ToString('o'))"
+              } catch {
+                Write-Output "SET_DATE_RESTORE_ERROR=$($_.Exception.Message)"
+              }
+            }
+            Start-Sleep -Seconds 1
+            Show-Boot 'AFTER_RESTORE' | Out-Null
+          }
+          Write-Output '=== Q7 Blood reading boot data through a child process'
+          if (Test-Path $probe) {
+            & $probe run "$env:SystemRoot\System32\reg.exe" query 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' /v BootId 2>&1 | ForEach-Object { Write-Output $_ }
+            & $probe run "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o")' 2>&1 | ForEach-Object { Write-Output $_ }
+            & $probe run "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command '[Environment]::TickCount64' 2>&1 | ForEach-Object { Write-Output $_ }
+          } else {
+            Write-Output 'Q7_PROBE_MISSING'
+          }
+      - name: Q8 elevated and restricted token
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $probe = "$PWD\.lab\probe.exe"
+          $root = Join-Path $env:RUNNER_TEMP 'sr-probe\admin'
+          if (Test-Path $root) { Remove-Item -Recurse -Force $root }
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Write-Output '=== Q8 elevated Blood probe'
+          if (Test-Path $probe) {
+            & $probe elevated 2>&1 | ForEach-Object { Write-Output $_ }
+          } else { Write-Output 'Q8_PROBE_MISSING' }
+          Write-Output "WHOAMI=$(whoami) USER=$(whoami /user | Select-String 'S-1-')"
+          & whoami /groups 2>&1 | Select-String 'S-1-16|S-1-5-32-544|S-1-5-18' | ForEach-Object { Write-Output "GROUP $_" }
+          & whoami /priv 2>&1 | Select-String 'SeDebugPrivilege|SeTakeOwnershipPrivilege|SeRestorePrivilege|SeBackupPrivilege' | ForEach-Object { Write-Output "PRIV $_" }
+          Write-Output '=== Q8 runas /trustlevel:0x20000'
+          $out = "$root\restricted.txt"
+          $cmd = "$root\restricted.cmd"
+          if (Test-Path $probe) {
+            Set-Content -LiteralPath $cmd -Encoding ascii -Value @(
+              '@echo off',
+              "`"$probe`" elevated",
+              'whoami /groups | findstr /C:"S-1-16"'
+            )
+            $rp = Start-Process -FilePath "$env:SystemRoot\System32\runas.exe" -ArgumentList @('/trustlevel:0x20000', "cmd.exe /c `"$cmd`" > `"$out`" 2>&1") -PassThru -Wait
+            Write-Output "RUNAS_EXIT=$($rp.ExitCode)"
+            $deadline = (Get-Date).AddSeconds(10)
+            while (-not (Test-Path -LiteralPath $out) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+            if (Test-Path -LiteralPath $out) { Get-Content -LiteralPath $out | ForEach-Object { Write-Output $_ } } else { Write-Output 'RUNAS_NO_OUTPUT' }
+          }
+      - name: Q9 powershell output encoding, exit code and uncaught error
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $probe = "$PWD\.lab\probe.exe"
+          $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+          $scripts = @('encoding.ps1', 'encoding-chcp.ps1', 'encoding-console.ps1', 'encoding-variable.ps1', 'exit10.ps1', 'error-throw.ps1', 'error-nonterm.ps1')
+          if (-not (Test-Path $probe)) { Write-Output 'Q9_PROBE_MISSING'; exit 0 }
+          foreach ($name in $scripts) {
+            Write-Output "=== Q9 $name"
+            & $probe run $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PWD\probe\scripts\$name" 2>&1 | ForEach-Object { Write-Output $_ }
+            Write-Output "Q9_PROBE_EXIT=$LASTEXITCODE"
+          }
+      - name: Q10 arguments through Blood process start
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $probe = "$PWD\.lab\probe.exe"
+          if (-not (Test-Path $probe)) { Write-Output 'Q10_PROBE_MISSING'; exit 0 }
+          Write-Output '=== Q10 args-tests'
+          & $probe args-tests "$PWD\probe\scripts\args.ps1" 2>&1 | ForEach-Object { Write-Output $_ }
+          Write-Output "Q10_PROBE_EXIT=$LASTEXITCODE"
+      - name: Q11 paths, junctions, short names, trailing dots and streams
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $probe = "$PWD\.lab\probe.exe"
+          $root = Join-Path $env:RUNNER_TEMP 'sr-probe\paths'
+          if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+          New-Item -ItemType Directory -Force "$root\target" | Out-Null
+          Set-Content -LiteralPath "$root\target\file.txt" -Value 'hello' -Encoding ascii
+          & cmd.exe /c "mklink /J `"$root\junction`" `"$root\target`"" 2>&1 | ForEach-Object { Write-Output "MKLink-J $_" }
+          & cmd.exe /c "mklink /D `"$root\symlink`" `"$root\target`"" 2>&1 | ForEach-Object { Write-Output "MKLink-D $_" }
+          & cmd.exe /c "mklink /H `"$root\hardlink.txt`" `"$root\target\file.txt`"" 2>&1 | ForEach-Object { Write-Output "MKLink-H $_" }
+          Set-Content -LiteralPath "$root\target\file.txt" -Stream stream1 -Value 'stream-data' -Encoding ascii
+          [IO.File]::WriteAllText("\\?\$root\dotname.", 'dot')
+          [IO.File]::WriteAllText("\\?\$root\spacename ", 'space')
+          Write-Output '=== Q11 PowerShell view'
+          Write-Output "ROOT_CHILDREN=$(Get-ChildItem -LiteralPath $root -Force | ForEach-Object { $_.Name } | Join-String -Separator '|')"
+          Write-Output "TESTPATH_DOT=$(Test-Path -LiteralPath "$root\dotname.") TESTPATH_SPACE=$(Test-Path -LiteralPath "$root\spacename ") VERBATIM_DOT=$(Test-Path -LiteralPath "\\?\$root\dotname.") VERBATIM_SPACE=$(Test-Path -LiteralPath "\\?\$root\spacename ")"
+          & cmd.exe /c dir /a /x $root 2>&1 | ForEach-Object { Write-Output $_ }
+          Write-Output '--- short names on C:'
+          & cmd.exe /c dir /x C:\ 2>&1 | Select-String 'PROGRA~1|Program Files' | ForEach-Object { Write-Output $_ }
+          & cmd.exe /c for %I in ("C:\PROGRA~1") do @echo SHORT=%~sI LONG=%~fI 2>&1 | ForEach-Object { Write-Output $_ }
+          Write-Output '--- reparse points:'
+          & fsutil reparsepoint query "$root\junction" 2>&1 | Select-Object -First 8 | ForEach-Object { Write-Output "JUNCTION $_" }
+          & fsutil reparsepoint query "$root\symlink" 2>&1 | Select-Object -First 8 | ForEach-Object { Write-Output "SYMLINK $_" }
+          Write-Output '--- alternate streams:'
+          Get-Item -LiteralPath "$root\target\file.txt" -Stream * | ForEach-Object { Write-Output "STREAM $($_.Stream) len=$($_.Length) type=$($_.StreamType)" }
+          if (Test-Path $probe) {
+            Write-Output '=== Q11 Blood inspect'
+            $paths = @(
+              "$root\target",
+              "$root\junction",
+              "$root\symlink",
+              "$root\hardlink.txt",
+              "$root\target\file.txt",
+              "$root\target\file.txt:stream1",
+              "$root\dotname",
+              "$root\dotname.",
+              "$root\spacename",
+              "$root\spacename ",
+              'C:\PROGRA~1',
+              'C:\Program Files'
+            )
+            foreach ($p in $paths) {
+              Write-Output "--- INSPECT [$p]"
+              & $probe inspect $p 2>&1 | ForEach-Object { Write-Output $_ }
+            }
+            Write-Output '--- OPEN READ base and stream'
+            & $probe open-read "$root\target\file.txt" 2>&1 | ForEach-Object { Write-Output $_ }
+            & $probe open-read "$root\target\file.txt:stream1" 2>&1 | ForEach-Object { Write-Output $_ }
+          } else {
+            Write-Output 'Q11_PROBE_MISSING'
+          }
