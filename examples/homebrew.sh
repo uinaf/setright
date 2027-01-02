@@ -2,6 +2,7 @@
 # setright: check apply
 # Install and keep declared Homebrew formulae current as the Homebrew prefix owner.
 # Setright runs this script as: homebrew.sh check|apply FORMULA...
+# A formula from a tap is named in full: USER/TAP/FORMULA.
 set -eu
 
 brew=/opt/homebrew/bin/brew
@@ -25,20 +26,15 @@ esac
 if [ "$mode" = check ]; then
   "$brew" as-brew-user update --quiet
 fi
-installed=$("$brew" as-brew-user list --formula -1)
+installed=$("$brew" as-brew-user list --formula --full-name -1)
 outdated=$("$brew" as-brew-user outdated --formula --quiet)
-
-# Homebrew may list a formula from a tap by its short name.
-listed() {
-  printf "%s\n" "$1" | grep -qxF -e "$2" -e "${2##*/}"
-}
 
 missing=""
 upgrading=""
 for formula in "$@"; do
-  if ! listed "$installed" "$formula"; then
+  if ! printf '%s\n' "$installed" | grep -qxF -e "$formula"; then
     missing="${missing:+$missing }$formula"
-  elif listed "$outdated" "$formula"; then
+  elif printf '%s\n' "$outdated" | grep -qxF -e "$formula"; then
     upgrading="${upgrading:+$upgrading }$formula"
   fi
 done
