@@ -226,3 +226,193 @@ jobs:
               Write-Output "$case cleaned"
             }
           }
+      - name: Recover killed replacements at barriers
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $replaceExe = (Resolve-Path -LiteralPath '.lab\replace.exe').Path
+          function Security($path) {
+            (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]'Owner,Group,Access')
+          }
+          function AssertFile($path, $text, $security) {
+            if (!(Test-Path -LiteralPath $path -PathType Leaf) -or
+                [IO.File]::ReadAllText($path) -cne $text -or
+                (Security $path) -cne $security) { throw "unexpected state: $path" }
+          }
+          function AssertState($directory, $directorySecurity, $fileSecurity, [hashtable]$files) {
+            if ((Security $directory) -cne $directorySecurity) { throw "unexpected directory security: $directory" }
+            $expected = @($files.Keys | Sort-Object)
+            $actual = @(Get-ChildItem -LiteralPath $directory -Force | ForEach-Object { $_.Name } | Sort-Object)
+            if (($actual -join '|') -cne ($expected -join '|')) { throw "unexpected entries: $($actual -join ', ')" }
+            foreach ($name in $files.Keys) {
+              AssertFile (Join-Path $directory $name) $files[$name] $fileSecurity
+            }
+          }
+          function StartReplace([string[]]$replaceArguments) {
+            $info = [Diagnostics.ProcessStartInfo]::new()
+            $info.FileName = $replaceExe
+            $info.UseShellExecute = $false
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            $info.CreateNoWindow = $true
+            foreach ($argument in $replaceArguments) { [void]$info.ArgumentList.Add([string]$argument) }
+            $process = [Diagnostics.Process]::Start($info)
+            if (!$process) { throw 'replace start' }
+            [pscustomobject]@{
+              Process = $process
+              Out = $process.StandardOutput.ReadToEndAsync()
+              Err = $process.StandardError.ReadToEndAsync()
+            }
+          }
+          function FinishReplace($started) {
+            $started.Process.WaitForExit()
+            $stdout = $started.Out.GetAwaiter().GetResult()
+            $stderr = $started.Err.GetAwaiter().GetResult()
+            [pscustomobject]@{ Code = $started.Process.ExitCode; Out = ($stdout + $stderr).Trim() }
+          }
+          function InvokeReplace([string[]]$replaceArguments) {
+            FinishReplace (StartReplace $replaceArguments)
+          }
+          function InvokeProbe($mode, $status, $expected) {
+            $reply = InvokeReplace @($root, $mode, $approved)
+            Write-Output "$mode [$($reply.Code)] $($reply.Out)"
+            if ($reply.Code -ne $status -or $reply.Out -cne $expected) { throw "expected $expected" }
+          }
+          function InvokeBarrier($mode, $position) {
+            $expected = "$position $mode"
+            $started = StartReplace @($root, $mode, $approved, $position)
+            $ready = "$root\ready"
+            $go = "$root\go"
+            $deadline = [DateTime]::UtcNow.AddSeconds(17)
+            $seen = ''
+            while ([DateTime]::UtcNow -lt $deadline) {
+              if ($started.Process.HasExited) {
+                $early = FinishReplace $started
+                throw "barrier exited before kill: $expected [$($early.Code)] $($early.Out)"
+              }
+              if (Test-Path -LiteralPath $ready) {
+                try { $value = [IO.File]::ReadAllText($ready).Trim() } catch { $value = '' }
+                if ($value -ceq $expected) { $seen = $value; break }
+              }
+              Start-Sleep -Milliseconds 25
+            }
+            if ($seen -cne $expected) {
+              if (!$started.Process.HasExited) {
+                $started.Process.Kill()
+                if (!$started.Process.WaitForExit(10000)) { throw "barrier ready timeout kill: $expected" }
+              }
+              $late = FinishReplace $started
+              throw "barrier ready missing: $expected seen=$seen [$($late.Code)] $($late.Out)"
+            }
+            if ($started.Process.HasExited) {
+              $early = FinishReplace $started
+              throw "barrier exited before kill: $expected [$($early.Code)] $($early.Out)"
+            }
+            $started.Process.Kill()
+            if (!$started.Process.WaitForExit(10000)) { throw "barrier kill timeout: $expected" }
+            $killed = FinishReplace $started
+            Write-Output "killed $expected [$($killed.Code)] $($killed.Out)"
+            if ($killed.Code -eq 0 -or $killed.Out -match 'verified') { throw "barrier success: $expected" }
+            if (!$started.Process.HasExited) { throw "barrier still running: $expected" }
+            Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $go -Force -ErrorAction SilentlyContinue
+            if ((Test-Path -LiteralPath $ready) -or (Test-Path -LiteralPath $go)) { throw "barrier markers remain: $expected" }
+          }
+          function NewFixture {
+            $directory = (New-Item -ItemType Directory -Path "C:\setright-replace-$([guid]::NewGuid())").FullName
+            try {
+              icacls $directory /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+              if ($LASTEXITCODE) { throw 'directory ACL' }
+              icacls $directory /setowner '*S-1-5-32-544' | Out-Null
+              if ($LASTEXITCODE) { throw 'directory owner' }
+              $live = "$directory\live.ps1"
+              $next = "$directory\next.ps1"
+              [IO.File]::WriteAllText($live,'old')
+              [IO.File]::WriteAllText($next,'new')
+              foreach ($file in $live,$next) {
+                icacls $file /setowner '*S-1-5-32-544' | Out-Null
+                if ($LASTEXITCODE) { throw 'file owner' }
+              }
+              icacls $live /inheritance:d /grant '*S-1-5-32-545:R' | Out-Null
+              if ($LASTEXITCODE) { throw 'explicit read permission' }
+              $original = Security $live
+              if ($original -notmatch 'D:[^(]*P') { throw 'protected fixture' }
+              $snapshot = InvokeReplace @($directory, 'snapshot')
+              if ($snapshot.Code -ne 0 -or !$snapshot.Out -or $snapshot.Out -cne $original) {
+                throw "snapshot: [$($snapshot.Code)] $($snapshot.Out)"
+              }
+              $approvedValue = $snapshot.Out
+              $copy = InvokeReplace @($directory, 'copy', $approvedValue)
+              if ($copy.Code -ne 0 -or $copy.Out -cne 'verified native copy') {
+                throw "copy: [$($copy.Code)] $($copy.Out)"
+              }
+              $directorySecurity = Security $directory
+              AssertState $directory $directorySecurity $original @{ 'live.ps1' = 'old'; 'next.ps1' = 'new' }
+              [pscustomobject]@{
+                Root = $directory
+                Approved = $approvedValue
+                Original = $original
+                DirectorySecurity = $directorySecurity
+              }
+            } catch {
+              Remove-Item -LiteralPath $directory -Force -Recurse -ErrorAction SilentlyContinue
+              throw
+            }
+          }
+          foreach ($scenario in 'publish-before','publish-after','restore-before','restore-after') {
+            $fixture = NewFixture
+            $root = $fixture.Root
+            $approved = $fixture.Approved
+            $original = $fixture.Original
+            $directorySecurity = $fixture.DirectorySecurity
+            try {
+              Write-Output "$scenario approved=$approved"
+              $pre = @{ 'live.ps1' = 'old'; 'next.ps1' = 'new' }
+              $post = @{ 'live.ps1' = 'new'; 'saved.ps1' = 'old' }
+              $restored = @{ 'live.ps1' = 'old'; 'retired.ps1' = 'new' }
+              if ($scenario -like 'restore-*') {
+                InvokeProbe 'publish' 0 'verified publish and backup'
+                AssertState $root $directorySecurity $original $post
+              }
+              if ($scenario -eq 'publish-before') {
+                InvokeBarrier 'publish' 'before'
+                AssertState $root $directorySecurity $original $pre
+                InvokeProbe 'recover-publish' 0 'verified before publish'
+                AssertState $root $directorySecurity $original $pre
+                InvokeProbe 'publish' 0 'verified publish and backup'
+                AssertState $root $directorySecurity $original $post
+                InvokeProbe 'restore' 0 'verified restore and backup'
+                AssertState $root $directorySecurity $original $restored
+              } elseif ($scenario -eq 'publish-after') {
+                InvokeBarrier 'publish' 'after'
+                AssertState $root $directorySecurity $original $post
+                [IO.File]::WriteAllText("$root\live.ps1",'operator')
+                AssertState $root $directorySecurity $original @{ 'live.ps1' = 'operator'; 'saved.ps1' = 'old' }
+                $drift = InvokeReplace @($root, 'recover-publish', $approved)
+                Write-Output "recover-publish drift [$($drift.Code)] $($drift.Out)"
+                if ($drift.Code -eq 0 -or $drift.Out -match 'verified') { throw 'recovery accepted drift' }
+                AssertState $root $directorySecurity $original @{ 'live.ps1' = 'operator'; 'saved.ps1' = 'old' }
+                [IO.File]::WriteAllText("$root\live.ps1",'new')
+                InvokeProbe 'recover-publish' 0 'verified after publish'
+                AssertState $root $directorySecurity $original $post
+                InvokeProbe 'restore' 0 'verified restore and backup'
+                AssertState $root $directorySecurity $original $restored
+              } elseif ($scenario -eq 'restore-before') {
+                InvokeBarrier 'restore' 'before'
+                AssertState $root $directorySecurity $original $post
+                InvokeProbe 'recover-restore' 0 'verified before restore'
+                AssertState $root $directorySecurity $original $post
+                InvokeProbe 'restore' 0 'verified restore and backup'
+                AssertState $root $directorySecurity $original $restored
+              } else {
+                InvokeBarrier 'restore' 'after'
+                AssertState $root $directorySecurity $original $restored
+                InvokeProbe 'recover-restore' 0 'verified after restore'
+                AssertState $root $directorySecurity $original $restored
+              }
+            } finally {
+              Remove-Item -LiteralPath $root -Force -Recurse
+              if (Test-Path -LiteralPath $root) { throw "cleanup $scenario" }
+              Write-Output "$scenario cleaned"
+            }
+          }
