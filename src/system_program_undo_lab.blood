@@ -174,7 +174,7 @@ priv layer ProgramUndoLabUndo(timer_path: str): SystemUndo
         system_undo_record_read()?
     }
     fn record_delete() fails { SystemUndoError } { system_undo_record_delete()? }
-    fn programs_cleanup() fails { SystemUndoError } { system_program_undo_cleanup_all()? }
+    fn programs_cleanup() fails { SystemUndoError } { system_program_undo_remove_tree(system_program_undo_base_dir())? }
     fn program_undo(program: SystemUndoProgram) fails { SystemUndoError } {
         system_program_undo_program(program)?
     }
@@ -788,7 +788,7 @@ priv fn program_undo_lab_connect(port: u16) -> bool needs { std.sys.Net } {
 }
 
 priv fn program_undo_lab_nft_body() -> str {
-    "set -e\nverb=$$1\nip=$$2\nns=$$3\nnft=$$4\nport=$$5\nstate=$$SETRIGHT_UNDO\nif [ \"$$ns\" = '-' ]; then\n  run_nft() { \"$$nft\" \"$$@\"; }\nelse\n  run_nft() { \"$$ip\" netns exec \"$$ns\" \"$$nft\" \"$$@\"; }\nfi\ncase \"$$verb\" in\n  check)\n    if run_nft list chain inet setright_lab input 2>/dev/null | /bin/grep -q \"tcp dport $$port drop\"; then exit 0; fi\n    echo \"block port $$port\"\n    exit 10\n    ;;\n  apply)\n    if run_nft list table inet setright_lab > \"$$state/table.tmp\" 2>/dev/null; then\n      /bin/sync\n      /bin/mv \"$$state/table.tmp\" \"$$state/table\"\n    else\n      /bin/rm -f \"$$state/table.tmp\"\n      : > \"$$state/absent.tmp\"\n      /bin/sync\n      /bin/mv \"$$state/absent.tmp\" \"$$state/absent\"\n    fi\n    run_nft add table inet setright_lab\n    run_nft 'add chain inet setright_lab input { type filter hook input priority 0; policy accept; }'\n    run_nft add rule inet setright_lab input tcp dport \"$$port\" drop\n    ;;\n  undo)\n    if run_nft list table inet setright_lab >/dev/null 2>&1; then\n      run_nft delete table inet setright_lab\n    fi\n    if [ -f \"$$state/table\" ]; then\n      run_nft -f \"$$state/table\"\n    fi\n    ;;\nesac\n"
+    "set -e\nverb=$$1\nip=$$2\nns=$$3\nnft=$$4\nport=$$5\nold=$$SETRIGHT_UNDO/old\nif [ \"$$ns\" = '-' ]; then\n  run_nft() { \"$$nft\" \"$$@\"; }\nelse\n  run_nft() { \"$$ip\" netns exec \"$$ns\" \"$$nft\" \"$$@\"; }\nfi\nempty='table inet setright_lab\ndelete table inet setright_lab'\ncase \"$$verb\" in\n  check)\n    if run_nft list table inet setright_lab 2>/dev/null | /bin/grep -q \"tcp dport $$port drop\"; then exit 0; fi\n    echo \"block port $$port\"\n    exit 10\n    ;;\n  apply)\n    echo \"$$empty\" > \"$$old.tmp\"\n    if run_nft list tables | /bin/grep -qx 'table inet setright_lab'; then\n      run_nft list table inet setright_lab >> \"$$old.tmp\"\n    fi\n    /bin/sync\n    /bin/mv \"$$old.tmp\" \"$$old\"\n    /bin/sync\n    echo \"$$empty\ntable inet setright_lab {\n  chain input {\n    type filter hook input priority 0;\n    tcp dport $$port drop\n  }\n}\" > \"$$SETRIGHT_UNDO/new\"\n    run_nft -f \"$$SETRIGHT_UNDO/new\"\n    ;;\n  undo)\n    if [ -f \"$$old\" ]; then run_nft -f \"$$old\"; fi\n    ;;\nesac\n"
 }
 
 priv fn program_undo_lab_nft_command(ip: str, ns: str, nft: str, args: Vec<str>)
@@ -824,9 +824,14 @@ priv fn program_undo_lab_nft_prepare(ip: str, ns: str, nft: str)
     program_undo_lab_nft_ok(ip.clone(), ns.clone(), nft.clone(),
         ["add", "chain", "inet", "setright_keep", "keep",
          "{ type filter hook input priority 10; policy accept; }"].to_vec(), "nft add keep chain")?
-    program_undo_lab_nft_ok(ip, ns, nft,
+    program_undo_lab_nft_ok(ip.clone(), ns.clone(), nft.clone(),
         ["add", "rule", "inet", "setright_keep", "keep", "tcp", "dport", "9", "accept"].to_vec(),
         "nft add keep rule")?
+    // The script's own table also holds something from before.
+    program_undo_lab_nft_ok(ip.clone(), ns.clone(), nft.clone(),
+        ["add", "table", "inet", "setright_lab"].to_vec(), "nft add own table")?
+    program_undo_lab_nft_ok(ip, ns, nft,
+        ["add", "chain", "inet", "setright_lab", "before"].to_vec(), "nft add own chain")?
 }
 
 pub fn system_program_undo_lab_netns_manual(base: str, token: str)
@@ -850,6 +855,12 @@ pub fn system_program_undo_lab_netns_manual(base: str, token: str)
         ["list", "ruleset"].to_vec(), "nft before")?
     let script = "$root/nft"
     program_undo_lab_script(script.clone(), program_undo_lab_nft_body())?
+    // Killed before it saved anything: undo must leave the rules alone.
+    std.sys.Fs.create_dir_mode("$root/unsaved", 448)?
+    program_undo_lab_run_ok("/usr/bin/env", ["SETRIGHT_UNDO=$root/unsaved", script.clone(),
+        "undo", ip.clone(), "-", nft.clone(), "$port"], "nft undo with nothing saved")?
+    require(program_undo_lab_nft_output(ip.clone(), "", nft.clone(), ["list", "ruleset"].to_vec(),
+        "nft unsaved")? == before, "undo with nothing saved changed the rules")?
     let port_text = "$port"
     let decl = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [
         program_undo_lab_program("firewall", [script.clone(), ip.clone(), "-",
@@ -992,7 +1003,7 @@ priv fn program_undo_lab_systemd_nft(root: str, token: str, system_bin: str)
         ["netns", "exec", name.clone(), ip.clone(), "link", "set", "lo", "up"],
         "systemd nft loopback up")?
     let host_before = program_undo_lab_nft_output(ip.clone(), "", nft.clone(),
-        ["list", "ruleset"].to_vec(), "systemd nft host before")?
+        ["-s", "list", "ruleset"].to_vec(), "systemd nft host before")?
     program_undo_lab_nft_prepare(ip.clone(), name.clone(), nft.clone())?
     let before = program_undo_lab_nft_output(ip.clone(), name.clone(), nft.clone(),
         ["list", "ruleset"].to_vec(), "systemd nft namespace before")?
@@ -1052,7 +1063,7 @@ priv fn program_undo_lab_systemd_nft(root: str, token: str, system_bin: str)
         ["list", "ruleset"].to_vec(), "systemd nft namespace after")?
     require(after == before,
         "systemd nft namespace ruleset changed: before '$before' after '$after'")?
-    let host_after = program_undo_lab_nft_output(ip, "", nft, ["list", "ruleset"].to_vec(),
+    let host_after = program_undo_lab_nft_output(ip, "", nft, ["-s", "list", "ruleset"].to_vec(),
         "systemd nft host after")?
     require(host_after == host_before,
         "systemd nft host ruleset changed: before '$host_before' after '$host_after'")?
