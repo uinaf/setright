@@ -101,325 +101,97 @@ jobs:
           blood --db .lab/store build system_macos_lab.main -o .lab/system-macos-lab
           /opt/homebrew/bin/brew as-brew-user uninstall hello >/dev/null 2>&1 || true
           sudo -n .lab/system-macos-lab "$PWD/examples/homebrew.sh"
-      - name: Stage disposable local Homebrew tap
+      - name: Stage a local Homebrew upgrade
+        id: fixture
         shell: bash
-        env:
-          SETRIGHT_TAP_SUFFIX: "${{ github.run_id }}${{ github.run_attempt }}"
         run: |
           set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(stat -f %u /opt/homebrew)" = "$(id -u)"
           export HOMEBREW_NO_AUTO_UPDATE=1
-          prefix=/opt/homebrew
-          brew="$prefix/bin/brew"
-          suffix="${SETRIGHT_TAP_SUFFIX:?}"
+          suffix="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
           [[ "$suffix" =~ ^[0-9]+$ ]]
-          if [[ "$(stat -f '%u' "$prefix")" != "$(id -u)" ]]; then
-            echo "runner user does not own Homebrew prefix $prefix" >&2
-            exit 1
-          fi
-          : "${RUNNER_TEMP:?}"
-          tap="setright/lab$suffix"
-          target="srtarget$suffix"
-          control="srcontrol$suffix"
-          tapdir="$prefix/Library/Taps/setright/homebrew-lab$suffix"
           scratch="/private/tmp/setright-tap-$suffix"
-          origin_url="file://$scratch/origin"
-          marker="$RUNNER_TEMP/setright-tap-$suffix.owned"
-          marker_content="setright-tap-fixture:$suffix"
-
-          require_absent() {
-            local path
-            for path in "$@"; do
-              if [[ -e "$path" || -L "$path" ]]; then
-                echo "path already exists: $path" >&2
-                exit 1
-              fi
-            done
-          }
-
-          fixture_trust_present() {
-            local list
-            if ! list=$("$brew" trust); then
-              echo "failed to list Homebrew trust" >&2
-              exit 1
-            fi
-            grep -qxF -- "  $origin_url" <<< "$list" ||
-              grep -qxF -- "  $tap" <<< "$list" ||
-              grep -qF -- "  $origin_url/" <<< "$list" ||
-              grep -qF -- "  $tap/" <<< "$list"
-          }
-
-          require_absent "$marker" "$scratch" "$tapdir"
+          tap="setright/lab$suffix"
+          brew=/opt/homebrew/bin/brew
           taps=$("$brew" tap)
-          if grep -qxF -- "$tap" <<< "$taps"; then
-            echo "tap already exists: $tap" >&2
-            exit 1
+          installed=$("$brew" list --formula -1)
+          commands=$("$brew" commands --quiet)
+          if grep -qxF trust <<< "$commands"; then
+            grep -qxF untrust <<< "$commands"
+            trusted=$("$brew" trust)
+            if grep -F -e "$tap" -e "$scratch/origin" <<< "$trusted"; then exit 1; fi
           fi
-          installed_full=$("$brew" list --formula --full-name -1)
-          installed_short=$("$brew" list --formula -1)
-          for name in "$target" "$control"; do
-            if awk -F/ -v n="$name" '$NF == n { found=1 } END { exit !found }' <<< "$installed_full"; then
-              echo "formula already installed: $name" >&2
-              exit 1
-            fi
-            if grep -qxF -- "$name" <<< "$installed_short"; then
-              echo "formula short name already installed: $name" >&2
-              exit 1
-            fi
-            require_absent "$prefix/Cellar/$name" "$prefix/opt/$name"
+          if grep -qxF "$tap" <<< "$taps"; then exit 1; fi
+          absent() { [[ ! -e "$1" && ! -L "$1" ]]; }
+          absent "/opt/homebrew/Library/Taps/setright/homebrew-lab$suffix"
+          for name in "srtarget$suffix" "srcontrol$suffix"; do
+            if grep -qxF "$name" <<< "$installed"; then exit 1; fi
+            absent "/opt/homebrew/Cellar/$name"
+            absent "/opt/homebrew/opt/$name"
+            absent "/opt/homebrew/share/$name"
           done
-          brew_commands=$("$brew" commands --quiet)
-          brew_command_lines=$(tr -s '[:space:]' '\n' <<< "$brew_commands")
-          has_trust=0
-          if grep -qxF trust <<< "$brew_command_lines" &&
-             grep -qxF untrust <<< "$brew_command_lines"; then
-            has_trust=1
-          fi
-          if (( has_trust )) && fixture_trust_present; then
-            echo "fixture trust already exists: $tap" >&2
-            exit 1
-          fi
-
-          printf '%s\n' "$marker_content" > "$marker"
-          if ! mkdir "$scratch"; then
-            rm -f -- "$marker"
-            exit 1
-          fi
-          mkdir "$scratch/origin"
-          git -C "$scratch/origin" init --initial-branch=main
+          mkdir -m 700 "$scratch"
+          echo "identity=$(stat -f '%d:%i:%u' "$scratch")" >> "$GITHUB_OUTPUT"
+          git init -q --initial-branch=main "$scratch/origin"
           mkdir "$scratch/origin/Formula"
-          if [[ "$(stat -f '%u' "$scratch")" != "$(id -u)" ]]; then
-            echo "scratch is not owned by the runner user: $scratch" >&2
-            exit 1
-          fi
-          test "$(git -C "$scratch/origin" symbolic-ref --short HEAD)" = main
-          echo "staged Homebrew tap fixture $tap at $scratch"
-      - name: Prove Homebrew tap formula upgrades
-        shell: bash
-        env:
-          SETRIGHT_TAP_SUFFIX: "${{ github.run_id }}${{ github.run_attempt }}"
-        run: |
-          set -euo pipefail
-          suffix="${SETRIGHT_TAP_SUFFIX:?}"
-          [[ "$suffix" =~ ^[0-9]+$ ]]
           sudo -n .lab/system-macos-lab "$PWD/examples/homebrew.sh" upgrade "$suffix"
-      - name: Remove disposable Homebrew tap fixture
-        if: always()
+      - name: Remove only the local tap and its formulae
+        if: always() && steps.fixture.outputs.identity != ''
         shell: bash
         env:
-          SETRIGHT_TAP_SUFFIX: "${{ github.run_id }}${{ github.run_attempt }}"
+          FIXTURE_ID: ${{ steps.fixture.outputs.identity }}
         run: |
           set -euo pipefail
-          export HOMEBREW_NO_AUTOREMOVE=1
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          prefix=/opt/homebrew
-          brew="$prefix/bin/brew"
-          suffix="${SETRIGHT_TAP_SUFFIX:?}"
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_AUTOREMOVE=1
+          suffix="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
           [[ "$suffix" =~ ^[0-9]+$ ]]
-          : "${RUNNER_TEMP:?}"
-          tap="setright/lab$suffix"
-          target="srtarget$suffix"
-          control="srcontrol$suffix"
-          tapdir="$prefix/Library/Taps/setright/homebrew-lab$suffix"
           scratch="/private/tmp/setright-tap-$suffix"
-          origin_url="file://$scratch/origin"
-          marker="$RUNNER_TEMP/setright-tap-$suffix.owned"
-          marker_content="setright-tap-fixture:$suffix"
-          has_trust=0
-
-          require_brew_owner() {
-            if [[ "$(stat -f '%u' "$prefix")" != "$(id -u)" ]]; then
-              echo "runner user does not own Homebrew prefix $prefix" >&2
-              exit 1
-            fi
-          }
-
-          fixture_trust_present() {
-            local list
-            if ! list=$("$brew" trust); then
-              echo "failed to list Homebrew trust" >&2
-              exit 1
-            fi
-            grep -qxF -- "  $origin_url" <<< "$list" ||
-              grep -qxF -- "  $tap" <<< "$list" ||
-              grep -qF -- "  $origin_url/" <<< "$list" ||
-              grep -qF -- "  $tap/" <<< "$list"
-          }
-
-          cleanup_fixture() {
-            local installed matches line name actual_origin
-            local taps tap_listed=0 tapdir_exists=0
-            local -a packages=()
-
-            taps=$("$brew" tap)
-            if grep -qxF -- "$tap" <<< "$taps"; then
-              tap_listed=1
-            fi
-            if [[ -e "$tapdir" || -L "$tapdir" ]]; then
-              tapdir_exists=1
-            fi
-            if (( tapdir_exists )); then
-              if [[ ! -d "$tapdir" || -L "$tapdir" ]]; then
-                echo "refusing cleanup: tap path is not an owned directory: $tapdir" >&2
-                exit 1
-              fi
-              if [[ "$(stat -f '%u' "$tapdir")" != "$(id -u)" ]]; then
-                echo "refusing cleanup: tap directory owner mismatch: $tapdir" >&2
-                exit 1
-              fi
-              if [[ ! -d "$tapdir/.git" || -L "$tapdir/.git" ]]; then
-                echo "refusing cleanup: tap directory lacks Git metadata: $tapdir" >&2
-                exit 1
-              fi
-              if ! actual_origin=$(git -C "$tapdir" config --get remote.origin.url); then
-                echo "refusing cleanup: tap origin is missing: $tapdir" >&2
-                exit 1
-              fi
-              if [[ "$actual_origin" != "$origin_url" ]]; then
-                echo "refusing cleanup: tap origin mismatch: $actual_origin" >&2
-                exit 1
-              fi
-            elif (( tap_listed )); then
-              echo "refusing cleanup: tap is listed without its directory: $tap" >&2
-              exit 1
-            fi
-
-            installed=$("$brew" list --formula --full-name -1)
-            for name in "$target" "$control"; do
-              matches=$(awk -F/ -v n="$name" '$NF == n { print }' <<< "$installed")
-              if [[ -n "$matches" ]]; then
-                while IFS= read -r line; do
-                  if [[ "$line" != "$tap/$name" ]]; then
-                    echo "refusing cleanup: formula not owned by $tap: $line" >&2
-                    exit 1
-                  fi
-                done <<< "$matches"
-                packages+=("$tap/$name")
-              fi
-            done
-            if (( ${#packages[@]} > 0 )); then
-              "$brew" uninstall --formula "${packages[@]}"
-            fi
-
-            if (( tapdir_exists && has_trust )); then
-              if fixture_trust_present; then
-                "$brew" untrust --tap "$tap"
-              fi
-              if fixture_trust_present; then
-                echo "refusing untap: fixture trust remains: $tap" >&2
-                exit 1
-              fi
-            fi
-
-            if (( tapdir_exists )); then
-              if (( tap_listed )); then
-                "$brew" untap "$tap"
-              else
-                rm -rf -- "$tapdir"
-              fi
-            fi
-
-            if [[ -e "$scratch" || -L "$scratch" ]]; then
-              if [[ ! -d "$scratch" || -L "$scratch" ]]; then
-                echo "refusing cleanup: scratch is not an owned directory: $scratch" >&2
-                exit 1
-              fi
-              if [[ "$(stat -f '%u' "$scratch")" != "$(id -u)" ]]; then
-                echo "refusing cleanup: scratch owner mismatch: $scratch" >&2
-                exit 1
-              fi
-              rm -rf -- "$scratch"
-            fi
-          }
-
-          verify_clean() {
-            local installed_full installed_short name path taps
-            taps=$("$brew" tap)
-            if grep -qxF -- "$tap" <<< "$taps"; then
-              echo "tap residue: $tap" >&2
-              exit 1
-            fi
-            installed_full=$("$brew" list --formula --full-name -1)
-            installed_short=$("$brew" list --formula -1)
-            for name in "$target" "$control"; do
-              if awk -F/ -v n="$name" '$NF == n { found=1 } END { exit !found }' <<< "$installed_full"; then
-                echo "formula residue: $name" >&2
-                exit 1
-              fi
-              if grep -qxF -- "$name" <<< "$installed_short"; then
-                echo "formula short-name residue: $name" >&2
-                exit 1
-              fi
-              for path in "$prefix/Cellar/$name" "$prefix/opt/$name"; do
-                if [[ -e "$path" || -L "$path" ]]; then
-                  echo "formula path residue: $path" >&2
-                  exit 1
+          tap="setright/lab$suffix"
+          repo="/opt/homebrew/Library/Taps/setright/homebrew-lab$suffix"
+          brew=/opt/homebrew/bin/brew
+          absent() { [[ ! -e "$1" && ! -L "$1" ]]; }
+          cleanup() {
+            [[ -d "$scratch" && ! -L "$scratch" ]]
+            test "$(stat -f '%d:%i:%u' "$scratch")" = "$FIXTURE_ID"
+            if ! absent "$repo"; then
+              [[ -d "$repo/.git" && ! -L "$repo" && ! -L "$repo/.git" ]]
+              test "$(stat -f %u "$repo")" = "$(id -u)"
+              test "$(git -C "$repo" config --local --get remote.origin.url)" = "file://$scratch/origin"
+              installed=$("$brew" list --formula --full-name -1)
+              for name in "srtarget$suffix" "srcontrol$suffix"; do
+                if grep -qxF "$tap/$name" <<< "$installed"; then
+                  "$brew" uninstall --formula "$tap/$name"
                 fi
+                absent "/opt/homebrew/Cellar/$name"
               done
+              commands=$("$brew" commands --quiet)
+              if grep -qxF trust <<< "$commands"; then
+                trusted=$("$brew" trust)
+                if grep -F -e "$tap" -e "$scratch/origin" <<< "$trusted"; then
+                  "$brew" untrust --tap "$tap"
+                  trusted=$("$brew" trust)
+                  if grep -F -e "$tap" -e "$scratch/origin" <<< "$trusted"; then exit 1; fi
+                fi
+              fi
+              "$brew" untap "$tap"
+            fi
+            absent "$repo"
+            for name in "srtarget$suffix" "srcontrol$suffix"; do
+              absent "/opt/homebrew/Cellar/$name"
+              absent "/opt/homebrew/opt/$name"
+              absent "/opt/homebrew/share/$name"
             done
-            for path in "$tapdir" "$scratch"; do
-              if [[ -e "$path" || -L "$path" ]]; then
-                echo "path residue: $path" >&2
-                exit 1
-              fi
-            done
-            if (( has_trust )) && fixture_trust_present; then
-              echo "trust residue: $tap" >&2
-              exit 1
-            fi
+            rm -rf -- "$scratch"
+            absent "$scratch"
           }
-
-          remove_marker() {
-            if [[ -e "$marker" || -L "$marker" ]]; then
-              if [[ ! -f "$marker" || -L "$marker" ]]; then
-                echo "refusing cleanup: marker is not an owned regular file: $marker" >&2
-                exit 1
-              fi
-              if [[ "$(cat "$marker")" != "$marker_content" ]]; then
-                echo "refusing cleanup: marker is not owned by this run: $marker" >&2
-                exit 1
-              fi
-              rm -f -- "$marker"
-            fi
-            if [[ -e "$marker" || -L "$marker" ]]; then
-              echo "marker residue: $marker" >&2
-              exit 1
-            fi
-          }
-
-          owned=0
-          if [[ -e "$marker" || -L "$marker" ]]; then
-            if [[ ! -f "$marker" || -L "$marker" ]]; then
-              echo "refusing cleanup: marker is not an owned regular file: $marker" >&2
-              exit 1
-            fi
-            if [[ "$(cat "$marker")" != "$marker_content" ]]; then
-              echo "refusing cleanup: marker is not owned by this run: $marker" >&2
-              exit 1
-            fi
-            require_brew_owner
-            brew_commands=$("$brew" commands --quiet)
-            brew_command_lines=$(tr -s '[:space:]' '\n' <<< "$brew_commands")
-            if grep -qxF trust <<< "$brew_command_lines" &&
-               grep -qxF untrust <<< "$brew_command_lines"; then
-              has_trust=1
-            fi
-            cleanup_fixture
-            verify_clean
-            remove_marker
-            echo "Homebrew tap fixture cleaned and verified absent"
-            owned=1
-          fi
-
-          if (( owned )); then
-            printf '%s\n' "$marker_content" > "$marker"
-            mkdir "$scratch"
-            mkdir "$scratch/origin"
-            git -C "$scratch/origin" init -q --initial-branch=main
-            cleanup_fixture
-            verify_clean
-            remove_marker
-            echo "partial Homebrew tap setup cleanup verified"
-          fi
+          cleanup
+          echo 'Local tap and formulae removed'
+          mkdir -m 700 "$scratch"
+          FIXTURE_ID=$(stat -f '%d:%i:%u' "$scratch")
+          git init -q --initial-branch=main "$scratch/origin"
+          cleanup
+          echo 'Partial setup cleanup verified'
       - name: Remove disposable macOS lab state
         if: always()
         shell: bash
