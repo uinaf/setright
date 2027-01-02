@@ -20,19 +20,25 @@ case "$mode" in
     ;;
 esac
 
-# The check runs right before apply, so apply works on the list that was approved.
+# Only the check refreshes the list of versions, as `brew outdated` needs it. It
+# changes no formula, and apply works on the list that was approved.
 if [ "$mode" = check ]; then
   "$brew" as-brew-user update --quiet
 fi
 installed=$("$brew" as-brew-user list --formula -1)
 outdated=$("$brew" as-brew-user outdated --formula --quiet)
 
+# Homebrew may list a formula from a tap by its short name.
+listed() {
+  printf "%s\n" "$1" | grep -qxF -e "$2" -e "${2##*/}"
+}
+
 missing=""
 upgrading=""
 for formula in "$@"; do
-  if ! printf '%s\n' "$installed" | grep -qxF "$formula"; then
+  if ! listed "$installed" "$formula"; then
     missing="${missing:+$missing }$formula"
-  elif printf '%s\n' "$outdated" | grep -qxF "$formula"; then
+  elif listed "$outdated" "$formula"; then
     upgrading="${upgrading:+$upgrading }$formula"
   fi
 done
