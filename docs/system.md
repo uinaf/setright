@@ -942,48 +942,20 @@ of `text`:
     owner: app
 ```
 
-- `secret` stands in place of `text`; exactly one is required. `file` and `key`
-  follow the path rules and `name` is `[A-Za-z_][A-Za-z0-9_]{0,127}`. With
-  `secret`, `once` and `test` are refused, the mode may not give others any
-  access, and `replaces` takes only `keyed:<64 hex>` entries. `owner`, `group`
-  and both places work as for other file steps. The bytes written are exactly
-  what the tool prints, including its last newline; the secret is the whole
-  file, never joined with text.
-- An `absent` step with `key: PATH` removes a secret file: its `replaces` entries
-  are keyed digests and its lines are hidden.
-- Setright runs `/usr/local/bin/fnox -c FILE get NAME --no-daemon
-  --non-interactive` as root before rights are dropped, under program trust and
-  the bounded runner, with `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `LC_ALL=C`,
-  `HOME=/nonexistent` and `FNOX_AGE_KEY_FILE=KEY`, working folder `/`, a 30
-  second timeout and 64 KiB output limit. Stderr is dropped and never shown. A
-  `default` in the encrypted file makes fnox succeed when decrypting fails, so
-  do not put one there.
-- FILE and KEY must be regular root-owned files with one link under safe
-  parents; KEY must not be accessible to group or others. Each check names the
-  file in its reason. A missing, wrong, unreadable or malformed key or file, a
-  missing, untrusted or failing tool, a timeout, too much output, non-UTF-8
-  output and empty output stop for `review` before any change; a failing tool
-  names its exit status and never its output.
-- If an earlier step changes FILE or brings fnox, the step is `pending` with
-  that reason and apply decrypts at its turn; a failure there ends `incomplete`.
-  A key is never delivered by a declaration, so a missing key is always
-  `review`.
-- A keyed digest is `keyed:` followed by HMAC-SHA-256 with key = SHA-256 of the
-  KEY file bytes over `setright.secret.v1\0PATH\0VALUE`. Plan, preview and reply
-  carry old and new keyed digests, mode and owner, never the secret, its lines,
-  its length or a plain digest; the plan fingerprint binds keyed digests for the
-  target, pending file and source instead of plaintext or plain digests.
-- The pending file is private from its first byte (`0600`, or the declared mode
-  if narrower) and never wider than declared. There is no backup file. Kill
-  recovery uses the same pending rules as other files, and `restart_on` and
-  `reload_on` work because it is a file step.
-- With `undo_after`, a secret that would change or is pending stops for
-  `review` before any change; an unchanged secret is allowed and never enters
-  the undo record.
-- A `check` or `program` run on a secret file can print it. Check output is
-  never shown; program output goes to its root-only log, but lines a program's
-  own check prints appear in the plan. An ordinary `file`, `line` or `absent`
-  step without `key` on a secret file shows its lines.
+- **Declaration.** `secret` stands in place of `text`, exactly one is required, and the secret is the whole file: no joining with other text, and the bytes are exactly what the tool prints, including its last newline.
+- **Fields.** `secret` has `file`, `name` (`[A-Za-z_][A-Za-z0-9_]{0,127}`) and `key`; both paths follow the path rules. `owner`, `group` and both places work as for other file steps.
+- **Limits.** With `secret`, `once` and `test` are refused, the mode gives others no access, and `replaces` takes only `keyed:<64 hex>` entries.
+- **Absent.** An `absent` step with `key: PATH` removes a secret file; its `replaces` entries are keyed digests.
+- **Decrypt.** Setright runs `/usr/local/bin/fnox -c FILE get NAME --no-daemon --non-interactive` as root before rights are dropped, through program trust and the bounded runner, with `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `LC_ALL=C`, `HOME=/nonexistent` and `FNOX_AGE_KEY_FILE=KEY`, working folder `/`, 30 seconds and a 64 KiB output limit. A `default` in the encrypted file would make fnox succeed when decrypting fails, so do not put one there.
+- **Checks.** FILE and KEY must be regular root-owned files with one link under safe parents; KEY must not be readable by group or others, and each problem names the file.
+- **Review.** A missing, unreadable, wrong or malformed key or file, a missing, untrusted or failing tool, timeout, too much output, non-UTF-8 or empty output stop for `review` before any change; stderr is dropped and a failing tool names its exit status, never its output.
+- **Deferral.** An earlier step that changes FILE or `/usr/local/bin/fnox` makes the step `pending` with that reason and apply decrypts at its turn; a failure there ends `incomplete`. A key is never delivered by a declaration, so a missing key is always `review`.
+- **Keyed digest.** A keyed digest is `keyed:` plus HMAC-SHA-256 with key = SHA-256 of the KEY file bytes over `setright.secret.v1\0PATH\0VALUE`; without the age key it cannot be guessed, unlike a plain digest of a short secret.
+- **Replaces.** The plan shows the target's old and new keyed digests in the diff (`- keyed:…`, `+ keyed:…`); to approve changing or removing existing content, put its displayed `keyed:…` digest in `replaces`, and any other content stops for `review`.
+- **Plan.** Plan, preview and reply carry only keyed digests, mode and owner, never the secret, its lines, its length or a plain digest; the fingerprint binds keyed digests for target, pending and backup, so one plan keeps one fingerprint and a changed secret, key or target changes it.
+- **Plain text.** Plain text is read only from decrypting FILE and written only to the target; plan, preview, reply and undo record never hold it. A `check` or `program` run on a secret file can print it: check output is never shown, program output goes to its root-only log, lines a program's own check prints appear in the plan, and an ordinary `file`, `line` or `absent` step without `key` on a secret file shows its lines.
+- **Writing.** Publication is the ordinary file step: pending starts `0600` like every file, there is no backup because `test` is refused, kill recovery follows the same pending rules, and `restart_on` and `reload_on` work.
+- **Undo.** With `undo_after`, a secret that would change or is pending stops for `review` before any change; an unchanged secret is allowed and never enters the undo record.
 
 ## Publication and pending files
 
