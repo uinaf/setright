@@ -244,10 +244,10 @@ priv fn system_macos_lab_brew(base: str, script_source: str)
         "homebrew broken brew plan")?
 }
 
-priv fn tap_output(program: str, args: Vec<str>) -> str
+priv fn tap_output(program: str, args: Vec<str>, env: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"]) -> str
     needs { std.sys.Process } fails { Rejected } {
     let label = "$program ${args[0]}"
-    match system_command_run(program, args.clone(), ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"],
+    match system_command_run(program, args.clone(), env.clone(),
         120_000_000_000, 1048576) {
         .Finished { status, stdout, stderr } => {
             require(status == .Code(0), "$label failed: $stderr $stdout")?
@@ -260,14 +260,29 @@ priv fn tap_output(program: str, args: Vec<str>) -> str
 priv fn tap_brew(args: Vec<str>) -> str needs { std.sys.Process } fails { Rejected } {
     let command: Vec<str> = ["as-brew-user"]
     for arg in args { command.push(arg.clone()) }
-    tap_output("/opt/homebrew/bin/brew", command)?
+    tap_output("/opt/homebrew/bin/brew", command, system_program_env())?
+}
+
+priv fn tap_scratch(id: str) -> str needs { std.sys.Env, std.os.Libc }
+    fails { std.os.Errno, Rejected } {
+    require(system_platform_host() == .macos && system_yaml_digits(id) &&
+        std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
+        std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted"),
+        "tap fixture requires hosted macOS")?
+    let path = "/private/tmp/setright-tap-$id"
+    let raw = std.os.lstat_bytes(path)?
+    let meta = std.sys.stat_meta(raw)
+    let uid = std.sys.stat_uid(raw)
+    require(meta.kind == .Dir && uid != 0 && std.sys.Env.var("SETRIGHT_TAP_ID") ==
+        .Some("${meta.dev}:${meta.inode}:$uid"), "unexpected tap scratch directory")?
+    move path
 }
 
 // The prefix owner writes the local Git origin and the data-only formula sources.
 priv fn tap_revision(id: str, version: str)
-    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env }
     fails { Rejected, std.sys.IoError, std.os.Errno } {
-    let dir = "/private/tmp/setright-tap-$id"
+    let dir = tap_scratch(id)?
     let uid = std.sys.stat_uid(std.os.lstat_bytes("/opt/homebrew")?)
     require(uid != 0 && std.os.current_euid() == .Some(uid) &&
         std.sys.stat_uid(std.os.lstat_bytes(dir)?) == uid, "tap requires brew owner")?
@@ -308,12 +323,13 @@ priv fn tap_observe(id: str, target_version: str)
 }
 
 priv fn tap_lab(base: str, source: str, id: str)
-    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Env }
     fails { Rejected, std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed } {
     let tap = "setright/lab$id"
     let target = "$tap/srtarget$id"
     let control = "$tap/srcontrol$id"
-    let origin = "/private/tmp/setright-tap-$id/origin"
+    let origin = "${tap_scratch(id)?}/origin"
+    let identity = std.sys.Env.var("SETRIGHT_TAP_ID") ?? ""
     let owner = std.sys.stat_uid(std.os.lstat_bytes("/opt/homebrew")?)
     require(owner != 0, "unexpected brew owner")?
     let script = "$base/homebrew.sh"
@@ -322,7 +338,8 @@ priv fn tap_lab(base: str, source: str, id: str)
     let decl = system_lab_write_decl(base, "tap",
         [system_test_program("upgrade", [script, target.clone()])])?
     for version in ["1", "2", "3"] {
-        let _ = tap_output("/usr/bin/sudo", ["-n", "-H", "-u", "#$owner", system_lab_self()?,
+        let _ = tap_output("/usr/bin/sudo", ["-n", "-H", "-u", "#$owner", "/usr/bin/env",
+            "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted", "SETRIGHT_TAP_ID=$identity", system_lab_self()?,
             "revision", id.clone(), version.clone()])?
         if version == "1" {
             let _ = tap_brew(["tap", tap.clone(), "file://$origin"])?
@@ -335,9 +352,12 @@ priv fn tap_lab(base: str, source: str, id: str)
         }
         let repo = tap_brew(["--repository", tap.clone()])?
         let expected = tap_head(owner, origin)?
-        require(tap_head(owner, repo)? != expected, "tap advanced before plan")?
+        let previous = tap_head(owner, repo)?
+        require(previous != expected, "tap advanced before plan")?
         let plan = system_macos_lab_brew_plan(decl)?
-        require(tap_head(owner, repo)? == expected, "plan did not refresh tap")?
+        let refreshed = tap_head(owner, repo)?
+        std.sys.Stdio.eprintln("tap before=$previous after=$refreshed origin=$expected")
+        require(refreshed == expected, "plan did not refresh tap: ${plan.reason}")?
         let short = tap_brew(["list", "--formula", "-1"])?.lines()
         let full = tap_brew(["list", "--formula", "--full-name", "-1"])?.lines()
         let outdated = tap_brew(["outdated", "--formula", "--quiet"])?.lines()
