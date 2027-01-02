@@ -125,7 +125,7 @@ priv fn program_undo_lab_script(path: str, body: str, marker: str = "# setright:
 }
 
 priv fn program_undo_lab_state_body() -> str {
-    "set -e\nverb=$$1\ntarget=$$2\nvalue=$$3\nlog=$$4\nstate=$$SETRIGHT_UNDO\ncase \"$$verb\" in\n  check)\n    if [ -f \"$$target\" ] && [ \"$$(/bin/cat \"$$target\")\" = \"$$value\" ]; then exit 0; fi\n    echo \"set target\"\n    exit 10\n    ;;\n  apply)\n    printf 'apply %s %s\\n' \"$$0\" \"$$state\" >> \"$$log\"\n    if [ -f \"$$target\" ]; then /bin/cp \"$$target\" \"$$state/old.tmp\"; /bin/mv \"$$state/old.tmp\" \"$$state/old\"; else : > \"$$state/absent.tmp\"; /bin/mv \"$$state/absent.tmp\" \"$$state/absent\"; fi\n    /bin/sync\n    printf '%s\\n' \"$$value\" > \"$$target\"\n    ;;\n  undo)\n    printf 'undo %s %s\\n' \"$$0\" \"$$state\" >> \"$$log\"\n    if [ -f \"$$state/old\" ]; then /bin/cp \"$$state/old\" \"$$target\"; elif [ -f \"$$state/absent\" ]; then /bin/rm -f \"$$target\"; fi\n    ;;\nesac\n"
+    "set -e\nverb=$$1\ntarget=$$2\nvalue=$$3\nlog=$$4\nstate=$$SETRIGHT_UNDO\ncase \"$$verb\" in\n  check)\n    if [ -f \"$$target\" ] && [ \"$$(/bin/cat \"$$target\")\" = \"$$value\" ]; then exit 0; fi\n    echo \"set target\"\n    exit 10\n    ;;\n  apply)\n    printf 'apply %s %s\\n' \"$$0\" \"$$state\" >> \"$$log\"\n    if [ -z \"$$state\" ]; then :; elif [ -f \"$$target\" ]; then /bin/cp \"$$target\" \"$$state/old.tmp\"; /bin/mv \"$$state/old.tmp\" \"$$state/old\"; else : > \"$$state/absent.tmp\"; /bin/mv \"$$state/absent.tmp\" \"$$state/absent\"; fi\n    /bin/sync\n    printf '%s\\n' \"$$value\" > \"$$target\"\n    ;;\n  undo)\n    printf 'undo %s %s\\n' \"$$0\" \"$$state\" >> \"$$log\"\n    if [ -f \"$$state/old\" ]; then /bin/cp \"$$state/old\" \"$$target\"; elif [ -f \"$$state/absent\" ]; then /bin/rm -f \"$$target\"; fi\n    ;;\nesac\n"
 }
 
 priv fn program_undo_lab_result_name(result: SystemResult) -> str {
@@ -286,6 +286,7 @@ priv fn program_undo_lab_core(base: str, token: str)
         program_undo_lab_script_lifecycle(root.clone())?
         program_undo_lab_old_snapshot(root.clone())?
         program_undo_lab_retry(root.clone())?
+        program_undo_lab_slow(root.clone())?
         program_undo_lab_kills(root.clone(), token.clone())?
         program_undo_lab_hang(root.clone())?
         program_undo_lab_killed_apply(root.clone())?
@@ -358,6 +359,7 @@ priv fn program_undo_lab_basic(root: str)
     require(plain_text.contains("apply $script \n") &&
         !plain_text.contains("/var/lib/setright/undo"), "plain log: '$plain_text'")?
     program_undo_lab_expect_absent("/var/lib/setright/undo.json", "plain record")?
+    program_undo_lab_expect_absent("/absent", "plain saved state")?
 }
 
 priv fn read_script(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -543,6 +545,26 @@ priv fn program_undo_lab_retry(root: str)
     program_undo_lab_expect_absent("$root/timer", "retry timer cleared")?
     let count = program_undo_lab_read(counter)?
     require(std.text.trim(count) == "3", "retry attempts: '$count'")?
+}
+
+// A short wait belongs to apply: undo may take longer.
+priv fn program_undo_lab_slow(root: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, OwnerRights,
+        SystemUndo }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let script = "$root/bin/slow"
+    let target = "$root/slow-target"
+    program_undo_lab_script(script.clone(), "target=$$2\ncase \"$$1\" in\n  check) [ -f \"$$target\" ] || { echo slow; exit 10; } ;;\n  apply) : > \"$$target\" ;;\n  undo) /bin/sleep 4; /bin/rm -f \"$$target\" ;;\nesac\n")?
+    let path = program_undo_lab_decl(root, "slow", SystemDeclaration { version: 2,
+        undo_after: .Some(30u64), steps: [
+            program_undo_lab_program("slow", [script, target.clone()], [], .None, .Some(2u64))
+        ] })?
+    program_undo_lab_reset(root)
+    let applied = program_undo_lab_apply_file(path)
+    require(applied.result == .applied, "slow apply: '${applied.reason}'")?
+    let undone = system_undo_locked()
+    require(undone.result == .applied, "slow undo: '${undone.reason}'")?
+    program_undo_lab_expect_absent(target, "slow target")?
 }
 
 priv fn program_undo_lab_spawn_kill(kind: str, point: u64, root: str, path: str)
@@ -788,7 +810,7 @@ priv fn program_undo_lab_connect(port: u16) -> bool needs { std.sys.Net } {
 }
 
 priv fn program_undo_lab_nft_body() -> str {
-    "set -e\nverb=$$1\nip=$$2\nns=$$3\nnft=$$4\nport=$$5\nold=$$SETRIGHT_UNDO/old\nif [ \"$$ns\" = '-' ]; then\n  run_nft() { \"$$nft\" \"$$@\"; }\nelse\n  run_nft() { \"$$ip\" netns exec \"$$ns\" \"$$nft\" \"$$@\"; }\nfi\nempty='table inet setright_lab\ndelete table inet setright_lab'\ncase \"$$verb\" in\n  check)\n    if run_nft list table inet setright_lab 2>/dev/null | /bin/grep -q \"tcp dport $$port drop\"; then exit 0; fi\n    echo \"block port $$port\"\n    exit 10\n    ;;\n  apply)\n    echo \"$$empty\" > \"$$old.tmp\"\n    if run_nft list tables | /bin/grep -qx 'table inet setright_lab'; then\n      run_nft list table inet setright_lab >> \"$$old.tmp\"\n    fi\n    /bin/sync\n    /bin/mv \"$$old.tmp\" \"$$old\"\n    /bin/sync\n    echo \"$$empty\ntable inet setright_lab {\n  chain input {\n    type filter hook input priority 0;\n    tcp dport $$port drop\n  }\n}\" > \"$$SETRIGHT_UNDO/new\"\n    run_nft -f \"$$SETRIGHT_UNDO/new\"\n    ;;\n  undo)\n    if [ -f \"$$old\" ]; then run_nft -f \"$$old\"; fi\n    ;;\nesac\n"
+    "set -e\nverb=$$1\nip=$$2\nns=$$3\nnft=$$4\nport=$$5\nold=$$SETRIGHT_UNDO/old\nif [ \"$$ns\" = '-' ]; then\n  run_nft() { \"$$nft\" \"$$@\"; }\nelse\n  run_nft() { \"$$ip\" netns exec \"$$ns\" \"$$nft\" \"$$@\"; }\nfi\nempty='table inet setright_lab\ndelete table inet setright_lab'\ncase \"$$verb\" in\n  check)\n    if run_nft list table inet setright_lab 2>/dev/null | /bin/grep -q \"tcp dport $$port drop\"; then exit 0; fi\n    echo \"block port $$port\"\n    exit 10\n    ;;\n  apply)\n    if [ -n \"$$SETRIGHT_UNDO\" ]; then\n      echo \"$$empty\" > \"$$old.tmp\"\n      if run_nft list tables | /bin/grep -qx 'table inet setright_lab'; then\n        run_nft list table inet setright_lab >> \"$$old.tmp\"\n      fi\n      /bin/sync\n      /bin/mv \"$$old.tmp\" \"$$old\"\n      /bin/sync\n    fi\n    echo \"$$empty\ntable inet setright_lab {\n  chain input {\n    type filter hook input priority 0;\n    tcp dport $$port drop\n  }\n}\" | run_nft -f -\n    ;;\n  undo)\n    if [ -f \"$$old\" ]; then run_nft -f \"$$old\"; fi\n    ;;\nesac\n"
 }
 
 priv fn program_undo_lab_nft_command(ip: str, ns: str, nft: str, args: Vec<str>)
@@ -912,10 +934,14 @@ pub fn system_program_undo_lab_netns_manual(base: str, token: str)
     require(program_undo_lab_absent("$root/timer") &&
         program_undo_lab_absent("/var/lib/setright/undo.json") &&
         program_undo_lab_absent("/var/lib/setright/undo"), "manual netns cleanup after confirm")?
-    let kept = program_undo_lab_nft_output(ip, "", nft, ["list", "ruleset"].to_vec(),
+    let kept = program_undo_lab_nft_output(ip.clone(), "", nft.clone(), ["list", "ruleset"].to_vec(),
         "nft after confirm")?
     require(kept.contains("setright_lab") && kept.contains("setright_keep"),
         "manual netns confirm ruleset: '$kept'")?
+    // Without undo_after there is nowhere to save, so nothing is saved.
+    program_undo_lab_run_ok("/usr/bin/env", ["-u", "SETRIGHT_UNDO", script.clone(), "apply",
+        ip.clone(), "-", nft.clone(), "$port"], "nft apply without undo")?
+    program_undo_lab_expect_absent("/old", "nft saved state without undo")?
     program_undo_lab_reset_state()
 }
 
@@ -1128,11 +1154,10 @@ priv fn program_undo_lab_systemd_cleanup() needs { std.sys.Fs, std.sys.Process }
     program_undo_lab_reset_state()
 }
 
-priv fn program_undo_lab_systemd_exercise(base: str, token: str)
+priv fn program_undo_lab_systemd_exercise(base: str, token: str, system_bin: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio,
         OwnerRights, SystemDownloadFd }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
-    let system_bin = program_undo_lab_sibling("system")?
     let root = "$base/systemd"
     program_undo_lab_mkdir(root.clone(), 448, "program undo systemd")?
     defer program_undo_lab_cleanup(root.clone())
@@ -1246,7 +1271,8 @@ priv fn program_undo_lab_systemd_exercise(base: str, token: str)
     program_undo_lab_systemd_nft(root, token, system_bin)?
 }
 
-pub fn system_program_undo_lab_exercise(base: str, token: str)
+// The undo service needs a `system` program that only root can replace.
+pub fn system_program_undo_lab_exercise(base: str, token: str, system_bin: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio,
         OwnerRights, SystemDownloadFd }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -1255,7 +1281,7 @@ pub fn system_program_undo_lab_exercise(base: str, token: str)
     require(!program_undo_lab_absent(base.clone()), "program undo lab base missing")?
     program_undo_lab_core(base.clone(), token.clone())?
     program_undo_lab_netns_run(base.clone(), token.clone())?
-    program_undo_lab_systemd_exercise(base, token)?
+    program_undo_lab_systemd_exercise(base, token, system_bin)?
 }
 
 pub fn system_program_undo_lab.main()
