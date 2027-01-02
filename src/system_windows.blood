@@ -13,35 +13,52 @@ fn system_windows_command(args: Vec<str>) -> SystemReply
         .Invalid { reason } => return SystemReply { result: .invalid_input, reason: move reason },
         .Ok { declaration, .. } => move declaration
     }
-    let reply = SystemReply { result: .current }
+    windows_interpreter_trust() catch {
+        Rejected { reason } => return SystemReply { result: .review, reason: "PowerShell: $reason" }
+    }
+    let policy = windows_policy(windows_run(["-Command", "Microsoft.PowerShell.Security\\Get-ExecutionPolicy"]))
+    if policy != "" { return SystemReply { result: .review, reason: move policy } }
+    let observations: Vec<SystemObservation> = []
     for step in decl.steps {
         if step is .check { name, run, equals, contains, lacks, .. } {
             let outcome = windows_check(run, equals, contains ?? [], lacks ?? [])
-            let observed = SystemObservation { target: name.clone(), check: .Some(move outcome) }
-            let change = system_check_decide(name, observed)
-            if change.action == .review {
-                reply.result = .review
-                reply.reason = change.reason.clone()
-            }
-            reply.changes.push(move change)
-            if reply.result == .review { break }
+            observations.push(SystemObservation { target: name.clone(), check: .Some(move outcome) })
         } else {
             return SystemReply { result: .invalid_input, reason: "expected a Windows check" }
         }
     }
-    move reply
+    system_plan_changes(decl, observations)
+}
+
+priv fn windows_run(arguments: Vec<str>) -> SystemCommandResult needs { std.sys.Process } {
+    let args: Vec<str> = ["-NoLogo", "-NoProfile", "-NonInteractive"]
+    for arg in arguments { args.push(arg.clone()) }
+    let env: Vec<str> = ["SystemRoot=C:\\Windows", "WINDIR=C:\\Windows", "PATH=C:\\Windows\\System32"]
+    system_command_run(windows_powershell(), move args, move env,
+        system_check_timeout_ns(), system_check_limit(), "C:\\Windows\\System32")
+}
+
+priv fn windows_policy(result: SystemCommandResult) -> str {
+    if result is .Finished { status, stdout, .. } && status == .Code(0) {
+        let policy = system_check_trim_newlines(std.text.replace(stdout, "\r\n", "\n"))
+        if policy == "Restricted" { return "PowerShell execution policy Restricted prevents script checks" }
+        if policy == "RemoteSigned" || policy == "AllSigned" || policy == "Unrestricted" ||
+            policy == "Bypass" { return "" }
+    }
+    "cannot determine PowerShell execution policy"
 }
 
 priv fn windows_check(run: Vec<str>, equals: Option<str>, contains: Vec<str>, lacks: Vec<str>)
     -> CheckOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc, WindowsFiles, std.Unsafe } {
+    windows_interpreter_trust() catch {
+        Rejected { reason } => return .Untrusted { reason: "PowerShell: $reason" }
+    }
     windows_check_trust(run[0]) catch {
         Rejected { reason } => return .Untrusted { reason: move reason }
     }
-    let args: Vec<str> = ["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]
+    let args: Vec<str> = ["-File"]
     for arg in run { args.push(arg.clone()) }
-    let env: Vec<str> = ["SystemRoot=C:\\Windows", "WINDIR=C:\\Windows", "PATH=C:\\Windows\\System32"]
-    match system_command_run(windows_powershell(), move args, move env,
-        system_check_timeout_ns(), system_check_limit(), "C:\\Windows\\System32") {
+    match windows_run(args) {
         .Finished { status, stdout, .. } =>
             system_check_finished(status, std.text.replace(stdout, "\r\n", "\n"), equals, contains, lacks),
         .CouldNotStart => .CouldNotStart { missing: false },
@@ -49,6 +66,15 @@ priv fn windows_check(run: Vec<str>, equals: Option<str>, contains: Vec<str>, la
         .TooMuchOutput => .TooMuchOutput,
         .NotUtf8 { .. } => .NotUtf8
     }
+}
+
+test "Windows respects script policy and keeps PowerShell diagnostics private" {
+    let restricted = SystemCommandResult.Finished { status: .Code(0), stdout: "Restricted\r\n", stderr: "private" }
+    assert windows_policy(restricted) == "PowerShell execution policy Restricted prevents script checks"
+    assert windows_policy(.Finished { status: .Code(0), stdout: "RemoteSigned\r\n", stderr: "" }) == ""
+    assert windows_policy(.Finished { status: .Code(1), stdout: "RemoteSigned", stderr: "private" }) ==
+        "cannot determine PowerShell execution policy"
+    assert windows_policy(.TimedOut) != ""
 }
 
 fn system_windows_main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.os.Libc,
@@ -66,6 +92,8 @@ fn system_windows_main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys
 
 test "Windows checks accept only full script paths without aliases or streams" {
     assert windows_script_path("C:\\Checks\\a test.ps1")
+    assert windows_script_path("C:\\Checks\\Status.PS1")
+    assert windows_script_path("C:\\Checks\\Status.Ps1")
     for path in ["a.ps1", "C:check.ps1", "C:\\bin\\..\\a.ps1", "C:\\a.ps1:stream.ps1",
         "C:\\ALIAS~1\\a.ps1", "C:\\bin.\\a.ps1", "C:\\bin \\a.ps1", "C:\\bin\\\\a.ps1",
         "\\\\server\\share\\a.ps1", "C:\\bin\\cmd.exe", "C:\\bin/a.ps1",
@@ -78,4 +106,13 @@ test "Windows refuses unsupported steps before running an earlier check" {
     let path = if system_platform_host() == .windows { "C:\\Checks\\status.ps1" } else { "/bin/true" }
     let check = system_declaration_read("version: 2\nsteps:\n  - kind: check\n    name: status\n    run: ['$path']\n  - kind: unit\n    name: test.service\n    enabled: true\n")?
     assert system_platform_refused(check, .windows) == .Some("unit is not available on Windows")
+}
+
+test "Windows refuses a program before POSIX path validation" {
+    let yaml = "version: 2\nsteps:\n  - kind: program\n    name: job\n    run: ['C:\\Checks\\job.ps1']\n"
+    let reason = try {
+        let _ = system_declaration_read(yaml, .Some(.windows))?
+        ""
+    } catch { SystemInvalid { reason } => reason.clone() }
+    assert reason == "program is not available on Windows"
 }

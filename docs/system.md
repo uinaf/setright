@@ -27,9 +27,13 @@ and refuses reparse points and untrusted write access. Only the system copy of
 Windows PowerShell may run the script. It must belong to TrustedInstaller and
 have exactly one other name, in the PowerShell component directory in WinSxS.
 
+Setright respects the effective Windows PowerShell execution policy.
+`Restricted` blocks script checks and returns `review`. If the policy requires a
+signature, the script must satisfy that requirement.
+
 Checks run in order with `-NoProfile -NonInteractive -File`. Emit UTF-8;
 Setright treats CRLF as LF. Each check has 30 seconds and a 64 KiB output
-limit. The first failure stops the plan for review. A successful plan reports
+limit. The plan reports all failed checks for review. A successful plan reports
 `current`. There is no approval fingerprint or apply command. `wait`,
 `undo_after` and other step kinds are refused before any script runs.
 
