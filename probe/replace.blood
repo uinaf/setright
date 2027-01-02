@@ -104,11 +104,60 @@ priv fn copy_permissions(source: FixtureFile, stage: FixtureFile)
     require(descriptor(live)? == source.permissions, "source permissions changed")?
 }
 
-priv fn trial(args: Vec<str>) needs { WindowsFiles, Swap, std.Unsafe, std.sys.Fs, std.os.Libc, std.sys.Stdio }
+priv fn absent(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        false
+    } catch { std.sys.IoError { kind, .. } => kind == .NotFound }
+}
+
+priv fn pause_fixture(root: str, point: str) needs { std.sys.Fs, std.sys.Clock }
+    fails { Rejected, std.sys.IoError } {
+    require(absent("$root\\ready") && absent("$root\\go"), "old barrier")?
+    std.sys.write_text("$root\\ready", point)?
+    for _ in 0u64..1000u64 {
+        if std.sys.Fs.exists("$root\\go")? { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail Rejected { reason: "barrier timed out" }
+}
+
+// A fresh process observes all four names. Ambiguous states are left untouched.
+priv fn recover(root: str, restore: bool, approved: str) -> str
+    needs { WindowsFiles, Swap, std.Unsafe, std.sys.Fs, std.os.Libc }
+    fails { Rejected, std.sys.IoError, std.Malformed } {
+    let live = "$root\\live.ps1"
+    let next = "$root\\next.ps1"
+    let saved = "$root\\saved.ps1"
+    let retired = "$root\\retired.ps1"
+    if !restore && absent(saved) && absent(retired) {
+        require(inspect_fixture(live, "old")? == approved &&
+            inspect_fixture(next, "new")? == approved, "pre-publication permissions")?
+        return "before publish"
+    }
+    require(absent(next), "unexpected staging file")?
+    if absent(retired) {
+        require(inspect_fixture(live, "new")? == approved &&
+            inspect_fixture(saved, "old")? == approved, "published permissions")?
+        return if restore { "before restore" } else { "after publish" }
+    }
+    require(restore && absent(saved), "unexpected backup layout")?
+    require(inspect_fixture(live, "old")? == approved &&
+        inspect_fixture(retired, "new")? == approved, "restored permissions")?
+    "after restore"
+}
+
+priv fn trial(args: Vec<str>) needs { WindowsFiles, Swap, std.Unsafe, std.sys.Fs, std.os.Libc,
+    std.sys.Stdio, std.sys.Clock, std.sys.Process }
     fails { Rejected, std.sys.IoError, std.Malformed } {
     require(args.len() >= 2 && args[0].starts_with("C:\\setright-replace-") &&
         args[0].len() == 56 && windows_script_path("${args[0]}\\live.ps1"), "outside fixture")?
     let root = args[0]
+    if args.len() == 3 && (args[1] == "recover-publish" || args[1] == "recover-restore") {
+        let state = recover(root, args[1] == "recover-restore", args[2])?
+        std.sys.Stdio.write_out("verified $state\n")?
+        return
+    }
     let target = "$root\\live.ps1"
     let restore = args[1] == "restore"
     let staged = if restore { "$root\\saved.ps1" } else { "$root\\next.ps1" }
@@ -122,7 +171,11 @@ priv fn trial(args: Vec<str>) needs { WindowsFiles, Swap, std.Unsafe, std.sys.Fs
         std.sys.Stdio.write_out("$value\n")?
         return
     }
-    require(args.len() == 3 && (restore || args[1] == "publish" || args[1] == "control" || args[1] == "copy"), "mode")?
+    let point = if args.len() == 4 { args[3].clone() } else { "" }
+    let paused = args.len() == 4 && (restore || args[1] == "publish") &&
+        (point == "before" || point == "boundary" || point == "after")
+    require(paused || (args.len() == 3 &&
+        (restore || args[1] == "publish" || args[1] == "control" || args[1] == "copy")), "mode")?
     require(original == args[2], "unexpected permissions")?
     let proposed = inspect_fixture(staged, after)?
     if args[1] == "copy" {
@@ -133,19 +186,36 @@ priv fn trial(args: Vec<str>) needs { WindowsFiles, Swap, std.Unsafe, std.sys.Fs
         return
     }
     if args[1] != "control" { require(proposed == original, "staged permissions differ")? }
-    let missing = try {
-        let _ = std.sys.Fs.lstat(backup)?
-        false
-    } catch { std.sys.IoError { kind, .. } => kind == .NotFound }
-    require(missing, "backup occupied")?
+    require(absent(backup), "backup occupied")?
     let a = wide(target)?
     defer { let _ = WindowsFiles.free(a) }
     let b = wide(staged)?
     defer { let _ = WindowsFiles.free(b) }
     let c = wide(backup)?
     defer { let _ = WindowsFiles.free(c) }
+    if point == "before" { pause_fixture(root, point)? }
+    if args[1] != "control" {
+        require(recover(root, restore, original)? == "before ${args[1]}", "unexpected state")?
+    }
+    // Deterministically expose the gap after the final check, before the native call.
+    if point == "boundary" { pause_fixture(root, point)? }
     if Swap.replace(a, b, c, 0, 0, 0) == 0 {
-        fail Rejected { reason: "ReplaceFileW error ${Swap.last()}" }
+        std.sys.Stdio.write_out("uncertain: ReplaceFileW error ${Swap.last()}\n")?
+        std.sys.Process.exit(3)
+        return
+    }
+    if point == "after" { pause_fixture(root, point)? }
+    if args[1] != "control" {
+        let state = recover(root, restore, original) catch {
+            Rejected { .. } | std.sys.IoError { .. } | std.Malformed { .. } => "unknown"
+        }
+        if state != "after ${args[1]}" {
+            std.sys.Stdio.write_out("uncertain: inspect live and backup\n")?
+            std.sys.Process.exit(3)
+            return
+        }
+        std.sys.Stdio.write_out("verified ${args[1]} and backup\n")?
+        return
     }
     let live = inspect_fixture(target, after)?
     let saved = inspect_fixture(backup, before)?
