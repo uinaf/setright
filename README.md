@@ -1,4 +1,4 @@
-![Setright: preview and repair machine state.](https://uinaf.dev/og/banner/setright.png)
+![Setright: preview and repair machine state.](assets/banner.webp)
 
 # Setright
 
