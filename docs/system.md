@@ -1646,8 +1646,9 @@ after a partial write and during a two-link create (the lab cannot hook
 mid-pending). The disposable trial helper
 `system-cut N FILE --plan FINGERPRINT` runs the real apply path and SIGKILLs
 after the Nth completed download, file, link, setting or unit change before
-printing a reply; it also runs undo when the timer invokes it, and refuses
-unless `/proc/cmdline` marks the system disposable or it runs in the lab.
+printing a reply. It refuses unless `/proc/cmdline` marks the system disposable
+or it runs in the lab. `system-cut undo` is for the timer that such a run leaves
+behind: it cuts nothing and does the same as `system undo`.
 
 The guest boot workflow [boot.yml](../.github/workflows/boot.yml) also runs the
 timed-undo power-cut trial: a root oneshot applies a line change and unit
