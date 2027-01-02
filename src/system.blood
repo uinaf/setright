@@ -290,19 +290,62 @@ fn system_declaration_limit() -> u64 { system_steps_limit() * 131_072 }
 
 fn system_declaration_mib() -> u64 { system_declaration_limit() / 1_048_576 }
 
-fn system_lock_path() -> str {
-    "/run/setright-system.lock"
+fn system_lock_path(platform: SystemPlatform = .linux) -> str {
+    system_platform_lock_path(platform)
 }
 
-fn system_target_reserved(target: str) -> bool {
-    target == system_lock_path() || target == system_program_log_path() ||
-        target == system_program_lock_path() || target == system_undo_dir_path() ||
-        target.starts_with("${system_undo_dir_path()}/") ||
+fn system_target_reserved(target: str, platform: SystemPlatform = .linux) -> bool {
+    system_platform_reserved(target, platform) ||
         target == system_undo_timer_path() || target == system_undo_service_path() ||
         target == system_pending_path(system_undo_timer_path()) ||
         target == system_pending_path(system_undo_service_path()) ||
         target == system_undo_wants_path() ||
         target == system_undo_timer_name() || target == system_undo_service_name()
+}
+
+fn system_step_paths(step: SystemStep) -> Vec<str> {
+    let paths: Vec<str> = []
+    match step {
+        .file { path, secret, r#test, .. } => {
+            paths.push(path.clone())
+            match secret {
+                .Some(value) => {
+                    paths.push(value.file.clone())
+                    paths.push(value.key.clone())
+                },
+                .None => {}
+            }
+            match r#test {
+                .Some(list) => if !list.is_empty() { paths.push(list[0].clone()) },
+                .None => {}
+            }
+        },
+        .download { path, .. } | .directory { path, .. } | .line { path, .. } => {
+            paths.push(path.clone())
+        },
+        .absent { path, key, .. } => {
+            paths.push(path.clone())
+            match key {
+                .Some(value) => paths.push(value.clone()),
+                .None => {}
+            }
+        },
+        .link { path, to, replaces } => {
+            paths.push(path.clone())
+            paths.push(to.clone())
+            for old in replaces { paths.push(old.clone()) }
+        },
+        .check { run, .. } | .program { run, .. } => {
+            if !run.is_empty() { paths.push(run[0].clone()) }
+        },
+        .unit { restart_on, reload_on, .. } => {
+            for path in restart_on { paths.push(path.clone()) }
+            for path in reload_on { paths.push(path.clone()) }
+        },
+        .setting { .. } | .packages { .. } | .package_lists { .. } |
+            .group { .. } | .user { .. } => {}
+    }
+    move paths
 }
 
 fn system_parents(path: str) -> Vec<str> {
@@ -401,22 +444,22 @@ fn system_step_valid(step: SystemStep) fails { SystemInvalid } {
 }
 
 fn system_step_decide(step: SystemStep, observed: SystemObservation,
-    prior: Vec<SystemChange> = []) -> SystemChange {
+    prior: Vec<SystemChange> = [], platform: SystemPlatform = .linux) -> SystemChange {
     let change = match step {
         .file { path, text, secret, mode, replaces, r#test, once, .. } => match secret {
             .Some(_) => system_secret_file_decide(path, mode, replaces, observed, prior),
             .None => system_file_decide(path, text ?? "", mode, replaces, observed, prior,
-                r#test, once == .Some(true))
+                r#test, once == .Some(true), platform)
         },
         .download { path, url, sha256, member, file_sha256, from, mode, replaces } =>
-            system_download_decide(path, url, sha256, member, file_sha256, from, mode, replaces, observed, prior),
-        .directory { path, mode, .. } => system_directory_decide(path, mode, observed, prior),
-        .line { path, key, line, replaces } => system_line_decide(path, key, line, replaces, observed),
+            system_download_decide(path, url, sha256, member, file_sha256, from, mode, replaces, observed, prior, platform),
+        .directory { path, mode, .. } => system_directory_decide(path, mode, observed, prior, platform),
+        .line { path, key, line, replaces } => system_line_decide(path, key, line, replaces, observed, platform),
         .absent { path, replaces, key } => match key {
             .Some(_) => system_secret_absent_decide(path, replaces, observed),
-            .None => system_absent_decide(path, replaces, observed)
+            .None => system_absent_decide(path, replaces, observed, platform)
         },
-        .link { path, to, replaces } => system_link_decide(path, to, replaces, observed, prior),
+        .link { path, to, replaces } => system_link_decide(path, to, replaces, observed, prior, platform),
         .setting { name, value, replaces } => system_setting_decide(name, value, replaces, observed),
         .unit { name, enabled, active, restart_on, reload_on, idle, .. } =>
             system_unit_decide(name, enabled, active, restart_on, reload_on,
@@ -436,7 +479,8 @@ fn system_step_decide(step: SystemStep, observed: SystemObservation,
 }
 
 // Checks one declaration. source and marks say where its values stand in the YAML file.
-fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = []) -> SystemDeclaration
+fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = [],
+    platform: SystemPlatform = .linux) -> SystemDeclaration
     fails { SystemInvalid } {
     let version: SystemVersion = std.json.decode(raw) catch {
         bad => fail SystemInvalid { reason: system_yaml_bad(source, marks, bad) }
@@ -444,6 +488,11 @@ fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = []) ->
     if version.version != 2 { fail SystemInvalid { reason: "version must be 2" } }
     let decl: SystemDeclaration = std.json.decode(raw) catch {
         bad => fail SystemInvalid { reason: system_yaml_bad(source, marks, bad) }
+    }
+    if decl.undo_after is .Some(_) {
+        if system_platform_undo_refused(platform) is .Some(reason) {
+            fail SystemInvalid { reason: reason }
+        }
     }
     if decl.undo_after is .Some(seconds) && (seconds < 30 || seconds > 3600) {
         fail SystemInvalid { reason: "undo_after must be 30 to 3600 seconds" }
@@ -458,9 +507,17 @@ fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = []) ->
     let backups: Vec<str> = []
     let waits = 0u64
     for step in decl.steps {
+        if system_platform_step_refused(step, platform) is .Some(reason) {
+            fail SystemInvalid { reason: reason }
+        }
+        for path in system_step_paths(step) {
+            if system_platform_path_refused(path, platform) is .Some(reason) {
+                fail SystemInvalid { reason: reason }
+            }
+        }
         system_step_valid(step)?
         let target = system_step_target(step)
-        if system_target_reserved(target) {
+        if system_target_reserved(target, platform) {
             fail SystemInvalid { reason: "target is reserved: $target" }
         }
         let kind = system_step_kind(step)
@@ -482,7 +539,7 @@ fn system_decode(raw: str, source: str = "", marks: Vec<SystemYamlMark> = []) ->
         } else if kind == "user" {
             match step {
                 .user { home, .. } => {
-                    if system_target_reserved(home) {
+                    if system_target_reserved(home, platform) {
                         fail SystemInvalid { reason: "home is reserved: $home" }
                     }
                     paths.push(home.clone())
@@ -730,12 +787,13 @@ fn system_change_pending(change: SystemChange) -> bool {
          change.pending_removal == .Some(true) || change.backup_removal == .Some(true))
 }
 
-fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observations: Vec<SystemObservation>) -> SystemReply {
+fn system_plan(decl: SystemDeclaration, raw: str, boot: str, observations: Vec<SystemObservation>,
+    platform: SystemPlatform = .linux) -> SystemReply {
     let changes: Vec<SystemChange> = []
     let review_reason = ""
     let pending = false
     for i in 0u64..decl.steps.len() {
-        let change = system_step_decide(decl.steps[i], observations[i], changes)
+        let change = system_step_decide(decl.steps[i], observations[i], changes, platform)
         if change.action == .review {
             if review_reason.len() > 0 { review_reason.push("; ") }
             if change.kind == "unit" {

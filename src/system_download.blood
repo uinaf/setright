@@ -174,7 +174,8 @@ fn system_download_valid(path: str, url: Option<str>, sha256: str, member: Optio
 
 fn system_download_decide(path: str, url: Option<str>, sha256: str, member: Option<str>,
     file_sha256: Option<str>, from: Option<str>, mode: str, replaces: Vec<str>,
-    observed: SystemObservation, prior: Vec<SystemChange> = []) -> SystemChange {
+    observed: SystemObservation, prior: Vec<SystemChange> = [],
+    platform: SystemPlatform = .linux) -> SystemChange {
     let file_sha = system_download_sha(sha256.clone(), member.clone(), file_sha256.clone())
     let change = SystemChange { kind: "download", target: path.clone(), sha256: file_sha.clone() }
     let parent_reason = system_path_parent_review(path.clone(), observed.parents, prior)
@@ -192,7 +193,7 @@ fn system_download_decide(path: str, url: Option<str>, sha256: str, member: Opti
     let entry = observed.entry.clone()
     if entry.kind != .missing {
         change.old_mode = system_octal4(entry.mode)
-        change.old_owner = system_owner(entry.uid, entry.gid)
+        change.old_owner = system_owner(entry.uid, entry.gid, platform)
     }
     let link_window = system_link_window_same(observed.entry.clone(), observed.pending.clone(), mode) &&
         observed.entry.digest == file_sha && observed.pending.digest == file_sha
@@ -228,7 +229,7 @@ fn system_download_decide(path: str, url: Option<str>, sha256: str, member: Opti
         change.provided = "packages"
     }
     change.new_mode = mode.clone()
-    change.new_owner = "root:root"
+    change.new_owner = system_platform_root_owner(platform)
     if link_window {
         change.pending_path = system_pending_path(path.clone())
         change.pending_removal = .Some(true)
@@ -238,7 +239,8 @@ fn system_download_decide(path: str, url: Option<str>, sha256: str, member: Opti
     if pending.kind != .missing {
         let pending_path = system_pending_path(path.clone())
         let review = system_pending_entry_review(path, pending_path.clone(), pending, mode,
-            system_download_max_bytes(), "${system_download_max_bytes()} bytes")
+            system_download_max_bytes(), "${system_download_max_bytes()} bytes",
+            0u64, 0u64, false, platform)
         if review is .Some(reason) { return system_review(change, reason) }
         change.pending_path = pending_path
         change.pending_removal = .Some(true)
@@ -341,14 +343,16 @@ fn system_download_observe(path: str, base: str, url: Option<str>, sha256: str,
     .Observed { observation: move observation }
 }
 
-fn system_download_stage_dir_path() -> str { "/var/lib/setright/download" }
-
-fn system_download_stage_archive_path(sha256: str) -> str {
-    "${system_download_stage_dir_path()}/$sha256"
+fn system_download_stage_dir_path(platform: SystemPlatform = .linux) -> str {
+    "${system_platform_state_dir(platform)}/download"
 }
 
-fn system_download_stage_extract_path() -> str {
-    "${system_download_stage_dir_path()}/extract"
+fn system_download_stage_archive_path(sha256: str, platform: SystemPlatform = .linux) -> str {
+    "${system_download_stage_dir_path(platform)}/$sha256"
+}
+
+fn system_download_stage_extract_path(platform: SystemPlatform = .linux) -> str {
+    "${system_download_stage_dir_path(platform)}/extract"
 }
 
 fn system_download_needs_staging(step: SystemStep, change: SystemChange) -> bool {
@@ -361,7 +365,10 @@ fn system_download_needs_staging(step: SystemStep, change: SystemChange) -> bool
 
 fn system_download_stage_prepare()
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
-    let stage = system_download_stage_dir_path()
+    let platform = system_platform_host()
+    let stage = system_download_stage_dir_path(platform)
+    let state_dir = system_platform_state_dir(platform)
+    let state_parent = system_platform_state_parent(platform)
     let parents = system_observe_parents(stage.clone())?
     require(!parents.is_empty(), "$stage: invalid staging path")?
     for i in 0u64..parents.len() - 1u64 {
@@ -370,12 +377,12 @@ fn system_download_stage_prepare()
     }
     let last = parents[parents.len() - 1u64]
     if last.kind == .missing {
-        std.sys.Fs.create_dir_mode("/var/lib/setright", 448)?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/var/lib"))?
+        std.sys.Fs.create_dir_mode(state_dir.clone(), 448)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(state_parent.clone()))?
     }
-    let now = system_observe_parent("/var/lib/setright")?
+    let now = system_observe_parent(state_dir.clone())?
     require(now.safe && now.kind == .directory && now.mode == 448 && now.uid == 0 &&
-        now.gid == 0, "/var/lib/setright: is not a root-owned mode 0700 directory")?
+        now.gid == 0, "$state_dir: is not a root-owned mode 0700 directory")?
     std.sys.Fs.remove_tree(stage.clone()) catch {
         std.sys.IoError { kind, .. } => if kind != .NotFound {
             fail std.sys.IoError { kind: kind, path: stage.clone() }
@@ -385,16 +392,18 @@ fn system_download_stage_prepare()
     let dir = std.os.DirFd.open_dir_nofollow(stage.clone())?
     defer std.os.DirFd.close_quiet(move dir)
     std.os.fchmod(dir.borrow_dir().raw_fd(), 448u32)?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/var/lib/setright"))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(state_dir.clone()))?
     let entry = system_entry_from_stat(std.os.lstat_bytes(stage.clone())?)
     require(entry.kind == .directory && entry.uid == 0 && entry.gid == 0 && entry.mode == 448,
         "$stage: is not a root-owned mode 0700 directory")?
 }
 
 fn system_download_staging_remove() needs { std.sys.Fs, std.os.Libc } {
-    let stage = system_download_stage_dir_path()
+    let platform = system_platform_host()
+    let stage = system_download_stage_dir_path(platform)
+    let state_dir = system_platform_state_dir(platform)
     let _ = std.sys.Fs.remove_tree(stage) catch { std.sys.IoError { .. } => return }
-    let _ = std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/var/lib/setright")) catch {
+    let _ = std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(state_dir)) catch {
         std.sys.IoError { .. } => return
     }
 }
@@ -432,7 +441,7 @@ fn system_download_fetch(url: str, archive_path: str) -> Option<str>
         "--max-filesize", "$max", "--output", archive_path.clone(), url.clone()
     ]
     let reason = system_download_result_reason(system_command_run("/usr/bin/curl",
-        move args, move system_program_env(), system_download_command_timeout_ns(), 65536))
+        move args, move system_program_env(system_platform_host()), system_download_command_timeout_ns(), 65536))
     if reason.len() > 0 { .Some("download failed: $reason") } else { .None }
 }
 
@@ -455,7 +464,8 @@ fn system_download_listing(stdout: str, member: str, tar_style: bool) -> Option<
 fn system_download_tar_list(archive_path: str, member: str) -> Option<str> needs { std.sys.Process } {
     let args: Vec<str> = ["-tvf", archive_path.clone(), "--quoting-style=literal",
         "--no-wildcards", "--", member.clone()]
-    match system_command_run("/usr/bin/tar", move args, move system_program_env(),
+    match system_command_run("/usr/bin/tar", move args,
+        move system_program_env(system_platform_host()),
         system_download_extract_timeout_ns(), 65536) {
         SystemCommandResult.Finished { status, stdout, .. } => {
             if status != .Code(0) {
@@ -478,12 +488,12 @@ fn system_download_extract(archive_path: str, extract_path: str, member: str,
                 "--no-same-owner", "--no-same-permissions", "--no-wildcards",
                 "--occurrence=1", "--", member.clone()]
             let reason = system_download_result_reason(system_command_run("/usr/bin/tar",
-                move args, move system_program_env(), system_download_extract_timeout_ns(), 65536))
+                move args, move system_program_env(system_platform_host()), system_download_extract_timeout_ns(), 65536))
             if reason.len() > 0 { .Some("extraction failed: $reason") } else { .None }
         },
         .zip => {
             let list_args: Vec<str> = ["-Z1", archive_path.clone(), member.clone()]
-            match system_command_run("/usr/bin/unzip", move list_args, move system_program_env(),
+            match system_command_run("/usr/bin/unzip", move list_args, move system_program_env(system_platform_host()),
                 system_download_extract_timeout_ns(), 65536) {
                 SystemCommandResult.Finished { status, stdout, .. } => {
                     // unzip exits with 11 when nothing in the archive has this name.
@@ -500,7 +510,7 @@ fn system_download_extract(archive_path: str, extract_path: str, member: str,
             let args: Vec<str> = ["-qq", "-o", archive_path.clone(), member.clone(),
                 "-d", extract_path.clone()]
             let reason = system_download_result_reason(system_command_run("/usr/bin/unzip",
-                move args, move system_program_env(), system_download_extract_timeout_ns(), 65536))
+                move args, move system_program_env(system_platform_host()), system_download_extract_timeout_ns(), 65536))
             if reason.len() > 0 { .Some("extraction failed: $reason") } else { .None }
         },
         .plain => .None
@@ -510,8 +520,9 @@ fn system_download_extract(archive_path: str, extract_path: str, member: str,
 fn system_download_url_source(url: str, archive_sha: str, member: Option<str>,
     file_sha: str) -> DownloadMember
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, SystemChangeHook } {
-    let stage = system_download_stage_dir_path()
-    let archive_path = system_download_stage_archive_path(archive_sha.clone())
+    let platform = system_platform_host()
+    let stage = system_download_stage_dir_path(platform)
+    let archive_path = system_download_stage_archive_path(archive_sha.clone(), platform)
     let result: DownloadMember = try {
         let sdir = std.os.DirFd.open_dir_nofollow(stage.clone())?
         defer std.os.DirFd.close_quiet(move sdir)
@@ -546,7 +557,7 @@ fn system_download_url_source(url: str, archive_sha: str, member: Option<str>,
         }
         SystemChangeHook.completed()
         if member is .Some(name) {
-            let extract_path = system_download_stage_extract_path()
+            let extract_path = system_download_stage_extract_path(platform)
             std.sys.Fs.remove_tree(extract_path.clone()) catch {
                 std.sys.IoError { kind, .. } => if kind != .NotFound {
                     fail std.sys.IoError { kind: kind, path: extract_path.clone() }
