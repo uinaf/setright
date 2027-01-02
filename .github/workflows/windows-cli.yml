@@ -1,0 +1,120 @@
+name: Windows CLI
+on:
+  workflow_call:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cli:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build the system command
+        shell: pwsh
+        run: |
+          $manifest = Get-Content package.blood -Raw
+          if ($manifest -notmatch '(?m)^\s+toolchain:\s*"([0-9.]+)"\s*$') { throw 'missing toolchain' }
+          $version = $Matches[1]
+          $archive = "blood-$version-windows-x86_64.zip"
+          $line = Get-Content .github/blood.sha256 | Where-Object { $_.EndsWith("  $archive") }
+          if (!$line) { throw 'missing digest' }
+          New-Item -ItemType Directory -Force .lab\compiler | Out-Null
+          curl.exe -fsSL --proto '=https' --retry 2 -o .lab\blood.zip "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
+          if ((Get-FileHash .lab\blood.zip -Algorithm SHA256).Hash -ne $line.Split(' ')[0]) { throw 'digest mismatch' }
+          Expand-Archive .lab\blood.zip .lab\compiler
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          & .lab\compiler\bin\blood.exe --db .lab/store build lab.main -o .lab/system.exe
+          if ($LASTEXITCODE) { exit 1 }
+          & .lab\system.exe --help
+      - name: Verify YAML and JSON refusals
+        shell: pwsh
+        run: |
+          function Refusal($expected, $arguments) {
+            $reply = & .lab\system.exe @arguments | ConvertFrom-Json
+            if ($LASTEXITCODE -or $reply.result -ne 'invalid_input' -or $reply.reason -ne $expected) {
+              throw "expected $expected, got $($reply | ConvertTo-Json)"
+            }
+            Write-Output $reply.reason
+          }
+          $yaml = "version: 2`nsteps:`n  - kind: unit`n    name: example.service`n    enabled: true`n"
+          Set-Content .lab\input.yml $yaml -NoNewline
+          Refusal 'unit is not available on Windows' @('plan','.lab\input.yml')
+          Set-Content .lab\input.yml "${yaml}undo_after: 60`n" -NoNewline
+          Refusal 'undo_after is not available on Windows' @('plan','.lab\input.yml')
+          Set-Content .lab\input.yml "version: 2`nsteps:`n  - kind: typo`n" -NoNewline
+          Refusal 'line 3, column 11: kind: expected a known kind' @('plan','.lab\input.yml')
+          Refusal 'usage: system plan FILE' @('undo')
+          Refusal 'usage: system plan FILE' @('apply','.lab\input.yml','--plan',('0' * 64))
+      - name: Run a trusted check and refuse unsafe scripts
+        shell: pwsh
+        run: |
+          $root = New-Item -ItemType Directory -Path "C:\setright-$([guid]::NewGuid())"
+          try {
+            icacls $root.FullName /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+            if ($LASTEXITCODE) { throw 'fixture permissions' }
+            icacls $root.FullName /setowner '*S-1-5-32-544'
+            if ($LASTEXITCODE) { throw 'fixture owner' }
+            $script = Join-Path $root.FullName 'check me.Ps1'
+            $marker = Join-Path $root.FullName 'ran'
+            Set-Content -LiteralPath $script -Value @(
+              '[IO.File]::WriteAllText("$PSScriptRoot\ran", "yes")'
+              '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)'
+              '[Console]::WriteLine($args[0])'
+            )
+            icacls $script /setowner '*S-1-5-32-544'
+            if ($LASTEXITCODE) { throw 'script owner' }
+            function Check($expected, $reason, $ran, $extra = '') {
+              if (Test-Path $marker) { Remove-Item $marker }
+              $yaml = "version: 2`nsteps:`n  - kind: check`n    name: probe`n    run: ['$script', 'private result']`n    equals: '$expected'`n$extra"
+              Set-Content .lab\input.yml $yaml -NoNewline
+              $json = & .lab\system.exe plan .lab\input.yml
+              $reply = $json | ConvertFrom-Json
+              Write-Output $json
+              if ($LASTEXITCODE -or !$reply -or $json.Contains('private result') -or (Test-Path $marker) -ne $ran) { throw 'unexpected execution or output' }
+              if (!$reason) {
+                if ($reply.result -ne 'current' -or $reply.changes[0].action -ne 'none') { throw 'not current' }
+              } elseif ($reply.reason -notlike "*$reason*" -or $reply.result -ne $(if ($extra) { 'invalid_input' } else { 'review' })) { throw "expected $reason" }
+            }
+            Check 'private result' '' $true
+            Check 'different' 'equals' $true
+            Check 'private result' 'unit' $false "  - kind: unit`n    name: example.service`n    enabled: true`n"
+            Check 'private result' 'program is not available' $false "  - kind: program`n    name: job`n    run: ['$script']`n"
+            Check 'private result' 'wait' $false "    wait: 2`n"
+            $steps = foreach ($name in 'first','second') {
+              "  - kind: check`n    name: $name`n    run: ['$script', 'private result']`n    equals: different"
+            }
+            Set-Content .lab\input.yml "version: 2`nsteps:`n$($steps -join "`n")`n" -NoNewline
+            $json = & .lab\system.exe plan .lab\input.yml
+            $reply = $json | ConvertFrom-Json
+            if ($LASTEXITCODE -or $reply.result -ne 'review' -or $reply.changes.Count -ne 2 -or
+                $reply.reason -ne 'first: check failed: equals; second: check failed: equals' -or
+                $json.Contains('private result')) { throw "unexpected review: $json" }
+            $original = $script
+            $script = Join-Path $root.FullName 'linked.ps1'
+            New-Item -ItemType SymbolicLink -Path $script -Target $original | Out-Null
+            Check 'private result' 'untrusted' $false
+            Remove-Item -LiteralPath $script
+            $script = $original
+            New-Item -ItemType HardLink -Path "$root\second.ps1" -Target $script | Out-Null
+            Check 'private result' 'link' $false
+            Remove-Item -LiteralPath "$root\second.ps1"
+            icacls $script /setowner ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
+            if ($LASTEXITCODE) { throw 'fixture owner' }
+            Check 'private result' 'owner' $false
+            icacls $script /setowner '*S-1-5-32-544'
+            if ($LASTEXITCODE) { throw 'restore script owner' }
+            icacls $script /grant '*S-1-5-32-545:M'
+            if ($LASTEXITCODE) { throw 'unsafe ACL' }
+            Check 'private result' 'acl' $false
+            icacls $script /remove:g '*S-1-5-32-545'
+            if ($LASTEXITCODE) { throw 'restore script ACL' }
+            Check 'private result' '' $true
+            icacls $root.FullName /grant '*S-1-5-32-545:M'
+            if ($LASTEXITCODE) { throw 'unsafe parent' }
+            Check 'private result' 'parent' $false
+          } finally {
+            Remove-Item -LiteralPath $root.FullName -Recurse -Force
+          }

@@ -5,6 +5,38 @@ and local user-owned files, system directories, downloaded files, live kernel se
 Ubuntu packages, systemd units, local accounts and groups, checks and programs.
 A trusted operator installs it and runs it as root on Linux or macOS; there is no daemon.
 
+## Windows check lab
+
+The experimental Windows build supports `system.exe plan FILE` for `check`
+steps only. **Planning runs the scripts as administrator.** Use a trusted
+declaration and scripts that only read state. Setright checks file permissions
+but cannot enforce what the scripts do.
+
+```yaml
+version: 2
+steps:
+  - kind: check
+    name: status
+    run: ['C:\Checks\status.ps1', 'local']
+    equals: ready
+```
+
+Use a full `C:\` path with ASCII letters, digits, spaces, dots, underscores
+and hyphens. The `.ps1` file must have one link. Setright checks every parent
+and refuses reparse points and untrusted write access. Only the system copy of
+Windows PowerShell may run the script. It must belong to TrustedInstaller and
+have exactly one other name, in the PowerShell component directory in WinSxS.
+
+Setright respects the effective Windows PowerShell execution policy.
+`Restricted` blocks script checks and returns `review`. If the policy requires a
+signature, the script must satisfy that requirement.
+
+Checks run in order with `-NoProfile -NonInteractive -File`. Emit UTF-8;
+Setright treats CRLF as LF. Each check has 30 seconds and a 64 KiB output
+limit. The plan reports all failed checks for review. A successful plan reports
+`current`. There is no approval fingerprint or apply command. `wait`,
+`undo_after` and other step kinds are refused before any script runs.
+
 ## macOS
 
 On macOS Setright runs as root for `file`, `directory`, `line`, `link`,
