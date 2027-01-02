@@ -29,6 +29,8 @@ service SystemUndo {
     fn record_write(record: SystemUndoRecord) fails { SystemUndoError }
     fn record_read() -> Option<SystemUndoRecord> fails { SystemUndoError }
     fn record_delete() fails { SystemUndoError }
+    fn programs_cleanup() fails { SystemUndoError }
+    fn program_undo(program: SystemUndoProgram) fails { SystemUndoError }
     fn plan_file(file: str) -> SystemUndoPlan
     fn apply_declaration(declaration: SystemDeclaration) -> SystemReply
     fn apply_planned(declaration: SystemDeclaration, planned: SystemReply,
@@ -317,6 +319,7 @@ fn system_undo_arm(declaration: SystemDeclaration, declaration_digest: str,
     let _ = system_undo_decode(std.json.encode(record)) catch {
         e => fail SystemUndoError { reason: e.reason.clone() }
     }
+    SystemUndo.programs_cleanup()?
     SystemUndo.timer_install(seconds) catch {
         e => {
             let _ = system_undo_timer_remove_quiet()
@@ -336,6 +339,9 @@ fn system_undo_settle() -> Option<SystemReply> needs { SystemUndo } {
         e => return .Some(system_undo_reply(.incomplete, e.reason.clone()))
     }
     SystemUndo.timer_remove() catch {
+        e => return .Some(system_undo_reply(.incomplete, e.reason.clone()))
+    }
+    SystemUndo.programs_cleanup() catch {
         e => return .Some(system_undo_reply(.incomplete, e.reason.clone()))
     }
     .None
@@ -367,6 +373,16 @@ fn system_undo_locked() -> SystemReply needs { SystemUndo } {
     let .Some(record) = record else {
         if system_undo_settle() is .Some(reply) { return reply }
         return SystemReply { result: .current }
+    }
+    let failed_programs: Vec<SystemUndoProgram> = []
+    let program_failure = ""
+    for program in record.programs {
+        SystemUndo.program_undo(program.clone()) catch {
+            e => {
+                if program_failure == "" { program_failure = e.reason.clone() }
+                failed_programs.push(program.clone())
+            }
+        }
     }
     if !record.declaration.steps.is_empty() {
         SystemUndo.pending_cleanup(record.declaration.clone()) catch {
@@ -403,9 +419,10 @@ fn system_undo_locked() -> SystemReply needs { SystemUndo } {
     }
     if !failed.is_empty() {
         // A retry must not restart a recovered service again: it may carry the operator's connection.
-        if failed.len() < record.units.len() {
+        if failed.len() < record.units.len() || !failed_programs.is_empty() {
             let remaining = record.clone()
             remaining.units = move failed
+            remaining.programs = failed_programs.clone()
             SystemUndo.record_write(remaining) catch {
                 e => return system_undo_reply(.incomplete, e.reason.clone())
             }
@@ -415,10 +432,12 @@ fn system_undo_locked() -> SystemReply needs { SystemUndo } {
     if !record.created_dirs.is_empty() {
         SystemUndo.remove_directories(record.created_dirs.clone()) catch {
             e => {
-                if !record.declaration.steps.is_empty() || !record.units.is_empty() {
+                if !record.declaration.steps.is_empty() || !record.units.is_empty() ||
+                    !failed_programs.is_empty() {
                     let remaining = record.clone()
                     remaining.declaration = SystemDeclaration { version: 2, steps: [] }
                     remaining.units = []
+                    remaining.programs = failed_programs.clone()
                     SystemUndo.record_write(remaining) catch {
                         write => return system_undo_reply(.incomplete, write.reason.clone())
                     }
@@ -426,6 +445,17 @@ fn system_undo_locked() -> SystemReply needs { SystemUndo } {
                 return system_undo_reply(.incomplete, e.reason.clone())
             }
         }
+    }
+    if !failed_programs.is_empty() {
+        let remaining = record.clone()
+        remaining.declaration = SystemDeclaration { version: 2, steps: [] }
+        remaining.units = []
+        remaining.created_dirs = []
+        remaining.programs = move failed_programs
+        SystemUndo.record_write(remaining) catch {
+            e => return system_undo_reply(.incomplete, e.reason.clone())
+        }
+        return system_undo_reply(.incomplete, program_failure)
     }
     if system_undo_settle() is .Some(reply) { return reply }
     SystemReply { result: .applied }
@@ -460,7 +490,8 @@ priv struct UndoFakeConfig {
     read: UndoTestRead, plan: SystemReply, plan_digest: str, file_reply: SystemReply,
     apply_reply: SystemReply, pending_reply: SystemReply, unit_reply: SystemReply,
     timer_ok: bool, record_ok: bool, delete_ok: bool, remove_ok: bool, unit_ok: bool,
-    broken_units: Vec<str>, reload_ok: bool, dirs_ok: bool
+    broken_units: Vec<str>, reload_ok: bool, dirs_ok: bool,
+    programs_cleanup_ok: bool, broken_programs: Vec<u64>
 }
 
 priv fn undo_test_add(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, line: str) {
@@ -493,7 +524,16 @@ priv layer UndoFake(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cfg: UndoFak
             reason: "${system_undo_timer_name()}: cannot remove timer" } }
     }
     fn record_write(record: SystemUndoRecord) fails { SystemUndoError } {
-        undo_test_add(log, std.text.trim("record_write ${record.plan} ${undo_test_unit_names(record.units.clone())}").clone())
+        let line = std.text.trim("record_write ${record.plan} ${undo_test_unit_names(record.units.clone())}").clone()
+        if !record.programs.is_empty() {
+            let names = ""
+            for program in record.programs {
+                if names.len() > 0 { names.push(" ") }
+                names.push("${program.index}:${program.name}:${program.limit}")
+            }
+            line.push(" programs $names")
+        }
+        undo_test_add(log, line.clone())
         if !cfg.record_ok { fail SystemUndoError { result: .review,
             reason: "${system_undo_record_path()}: cannot write undo record" } }
     }
@@ -509,6 +549,18 @@ priv layer UndoFake(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cfg: UndoFak
         undo_test_add(log, "record_delete")
         if !cfg.delete_ok { fail SystemUndoError { result: .incomplete,
             reason: "${system_undo_record_path()}: cannot delete undo record" } }
+    }
+    fn programs_cleanup() fails { SystemUndoError } {
+        undo_test_add(log, "programs_cleanup")
+        if !cfg.programs_cleanup_ok { fail SystemUndoError { result: .incomplete,
+            reason: "${system_program_undo_base_dir()}: cannot remove undo folder" } }
+    }
+    fn program_undo(program: SystemUndoProgram) fails { SystemUndoError } {
+        undo_test_add(log, "program_undo ${program.index} ${program.name} ${program.limit}")
+        if cfg.broken_programs.contains(program.index) { fail SystemUndoError {
+            result: .incomplete,
+            reason: "${program.name}: program undo failed: exit code 1; log /run/setright-program.log"
+        } }
     }
     fn plan_file(file: str) -> SystemUndoPlan {
         undo_test_add(log, "plan_file $file")
@@ -556,7 +608,8 @@ priv fn undo_test_config() -> UndoFakeConfig {
         file_reply: SystemReply { result: .applied }, apply_reply: SystemReply { result: .applied },
         pending_reply: SystemReply { result: .current }, unit_reply: SystemReply { result: .applied },
         timer_ok: true, record_ok: true, delete_ok: true, remove_ok: true, unit_ok: true,
-        broken_units: [], reload_ok: true, dirs_ok: true
+        broken_units: [], reload_ok: true, dirs_ok: true,
+        programs_cleanup_ok: true, broken_programs: []
     }
 }
 
@@ -702,6 +755,143 @@ test "undo record table restores files, links, settings and units in reverse ord
     assert record.declaration.steps[4] ==
         system_test_file("/etc/a", file_old, "0644", [digest(file_new)])
     assert system_undo_decode(std.json.encode(record))? == record
+}
+
+test "program undo records carry reverse order args and time limit" {
+    let first: SystemStep = .program { name: "first", run: ["/usr/local/sbin/first", "--one"],
+        wait: .Some(60u64) }
+    let second: SystemStep = .program { name: "second", run: ["/usr/local/sbin/second", "a", "b"] }
+    let decl = SystemDeclaration { version: 2, undo_after: .Some(30u64),
+        steps: [first.clone(), second] }
+    let observations: Vec<SystemObservation> = [
+        SystemObservation { target: "first", program: .Some(ProgramObservation {
+            digest: "d1", check: .Run { lines: ["one"] }, undoable: .Some(true) }) },
+        SystemObservation { target: "second", program: .Some(ProgramObservation {
+            digest: "d2", check: .Run { lines: ["one"] }, undoable: .Some(true) }) }
+    ]
+    let record = undo_test_build(decl, observations.clone())?
+    assert record.programs == [
+        SystemUndoProgram { index: 1, name: "second", args: ["a", "b"], limit: 30 },
+        SystemUndoProgram { index: 0, name: "first", args: ["--one"], limit: 30 }
+    ]
+    let encoded = std.json.encode(record)
+    assert encoded.contains("\"programs\":")
+    assert system_undo_decode(encoded)?.programs == record.programs
+
+    let waiting_decl = SystemDeclaration { version: 2, undo_after: .Some(120u64),
+        steps: [first.clone()] }
+    let waiting = undo_test_build(waiting_decl, [observations[0].clone()])?
+    assert waiting.programs == [SystemUndoProgram { index: 0, name: "first", args: ["--one"],
+        limit: 60 }]
+
+    let old = "{\"plan\":\"${undo_test_key()}\",\"declaration_digest\":\"${undo_test_digest()}\",\"declaration\":{\"version\":2,\"steps\":[]},\"units\":[]}"
+    assert system_undo_decode(old)?.programs.is_empty()
+
+    let bad: Vec<SystemUndoRecord> = []
+    let by_limit = record.clone()
+    by_limit.programs = [SystemUndoProgram { index: 0, name: "first", args: [], limit: 0 }]
+    bad.push(by_limit)
+    let by_high = record.clone()
+    by_high.programs = [SystemUndoProgram { index: 0, name: "first", args: [], limit: 7201 }]
+    bad.push(by_high)
+    let by_index = record.clone()
+    by_index.programs = [SystemUndoProgram { index: system_steps_limit(), name: "first",
+        args: [], limit: 30 }]
+    bad.push(by_index)
+    let by_duplicate = record.clone()
+    by_duplicate.programs = [
+        SystemUndoProgram { index: 0, name: "first", args: [], limit: 30 },
+        SystemUndoProgram { index: 0, name: "second", args: [], limit: 30 }
+    ]
+    bad.push(by_duplicate)
+    let by_args = record.clone()
+    by_args.programs = [SystemUndoProgram { index: 0, name: "first",
+        args: ["bad\narg"], limit: 30 }]
+    bad.push(by_args)
+    let by_name = record.clone()
+    by_name.programs = [SystemUndoProgram { index: 0, name: "", args: [], limit: 30 }]
+    bad.push(by_name)
+    let rejected: Vec<bool> = []
+    for item in bad {
+        rejected.push(try { let _ = system_undo_decode(std.json.encode(item))?; false } catch {
+            Rejected { .. } => true
+        })
+    }
+    assert rejected[0]
+    assert rejected[1]
+    assert rejected[2]
+    assert rejected[3]
+    assert rejected[4]
+    assert rejected[5]
+}
+
+test "program undo runs first reverse order and remembers failure while rest runs" {
+    let programs: Vec<SystemUndoProgram> = [
+        SystemUndoProgram { index: 3, name: "second", args: ["b"], limit: 30 },
+        SystemUndoProgram { index: 1, name: "first", args: ["a"], limit: 20 }
+    ]
+    let record = undo_test_record(SystemDeclaration { version: 2, steps: [
+        system_test_file("/etc/a", "old\n", "0644", [digest("new\n")])
+    ] }, ["example.service"], ["/etc/created"])
+    record.programs = programs
+    let config = undo_test_config()
+    config.read = .Found { record: record.clone() }
+    let (done, log) = undo_test_locked(config)
+    assert done.result == .applied
+    assert log == ["record_read", "program_undo 3 second 30", "program_undo 1 first 20",
+        "pending_cleanup", "apply file", "unit daemon-reload ",
+        "unit reset-failed example.service", "restart example.service 20",
+        "remove_directories /etc/created", "record_delete", "timer_remove", "programs_cleanup"]
+
+    let failed = undo_test_config()
+    failed.read = .Found { record: record.clone() }
+    failed.broken_programs = [3u64]
+    let (incomplete, log) = undo_test_locked(failed)
+    assert incomplete.result == .incomplete &&
+        incomplete.reason == "second: program undo failed: exit code 1; log /run/setright-program.log" &&
+        !incomplete.reason.contains("output")
+    assert log == ["record_read", "program_undo 3 second 30", "program_undo 1 first 20",
+        "pending_cleanup", "apply file", "unit daemon-reload ",
+        "unit reset-failed example.service", "restart example.service 20",
+        "remove_directories /etc/created",
+        "record_write ${undo_test_key()} programs 3:second:30"]
+
+    let both_failed = undo_test_config()
+    both_failed.read = .Found { record: record.clone() }
+    both_failed.broken_programs = [3u64, 1u64]
+    let (both_reply, log) = undo_test_locked(both_failed)
+    assert both_reply.result == .incomplete && both_reply.reason.contains("second") &&
+        log.contains("program_undo 1 first 20") &&
+        log.contains("record_write ${undo_test_key()} programs 3:second:30 1:first:20")
+
+    let pending_fails = undo_test_config()
+    pending_fails.read = .Found { record: record }
+    pending_fails.broken_programs = [3u64]
+    pending_fails.pending_reply = SystemReply { result: .incomplete, reason: "/etc/x: pending failed" }
+    let (pending_reply, log) = undo_test_locked(pending_fails)
+    assert pending_reply.result == .incomplete && pending_reply.reason == "/etc/x: pending failed"
+    assert log == ["record_read", "program_undo 3 second 30", "program_undo 1 first 20",
+        "pending_cleanup"]
+}
+
+test "program undo cleanup failure keeps record and timer" {
+    let record = undo_test_record(SystemDeclaration { version: 2, steps: [] }, [])
+    let config = undo_test_config()
+    config.read = .Found { record: record.clone() }
+    config.programs_cleanup_ok = false
+    let (failed, log) = undo_test_locked(config)
+    assert failed.result == .incomplete && failed.reason.contains("cannot remove undo folder")
+    assert log == ["record_read", "record_delete", "timer_remove", "programs_cleanup"]
+
+    let arm_fails = undo_test_config()
+    arm_fails.programs_cleanup_ok = false
+    let (decl, planned, observations) = undo_test_apply_input()
+    let (stopped, log) = undo_test_arm(arm_fails, decl, observations, planned, undo_test_key())
+    assert stopped is .Some(_) && log == ["programs_cleanup"]
+    match stopped {
+        .Some(error) => assert error.reason.contains("cannot remove undo folder"),
+        .None => assert false
+    }
 }
 
 test "undo record table refuses changes that cannot be undone" {
@@ -945,7 +1135,7 @@ test "apply undo arm orders timer before record and handles record write failure
     assert planned.result == .change_required
     let (outcome, log) = undo_test_arm(undo_test_config(), decl, observations, planned, undo_test_key())
     assert outcome is .None
-    assert log == ["timer_install 30", "record_write ${undo_test_key()}"]
+    assert log == ["programs_cleanup", "timer_install 30", "record_write ${undo_test_key()}"]
 
     let bad_timer = undo_test_config()
     bad_timer.timer_ok = false
@@ -955,7 +1145,7 @@ test "apply undo arm orders timer before record and handles record write failure
         .Some(error) => assert error.reason == "setright-undo.timer: timer install failed",
         .None => assert false
     }
-    assert log == ["timer_install 30", "timer_remove"]
+    assert log == ["programs_cleanup", "timer_install 30", "timer_remove"]
 
     let bad_record = undo_test_config()
     bad_record.record_ok = false
@@ -965,7 +1155,7 @@ test "apply undo arm orders timer before record and handles record write failure
         .Some(error) => assert error.reason == "${system_undo_record_path()}: cannot write undo record",
         .None => assert false
     }
-    assert log == ["timer_install 30", "record_write ${undo_test_key()}", "record_delete", "timer_remove"]
+    assert log == ["programs_cleanup", "timer_install 30", "record_write ${undo_test_key()}", "record_delete", "timer_remove"]
 
     let stuck_record = undo_test_config()
     stuck_record.record_ok = false
@@ -976,7 +1166,7 @@ test "apply undo arm orders timer before record and handles record write failure
         .Some(error) => assert error.reason == "${system_undo_record_path()}: cannot write undo record",
         .None => assert false
     }
-    assert log == ["timer_install 30", "record_write ${undo_test_key()}", "record_delete"]
+    assert log == ["programs_cleanup", "timer_install 30", "record_write ${undo_test_key()}", "record_delete"]
 
     let review_step = system_test_absent("/etc/old", [digest("old\n")])
     let review_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [review_step.clone()] }
@@ -1031,15 +1221,15 @@ test "apply loop settles record for review stale current and keeps it for applie
         cfg.apply_reply = SystemReply { result: result, reason: "nothing changed" }
         let (reply, log) = undo_test_apply(cfg, decl, planned, observations, expected)
         assert reply.result == result && reply.undo_after is .None
-        assert log == ["timer_install 30", "record_write ${expected}",
-            "apply_planned", "record_delete", "timer_remove"]
+        assert log == ["programs_cleanup", "timer_install 30", "record_write ${expected}",
+            "apply_planned", "record_delete", "timer_remove", "programs_cleanup"]
     }
     for result in [SystemResult.applied, .incomplete] {
         let cfg = undo_test_config()
         cfg.apply_reply = SystemReply { result: result }
         let (reply, log) = undo_test_apply(cfg, decl, planned, observations, expected)
         assert reply.result == result && reply.undo_after == .Some(30u64)
-        assert log == ["timer_install 30", "record_write ${expected}", "apply_planned"]
+        assert log == ["programs_cleanup", "timer_install 30", "record_write ${expected}", "apply_planned"]
     }
     let cfg = undo_test_config()
     cfg.apply_reply = SystemReply { result: .review, reason: "nothing changed" }
@@ -1047,7 +1237,7 @@ test "apply loop settles record for review stale current and keeps it for applie
     let (reply, log) = undo_test_apply(cfg, decl, planned, observations, expected)
     assert reply.result == .incomplete && reply.reason.contains("cannot delete undo record") &&
         reply.undo_after is .None
-    assert log == ["timer_install 30", "record_write ${expected}",
+    assert log == ["programs_cleanup", "timer_install 30", "record_write ${expected}",
         "apply_planned", "record_delete"]
 
     let plain = SystemDeclaration { version: 2, steps: decl.steps.clone() }
@@ -1061,7 +1251,7 @@ test "apply loop settles record for review stale current and keeps it for applie
 test "timer without record cleans up and record without timer blocks apply" {
     let (cleaned, log) = undo_test_locked(undo_test_config())
     assert cleaned.result == .current
-    assert log == ["record_read", "record_delete", "timer_remove"]
+    assert log == ["record_read", "record_delete", "timer_remove", "programs_cleanup"]
 
     let missing_timer = undo_test_config()
     missing_timer.remove_ok = false
@@ -1088,7 +1278,8 @@ test "confirm checks waiting key and current plan then deletes record before tim
     config.read = .Found { record: record.clone() }
     let (confirmed, log) = undo_test_confirm(config, "/etc/decl.json", undo_test_key())
     assert confirmed.result == .applied
-    assert log == ["record_read", "plan_file /etc/decl.json", "record_delete", "timer_remove"]
+    assert log == ["record_read", "plan_file /etc/decl.json", "record_delete", "timer_remove",
+        "programs_cleanup"]
 
     let (nothing, log) = undo_test_confirm(undo_test_config(), "/etc/decl.json", undo_test_key())
     assert nothing.result == .review && nothing.reason == "no undo record is waiting for confirmation"
@@ -1165,7 +1356,7 @@ test "checks stay out of undo records and a failing check blocks confirmation" {
     let (reply, log) = undo_test_apply(cfg, decl.clone(), planned.clone(), observations, expected.clone())
     assert reply.result == .incomplete && reply.undo_after == .Some(30u64) &&
         reply.reason.contains("content") && reply.reason.contains("equals")
-    assert log == ["timer_install 30", "record_write ${expected}", "apply_planned"]
+    assert log == ["programs_cleanup", "timer_install 30", "record_write ${expected}", "apply_planned"]
 
     let after_obs: Vec<SystemObservation> = [
         system_obs_file(file, system_obs_entry(.regular, 420, 0, 0, 1, digest("new\n"), 4),
@@ -1216,7 +1407,8 @@ test "undo cleans pending files restores files reloads once restarts units and k
     assert done.result == .applied
     assert log == [
         "record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
-        "unit reset-failed example.service", "restart example.service 20", "record_delete", "timer_remove"
+        "unit reset-failed example.service", "restart example.service 20", "record_delete",
+        "timer_remove", "programs_cleanup"
     ]
 
     let ignored = undo_test_config()
@@ -1239,7 +1431,8 @@ test "undo cleans pending files restores files reloads once restarts units and k
     let (pending_applied, log) = undo_test_locked(pending_done)
     assert pending_applied.result == .applied
     assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
-        "unit reset-failed example.service", "restart example.service 20", "record_delete", "timer_remove"]
+        "unit reset-failed example.service", "restart example.service 20", "record_delete",
+        "timer_remove", "programs_cleanup"]
 
     let reload_fails = undo_test_config()
     reload_fails.read = .Found { record: record.clone() }
@@ -1276,14 +1469,15 @@ test "undo cleans pending files restores files reloads once restarts units and k
     let (current_reply, log) = undo_test_locked(already)
     assert current_reply.result == .applied
     assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
-        "unit reset-failed example.service", "restart example.service 20", "record_delete", "timer_remove"]
+        "unit reset-failed example.service", "restart example.service 20", "record_delete",
+        "timer_remove", "programs_cleanup"]
 
     let no_units = undo_test_record(SystemDeclaration { version: 2, steps: [] }, [])
     let no_unit_config = undo_test_config()
     no_unit_config.read = .Found { record: no_units }
     let (no_unit_reply, log) = undo_test_locked(no_unit_config)
     assert no_unit_reply.result == .applied
-    assert log == ["record_read", "record_delete", "timer_remove"]
+    assert log == ["record_read", "record_delete", "timer_remove", "programs_cleanup"]
 
     let two_units = undo_test_record(SystemDeclaration { version: 2, steps: [] },
         ["a.service", "b.service"])
@@ -1293,7 +1487,7 @@ test "undo cleans pending files restores files reloads once restarts units and k
     assert ordered_reply.result == .applied
     assert log == ["record_read", "unit daemon-reload ", "unit reset-failed a.service",
         "restart a.service 20", "unit reset-failed b.service", "restart b.service 20",
-        "record_delete", "timer_remove"]
+        "record_delete", "timer_remove", "programs_cleanup"]
 
     let one_broken = undo_test_config()
     one_broken.read = .Found { record: two_units }
@@ -1335,7 +1529,8 @@ test "undo removes created directories after unit recovery and keeps retry safe"
     assert done.result == .applied
     assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
         "unit reset-failed example.service", "restart example.service 20",
-        "remove_directories /etc/created/inner /etc/created", "record_delete", "timer_remove"]
+        "remove_directories /etc/created/inner /etc/created", "record_delete", "timer_remove",
+        "programs_cleanup"]
 
     let broken = undo_test_config()
     broken.read = .Found { record: record.clone() }
@@ -1362,7 +1557,7 @@ test "undo removes created directories after unit recovery and keeps retry safe"
     let (retry_reply, log) = undo_test_locked(retry)
     assert retry_reply.result == .applied
     assert log == ["record_read", "remove_directories /etc/created/inner /etc/created",
-        "record_delete", "timer_remove"]
+        "record_delete", "timer_remove", "programs_cleanup"]
 }
 
 test "program path and timer declaration enforce owner, parents, monotonic time and retries" {
@@ -1534,7 +1729,7 @@ test "undo record table carries restart wait and refuses stop and disable" {
     assert reply.result == .applied
     assert log == ["record_read", "unit daemon-reload ",
         "unit reset-failed example.service", "restart example.service 120",
-        "record_delete", "timer_remove"]
+        "record_delete", "timer_remove", "programs_cleanup"]
 
     let restart_log = std.sync.Shared.new_mutex(Vec.new<str>())
     let ready = unit_test_state()
@@ -1604,7 +1799,7 @@ test "undo record table reloads a service after restoring its watched file" {
     assert reply.result == .applied
     assert log == ["record_read", "pending_cleanup", "apply file", "unit daemon-reload ",
         "unit reset-failed example.service", "reload example.service 20",
-        "record_delete", "timer_remove"]
+        "record_delete", "timer_remove", "programs_cleanup"]
     let disabled = state.clone()
     disabled.unit_file = "disabled"
     let reason = undo_test_step_reason(reload_step, reload_change, SystemObservation {
@@ -1754,5 +1949,5 @@ test "undo refuses program runs and pending programs unless the new marker is pr
     let clean_key = clean_plan.fingerprint.clone()
     let (clean_error, clean_log) = undo_test_arm(undo_test_config(), clean_decl, clean_obs,
         clean_plan, clean_key)
-    assert clean_error is .None && clean_log.len() == 2
+    assert clean_error is .None && clean_log.len() == 3
 }

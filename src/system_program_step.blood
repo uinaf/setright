@@ -80,8 +80,11 @@ fn system_program_wait_max() -> u64 { 7200 }
 
 fn system_program_wait_valid(wait: u64) -> bool { wait >= 1u64 && wait <= system_program_wait_max() }
 
-fn system_program_apply_timeout_ns(wait: Option<u64>) -> u64 {
-    let seconds = wait ?? system_program_wait_default()
+fn system_program_apply_timeout_ns(wait: Option<u64>, undo_after: Option<u64> = .None) -> u64 {
+    system_program_undo_limit_seconds(wait, undo_after) * 1_000_000_000u64
+}
+
+fn system_program_undo_timeout_ns(seconds: u64) -> u64 {
     seconds * 1_000_000_000u64
 }
 
@@ -991,40 +994,40 @@ fn system_program_verify_after_apply(name: str, run: Vec<str>, runner: ProgramRu
     system_program_verify_outcome(name, system_program_check_result(run, runner))
 }
 
-fn system_program_apply_failure(name: str, log: str, result: SystemCommandResult)
-    -> Option<SystemPublishOutcome> {
+fn system_program_failure_reason(name: str, verb: str, log: str, result: SystemCommandResult) -> str {
     match result {
         SystemCommandResult.Finished { status, stdout, .. } => {
             if stdout == "busy\n" {
-                return .Some(.Incomplete {
-                    reason: "$name: an earlier program step is still running; log $log"
-                })
+                return "$name: an earlier program step is still running; log $log"
             }
             if status != .Code(0) {
-                return .Some(.Incomplete {
-                    reason: "$name: program apply failed: ${system_program_exit_detail(status)}; log $log"
-                })
+                return "$name: program $verb failed: ${system_program_exit_detail(status)}; log $log"
             }
-            .None
+            ""
         },
-        SystemCommandResult.TimedOut => .Some(.Incomplete {
-            reason: "$name: program apply timed out; log $log"
-        }),
-        SystemCommandResult.CouldNotStart => .Some(.Incomplete {
-            reason: "$name: program apply could not start; log $log"
-        }),
-        SystemCommandResult.TooMuchOutput => .Some(.Incomplete {
-            reason: "$name: program apply output exceeded capture limit; log $log"
-        }),
-        SystemCommandResult.NotUtf8 { .. } => .Some(.Incomplete {
-            reason: "$name: program apply output is not UTF-8; log $log"
-        })
+        SystemCommandResult.TimedOut => "$name: program $verb timed out; log $log",
+        SystemCommandResult.CouldNotStart => "$name: program $verb could not start; log $log",
+        SystemCommandResult.TooMuchOutput => "$name: program $verb output exceeded capture limit; log $log",
+        SystemCommandResult.NotUtf8 { .. } => "$name: program $verb output is not UTF-8; log $log"
     }
 }
 
+fn system_program_run_locked(runner: ProgramRunner, run: Vec<str>, verb: str, timeout_ns: u64,
+    undo_dir: Option<str>) -> SystemCommandResult needs { std.sys.Process } {
+    let log = system_program_log_path()
+    // The script inherits the lock, so a script that outlives Setright keeps the next one out.
+    // It writes to the log, so anything on stdout here is the wrapper saying the lock is taken.
+    let shell_command = "umask 077; exec 9>> ${system_program_lock_path()}; flock -n 9 || { echo busy; exit 75; }; rm -f $log; exec > $log 2>&1; umask 022; exec \"$@\""
+    let shell_args = ["-c", shell_command, "sh"].to_vec()
+    for part in system_program_call(runner, run, verb) { shell_args.push(part.clone()) }
+    let env = runner.env.clone()
+    if undo_dir is .Some(dir) { env.push("SETRIGHT_UNDO=$dir") }
+    system_command_run("/bin/sh", move shell_args, move env, timeout_ns, 1024, runner.cwd)
+}
+
 fn system_program_apply(name: str, run: Vec<str>, user: Option<str>, wait: Option<u64>,
-    fresh: SystemObservation) -> SystemPublishOutcome
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    fresh: SystemObservation, undo_after: Option<u64> = .None, index: u64 = 0) -> SystemPublishOutcome
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, SystemChangeHook } {
     let observed = system_program_observed(fresh)
     if observed.user_problem is .Some(problem) { return .Incomplete { reason: "$name: ${problem.reason}" } }
     match observed.check {
@@ -1037,16 +1040,25 @@ fn system_program_apply(name: str, run: Vec<str>, user: Option<str>, wait: Optio
         .Problem { problem } => return .Review { reason: "$name: ${problem.reason}" },
         .Ready { runner } => runner
     }
-    let log = system_program_log_path()
-    // The script inherits the lock, so a script that outlives Setright keeps the next one out.
-    // It writes to the log, so anything on stdout here is the wrapper saying the lock is taken.
-    let shell_command = "umask 077; exec 9>> ${system_program_lock_path()}; flock -n 9 || { echo busy; exit 75; }; rm -f $log; exec > $log 2>&1; umask 022; exec \"$@\""
-    let shell_args = ["-c", shell_command, "sh"].to_vec()
-    for part in system_program_call(runner, run, "apply") { shell_args.push(part.clone()) }
-    let result = system_command_run("/bin/sh", move shell_args, runner.env.clone(),
-        system_program_apply_timeout_ns(wait), 1024, runner.cwd)
-    match system_program_apply_failure(name.clone(), log, result) {
-        .Some(outcome) => outcome,
-        .None => system_program_verify_after_apply(name, run, runner)
+    let call_run = run.clone()
+    let undo_dir: Option<str> = .None
+    if undo_after is .Some(_) {
+        if user is .Some(account) {
+            return .Review { reason: "$name: program cannot be undone: program has user $account" }
+        }
+        let copy = try {
+            system_program_undo_prepare(index, run[0].clone(), observed.digest.clone())?
+        } catch {
+            SystemUndoError { reason, .. } => return .Review { reason: reason.clone() }
+        }
+        call_run[0] = copy.copy_path.clone()
+        undo_dir = .Some(copy.state_dir.clone())
     }
+    let log = system_program_log_path()
+    let result = system_program_run_locked(runner, call_run, "apply",
+        system_program_apply_timeout_ns(wait, undo_after), undo_dir)
+    let failure = system_program_failure_reason(name.clone(), "apply", log, result)
+    if failure != "" { return .Incomplete { reason: failure } }
+    if undo_after is .Some(_) { SystemChangeHook.reached() }
+    system_program_verify_after_apply(name, run, runner)
 }
