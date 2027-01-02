@@ -244,6 +244,167 @@ priv fn system_macos_lab_brew(base: str, script_source: str)
         "homebrew broken brew plan")?
 }
 
+priv fn tap_output(program: str, args: Vec<str>, env: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"]) -> str
+    needs { std.sys.Process } fails { Rejected } {
+    let label = "$program ${args[0]}"
+    match system_command_run(program, args.clone(), env.clone(),
+        120_000_000_000, 1048576) {
+        .Finished { status, stdout, stderr } => {
+            require(status == .Code(0), "$label failed: $stderr $stdout")?
+            stdout.trim().clone()
+        },
+        _ => fail Rejected { reason: "$label did not finish with bounded UTF-8 output" }
+    }
+}
+
+priv fn tap_brew(args: Vec<str>) -> str needs { std.sys.Process } fails { Rejected } {
+    let command: Vec<str> = ["as-brew-user"]
+    for arg in args { command.push(arg.clone()) }
+    tap_output("/opt/homebrew/bin/brew", command, system_program_env())?
+}
+
+priv fn tap_scratch(id: str) -> str needs { std.sys.Env, std.os.Libc }
+    fails { std.os.Errno, Rejected } {
+    require(system_platform_host() == .macos && system_yaml_digits(id) &&
+        std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") &&
+        std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted"),
+        "tap fixture requires hosted macOS")?
+    let path = "/private/tmp/setright-tap-$id"
+    let raw = std.os.lstat_bytes(path)?
+    let meta = std.sys.stat_meta(raw)
+    let uid = std.sys.stat_uid(raw)
+    require(meta.kind == .Dir && uid != 0 && std.sys.Env.var("SETRIGHT_TAP_ID") ==
+        .Some("${meta.dev}:${meta.inode}:$uid"), "unexpected tap scratch directory")?
+    move path
+}
+
+priv fn tap_bad_checksum() -> str { digest("deliberately incorrect") }
+priv fn tap_payload(name: str, version: str) -> str { "$name version $version\n" }
+
+// The prefix owner writes the local Git origin and the data-only formula sources.
+priv fn tap_revision(id: str, version: str)
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env }
+    fails { Rejected, std.sys.IoError, std.os.Errno } {
+    let dir = tap_scratch(id)?
+    let uid = std.sys.stat_uid(std.os.lstat_bytes("/opt/homebrew")?)
+    require(uid != 0 && std.os.current_euid() == .Some(uid) &&
+        std.sys.stat_uid(std.os.lstat_bytes(dir)?) == uid, "tap requires brew owner")?
+    for name in ["srtarget$id", "srcontrol$id"] {
+        if version == "3" && name == "srcontrol$id" { continue }
+        let file = "$name-$version.txt"
+        let payload = tap_payload(name, version)
+        system_lab_install("$dir/$file", payload, 420)?
+        let hash = if version == "3" { tap_bad_checksum() } else { digest(payload) }
+        let class_name = name.replace("sr", "Sr")
+        let formula = "class $class_name < Formula\n  desc \"Setright lab data\"\n  homepage \"https://example.org/\"\n  url \"file://$dir/$file\"\n  version \"$version\"\n  sha256 \"$hash\"\n  license \"MIT\"\n\n  def install\n    pkgshare.install \"$file\" => \"payload\"\n  end\nend\n"
+        system_lab_install("$dir/origin/Formula/$name.rb", formula, 420)?
+    }
+    let _ = tap_output("/usr/bin/git", ["-C", "$dir/origin", "add", "Formula"])?
+    let _ = tap_output("/usr/bin/git", ["-C", "$dir/origin", "-c", "user.name=Fixture",
+        "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture $version"])?
+}
+
+priv fn tap_head(owner: u32, path: str) -> str needs { std.sys.Process } fails { Rejected } {
+    tap_output("/usr/bin/sudo", ["-n", "-H", "-u", "#$owner", "/usr/bin/git",
+        "-C", path.clone(), "rev-parse", "HEAD"])?
+}
+
+priv fn tap_observe(id: str, target_version: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { Rejected, std.sys.IoError, std.Malformed } {
+    for name in ["srtarget$id", "srcontrol$id"] {
+        let version = if name == "srtarget$id" { target_version } else { "1" }
+        let active = "/opt/homebrew/opt/$name"
+        let keg = "/opt/homebrew/Cellar/$name/$version"
+        let installed = tap_brew(["list", "--formula", "--versions", name.clone()])?
+        std.sys.Stdio.eprintln("installed: $installed")
+        require(installed.lines().len() == 1 && installed.split(" ").contains(version) &&
+            std.sys.Fs.resolve(active)? == std.sys.Fs.resolve(keg)? &&
+            std.sys.Fs.read_text("$active/share/$name/payload")? == "$name version $version\n",
+            "expected active $name version $version")?
+    }
+}
+
+priv fn tap_lab(base: str, source: str, id: str)
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Env }
+    fails { Rejected, std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed } {
+    let tap = "setright/lab$id"
+    let target = "$tap/srtarget$id"
+    let control = "$tap/srcontrol$id"
+    let origin = "${tap_scratch(id)?}/origin"
+    let identity = std.sys.Env.var("SETRIGHT_TAP_ID") ?? ""
+    let owner = std.sys.stat_uid(std.os.lstat_bytes("/opt/homebrew")?)
+    require(owner != 0, "unexpected brew owner")?
+    let script = "$base/homebrew.sh"
+    system_lab_install(script.clone(), std.sys.Fs.read_text(source)?, 493)?
+    std.sys.Fs.create_dir_mode("$base/decl", 448)?
+    let decl = system_lab_write_decl(base, "tap",
+        [system_test_program("upgrade", [script, target.clone()])])?
+    for version in ["1", "2", "3"] {
+        let _ = tap_output("/usr/bin/sudo", ["-n", "-H", "-u", "#$owner", "/usr/bin/env",
+            "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted", "SETRIGHT_TAP_ID=$identity", system_lab_self()?,
+            "revision", id.clone(), version.clone()])?
+        if version == "1" {
+            let _ = tap_brew(["tap", tap.clone(), "file://$origin"])?
+            if tap_brew(["commands", "--quiet"])?.lines().contains("trust") {
+                let _ = tap_brew(["trust", "--tap", tap.clone()])?
+            }
+            let _ = tap_brew(["install", "--formula", target.clone(), control.clone()])?
+            tap_observe(id, "1")?
+            continue
+        }
+        let repo = tap_brew(["--repository", tap.clone()])?
+        let expected = tap_head(owner, origin)?
+        let previous = tap_head(owner, repo)?
+        require(previous != expected, "tap advanced before plan")?
+        let plan = system_macos_lab_brew_plan(decl)?
+        let refreshed = tap_head(owner, repo)?
+        std.sys.Stdio.eprintln("tap before=$previous after=$refreshed origin=$expected")
+        require(refreshed == expected, "plan did not refresh tap: ${plan.reason}")?
+        let short = tap_brew(["list", "--formula", "-1"])?.lines()
+        let full = tap_brew(["list", "--formula", "--full-name", "-1"])?.lines()
+        let outdated = tap_brew(["outdated", "--formula", "--quiet"])?.lines()
+        for name in ["srtarget$id", "srcontrol$id"] {
+            let qualified = "$tap/$name"
+            std.sys.Stdio.eprintln("$name short=${short.contains(name)} full=${full.contains(qualified)} outdated full=${outdated.contains(qualified)} short=${outdated.contains(name)}")
+            require(short.contains(name) && !short.contains(qualified) &&
+                full.contains(qualified) && !full.contains(name) &&
+                outdated.contains(qualified) && !outdated.contains(name), "unexpected tap names: $name")?
+        }
+        require(plan.result == .change_required && plan.changes.len() == 1 &&
+            plan.changes[0].action == .run && plan.changes[0].lines == ["upgrade $target"],
+            "expected only upgrade $target: ${plan.reason}")?
+        std.sys.Stdio.eprintln("$expected: ${plan.changes[0].lines[0]}")
+        tap_observe(id, if version == "2" { "1" } else { "2" })?
+        let applied = system_macos_lab_brew_apply(decl, system_lab_key(plan)?)?
+        if version == "2" {
+            require(applied.result == .applied, "tap upgrade: ${applied.reason}")?
+        } else {
+            require(applied.result == .incomplete && applied.reason.contains("exit code"),
+                "bad checksum upgrade: ${applied.reason}")?
+            let log = std.sys.Fs.read_text(system_program_log_path())?
+            // Homebrew's download queue and standalone verifier use different diagnostics.
+            let actual = digest(tap_payload("srtarget$id", version))
+            require(actual != tap_bad_checksum() && log.contains(tap_bad_checksum()) && log.contains(actual),
+                "checksum failure: expected digest logged=${log.contains(tap_bad_checksum())}, payload digest logged=${log.contains(actual)}")?
+            std.sys.Stdio.eprintln("verified planted checksum mismatch")
+        }
+        tap_observe(id, "2")?
+        let repeat = system_macos_lab_brew_plan(decl)?
+        if version == "2" {
+            require(repeat.result == .current && repeat.changes[0].action == .none &&
+                system_macos_lab_brew_apply(decl, system_lab_fingerprint(repeat)?)?.result == .current,
+                "tap upgrade did not converge")?
+        } else {
+            require(repeat.result == .change_required && repeat.changes.len() == 1 &&
+                repeat.changes[0].lines == ["upgrade $target"], "failed upgrade no longer pending")?
+        }
+        require(tap_brew(["outdated", "--formula", "--quiet"])?.lines().contains(control),
+            "undeclared formula no longer outdated")?
+        tap_observe(id, "2")?
+    }
+}
+
 priv fn system_macos_lab_suite(base: str, script: str)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem, SystemChangeHook, SystemUndo, SystemDownloadFd, OwnerRights }
     fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
@@ -288,14 +449,28 @@ pub fn system_macos_lab.main() fails { std.sys.IoError, std.NotFound, std.os.Err
             system_lab_cut_main(args)?
             return
         }
-        require(args.len() <= 1 && system_platform_host() == .macos &&
+        if args.len() == 3 && args[0] == "revision" {
+            require(system_platform_host() == .macos && system_yaml_digits(args[1]) &&
+                (args[2] == "1" || args[2] == "2" || args[2] == "3"), "invalid tap revision")?
+            return tap_revision(args[1], args[2])?
+        }
+        let upgrade = args.len() == 3 && args[1] == "upgrade" && system_yaml_digits(args[2])
+        require((args.len() <= 1 || upgrade) && system_platform_host() == .macos &&
             std.os.current_euid() == .Some(0), "system macos lab requires root on macOS")?
-        let script = if args.len() == 1 { args[0].clone() } else { "examples/homebrew.sh" }
+        let script = if args.len() > 0 { args[0].clone() } else { "examples/homebrew.sh" }
         require(std.sys.Fs.lstat("/private/var/root")?.kind == .Dir, "missing /private/var/root")?
         let base = "/private/var/root/setright-macos-lab-${std.sys.Process.pid()}"
         require(!std.sys.Fs.exists(base.clone())?, "lab base exists")?
         std.sys.Fs.create_dir_mode(base.clone(), 448)?
         std.sys.Stdio.eprintln("system macos lab evidence on failure: $base")
+        if upgrade {
+            tap_lab(base, script, args[2]) catch {
+                Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+                _ => ?
+            }
+            std.sys.Fs.remove_tree(base)?
+            return
+        }
         system_macos_lab_suite(base.clone(), script) catch {
             Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
             std.sys.IoError { kind, path } => {

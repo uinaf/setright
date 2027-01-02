@@ -101,6 +101,104 @@ jobs:
           blood --db .lab/store build system_macos_lab.main -o .lab/system-macos-lab
           /opt/homebrew/bin/brew as-brew-user uninstall hello >/dev/null 2>&1 || true
           sudo -n .lab/system-macos-lab "$PWD/examples/homebrew.sh"
+      - name: Stage a local Homebrew upgrade
+        id: fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(stat -f %u /opt/homebrew)" = "$(id -u)"
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          suffix="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
+          [[ "$suffix" =~ ^[0-9]+$ ]]
+          scratch="/private/tmp/setright-tap-$suffix"
+          tap="setright/lab$suffix"
+          brew=/opt/homebrew/bin/brew
+          taps=$("$brew" tap)
+          installed=$("$brew" list --formula -1)
+          commands=$("$brew" commands --quiet)
+          if grep -qxF trust <<< "$commands"; then
+            grep -qxF untrust <<< "$commands"
+            trusted=$("$brew" trust)
+            if grep -F -e "$tap" -e "$scratch/origin" <<< "$trusted"; then exit 1; fi
+          fi
+          if grep -qxF "$tap" <<< "$taps"; then exit 1; fi
+          absent() { [[ ! -e "$1" && ! -L "$1" ]]; }
+          absent "/opt/homebrew/Library/Taps/setright/homebrew-lab$suffix"
+          for name in "srtarget$suffix" "srcontrol$suffix"; do
+            if grep -qxF "$name" <<< "$installed"; then exit 1; fi
+            absent "/opt/homebrew/Cellar/$name"
+            absent "/opt/homebrew/opt/$name"
+            absent "/opt/homebrew/share/$name"
+          done
+          mkdir -m 700 "$scratch"
+          identity=$(stat -f '%d:%i:%u' "$scratch")
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+          git init -q --initial-branch=main "$scratch/origin"
+          mkdir "$scratch/origin/Formula"
+          sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            SETRIGHT_TAP_ID="$identity" .lab/system-macos-lab "$PWD/examples/homebrew.sh" upgrade "$suffix"
+      - name: Remove only the local tap and its formulae
+        if: always() && steps.fixture.outputs.identity != ''
+        shell: bash
+        env:
+          FIXTURE_ID: ${{ steps.fixture.outputs.identity }}
+        run: |
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_AUTOREMOVE=1
+          suffix="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
+          [[ "$suffix" =~ ^[0-9]+$ ]]
+          scratch="/private/tmp/setright-tap-$suffix"
+          tap="setright/lab$suffix"
+          repo="/opt/homebrew/Library/Taps/setright/homebrew-lab$suffix"
+          brew=/opt/homebrew/bin/brew
+          absent() { [[ ! -e "$1" && ! -L "$1" ]]; }
+          cleanup() {
+            if ! absent "$scratch"; then
+              [[ -d "$scratch" && ! -L "$scratch" ]]
+              test "$(stat -f '%d:%i:%u' "$scratch")" = "$FIXTURE_ID"
+            fi
+            if ! absent "$repo"; then
+              [[ -d "$repo/.git" && ! -L "$repo" && ! -L "$repo/.git" ]]
+              test "$(stat -f %u "$repo")" = "$(id -u)"
+              test "$(git -C "$repo" config --local --get remote.origin.url)" = "file://$scratch/origin"
+              installed=$("$brew" list --formula --full-name -1)
+              for name in "srtarget$suffix" "srcontrol$suffix"; do
+                if grep -qxF "$tap/$name" <<< "$installed"; then
+                  "$brew" uninstall --formula "$tap/$name"
+                fi
+                absent "/opt/homebrew/Cellar/$name"
+              done
+              commands=$("$brew" commands --quiet)
+              if grep -qxF trust <<< "$commands"; then
+                trusted=$("$brew" trust)
+                if grep -F -e "$tap" -e "$scratch/origin" <<< "$trusted"; then
+                  "$brew" untrust --tap "$tap"
+                  trusted=$("$brew" trust)
+                  if grep -F -e "$tap" -e "$scratch/origin" <<< "$trusted"; then exit 1; fi
+                fi
+              fi
+              "$brew" untap "$tap"
+            fi
+            absent "$repo"
+            for name in "srtarget$suffix" "srcontrol$suffix"; do
+              absent "/opt/homebrew/Cellar/$name"
+              absent "/opt/homebrew/opt/$name"
+              absent "/opt/homebrew/share/$name"
+            done
+            if ! absent "$scratch"; then
+              test "$(stat -f '%d:%i:%u' "$scratch")" = "$FIXTURE_ID"
+              rm -rf -- "$scratch"
+            fi
+            absent "$scratch"
+          }
+          cleanup
+          echo 'Local tap and formulae removed'
+          mkdir -m 700 "$scratch"
+          FIXTURE_ID=$(stat -f '%d:%i:%u' "$scratch")
+          git init -q --initial-branch=main "$scratch/origin"
+          cleanup
+          echo 'Partial setup cleanup verified'
       - name: Remove disposable macOS lab state
         if: always()
         shell: bash
