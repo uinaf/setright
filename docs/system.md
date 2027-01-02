@@ -585,10 +585,8 @@ directory means `none`. A leftover pending sibling of the target path is
 | Symlink | `review` |
 
 File and line steps read up to 64 KiB and stop for review on invalid UTF-8. An
-absent step streams the SHA-256 of a root-owned regular file up to 512 MiB,
-reads text for removed lines only up to 64 KiB, and still removes a listed
-digest when its bytes are not UTF-8 or the file is larger, showing no removed
-lines.
+absent step reads up to 512 MiB. It still removes a listed digest when the file
+is over 64 KiB or not UTF-8, but shows no removed lines.
 
 | Existing download target | Decision |
 | --- | --- |
@@ -643,7 +641,8 @@ is still replaced by rename. `correct` changes owner and mode on the opened
 file with `fchown` then `fchmod`, syncs and reads it back without copying. A
 created download can be undone by removing it with its listed digest; a
 replaced or corrected download cannot, so `undo_after` stops for `review`
-before any change and says to put the version in the path.
+before any change. Put the version in the path instead.
+
 | Existing link target | Decision |
 | --- | --- |
 | Missing | `create` without replacing an entry another writer creates first |
@@ -1325,7 +1324,7 @@ rule in place.
 | `program`: any other | not undoable: `review` before any change |
 | `packages`: install | not undoable: `review` before any change |
 | `download`: create | `absent`, `replaces` = new digest |
-| `download`: replace or correct | not undoable: `review` before any change; the reason says to put the version in the path |
+| `download`: replace or correct | not undoable: `review` before any change |
 | `package_lists`: refresh | not undoable: `review` before any change |
 | anything else: removed file or directory, created link, newly enabled, started, stopped or disabled unit, old file not root-owned or not UTF-8, or old mode refused by `file` or `directory` | not undoable: `review` before any change |
 
@@ -1363,21 +1362,21 @@ caller reconnects and confirms only when a fresh plan is current.
 
 ## Deploying a service
 
-A release is a declaration made of the steps that already exist. With
-`undo_after`, the old version comes back when the check fails and somebody runs
-`system undo`, or when nobody confirms in time, also after a kill or reboot.
-The caller plans and applies, then on `applied` runs its checks from outside
-and calls `confirm`; on anything else it calls `undo` at once. If the caller
-dies, the timer undoes the change.
+A new version is a declaration made of ordinary steps. The timed undo is the way
+back.
 
-Programs put the version in the downloaded path, point one link at it, restart
-the unit on the link, and wait for a health check. A first install has nothing
-to go back to and runs without `undo_after`. A service whose data cannot go
-back to an older version omits `undo_after`; a failed check then ends
-`incomplete`, keeps the new version and waits for a person. A secret change
-cannot be undone, so it is its own run without `undo_after`. The declarations
-below use `setright-lab-*` names because the units lab runs them on a hosted
-runner; use your own paths and names.
+- **Who confirms:** the caller. It runs `plan` and `apply`. After `applied` it
+  checks the service from outside and runs `confirm`. After anything else it
+  runs `undo` at once. If the caller dies, the timer goes back.
+- **First install:** there is nothing to go back to, so leave out `undo_after`
+  and the `replaces` of the link or compose file.
+- **Data that can't go back to an older version:** leave out `undo_after`. A
+  failed check then ends `incomplete`, the new version stays and a person
+  decides.
+- **A changed secret** can't be undone. Change it in a run of its own.
+
+**A program.** Each version has its own file, and one link names the current
+one. Remove an old version later with an `absent` step.
 
 <!-- deploy-program -->
 ```yaml
@@ -1385,49 +1384,39 @@ version: 2
 undo_after: 30
 steps:
   - kind: file
-    path: /etc/systemd/system/setright-lab-service.service
+    path: /etc/systemd/system/example.service
     mode: "0644"
     text: |
-      [Unit]
-      Description=Setright lab program deploy
-
       [Service]
-      Type=simple
-      ExecStart=/var/lib/setright-lab-service/current
-      Restart=no
+      ExecStart=/opt/example/current
 
       [Install]
       WantedBy=multi-user.target
   - kind: download
-    path: /var/lib/setright-lab-service/bin/example-2.0.0
+    path: /opt/example/bin/example-2.0.0
     from: example-2.0.0
-    sha256: 084507e0cf4cd7964196a0625a3955db5f3f53bea11081fa25af0e3d3a144e61
+    sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     mode: "0755"
   - kind: link
-    path: /var/lib/setright-lab-service/current
-    to: /var/lib/setright-lab-service/bin/example-2.0.0
-    replaces: [/var/lib/setright-lab-service/bin/example-1.0.0]
+    path: /opt/example/current
+    to: /opt/example/bin/example-2.0.0
+    replaces: [/opt/example/bin/example-1.0.0]
   - kind: unit
-    name: setright-lab-service.service
+    name: example.service
     enabled: true
     active: true
-    restart_on: [/var/lib/setright-lab-service/current]
+    restart_on: [/opt/example/current]
   - kind: check
     name: example answers
-    run: [/bin/cat, /run/setright-lab-service.answer]
+    run: [/usr/bin/curl, -fsS, "http://127.0.0.1:8080/version"]
     equals: "2.0.0"
     wait: 5
 ```
 <!-- /deploy-program -->
 
-Containers keep pull, recreate, networks, volumes and orphans in Compose.
-Setright writes one compose file with the image pinned by digest and reloads a
-oneshot unit whose start and reload both run `docker compose up -d --wait
---remove-orphans`; there is no `ExecStop`, so an update never stops everything
-first. The check waits for the health status. The compose file's `replaces`
-lists the old compose content; in the lab below the image and old compose
-digests are filled from locally imported images, and every other byte is what
-runs. A second service left unchanged keeps its container.
+**Containers.** Compose keeps images, networks, volumes and orphans. Pin images
+by digest. Start and reload run the same command and there is no `ExecStop`, so
+only the containers that changed are replaced.
 
 <!-- deploy-compose -->
 ```yaml
@@ -1435,50 +1424,46 @@ version: 2
 undo_after: 30
 steps:
   - kind: file
-    path: /etc/systemd/system/setright-lab-compose.service
+    path: /etc/systemd/system/example-compose.service
     mode: "0644"
     text: |
       [Unit]
-      Description=Setright lab compose deploy
+      Requires=docker.service
+      After=docker.service
 
       [Service]
       Type=oneshot
       RemainAfterExit=yes
-      WorkingDirectory=/var/lib/setright-lab-compose
-      ExecStart=/usr/bin/docker compose -f /var/lib/setright-lab-compose/compose.yaml up -d --wait --remove-orphans
-      ExecReload=/usr/bin/docker compose -f /var/lib/setright-lab-compose/compose.yaml up -d --wait --remove-orphans
+      WorkingDirectory=/opt/example-compose
+      ExecStart=/usr/bin/docker compose up -d --wait --remove-orphans
+      ExecReload=/usr/bin/docker compose up -d --wait --remove-orphans
 
       [Install]
       WantedBy=multi-user.target
   - kind: file
-    path: /var/lib/setright-lab-compose/compose.yaml
+    path: /opt/example-compose/compose.yaml
     mode: "0644"
     text: |
-      name: setright-lab-compose
       services:
         app:
           image: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
-          restart: "no"
           command: ["/app"]
           healthcheck:
             test: ["CMD", "/app", "check"]
             interval: 1s
-            timeout: 1s
             retries: 1
-            start_period: 0s
         sidecar:
           image: sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
-          restart: "no"
           command: ["/app"]
     replaces: [cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc]
   - kind: unit
-    name: setright-lab-compose.service
+    name: example-compose.service
     enabled: true
     active: true
-    reload_on: [/var/lib/setright-lab-compose/compose.yaml]
+    reload_on: [/opt/example-compose/compose.yaml]
   - kind: check
-    name: compose example healthy
-    run: [/usr/bin/docker, inspect, --format, "{{.State.Health.Status}}", setright-lab-compose-app-1]
+    name: example is healthy
+    run: [/usr/bin/docker, inspect, --format, "{{.State.Health.Status}}", example-compose-app-1]
     equals: healthy
     wait: 5
 ```
@@ -1567,14 +1552,12 @@ The program undo lab in `src/system_program_undo_lab.blood` has its own root
 lifecycle, retries, kills, and a real `nft` rule in a namespace it creates
 and removes. Its hosted systemd cases cover confirm, reboot stand-in, retry,
 and a timer restoring a cut connection while the host ruleset stays unchanged.
-The deploy lab in `src/system_deploy_lab.blood` runs from the hosted unit lab
-and reads the two declarations in [Deploying a service](#deploying-a-service)
-from this file; only the locally imported image and old compose digests are
-filled in. It covers v1 install, v2 confirmed, old file cleanup with `absent`,
-a bad v3 with manual and timer undo, SIGKILL after download, link and restart,
-a failed check without `undo_after`, and a Compose switch where v3's `--wait`
-fails, undo restores v2 and a sidecar keeps its container ID. It removes its
-units, containers, networks, images and root-owned folders after failure.
+The deploy lab in `src/system_deploy_lab.blood` runs both declarations from
+[Deploying a service](#deploying-a-service) on the hosted runner, with its own
+names, digests and health command filled in. It covers a good and a bad new
+version, undo by hand and by timer, kills after download, link and restart, a
+failed check without `undo_after`, removal of an old version, and a sidecar that
+keeps its container.
 The hosted unit lab in [units.yml](../.github/workflows/units.yml) runs the real
 `system` binary against disposable `setright-lab-*` systemd units, a file and a
 link in a root-owned disposable directory. It also runs the local account cases
