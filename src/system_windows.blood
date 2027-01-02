@@ -1,31 +1,65 @@
 namespace lab
 
 // Windows builds the same binary name without linking the POSIX service providers.
-fn system_windows_command(args: Vec<str>) -> SystemReply needs { std.sys.Fs, std.os.Libc } {
+fn system_windows_command(args: Vec<str>) -> SystemReply
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, WindowsFiles, std.Unsafe } {
     if args.len() != 2 || args[0] != "plan" {
         return SystemReply { result: .invalid_input, reason: "usage: system plan FILE" }
     }
-    let decl = match system_read_declaration(args[1]) {
+    if !windows_admin() {
+        return SystemReply { result: .review, reason: "system requires an enabled Administrators group" }
+    }
+    let decl = match system_load_declaration(args[1]) {
         .Invalid { reason } => return SystemReply { result: .invalid_input, reason: move reason },
         .Ok { declaration, .. } => move declaration
     }
-    if decl.undo_after is .Some(_) {
-        return SystemReply { result: .invalid_input, reason: "undo_after is not available on Windows" }
+    let reply = SystemReply { result: .current }
+    for step in decl.steps {
+        if step is .check { name, run, equals, contains, lacks, .. } {
+            let outcome = windows_check(run, equals, contains ?? [], lacks ?? [])
+            let observed = SystemObservation { target: name.clone(), check: .Some(move outcome) }
+            let change = system_check_decide(name, observed)
+            if change.action == .review {
+                reply.result = .review
+                reply.reason = change.reason.clone()
+            }
+            reply.changes.push(move change)
+            if reply.result == .review { break }
+        } else {
+            return SystemReply { result: .invalid_input, reason: "expected a Windows check" }
+        }
     }
-    let kind = system_step_kind(decl.steps[0])
-    SystemReply { result: .invalid_input, reason: "$kind is not available on Windows" }
+    move reply
 }
 
-pub fn system_windows.main() fails { std.sys.IoError } {
-    provide { std.sys.Host, std.os.Libc } {
+priv fn windows_check(run: Vec<str>, equals: Option<str>, contains: Vec<str>, lacks: Vec<str>)
+    -> CheckOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc, WindowsFiles, std.Unsafe } {
+    windows_check_trust(run[0]) catch {
+        Rejected { reason } => return .Untrusted { reason: move reason }
+    }
+    let args: Vec<str> = ["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]
+    for arg in run { args.push(arg.clone()) }
+    let env: Vec<str> = ["SystemRoot=C:\\Windows", "WINDIR=C:\\Windows", "PATH=C:\\Windows\\System32"]
+    match system_command_run(windows_powershell(), move args, move env,
+        system_check_timeout_ns(), system_check_limit(), "C:\\Windows\\System32") {
+        .Finished { status, stdout, .. } =>
+            system_check_finished(status, std.text.replace(stdout, "\r\n", "\n"), equals, contains, lacks),
+        .CouldNotStart => .CouldNotStart { missing: false },
+        .TimedOut => .TimedOut,
+        .TooMuchOutput => .TooMuchOutput,
+        .NotUtf8 { .. } => .NotUtf8
+    }
+}
+
+fn system_windows_main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.os.Libc,
+    WindowsFiles, std.Unsafe } fails { std.sys.IoError } {
         let args = std.os.args()
         if args == ["--version"] {
             std.sys.Stdio.write_out("${system_version()}\n")?
         } else if args == ["--help"] {
-            std.sys.Stdio.write_out("usage: system plan FILE\n")?
+            std.sys.Stdio.write_out("usage: system plan FILE\nRuns trusted PowerShell checks as administrator. Only check steps are supported.\n")?
         } else {
             let reply = system_windows_command(args)
             std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
         }
-    }
 }

@@ -1,0 +1,182 @@
+namespace lab
+
+extern service WindowsFiles {
+    fn member(token: u64, mut sid: WindowsSid, mut enabled: i32) -> i32 = "CheckTokenMembership"
+    fn alloc(flags: u32, size: u64) -> u64 = "LocalAlloc"
+    fn free(ptr: u64) -> u64 = "LocalFree"
+    fn open(path: u64, access: u32, share: u32, security: u64, disposition: u32,
+        flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn info(handle: u64, class: u32, mut data: WindowsInfo, size: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn security(handle: u64, object_type: u32, info: u32, mut owner: u64, mut group: u64,
+        mut dacl: u64, mut sacl: u64, mut descriptor: u64) -> u32 = "GetSecurityInfo"
+    fn ace(acl: u64, index: u32, mut entry: u64) -> i32 = "GetAce"
+    fn known(sid: u64, kind: u32) -> i32 = "IsWellKnownSid"
+}
+
+@repr(C)
+struct WindowsSid { header: u32, authority: u32, domain: u32, group: u32 }
+
+fn windows_admin() -> bool needs { WindowsFiles } {
+    // S-1-5-32-544, checked against the effective token, including deny-only groups.
+    let admins = WindowsSid { header: 0x201, authority: 0x05000000, domain: 32, group: 544 }
+    let enabled = 0i32
+    WindowsFiles.member(0, mut admins, mut enabled) != 0 && enabled != 0
+}
+
+@repr(C)
+struct WindowsInfo { volume: u64, low: u64, high: u64 }
+
+fn windows_powershell() -> str { "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" }
+
+fn windows_script_path(path: str) -> bool {
+    if !path.starts_with("C:\\") || !path.ends_with(".ps1") || path.len() > 259 { return false }
+    let relative = path[3..path.len()].clone()
+    for part in std.text.split(relative, "\\") {
+        if part == "" || part.ends_with(".") || part.ends_with(" ") { return false }
+        for i in 0u64..part.len() {
+            let c = part.byte(i)
+            if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 ||
+                c == 32 || c == 45 || c == 46 || c == 95) { return false }
+        }
+    }
+    true
+}
+
+priv fn windows_installer(sid: u64) -> bool needs { std.Unsafe } {
+    // TrustedInstaller: SID revision 1, six subauthorities, NT authority 5.
+    let words = std.ffi.Ptr<u32>.from_raw(sid)
+    words.read_at(0) == 0x00000601u32 && words.read_at(1) == 0x05000000u32 &&
+        words.read_at(2) == 80 && words.read_at(3) == 956008885u32 &&
+        words.read_at(4) == 3418522649u32 && words.read_at(5) == 1831038044u32 &&
+        words.read_at(6) == 1853292631u32 && words.read_at(7) == 2271478464u32
+}
+
+priv fn windows_trusted(sid: u64) -> bool needs { WindowsFiles, std.Unsafe } {
+    // LocalSystem, BUILTIN\Administrators and TrustedInstaller.
+    WindowsFiles.known(sid, 22) != 0 || WindowsFiles.known(sid, 26) != 0 || windows_installer(sid)
+}
+
+priv fn windows_permissions(handle: u64, ancestor: bool, shell: bool) -> str
+    needs { WindowsFiles, std.Unsafe } {
+    // FileAttributeTagInfo returns two DWORDs in the first eight bytes.
+    let info = WindowsInfo { volume: 0, low: 0, high: 0 }
+    if WindowsFiles.info(handle, 9, mut info, 8) == 0 { return "attributes unavailable" }
+    if (info.volume & 1024u64) != 0 || (info.volume >> 32u64) != 0 { return "reparse point" }
+    let owner = 0u64
+    let group = 0u64
+    let acl = 0u64
+    let sacl = 0u64
+    let sd = 0u64
+    // SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+    if WindowsFiles.security(handle, 1, 5, mut owner, mut group, mut acl, mut sacl, mut sd) != 0 ||
+        sd == 0 { return "security descriptor unavailable" }
+    defer { let _ = WindowsFiles.free(sd) }
+    if owner == 0 || !windows_trusted(owner) || (shell && !windows_installer(owner)) { return "owner" }
+    if acl == 0 { return "null acl" }
+    let count = std.ffi.Ptr<u16>.from_raw(acl).read_at(2u64).to_u32()
+    if count == 0 { return "empty acl" }
+    for i in 0u32..count {
+        let entry = 0u64
+        if WindowsFiles.ace(acl, i, mut entry) == 0 || entry == 0 { return "acl unavailable" }
+        let header = std.ffi.Ptr<u16>.from_raw(entry)
+        let flags = header.read_at(0u64)
+        // Only simple allow entries. Inherit-only entries do not apply here.
+        if (flags & 255u16) != 0 || header.read_at(1u64) < 16 { return "unsupported acl" }
+        if (flags & 0x0800u16) != 0 || windows_trusted(entry + 8u64) { continue }
+        // Read, execute and synchronize; distant ancestors may allow sibling creation.
+        let allowed = if ancestor { 0xa01200afu32 } else { 0xa01200a9u32 }
+        let mask = std.ffi.Ptr<u32>.from_raw(entry).read_at(1)
+        if (mask & ~allowed) != 0 { return "writable acl" }
+    }
+    ""
+}
+
+priv fn windows_directory(handle: u64, path: str, ancestor: bool) -> str
+    needs { WindowsFiles, std.Unsafe } {
+    // DirFd lacks READ_CONTROL. Match the second handle to the no-follow walk
+    // by volume and 128-bit file ID before trusting its permissions.
+    let address = WindowsFiles.alloc(0x40, (path.len() + 1) * 2)
+    if address == 0 { return "allocation" }
+    defer { let _ = WindowsFiles.free(address) }
+    let wide = std.ffi.MutPtr<u16>.from_raw(address)
+    for i in 0u64..path.len() {
+        if path.byte(i) == 0 || path.byte(i) > 127 { return "path" }
+        wide.write_at(i, path.byte(i).to_u16())
+    }
+    let readable = WindowsFiles.open(address, 0x20080u32, 7, 0, 3, 0x02200000u32, 0)
+    if readable == std.u64.MAX { return "directory open" }
+    defer { let _ = WindowsFiles.close(readable) }
+    let first = WindowsInfo { volume: 0, low: 0, high: 0 }
+    let second = WindowsInfo { volume: 0, low: 0, high: 0 }
+    if WindowsFiles.info(handle, 18, mut first, 24) == 0 ||
+        WindowsFiles.info(readable, 18, mut second, 24) == 0 ||
+        first.volume != second.volume || first.low != second.low || first.high != second.high ||
+        (first.low == 0 && first.high == 0) { return "directory identity" }
+    windows_permissions(readable, ancestor, false)
+}
+
+@derive(Eq)
+priv struct WindowsIdentity { volume: u64, low: u64, high: u64 }
+
+priv fn windows_walk(dir: std.os.DirFd, prefix: str, parts: Vec<str>, i: u64, shell: bool)
+    -> WindowsIdentity needs { std.os.Libc, std.sys.Fs, WindowsFiles, std.Unsafe }
+    fails { std.os.Errno, Rejected } {
+    let ancestor = i + 1 < parts.len()
+    let parent = std.os.with_win32_handle(dir.borrow(), { h =>
+        windows_directory(h, prefix, ancestor)
+    }) ?? "directory handle"
+    require(parent == "", "parent $i: $parent")?
+    if ancestor {
+        let next = dir.open_dir_at_nofollow(parts[i])?
+        defer std.os.DirFd.close_quiet(move next)
+        let path = if i == 0 { "$prefix${parts[i]}" } else { "$prefix\\${parts[i]}" }
+        return windows_walk(next, path, parts, i + 1, shell)?
+    }
+    let fd = dir.open_at_bytes(parts[i], std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
+    defer std.sys.close_quiet(move fd)
+    let reason = std.os.with_win32_handle(fd.borrow(), { h =>
+        windows_permissions(h, false, shell)
+    }) ?? "file handle"
+    require(reason == "", reason)?
+    let meta = std.sys.stat_meta(fd.fstat()?)
+    require(meta.kind == .File && meta.len > 0, "expected a nonempty file")?
+    require(meta.nlink == (if shell { 2u64 } else { 1u64 }), "unexpected link count")?
+    require(meta.inode != 0 || meta.inode_hi != 0, "missing file identity")?
+    WindowsIdentity { volume: meta.dev, low: meta.inode, high: meta.inode_hi }
+}
+
+priv fn windows_inspect(path: str, shell: bool) -> WindowsIdentity
+    needs { std.os.Libc, std.sys.Fs, WindowsFiles, std.Unsafe } fails { Rejected } {
+    let relative = path[3..path.len()].clone()
+    let parts: Vec<str> = []
+    for part in std.text.split(relative, "\\") { parts.push(part.clone()) }
+    let root = std.os.DirFd.open_dir_nofollow("C:\\") catch {
+        std.os.Errno { .. } => fail Rejected { reason: "cannot open volume root" }
+    }
+    defer std.os.DirFd.close_quiet(move root)
+    windows_walk(root, "C:\\", parts, 0, shell) catch {
+        std.os.Errno { .. } => fail Rejected { reason: "cannot open path without following links" },
+        Rejected { reason } => fail Rejected { reason: move reason }
+    }
+}
+
+fn windows_check_trust(script: str) needs { std.os.Libc, std.sys.Fs, WindowsFiles, std.Unsafe }
+    fails { Rejected } {
+    require(windows_script_path(script), "invalid PowerShell script path")?
+    let shell = windows_inspect(windows_powershell(), true)?
+    let store = "C:\\Windows\\WinSxS"
+    let entries = std.sys.Fs.list(store) catch {
+        std.sys.IoError { .. } => fail Rejected { reason: "cannot list component store" }
+    }
+    let matches = 0u64
+    for entry in entries {
+        if !entry.name.starts_with("amd64_microsoft-windows-powershell-exe_31bf3856ad364e35_") { continue }
+        let alias = "$store\\${entry.name}\\powershell.exe"
+        let candidate = windows_inspect(alias, true) catch { Rejected { .. } => continue }
+        if candidate == shell { matches += 1 }
+    }
+    require(matches == 1 && windows_inspect(windows_powershell(), true)? == shell,
+        "unverified PowerShell component link")?
+    let _ = windows_inspect(script, false)?
+}
