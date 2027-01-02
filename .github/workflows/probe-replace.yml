@@ -46,7 +46,52 @@ jobs:
             Write-Output "$mode [$LASTEXITCODE] $reply"
             if ($LASTEXITCODE -ne $status -or $reply -cne $expected) { throw "expected $expected" }
           }
-          foreach ($case in 'different-owner','protected','inherited') {
+          function Edit-DuringSwap($mode, $point) {
+            $restore = $mode -eq 'restore'
+            $stage = if ($restore) { $saved } else { $next }
+            $backup = if ($restore) { "$root\retired.ps1" } else { $saved }
+            $before = if ($restore) { 'new' } else { 'old' }
+            $after = if ($restore) { 'old' } else { 'new' }
+            $info = [Diagnostics.ProcessStartInfo]::new((Resolve-Path .lab\replace.exe).Path)
+            $info.UseShellExecute = $false
+            $info.RedirectStandardOutput = $true
+            foreach ($arg in $root,$mode,$approved,$point) { $info.ArgumentList.Add($arg) }
+            $child = [Diagnostics.Process]::Start($info)
+            try {
+              $timer = [Diagnostics.Stopwatch]::StartNew()
+              while (!(Test-Path "$root\ready") -or [IO.File]::ReadAllText("$root\ready") -cne $point) {
+                if ($child.HasExited -or $timer.Elapsed.TotalSeconds -gt 10) { throw "missed $case" }
+                Start-Sleep -Milliseconds 25
+              }
+              AssertFile $live $(if ($point -eq 'after') { $after } else { $before }) $original
+              [IO.File]::WriteAllText($live,'operator')
+              [IO.File]::WriteAllText("$root\go",'resume')
+              if (!$child.WaitForExit(10000)) { throw 'resume timeout' }
+              $reply = $child.StandardOutput.ReadToEnd().Trim()
+              Write-Output "$case [$($child.ExitCode)] $reply"
+              if ($point -eq 'before') {
+                if ($child.ExitCode -ne 2 -or $reply -cne 'refused: unexpected content' -or (Test-Path $backup)) { throw 'early edit' }
+                AssertFile $stage $after $original
+              } else {
+                if ($child.ExitCode -ne 3 -or $reply -cne 'uncertain: inspect live and backup' -or (Test-Path $stage)) { throw 'uncertain swap' }
+                AssertFile $backup $(if ($point -eq 'boundary') { 'operator' } else { $before }) $original
+              }
+              $check = & .lab\replace.exe $root "recover-$mode" $approved
+              if ($LASTEXITCODE -ne 2 -or $check -cne 'refused: unexpected content') { throw "recovery: $check" }
+              if ($point -eq 'boundary') {
+                AssertFile $live $after $original
+                AssertFile $backup operator $original
+                Write-Output "$case edit survives only in backup"
+              } else {
+                AssertFile $live operator $original
+                Write-Output "$case edit remains live"
+              }
+            } finally {
+              if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() }
+              $child.Dispose()
+            }
+          }
+          foreach ($case in 'different-owner','protected','inherited','publish-before','publish-boundary','publish-after','restore-before','restore-boundary','restore-after') {
             $root = (New-Item -ItemType Directory -Path "C:\setright-replace-$([guid]::NewGuid())").FullName
             try {
               icacls $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
@@ -70,6 +115,13 @@ jobs:
               $approved = & .lab\replace.exe $root snapshot
               if ($LASTEXITCODE -or !$approved) { throw "snapshot: $approved" }
               Write-Output "$case before=$original"
+              if ($case -match '^(publish|restore)-(before|boundary|after)$') {
+                $mode,$point = $case.Split('-')
+                Invoke-Proof copy 0 'verified native copy'
+                if ($mode -eq 'restore') { Invoke-Proof publish 0 'verified publish and backup' }
+                Edit-DuringSwap $mode $point
+                continue
+              }
               if ($case -eq 'protected' -and $approved -notmatch 'D:[^(]*P') { throw 'protected fixture' }
               if ($case -eq 'inherited' -and ($approved -match 'D:[^(]*P' -or $approved -notmatch '\(A;[^;]*ID[^;]*;')) {
                 throw 'inherited fixture'
