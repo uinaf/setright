@@ -4,15 +4,19 @@ priv extern service Win {
     fn control(handle: u64, code: u32, mut data: TagBuffer, size: u32, output: u64,
         capacity: u32, mut got: u32, overlapped: u64) -> i32 = "DeviceIoControl"
     fn last() -> u32 = "GetLastError"
-    fn reopen(handle: u64, access: u32, share: u32, flags: u32) -> u64 = "ReOpenFile"
+    fn alloc(flags: u32, size: u64) -> u64 = "LocalAlloc"
+    fn open(path: u64, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
     fn close(handle: u64) -> i32 = "CloseHandle"
-    fn attributes(handle: u64, class: u32, mut info: u64, size: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn attributes(handle: u64, class: u32, mut info: FileInfo, size: u32) -> i32 = "GetFileInformationByHandleEx"
     fn security(handle: u64, object_type: u32, info: u32, mut owner: u64, mut group: u64,
         mut dacl: u64, mut sacl: u64, mut descriptor: u64) -> u32 = "GetSecurityInfo"
     fn free(ptr: u64) -> u64 = "LocalFree"
     fn ace(acl: u64, index: u32, mut entry: u64) -> i32 = "GetAce"
     fn known(sid: u64, kind: u32) -> i32 = "IsWellKnownSid"
 }
+
+@repr(C)
+struct FileInfo { volume: u64, low: u64, high: u64 }
 
 @repr(C)
 struct TagBuffer { tag: u32, length_and_reserved: u32, guid_low: u64, guid_high: u64 }
@@ -53,9 +57,9 @@ fn installer(sid: u64) -> bool needs { std.Unsafe } {
 
 fn validate(handle: u64, ancestor: bool, shell: bool) -> str needs { Win, std.Unsafe } {
     // FileAttributeTagInfo contains two little-endian DWORDs.
-    let info = 0u64
+    let info = FileInfo { volume: 0, low: 0, high: 0 }
     if Win.attributes(handle, 9, mut info, 8) == 0 { return "attributes" }
-    if (info & 1024u64) != 0 || (info >> 32u64) != 0 { return "reparse" }
+    if (info.volume & 1024u64) != 0 || (info.volume >> 32u64) != 0 { return "reparse" }
     let owner = 0u64
     let group = 0u64
     let acl = 0u64
@@ -83,20 +87,37 @@ fn validate(handle: u64, ancestor: bool, shell: bool) -> str needs { Win, std.Un
     "accepted"
 }
 
-fn directory(handle: u64, ancestor: bool) -> str needs { Win, std.Unsafe } {
-    // DirFd omits READ_CONTROL. Reopen the same object, never its pathname.
-    let original = validate(handle, ancestor, false)
-    if original != "security 5" { return original }
-    let readable = Win.reopen(handle, 0x20080u32, 7, 0x02200000u32)
-    if readable == std.u64.MAX { return "reopen ${Win.last()}" }
+fn directory(handle: u64, path: str, ancestor: bool) -> str needs { Win, std.Unsafe } {
+    // Only read ACLs through a handle matching the no-follow walk's volume and file ID.
+    let address = Win.alloc(0x40, (path.len() + 1) * 2)
+    if address == 0 { return "allocation" }
+    defer { let _ = Win.free(address) }
+    let wide = std.ffi.MutPtr<u16>.from_raw(address)
+    for i in 0u64..path.len() {
+        if path.byte(i) == 0 || path.byte(i) > 127 { return "path" }
+        wide.write_at(i, path.byte(i).to_u16())
+    }
+    let readable = Win.open(address, 0x20080u32, 7, 0, 3, 0x02200000u32, 0)
+    if readable == std.u64.MAX { return "directory open ${Win.last()}" }
     defer { let _ = Win.close(readable) }
+    let first = FileInfo { volume: 0, low: 0, high: 0 }
+    let second = FileInfo { volume: 0, low: 0, high: 0 }
+    if Win.attributes(handle, 18, mut first, 24) == 0 ||
+        Win.attributes(readable, 18, mut second, 24) == 0 { return "id query ${Win.last()}" }
+    if first.volume != second.volume || first.low != second.low || first.high != second.high ||
+        (first.low == 0 && first.high == 0) { return "directory identity" }
     validate(readable, ancestor, false)
 }
 
 fn walk(dir: std.os.DirFd, parts: Vec<str>, i: u64, shell: bool, pair: bool)
     -> str needs { std.os.Libc, std.sys.Fs, Win, std.Unsafe } fails { std.os.Errno } {
     let ancestor = i + 1 < parts.len()
-    let parent = std.os.with_win32_handle(dir.borrow(), { h => directory(h, ancestor) }) ?? "handle"
+    let prefix = "C:\\"
+    for j in 0u64..i {
+        if j > 0 { prefix = "$prefix\\" }
+        prefix = "$prefix${parts[j]}"
+    }
+    let parent = std.os.with_win32_handle(dir.borrow(), { h => directory(h, prefix, ancestor) }) ?? "handle"
     if parent != "accepted" { return "parent $i: $parent" }
     if ancestor {
         let next = dir.open_dir_at_nofollow(parts[i])?
