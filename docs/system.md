@@ -956,8 +956,9 @@ and writes it with the ordinary file step.
   for `review`. So does an empty value, one over 64 KiB, one that isn't UTF-8 and
   a run over 30 seconds. The reason names the file, never what fnox printed.
 - **An earlier step may bring `file` or fnox.** The step is then `pending` and
-  decrypts at its turn. A failure there ends `incomplete`. The key is never
-  brought by a declaration.
+  decrypts at its turn. A failure there ends `incomplete`. A link, folder or
+  wrong owner at `path` still stops the plan. The key is never brought by a
+  declaration.
 - **`undo_after`** stops for `review` if the secret would change or is pending.
 
 **What a plan shows.** Setright replaces each secret with a keyed digest right
@@ -979,6 +980,8 @@ live or the next run removes it after an interruption. The pending file starts a
 
 - A `default` in the encrypted file makes fnox succeed when decrypting fails.
   Don't set one there.
+- Besides `file`, fnox reads only what an `import` in it names. Setright doesn't
+  check those files.
 - An ordinary `file`, `line` or `absent` step without `key` shows the lines of a
   file that holds a secret.
 - A `program` can print a secret it reads. Its output goes to the root-only log,
