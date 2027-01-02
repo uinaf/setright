@@ -942,20 +942,47 @@ of `text`:
     owner: app
 ```
 
-- **Declaration.** `secret` stands in place of `text`, exactly one is required, and the secret is the whole file: no joining with other text, and the bytes are exactly what the tool prints, including its last newline.
-- **Fields.** `secret` has `file`, `name` (`[A-Za-z_][A-Za-z0-9_]{0,127}`) and `key`; both paths follow the path rules. `owner`, `group` and both places work as for other file steps.
-- **Limits.** With `secret`, `once` and `test` are refused, the mode gives others no access, and `replaces` takes only `keyed:<64 hex>` entries.
-- **Absent.** An `absent` step with `key: PATH` removes a secret file; its `replaces` entries are keyed digests.
-- **Decrypt.** Setright runs `/usr/local/bin/fnox -c FILE get NAME --no-daemon --non-interactive` as root before rights are dropped, through program trust and the bounded runner, with `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `LC_ALL=C`, `HOME=/nonexistent` and `FNOX_AGE_KEY_FILE=KEY`, working folder `/`, 30 seconds and a 64 KiB output limit. A `default` in the encrypted file would make fnox succeed when decrypting fails, so do not put one there.
-- **Checks.** FILE and KEY must be regular root-owned files with one link under safe parents; KEY must not be readable by group or others, and each problem names the file.
-- **Review.** A missing, unreadable, wrong or malformed key or file, a missing, untrusted or failing tool, timeout, too much output, non-UTF-8 or empty output stop for `review` before any change; stderr is dropped and a failing tool names its exit status, never its output.
-- **Deferral.** An earlier step that changes FILE or `/usr/local/bin/fnox` makes the step `pending` with that reason and apply decrypts at its turn; a failure there ends `incomplete`. A key is never delivered by a declaration, so a missing key is always `review`.
-- **Keyed digest.** A keyed digest is `keyed:` plus HMAC-SHA-256 with key = SHA-256 of the KEY file bytes over `setright.secret.v1\0PATH\0VALUE`; without the age key it cannot be guessed, unlike a plain digest of a short secret.
-- **Replaces.** The plan shows the target's old and new keyed digests in the diff (`- keyed:…`, `+ keyed:…`); to approve changing or removing existing content, put its displayed `keyed:…` digest in `replaces`, and any other content stops for `review`.
-- **Plan.** Plan, preview and reply carry only keyed digests, mode and owner, never the secret, its lines, its length or a plain digest; the fingerprint binds keyed digests for target, pending and backup, so one plan keeps one fingerprint and a changed secret, key or target changes it.
-- **Plain text.** Plain text is read only from decrypting FILE and written only to the target; plan, preview, reply and undo record never hold it. A `check` or `program` run on a secret file can print it: check output is never shown, program output goes to its root-only log, lines a program's own check prints appear in the plan, and an ordinary `file`, `line` or `absent` step without `key` on a secret file shows its lines.
-- **Writing.** Publication is the ordinary file step: pending starts `0600` like every file, there is no backup because `test` is refused, kill recovery follows the same pending rules, and `restart_on` and `reload_on` work.
-- **Undo.** With `undo_after`, a secret that would change or is pending stops for `review` before any change; an unchanged secret is allowed and never enters the undo record.
+Setright decrypts the value on the machine with `/usr/local/bin/fnox`, as root,
+and writes it with the ordinary file step.
+
+- **The secret is the whole file.** `secret` replaces `text`. The file gets
+  exactly what fnox prints, including its last newline. To store a config with
+  several secrets, encrypt the whole config as one value.
+- **`name`** is a letter or `_`, then up to 127 letters, digits or `_`.
+- **`file` and `key`** are regular root-owned files with one link under safe
+  parents. Nobody but root may read `key`.
+- **`mode`** gives others no access. `once` and `test` are refused.
+- **Before any change,** a problem with the key, the encrypted file or fnox stops
+  for `review`. So does an empty value, one over 64 KiB, one that isn't UTF-8 and
+  a run over 30 seconds. The reason names the file, never what fnox printed.
+- **An earlier step may bring `file` or fnox.** The step is then `pending` and
+  decrypts at its turn. A failure there ends `incomplete`. The key is never
+  brought by a declaration.
+- **`undo_after`** stops for `review` if the secret would change or is pending.
+
+**What a plan shows.** Setright replaces each secret with a keyed digest right
+after reading it. Plan, preview, reply and fingerprint only ever see that digest,
+mode and owner. It is `keyed:` and the HMAC-SHA-256 of
+`setright.secret.v1\0PATH\0VALUE`, with the SHA-256 of the key file as key. Anyone
+could guess a short secret from a plain digest. Guessing from this one needs the
+age key, and whoever has that can decrypt the secret anyway.
+
+**Replacing and removing.** Other content in the file stops for `review`, and the
+reason gives its keyed digest. List that in `replaces` to approve it. An `absent`
+step with `key: PATH` removes a secret file the same way.
+
+**Where plain text can be.** In the file, and in its pending file until that goes
+live or the next run removes it after an interruption. The pending file starts as
+`0600`.
+
+**Limits**
+
+- A `default` in the encrypted file makes fnox succeed when decrypting fails.
+  Don't set one there.
+- An ordinary `file`, `line` or `absent` step without `key` shows the lines of a
+  file that holds a secret.
+- A `program` can print a secret it reads. Its output goes to the root-only log,
+  but the lines its own check prints appear in the plan.
 
 ## Publication and pending files
 
