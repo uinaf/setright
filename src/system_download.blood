@@ -2,7 +2,7 @@ namespace lab
 
 // Downloads one file from an https URL (optionally one archive member) or from
 // a trusted file next to the declaration. Plan observes by streaming sha256 and
-// never downloads. Apply stages in one private folder under /var/lib/setright and
+// never downloads. Apply stages in one private folder under the state folder and
 // publishes through the same hidden pending sibling and publication code as files.
 
 priv extern service SystemDownloadFd {
@@ -228,7 +228,7 @@ fn system_download_decide(path: str, url: Option<str>, sha256: str, member: Opti
         change.provided = "packages"
     }
     change.new_mode = mode.clone()
-    change.new_owner = "root:root"
+    change.new_owner = system_root_owner()
     if link_window {
         change.pending_path = system_pending_path(path.clone())
         change.pending_removal = .Some(true)
@@ -341,8 +341,6 @@ fn system_download_observe(path: str, base: str, url: Option<str>, sha256: str,
     .Observed { observation: move observation }
 }
 
-fn system_download_stage_dir_path() -> str { "/var/lib/setright/download" }
-
 fn system_download_stage_archive_path(sha256: str) -> str {
     "${system_download_stage_dir_path()}/$sha256"
 }
@@ -362,20 +360,8 @@ fn system_download_needs_staging(step: SystemStep, change: SystemChange) -> bool
 fn system_download_stage_prepare()
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Rejected } {
     let stage = system_download_stage_dir_path()
-    let parents = system_observe_parents(stage.clone())?
-    require(!parents.is_empty(), "$stage: invalid staging path")?
-    for i in 0u64..parents.len() - 1u64 {
-        let parent = parents[i]
-        require(parent.safe, "$stage: parent ${parent.path} ${parent.reason}")?
-    }
-    let last = parents[parents.len() - 1u64]
-    if last.kind == .missing {
-        std.sys.Fs.create_dir_mode("/var/lib/setright", 448)?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/var/lib"))?
-    }
-    let now = system_observe_parent("/var/lib/setright")?
-    require(now.safe && now.kind == .directory && now.mode == 448 && now.uid == 0 &&
-        now.gid == 0, "/var/lib/setright: is not a root-owned mode 0700 directory")?
+    let state_dir = system_state_dir()
+    system_state_ensure()?
     std.sys.Fs.remove_tree(stage.clone()) catch {
         std.sys.IoError { kind, .. } => if kind != .NotFound {
             fail std.sys.IoError { kind: kind, path: stage.clone() }
@@ -385,7 +371,7 @@ fn system_download_stage_prepare()
     let dir = std.os.DirFd.open_dir_nofollow(stage.clone())?
     defer std.os.DirFd.close_quiet(move dir)
     std.os.fchmod(dir.borrow_dir().raw_fd(), 448u32)?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/var/lib/setright"))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(state_dir.clone()))?
     let entry = system_entry_from_stat(std.os.lstat_bytes(stage.clone())?)
     require(entry.kind == .directory && entry.uid == 0 && entry.gid == 0 && entry.mode == 448,
         "$stage: is not a root-owned mode 0700 directory")?
@@ -393,8 +379,9 @@ fn system_download_stage_prepare()
 
 fn system_download_staging_remove() needs { std.sys.Fs, std.os.Libc } {
     let stage = system_download_stage_dir_path()
+    let state_dir = system_state_dir()
     let _ = std.sys.Fs.remove_tree(stage) catch { std.sys.IoError { .. } => return }
-    let _ = std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/var/lib/setright")) catch {
+    let _ = std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(state_dir)) catch {
         std.sys.IoError { .. } => return
     }
 }
@@ -863,7 +850,7 @@ test "download declarations validate url member from checksums and paths" {
         "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"/usr/local/bin/x\",\"from\":\"ours\",\"sha256\":\"$b\",\"mode\":\"0755\",\"replaces\":[\"bad\"]}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"relative/x\",\"from\":\"ours\",\"sha256\":\"$b\",\"mode\":\"0755\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"/usr/local/bin/x\",\"from\":\"ours\",\"sha256\":\"$b\",\"mode\":\"0755\",\"extra\":1}]}",
-        "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"/run/setright-program.log\",\"from\":\"ours\",\"sha256\":\"$b\",\"mode\":\"0755\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"${system_program_log_path()}\",\"from\":\"ours\",\"sha256\":\"$b\",\"mode\":\"0755\"}]}",
         "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"/usr/local/bin/x\",\"from\":\"ours\",\"sha256\":\"$b\",\"mode\":\"0755\"}],\"base\":\"/etc\"}"
     ]
     for raw in bad {
@@ -888,7 +875,7 @@ test "download decisions cover every file and pending row" {
 
     let missing = system_step_decide(step, system_test_download_url_obs(SystemEntry {}))
     assert missing.kind == "download" && missing.action == .create &&
-        missing.new_mode == "0755" && missing.new_owner == "root:root" &&
+        missing.new_mode == "0755" && missing.new_owner == system_root_owner() &&
         missing.sha256 == file_sha && missing.old_mode == ""
 
     let same = system_step_decide(step, system_test_download_url_obs(
@@ -901,7 +888,7 @@ test "download decisions cover every file and pending row" {
         a.clone(), .Some("a/example"), .Some(file_sha.clone()), .None, "0755", [old_sha.clone()])
     let replace = system_step_decide(listed, system_test_download_url_obs(
         system_test_download_entry(.regular, 493, old_sha.clone())))
-    assert replace.action == .replace && replace.old_owner == "root:root"
+    assert replace.action == .replace && replace.old_owner == system_root_owner()
     let unexpected = system_step_decide(step, system_test_download_url_obs(
         system_test_download_entry(.regular, 493, old_sha.clone())))
     assert unexpected.action == .review && unexpected.reason.contains(old_sha)
@@ -979,7 +966,7 @@ test "download decisions cover every file and pending row" {
     let pending_owner = system_test_download_entry(.regular, 384, old_sha.clone(), 1, 3)
     pending_owner.uid = 1000
     assert system_step_decide(step, system_test_download_url_obs(SystemEntry {}, pending_owner))
-        .reason.contains("not owned by root:root")
+        .reason.contains("not owned by ${system_root_owner()}")
     let pending_hard = system_test_download_entry(.regular, 384, old_sha.clone(), 2, 3)
     assert system_step_decide(step, system_test_download_url_obs(SystemEntry {}, pending_hard))
         .reason.contains("hard links")
@@ -1002,7 +989,7 @@ test "download preview replies fingerprints and limits are exact" {
         system_test_download_entry(.regular, 493, file_sha.clone()))
     let change = system_step_decide(step.clone(), obs.clone())
     let preview = system_preview_text(SystemReply { result: .change_required, changes: [change.clone()] })
-    assert preview == "/usr/local/bin/example: none\n  mode: 0755\n  owner: root:root\n  sha256: $file_sha\n"
+    assert preview == "/usr/local/bin/example: none\n  mode: 0755\n  owner: ${system_root_owner()}\n  sha256: $file_sha\n"
     let created = system_step_decide(step.clone(), system_test_download_url_obs(SystemEntry {}))
     let create_preview = system_preview_text(SystemReply { result: .change_required, changes: [created.clone()] })
     assert create_preview.contains("/usr/local/bin/example: create") &&
@@ -1043,8 +1030,8 @@ test "download preview replies fingerprints and limits are exact" {
     assert system_download_timeout_ns() == 300_000_000_000
     assert system_download_command_timeout_ns() == 310_000_000_000
     assert system_download_extract_timeout_ns() == 120_000_000_000
-    assert system_download_stage_dir_path() == "/var/lib/setright/download"
-    assert system_download_stage_archive_path(a) == "/var/lib/setright/download/$a"
+    assert system_download_stage_dir_path() == "${system_state_dir()}/download"
+    assert system_download_stage_archive_path(a) == "${system_state_dir()}/download/$a"
 }
 
 priv fn system_test_download(path: str, url: Option<str>, sha256: str,

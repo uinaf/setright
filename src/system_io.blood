@@ -100,6 +100,10 @@ fn system_load_declaration(path: str) -> SystemDeclarationLoad needs { std.sys.F
     let decl = system_declaration_read(text) catch {
         SystemInvalid { reason } => return .Invalid { reason: move reason }
     }
+    match system_platform_refused(decl, system_platform_host()) {
+        .Some(reason) => return .Invalid { reason: reason },
+        .None => {}
+    }
     // Files named by `from` lie next to the declaration, also when its path is relative.
     let full = if path.starts_with("/") { path.clone() } else {
         std.sys.Fs.resolve(path) catch {
@@ -107,18 +111,6 @@ fn system_load_declaration(path: str) -> SystemDeclarationLoad needs { std.sys.F
         }
     }
     .Ok { raw: move text, declaration: move decl, base: system_dirname(full).clone() }
-}
-
-fn system_read_boot() -> str needs { std.sys.Fs } fails { Rejected } {
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow("/proc/sys/kernel/random/boot_id", 128) catch {
-        e => fail Rejected { reason: "cannot read boot identity: ${system_io_message(e.kind)}" }
-    }
-    let text = std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
-        std.Malformed { .. } => fail Rejected { reason: "boot identity is not UTF-8" }
-    }
-    let trimmed = text.trim()
-    require(trimmed.len() >= 8 && trimmed.len() <= 128, "invalid boot identity")?
-    trimmed.clone()
 }
 
 fn system_entry_kind(kind: std.sys.FileKind) -> EntryKind {
@@ -415,13 +407,15 @@ fn system_open_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys
 
 fn system_lock() -> std.os.Fd needs { std.sys.Fs, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Rejected } {
+    system_lock_state_prepare()?
     let path = system_lock_path()
     let fd = system_open_lock(path)?
     errdefer std.sys.close_quiet(move fd)
     let raw = fd.fstat()?
     let meta = std.sys.stat_meta(raw)
     require(meta.kind == .File, "lock is not a regular file")?
-    require(std.sys.stat_uid(raw) == 0 && std.sys.stat_gid(raw) == 0, "lock is not owned by root:root")?
+    require(std.sys.stat_uid(raw) == 0 && std.sys.stat_gid(raw) == 0,
+        "lock is not owned by ${system_root_owner()}")?
     require(meta.nlink == 1, "lock has multiple hard links")?
     require((meta.mode & 4095u16) == 384u16, "lock mode is not 0600")?
     let path_stat = std.sys.Fs.lstat(path)?
@@ -435,7 +429,7 @@ fn system_lock_step() -> SystemLockStep needs { std.sys.Fs, std.os.Libc } {
     let lock = system_lock() catch {
         std.sys.IoError { kind, .. } => {
             if kind == .WouldBlock {
-                return .Failed { reason: "another system apply holds /run/setright-system.lock" }
+                return .Failed { reason: "another system apply holds ${system_lock_path()}" }
             }
             return .Failed { reason: "cannot use system lock: ${system_io_message(kind)}" }
         },

@@ -1,0 +1,310 @@
+namespace lab
+
+// Native root-only lab for Setright on macOS. It reuses the portable cases
+// from system_lab and adds the macOS-only state folder, refusals, boot identity
+// and Homebrew role proofs.
+
+priv fn system_macos_lab_state(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    require(system_platform_host() == .macos, "macos state lab requires macOS")?
+    let dir = system_state_dir()
+    let parent = system_state_parent()
+    let work = system_lab_dir(base, "state")?
+    let target = "$work/10-example"
+    let decl = system_lab_write_decl(base, "state-lock",
+        [system_lab_file(target.clone(), "one\n", "0644")])?
+    let key = system_lab_key(system_lab_plan(decl.clone())?)?
+    let applied = system_lab_apply(decl, key)?
+    require(applied.result == .applied, "state folder apply: ${applied.reason}")?
+    system_lab_expect_file(target, "one\n", 420)?
+    let stat = std.sys.Fs.lstat(dir.clone())?
+    let raw = std.os.lstat_bytes(dir.clone())?
+    require(stat.kind == .Dir && (stat.mode & 4095u16).to_u64() == 448u64 &&
+        std.sys.stat_uid(raw) == 0 && std.sys.stat_gid(raw) == 0,
+        "state folder metadata")?
+    let parent_stat = std.sys.Fs.lstat(parent.clone())?
+    let parent_raw = std.os.lstat_bytes(parent.clone())?
+    require(parent_stat.kind == .Dir && (parent_stat.mode & 4095u16).to_u64() == 493u64 &&
+        std.sys.stat_uid(parent_raw) == 0 && std.sys.stat_gid(parent_raw) == 0,
+        "state folder parent metadata")?
+    require(system_lock_path().starts_with("${dir}/") &&
+        system_program_lock_path().starts_with("${dir}/") &&
+        system_program_log_path().starts_with("${dir}/"), "state folder paths")?
+}
+
+priv fn system_macos_lab_refusals(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let etc_target = "/etc/setright-macos-lab-${std.sys.Process.pid()}"
+    let etc_decl = system_lab_write_decl(base, "refuse-etc",
+        [system_lab_file(etc_target.clone(), "one\n", "0644")])?
+    let etc_plan = system_lab_plan(etc_decl.clone())?
+    require(etc_plan.result == .invalid_input &&
+        etc_plan.reason.contains(etc_target.clone()) &&
+        etc_plan.reason.contains("write /private$etc_target") &&
+        !std.sys.Fs.exists(etc_target.clone())?, "macOS /etc path refused")?
+    let etc_apply = system_lab_apply(etc_decl, zero)?
+    require(etc_apply.result == .invalid_input &&
+        etc_apply.reason.contains("write /private$etc_target") &&
+        !std.sys.Fs.exists(etc_target)?, "macOS /etc path apply refused")?
+
+    let dir = system_lab_dir(base, "refuse-kind")?
+    let owner_target = "$dir/10-owned"
+    let owner_decl = system_lab_write_decl(base, "refuse-owner", [.file {
+        path: owner_target.clone(), text: .Some("one\n"), mode: "0644", owner: .Some("wheel")
+    }])?
+    let owner_plan = system_lab_plan(owner_decl)?
+    require(owner_plan.result == .invalid_input &&
+        owner_plan.reason.contains("owner") && owner_plan.reason.contains("not available on macOS") &&
+        !std.sys.Fs.exists(owner_target)?, "macOS refused kind")?
+
+    let undo_decl = SystemDeclaration { version: 2, undo_after: .Some(30u64), steps: [
+        system_lab_file("$dir/20-undo", "one\n", "0644")
+    ] }
+    let undo_path = "$base/decl/refuse-undo.yaml"
+    system_lab_install(undo_path.clone(), system_declaration_text(undo_decl), 384)?
+    let undo_plan = system_lab_plan(undo_path)?
+    require(undo_plan.result == .invalid_input &&
+        undo_plan.reason == "undo_after is not available on macOS", "macOS undo_after refused")?
+
+    let link_dir = system_lab_dir(base, "replace-link")?
+    let link_target = "$link_dir/10-link"
+    std.sys.Fs.symlink("/var/old", link_target.clone())?
+    let link_decl = system_lab_write_decl(base, "replace-var-link", [
+        system_lab_link(link_target.clone(), "/var/new", ["/var/old"])
+    ])?
+    let link_plan = system_lab_plan(link_decl.clone())?
+    require(link_plan.result == .change_required && link_plan.changes.len() == 1 &&
+        link_plan.changes[0].kind == "link" && link_plan.changes[0].action == .replace &&
+        link_plan.changes[0].old == "/var/old" && link_plan.changes[0].new == "/var/new",
+        "macOS /var link replace plan")?
+    let link_applied = system_lab_apply(link_decl, system_lab_key(link_plan)?)?
+    require(link_applied.result == .applied,
+        "macOS /var link replace apply: ${link_applied.reason}")?
+    require(std.sys.Fs.read_link(link_target)? == "/var/new", "macOS /var link replace state")?
+}
+
+priv fn system_macos_lab_download(base: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let dir = system_lab_dir(base, "download")?
+    let target = "$dir/10-download"
+    let text = "#!/bin/sh\necho download\n"
+    let sha = digest(text)
+    let source = "$base/decl/ours"
+    system_lab_install(source.clone(), text, 384)?
+    let decl = system_lab_write_decl(base, "download-from", [.download {
+        path: target.clone(), url: .None, sha256: sha, member: .None,
+        file_sha256: .None, from: .Some("ours"), mode: "0755", replaces: []
+    }])?
+    let preview = system_lab_preview(decl.clone())?
+    require(preview.contains("$target: create") && preview.contains("mode: (missing) -> 0755"),
+        "download from preview")?
+    let plan = system_lab_plan(decl.clone())?
+    require(plan.result == .change_required && plan.changes.len() == 1 &&
+        plan.changes[0].kind == "download" && plan.changes[0].action == .create &&
+        plan.changes[0].new_owner == system_root_owner(), "download from plan")?
+    let applied = system_lab_apply(decl.clone(), system_lab_key(plan)?)?
+    require(applied.result == .applied && applied.changes[0].action == .create,
+        "download from apply")?
+    system_lab_expect_file(target.clone(), text, 493)?
+    require(!std.sys.Fs.exists(system_pending_path(target.clone()))? &&
+        !std.sys.Fs.exists(system_download_stage_dir_path())? &&
+        std.sys.Fs.exists(system_state_dir())?,
+        "download from residue")?
+    let current = system_lab_plan(decl.clone())?
+    require(current.result == .current && current.changes[0].action == .none,
+        "download from current")?
+    let repeat = system_lab_apply(decl, system_lab_fingerprint(current)?)?
+    require(repeat.result == .current, "download from repeat")?
+    system_lab_expect_file(target, text, 493)?
+
+    // A real download over https, pinned to a commit.
+    let fetched = "$dir/20-fetched"
+    let fetch_decl = system_lab_write_decl(base, "download-url", [.download {
+        path: fetched.clone(),
+        url: .Some("https://raw.githubusercontent.com/uinaf/setright/b928b1e0a688b2c5d8c844eee49561c5d3b9a90c/package.blood"),
+        sha256: "8bc106e33b4345314e58bb5f4224cd2d0dabdcd5efecabf75623fab37580dedd", member: .None, file_sha256: .None, from: .None, mode: "0644", replaces: []
+    }])?
+    let fetch_plan = system_lab_plan(fetch_decl.clone())?
+    require(fetch_plan.changes[0].action == .create, "download url plan: ${fetch_plan.reason}")?
+    let fetch_applied = system_lab_decode(system_lab_cli_timeout(
+        ["apply", fetch_decl.clone(), "--plan", system_lab_key(fetch_plan)?], 120_000_000_000)?)?
+    require(fetch_applied.result == .applied, "download url apply: ${fetch_applied.reason}")?
+    require(system_lab_plan(fetch_decl)?.result == .current &&
+        !std.sys.Fs.exists(system_download_stage_dir_path())?, "download url current")?
+}
+
+priv fn system_macos_lab_boot()
+    needs { std.sys.Fs, std.sys.Process } fails { Rejected } {
+    let first = system_read_boot()?
+    let second = system_read_boot()?
+    require(first.len() >= 8 && first.len() <= 128 && first == second,
+        "boot identity read and equal in two runs")?
+}
+
+// Homebrew uses the network, so it gets more time than the other cases.
+priv fn system_macos_lab_brew_plan(decl: str) -> SystemReply
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    system_lab_decode(system_lab_cli_timeout(["plan", decl.clone()], 60_000_000_000)?)?
+}
+
+priv fn system_macos_lab_brew_apply(decl: str, key: str) -> SystemReply
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, Rejected } {
+    system_lab_decode(system_lab_cli_timeout(["apply", decl.clone(), "--plan", key.clone()], 300_000_000_000)?)?
+}
+
+priv fn system_macos_lab_brew_script(base: str, name: str, script_source: str,
+    brew_body: str) -> (str, str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed } {
+    let dir = "$base/brew-$name"
+    std.sys.Fs.create_dir_mode(dir.clone(), 493)?
+    let fake = "$dir/brew"
+    system_lab_install(fake.clone(), "#!/bin/sh\nset -eu\n$brew_body", 493)?
+    let script_text = std.sys.Fs.read_text(script_source)?
+    let replaced = script_text.replace("brew=/opt/homebrew/bin/brew", "brew=$fake")
+    let script = "$dir/homebrew.sh"
+    system_lab_install(script.clone(), replaced, 493)?
+    (script, dir)
+}
+
+priv fn system_macos_lab_brew(base: str, script_source: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    let script_text = std.sys.Fs.read_text(script_source)?
+    let dir = "$base/brew"
+    std.sys.Fs.create_dir_mode(dir.clone(), 493)?
+    let script = "$dir/homebrew.sh"
+    system_lab_install(script.clone(), script_text, 493)?
+
+    let decl = system_lab_write_decl(base, "brew-hello",
+        [system_test_program("homebrew", [script.clone(), "hello"])])?
+    let plan = system_macos_lab_brew_plan(decl.clone())?
+    require(plan.result == .change_required && plan.changes.len() == 1 &&
+        plan.changes[0].kind == "program" && plan.changes[0].action == .run &&
+        plan.changes[0].lines == ["install hello"], "homebrew absent plan")?
+    let applied = system_macos_lab_brew_apply(decl.clone(), system_lab_key(plan)?)?
+    require(applied.result == .applied && applied.changes[0].action == .run,
+        "homebrew apply: ${applied.reason}")?
+    let current = system_macos_lab_brew_plan(decl.clone())?
+    require(current.result == .current && current.changes[0].action == .none,
+        "homebrew current plan")?
+    let repeat = system_macos_lab_brew_apply(decl, system_lab_fingerprint(current)?)?
+    require(repeat.result == .current, "homebrew current apply")?
+
+    let names = system_lab_write_decl(base, "brew-names",
+        [system_test_program("names", [script.clone(), "homebrew/core/hello", "example/tap/hello"])])?
+    let names_plan = system_macos_lab_brew_plan(names)?
+    require(names_plan.result == .change_required && names_plan.changes.len() == 1 &&
+        names_plan.changes[0].lines == ["install example/tap/hello"],
+        "homebrew core and third-party names: ${names_plan.reason}")?
+
+    let missing = "setright-no-such-formula-382"
+    let missing_decl = system_lab_write_decl(base, "brew-missing",
+        [system_test_program("brew-missing", [script.clone(), missing.clone()])])?
+    let missing_plan = system_macos_lab_brew_plan(missing_decl.clone())?
+    require(missing_plan.result == .change_required &&
+        missing_plan.changes[0].action == .run &&
+        missing_plan.changes[0].lines == ["install $missing"], "homebrew missing plan")?
+    let missing_applied = system_macos_lab_brew_apply(missing_decl, system_lab_key(missing_plan)?)?
+    require(missing_applied.result == .incomplete &&
+        missing_applied.reason.contains("brew-missing") &&
+        missing_applied.reason.contains("exit code"), "homebrew missing incomplete: ${missing_applied.reason}")?
+
+    let outdated_dir = "$base/brew-outdated"
+    let outdated_body = "case \"$$2\" in\n  update) exit 0 ;;\n  list)\n    case \" $$* \" in\n      *\" --full-name \"*) printf '%s\\n' example/tap/upgrade-me ;;\n      *) printf '%s\\n' upgrade-me ;;\n    esac\n    ;;\n  outdated)\n    if [ ! -f \"$outdated_dir/upgraded\" ]; then printf '%s\\n' example/tap/upgrade-me; fi\n    ;;\n  install)\n    shift 2\n    printf 'install %s\\n' \"$$*\" >> \"$outdated_dir/log\"\n    ;;\n  upgrade)\n    shift 2\n    printf 'upgrade %s\\n' \"$$*\" >> \"$outdated_dir/log\"\n    : > \"$outdated_dir/upgraded\"\n    ;;\n  *) echo \"unexpected fake brew command $$2\" >&2; exit 1 ;;\nesac\n"
+    let (outdated_script, _) = system_macos_lab_brew_script(base,
+        "outdated", script_source, outdated_body)?
+    let outdated_decl = system_lab_write_decl(base, "brew-outdated",
+        [system_test_program("brew-outdated", [outdated_script, "example/tap/upgrade-me"])])?
+    let outdated_plan = system_macos_lab_brew_plan(outdated_decl.clone())?
+    require(outdated_plan.result == .change_required && outdated_plan.changes.len() == 1 &&
+        outdated_plan.changes[0].action == .run &&
+        outdated_plan.changes[0].lines == ["upgrade example/tap/upgrade-me"], "homebrew outdated plan")?
+    let outdated_applied = system_macos_lab_brew_apply(outdated_decl.clone(), system_lab_key(outdated_plan)?)?
+    require(outdated_applied.result == .applied && outdated_applied.changes[0].action == .run,
+        "homebrew outdated apply: ${outdated_applied.reason}")?
+    require(std.sys.Fs.read_text("$outdated_dir/log")? == "upgrade --formula example/tap/upgrade-me\n",
+        "homebrew outdated command")?
+    let outdated_current = system_macos_lab_brew_plan(outdated_decl)?
+    require(outdated_current.result == .current && outdated_current.changes[0].action == .none,
+        "homebrew outdated current")?
+
+    let broken_body = "case \"$$2\" in\n  update) exit 0 ;;\n  list) echo \"broken list\" >&2; exit 1 ;;\n  outdated) exit 0 ;;\n  *) echo \"unexpected fake brew command $$2\" >&2; exit 1 ;;\nesac\n"
+    let (broken_script, _) = system_macos_lab_brew_script(base, "broken",
+        script_source, broken_body)?
+    let broken_decl = system_lab_write_decl(base, "brew-broken",
+        [system_test_program("brew-broken", [broken_script, "hello"])])?
+    let broken_plan = system_macos_lab_brew_plan(broken_decl)?
+    require(broken_plan.result == .review && broken_plan.reason.contains("exit code 1") &&
+        (broken_plan.changes.is_empty() ||
+            (broken_plan.changes[0].action != .run && broken_plan.changes[0].lines.is_empty())),
+        "homebrew broken brew plan")?
+}
+
+priv fn system_macos_lab_suite(base: str, script: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, UnitSystem, SystemChangeHook, SystemUndo, SystemDownloadFd, OwnerRights }
+    fails { std.sys.IoError, std.NotFound, std.os.Errno, std.Malformed, Rejected } {
+    std.sys.Fs.create_dir_mode("$base/decl", 448)?
+    system_macos_lab_state(base)?
+    system_macos_lab_refusals(base)?
+    system_macos_lab_boot()?
+    system_lab_fresh(base)?
+    system_lab_lock(base)?
+    system_lab_state_folder(base)?
+    system_lab_correct(base)?
+    system_lab_replace(base)?
+    system_lab_file_tests(base)?
+    system_lab_escape(base)?
+    system_lab_late_edit(base)?
+    system_lab_unexpected(base)?
+    system_lab_partial(base)?
+    system_lab_symlink(base)?
+    system_lab_hard(base)?
+    system_lab_compete(base)?
+    system_lab_stale_core(base)?
+    system_lab_between(base)?
+    system_lab_pending(base)?
+    system_lab_leftovers(base)?
+    system_lab_links(base)?
+    system_lab_mixed_order(base)?
+    system_lab_line_edits(base)?
+    system_lab_absent_cases(base)?
+    let _ = system_lab_directories_core(base)?
+    system_lab_checks_core(base)?
+    system_lab_program_trust(base)?
+    let programs_root = system_lab_programs_core(base)?
+    std.sys.Fs.remove_tree(programs_root)?
+    system_macos_lab_download(base)?
+    system_macos_lab_brew(base, script)?
+}
+
+pub fn system_macos_lab.main() fails { std.sys.IoError, std.NotFound, std.os.Errno, Rejected, std.Malformed } {
+    provide { std.sys.Host, std.os.Libc, UnitSystemLive, SystemQuietChanges, SystemUndoLive, CheckAttemptLive, SystemDownloadFd, OwnerFd, OwnerLive } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "cut" {
+            system_lab_cut_main(args)?
+            return
+        }
+        require(args.len() <= 1 && system_platform_host() == .macos &&
+            std.os.current_euid() == .Some(0), "system macos lab requires root on macOS")?
+        let script = if args.len() == 1 { args[0].clone() } else { "examples/homebrew.sh" }
+        require(std.sys.Fs.lstat("/private/var/root")?.kind == .Dir, "missing /private/var/root")?
+        let base = "/private/var/root/setright-macos-lab-${std.sys.Process.pid()}"
+        require(!std.sys.Fs.exists(base.clone())?, "lab base exists")?
+        std.sys.Fs.create_dir_mode(base.clone(), 448)?
+        std.sys.Stdio.eprintln("system macos lab evidence on failure: $base")
+        system_macos_lab_suite(base.clone(), script) catch {
+            Rejected { reason } => { std.sys.Stdio.eprintln(reason); fail Rejected { reason } }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: ${system_io_message(kind)}")
+                fail std.sys.IoError { kind, path }
+            }
+            _ => ?
+        }
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Stdio.write_out("system macos lab: files, links, lines, directories, absent, download from, checks, programs, lock, state folder, refusals, boot identity and Homebrew verified\n")?
+    }
+}

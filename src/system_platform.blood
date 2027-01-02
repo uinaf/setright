@@ -1,0 +1,268 @@
+namespace lab
+
+// Every fact that differs between Linux and macOS lives here. Other system
+// files ask this file instead of checking the operating system themselves.
+
+@derive(Copy, Eq)
+enum SystemPlatform { linux, macos }
+
+fn system_platform_host() -> SystemPlatform {
+    if std.os.macos() { return SystemPlatform.macos }
+    SystemPlatform.linux
+}
+
+fn system_root_group() -> str {
+    if std.os.macos() { "wheel" } else { "root" }
+}
+
+fn system_root_owner() -> str {
+    if std.os.macos() { "root:wheel" } else { "root:root" }
+}
+
+fn system_root_home() -> str {
+    if std.os.macos() { "/var/root" } else { "/root" }
+}
+
+fn system_state_dir() -> str {
+    if std.os.macos() { "/private/var/db/setright" } else { "/var/lib/setright" }
+}
+
+fn system_state_parent() -> str {
+    if std.os.macos() { "/private/var/db" } else { "/var/lib" }
+}
+
+fn system_lock_path() -> str {
+    if std.os.macos() { "${system_state_dir()}/setright-system.lock" } else { "/run/setright-system.lock" }
+}
+
+fn system_program_log_path() -> str {
+    if std.os.macos() { "${system_state_dir()}/setright-program.log" } else { "/run/setright-program.log" }
+}
+
+fn system_program_lock_path() -> str {
+    if std.os.macos() { "${system_state_dir()}/setright-program.lock" } else { "/run/setright-program.lock" }
+}
+
+fn system_program_lock_command() -> str {
+    if std.os.macos() { "/usr/bin/lockf -s -t 0 9" } else { "flock -n 9" }
+}
+
+fn system_chown_program() -> str {
+    if std.os.macos() { "/usr/sbin/chown" } else { "/usr/bin/chown" }
+}
+
+fn system_undo_dir_path() -> str {
+    system_state_dir()
+}
+
+fn system_undo_record_path() -> str {
+    "${system_state_dir()}/undo.json"
+}
+
+fn system_download_stage_dir_path() -> str {
+    "${system_state_dir()}/download"
+}
+
+fn system_read_boot() -> str needs { std.sys.Fs, std.sys.Process } fails { Rejected } {
+    if std.os.macos() {
+        let args: Vec<str> = ["-n", "kern.bootsessionuuid"]
+        let result = system_command_run("/usr/sbin/sysctl", move args, system_command_env(),
+            5_000_000_000, 1024)
+        match result {
+            .Finished { status, stdout, .. } => {
+                if status != .Code(0) {
+                    fail Rejected { reason: "cannot read boot identity: sysctl failed" }
+                }
+                let trimmed = stdout.trim()
+                require(trimmed.len() >= 8 && trimmed.len() <= 128, "invalid boot identity")?
+                trimmed.clone()
+            },
+            .TimedOut => fail Rejected { reason: "cannot read boot identity: timed out" },
+            .CouldNotStart => fail Rejected {
+                reason: "cannot read boot identity: sysctl could not start"
+            },
+            .TooMuchOutput => fail Rejected {
+                reason: "cannot read boot identity: sysctl output exceeded limit"
+            },
+            .NotUtf8 { .. } => fail Rejected { reason: "boot identity is not UTF-8" }
+        }
+    } else {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(
+            "/proc/sys/kernel/random/boot_id", 128) catch {
+            e => fail Rejected { reason: "cannot read boot identity: ${system_io_message(e.kind)}" }
+        }
+        let text = std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
+            std.Malformed { .. } => fail Rejected { reason: "boot identity is not UTF-8" }
+        }
+        let trimmed = text.trim()
+        require(trimmed.len() >= 8 && trimmed.len() <= 128, "invalid boot identity")?
+        trimmed.clone()
+    }
+}
+
+fn system_state_ensure() needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    let dir = system_state_dir()
+    let parents = system_observe_parents(dir.clone())?
+    require(!parents.is_empty(), "$dir: invalid state path")?
+    for parent in parents {
+        require(parent.safe, "$dir: parent ${parent.path} ${parent.reason}")?
+    }
+    let before = system_observe_parent(dir.clone())?
+    if before.kind == .missing {
+        std.sys.Fs.create_dir_mode(dir.clone(), 448)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(system_state_parent()))?
+    }
+    let now = system_observe_parent(dir.clone())?
+    require(now.safe && now.kind == .directory && now.mode == 448 && now.uid == 0 &&
+        now.gid == 0, "$dir: is not a root-owned mode 0700 directory")?
+}
+
+// On macOS the lock lives in the state folder, so that folder must exist first.
+fn system_lock_state_prepare() needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Rejected } {
+    if std.os.macos() { system_state_ensure()? }
+}
+
+fn system_platform_refused(decl: SystemDeclaration, platform: SystemPlatform) -> Option<str> {
+    if platform == .linux { return .None }
+    if decl.undo_after is .Some(_) { return .Some("undo_after is not available on macOS") }
+    for step in decl.steps {
+        match step {
+            .setting { .. } => return .Some("setting is not available on macOS"),
+            .unit { .. } => return .Some("unit is not available on macOS"),
+            .packages { .. } => return .Some("packages is not available on macOS"),
+            .package_lists { .. } => return .Some("package_lists is not available on macOS"),
+            .group { .. } => return .Some("group is not available on macOS"),
+            .user { .. } => return .Some("user is not available on macOS"),
+            .file { secret, owner, group, .. } => {
+                if secret is .Some(_) { return .Some("secret is not available on macOS") }
+                if owner is .Some(_) || group is .Some(_) {
+                    return .Some("file owner and group are not available on macOS")
+                }
+            },
+            .directory { owner, group, .. } => if owner is .Some(_) || group is .Some(_) {
+                return .Some("directory owner and group are not available on macOS")
+            },
+            .absent { key, .. } => if key is .Some(_) {
+                return .Some("secret is not available on macOS")
+            },
+            .program { user, .. } => if user is .Some(_) {
+                return .Some("program user is not available on macOS")
+            },
+            // The archive commands need GNU tar and xz, which macOS lacks.
+            .download { member, .. } => if member is .Some(_) {
+                return .Some("download member is not available on macOS")
+            },
+            .line { .. } | .link { .. } | .check { .. } => {}
+        }
+    }
+    let paths: Vec<str> = []
+    for step in decl.steps {
+        match step {
+            .file { path, r#test, .. } => {
+                paths.push(path.clone())
+                match r#test {
+                    .Some(list) => if !list.is_empty() { paths.push(list[0].clone()) },
+                    .None => {}
+                }
+            },
+            .download { path, .. } | .directory { path, .. } | .line { path, .. } |
+                .absent { path, .. } | .link { path, .. } => paths.push(path.clone()),
+            .check { run, .. } | .program { run, .. } => if !run.is_empty() {
+                paths.push(run[0].clone())
+            },
+            .setting { .. } | .unit { .. } | .packages { .. } | .package_lists { .. } |
+                .group { .. } | .user { .. } => {}
+        }
+    }
+    for path in paths {
+        for prefix in ["/etc", "/var", "/tmp"] {
+            if path == prefix || path.starts_with("${prefix}/") {
+                let target = "/private${path}"
+                return .Some("$path: $prefix is a link on macOS; write $target")
+            }
+        }
+    }
+    .None
+}
+
+fn system_platform_help_extra() -> str {
+    if std.os.macos() {
+        "On macOS, paths below /etc, /var or /tmp are refused; write /private/... instead. owner, group, secret, program user, download member, undo_after, unit, setting, packages, package_lists, group and user steps are not available. Owner is root:wheel, HOME is /var/root, and state, downloads, lock and program log use /private/var/db/setright.\n"
+    } else { "" }
+}
+
+test "root owner matches the native group name" {
+    if std.os.macos() {
+        assert system_owner(0, 0) == "root:wheel"
+        assert system_root_group() == "wheel"
+    } else {
+        assert std.os.linux()
+        assert system_owner(0, 0) == "root:root"
+        assert system_root_group() == "root"
+    }
+}
+
+test "platform refusals name the right reason and path" {
+    let etc = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}]}"
+    let etc_decl = system_decode(etc)?
+    assert system_platform_refused(etc_decl.clone(), .linux) is .None
+    let etc_reason = system_platform_refused(etc_decl, .macos) ?? ""
+    assert etc_reason.contains("/etc/a") && etc_reason.contains("write /private/etc/a")
+    for path in ["/etc/a", "/var/lib/a", "/tmp/a"] {
+        let raw = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"$path\",\"text\":\"x\",\"mode\":\"0644\"}]}"
+        let reason = system_platform_refused(system_decode(raw)?, .macos) ?? ""
+        assert reason.contains("write /private$path")
+    }
+    let private_ok = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/private/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}]}"
+    assert system_platform_refused(system_decode(private_ok)?, .macos) is .None
+    let sha = digest("x")
+    let refused: Vec<str> = [
+        "{\"version\":2,\"steps\":[{\"kind\":\"download\",\"path\":\"/private/opt/a\",\"url\":\"https://example.com/a.tar.gz\",\"member\":\"a\",\"sha256\":\"$sha\",\"file_sha256\":\"$sha\",\"mode\":\"0755\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"unit\",\"name\":\"a.service\",\"enabled\":true,\"active\":true}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"setting\",\"name\":\"a.b\",\"value\":\"1\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"packages\",\"names\":[\"a\"]}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"package_lists\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"group\",\"name\":\"a\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"user\",\"name\":\"a\",\"group\":\"a\",\"home\":\"/private/var/a\",\"shell\":\"/bin/sh\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/private/etc/a\",\"text\":\"x\",\"mode\":\"0644\",\"owner\":\"a\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/private/etc/a\",\"text\":\"x\",\"mode\":\"0644\",\"group\":\"a\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"directory\",\"path\":\"/private/etc/a\",\"mode\":\"0755\",\"owner\":\"a\"}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/private/etc/a\",\"mode\":\"0600\",\"secret\":{\"file\":\"/private/etc/f\",\"name\":\"N\",\"key\":\"/var/root/k\"}}]}",
+        "{\"version\":2,\"steps\":[{\"kind\":\"program\",\"name\":\"a\",\"run\":[\"/private/usr/a\"],\"user\":\"a\"}]}",
+        "{\"version\":2,\"undo_after\":30,\"steps\":[{\"kind\":\"file\",\"path\":\"/private/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}]}"
+    ]
+    for raw in refused {
+        let reason = system_platform_refused(system_decode(raw)?, .macos) ?? ""
+        assert reason.contains("not available on macOS") && reason.len() > 20
+    }
+    let undo_reason = system_platform_refused(system_decode(refused[12])?, .macos) ?? ""
+    assert undo_reason == "undo_after is not available on macOS"
+    let ordered = "{\"version\":2,\"undo_after\":30,\"steps\":[{\"kind\":\"file\",\"path\":\"/etc/a\",\"text\":\"x\",\"mode\":\"0644\"}]}"
+    assert (system_platform_refused(system_decode(ordered)?, .macos) ?? "") ==
+        "undo_after is not available on macOS"
+    let reserved_path = "${system_state_dir()}/setright-program.log"
+    let reserved = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"$reserved_path\",\"text\":\"x\",\"mode\":\"0644\"}]}"
+    let reserved_reason = try {
+        let _ = system_decode(reserved)?; ""
+    } catch { SystemInvalid { reason } => reason.clone() }
+    assert reserved_reason.contains("reserved")
+    let yaml = "version: 2\nsteps:\n  - kind: file\n    path: /etc/a\n    text: x\n    mode: \"0644\"\n"
+    let yaml_reason = system_platform_refused(system_declaration_read(yaml)?, .macos) ?? ""
+    assert yaml_reason.contains("write /private/etc/a")
+}
+
+test "platform path refusals cover the step path and commands, not link text" {
+    let test_path = "{\"version\":2,\"steps\":[{\"kind\":\"file\",\"path\":\"/private/etc/a\",\"text\":\"x\",\"mode\":\"0644\",\"test\":[\"/var/bin/check\"]}]}"
+    let test_reason = system_platform_refused(system_decode(test_path)?, .macos) ?? ""
+    assert test_reason.contains("/var/bin/check") && test_reason.contains("write /private/var/bin/check")
+    let program_path = "{\"version\":2,\"steps\":[{\"kind\":\"program\",\"name\":\"job\",\"run\":[\"/etc/job\"]}]}"
+    let program_reason = system_platform_refused(system_decode(program_path)?, .macos) ?? ""
+    assert program_reason.contains("/etc/job") && program_reason.contains("write /private/etc/job")
+    let link_text = "{\"version\":2,\"steps\":[{\"kind\":\"link\",\"path\":\"/private/var/link\",\"to\":\"/var/new\",\"replaces\":[\"/var/old\"]}]}"
+    assert system_platform_refused(system_decode(link_text)?, .macos) is .None
+    let link_path = "{\"version\":2,\"steps\":[{\"kind\":\"link\",\"path\":\"/var/link\",\"to\":\"/private/var/new\"}]}"
+    let link_reason = system_platform_refused(system_decode(link_path)?, .macos) ?? ""
+    assert link_reason.contains("/var/link") && link_reason.contains("write /private/var/link")
+}

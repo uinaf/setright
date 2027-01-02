@@ -3,7 +3,30 @@
 The `system` binary previews, plans and applies guarded changes to root-owned
 and local user-owned files, system directories, downloaded files, live kernel settings, Debian or
 Ubuntu packages, systemd units, local accounts and groups, checks and programs.
-A trusted operator installs it and runs it as root on Linux; there is no daemon.
+A trusted operator installs it and runs it as root on Linux or macOS; there is no daemon.
+
+## macOS
+
+On macOS Setright runs as root for `file`, `directory`, `line`, `link`,
+`absent`, `download`, `check` and `program` steps, with the same plan, apply,
+review and pending rules.
+
+- `/etc`, `/var` and `/tmp` are links and are not translated: a step path,
+  program or file test at or below them is `invalid_input` and says to write
+  `/private/...` instead.
+- Owner is `root:wheel`; checks and programs use `HOME=/var/root`.
+- State, downloads, writer lock, program lock and program log live in
+  `/private/var/db/setright` (`root:wheel` `0700` under a `root:wheel` `0755`
+  parent); the program wrapper locks with `/usr/bin/lockf`.
+- Boot identity comes from `/usr/sbin/sysctl -n kern.bootsessionuuid`.
+- `unit`, `setting`, `packages`, `package_lists`, `group`, `user`, a file or
+  directory `owner` or `group`, `secret`, a program `user`, a download `member` and
+  `undo_after` are `invalid_input`.
+
+`examples/homebrew.sh` is a `program` script that keeps declared Homebrew
+formulae installed and current through `brew as-brew-user`. The macOS root lab
+in `src/system_macos_lab.blood` runs on GitHub's macOS machine.
+
 The declaration is one YAML file:
 
 ```yaml
